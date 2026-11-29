@@ -500,6 +500,9 @@ Runnable against any built binary:
 ./tests/pty.sh           dist/darwin-arm64/bin/busybox # 100 pty/tty checks
 ./tests/streams.sh       dist/darwin-arm64/bin/busybox # 37 stream-discipline checks
 ./tests/brief.sh         dist/darwin-arm64/bin/busybox # 910 brief checks
+./tests/xxd.sh             dist/darwin-arm64/bin/busybox # 85 xxd checks (122 with --ref)
+./tests/coreutils-parity.sh dist/darwin-arm64/bin/busybox # 88 date/cut/seq/dd/ls/ln/uniq checks
+./tests/llm-support.sh     dist/darwin-arm64/bin/busybox # 79 llm-support checks
 ./stress.sh                dist/darwin-arm64/bin/busybox   # per-applet stability
 ./adversarial.sh           dist/darwin-arm64/bin/busybox   # ~1270 hostile-input checks
 ```

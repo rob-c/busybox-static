@@ -1,0 +1,182 @@
+diff --git a/coreutils/run.c b/coreutils/run.c
+--- a/coreutils/run.c
++++ b/coreutils/run.c
+@@ -30,7 +30,7 @@
+ //usage:       "Run PROG, capture stdout/stderr separately, print a bounded view"
+ //usage:     "\n	-T, --timeout SECS	Kill the process group after SECS"
+ //usage:     "\n	-k, --kill-after SECS	Grace period before SIGKILL (default 2)"
+-//usage:     "\n	-W, --idle-timeout SECS	Kill after SECS without any output"
++//usage:     "\n	-W, --idle-timeout SECS	Kill after SECS with no output and no CPU use"
+ //usage:     "\n	-J, --jsonl		Emit one JSON object per line, as it arrives"
+ //usage:     "\n	-B, --max-bytes N	View budget (default 12000)"
+ //usage:     "\n	-C, --capture-limit N	Captured bytes per stream (default 64 MiB)"
+@@ -90,6 +90,8 @@
+ #include <sys/ioctl.h>
+ #if defined(__APPLE__)
+ # include <mach-o/dyld.h>
++# include <libproc.h>
++# include <mach/mach_time.h>
+ #endif
+ #include "libbb.h"
+ 
+@@ -123,6 +125,7 @@
+ 	int term_sig;
+ 	int timed_out;
+ 	int idle_out;        /* the idle deadline fired, not the wall one */
++	int idle_cpu_resets; /* times CPU use alone restarted the idle deadline */
+ 	int cancelled;
+ 	int capture_complete;
+ 	unsigned long long out_bytes;
+@@ -1028,7 +1031,99 @@
+ 			jsonl_emit(i, jsonl_part[i], jsonl_plen[i]);
+ 			jsonl_plen[i] = 0;
+ 		}
++	}
++}
++
++/*
++ * CPU time, in milliseconds, used so far by the live processes of process group
++ * PGID. Returns -1 where it cannot be read, and the idle deadline then measures
++ * output alone, as it always did.
++ *
++ * Why the idle deadline needs it: "no output for N seconds" was the whole test,
++ * so a compile, a link, a test or a simulation that prints nothing while it
++ * works died exactly like a hang. Measured before this: a loop that had used
++ * 2961 ms of CPU in 3038 ms was killed as idle by --idle-timeout 3, and so was
++ * a command whose output went to a file. A hang uses no CPU; work does.
++ *
++ * Only the guest's own group is counted (a descendant that left it is not),
++ * and only processes still alive: one that exited takes its time with it, so
++ * the total can go down, which is never read as activity.
++ */
++static long long group_cpu_ms(pid_t pgid)
++{
++#if defined(__APPLE__)
++	static mach_timebase_info_data_t tb;
++	pid_t pids[2048];
++	int bytes, i, count;
++	unsigned long long total = 0;
++
++	if (tb.denom == 0 && mach_timebase_info(&tb) != KERN_SUCCESS)
++		return -1;
++	bytes = proc_listpids(PROC_PGRP_ONLY, (uint32_t)pgid, pids, (int)sizeof(pids));
++	if (bytes <= 0)
++		return -1;
++	count = bytes / (int)sizeof(pids[0]);
++	for (i = 0; i < count; i++) {
++		struct rusage_info_v2 ri;
++
++		if (pids[i] <= 0)
++			continue;
++		if (proc_pid_rusage(pids[i], RUSAGE_INFO_V2, (rusage_info_t *)&ri) != 0)
++			continue;   /* gone since the listing, or not ours */
++		total += ri.ri_user_time + ri.ri_system_time;
++	}
++	/* mach time units -> ns -> ms */
++	return (long long)(total * tb.numer / tb.denom / 1000000ULL);
++#elif defined(__linux__)
++	DIR *dir = opendir("/proc");
++	struct dirent *de;
++	unsigned long long ticks = 0;
++	long hz = sysconf(_SC_CLK_TCK);
++	int seen = 0;
++
++	if (!dir || hz <= 0) {
++		if (dir)
++			closedir(dir);
++		return -1;
++	}
++	while ((de = readdir(dir)) != NULL) {
++		char path[64], line[1024], *p;
++		int fd, n, pgrp = 0;
++		unsigned long long ut = 0, st = 0;
++
++		if (!isdigit((unsigned char)de->d_name[0]))
++			continue;
++		snprintf(path, sizeof(path), "/proc/%s/stat", de->d_name);
++		fd = open(path, O_RDONLY);
++		if (fd < 0)
++			continue;
++		n = (int)read(fd, line, sizeof(line) - 1);
++		close(fd);
++		if (n <= 0)
++			continue;
++		line[n] = '\0';
++		/* "pid (comm) state ppid pgrp session tty tpgid flags minflt cminflt
++		 * majflt cmajflt utime stime ...": comm may hold spaces and parens,
++		 * so count fields from the last ')'. */
++		p = strrchr(line, ')');
++		if (!p)
++			continue;
++		if (sscanf(p + 1, " %*c %*d %d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu",
++				&pgrp, &ut, &st) != 3)
++			continue;
++		if (pgrp != (int)pgid)
++			continue;
++		ticks += ut + st;
++		seen = 1;
+ 	}
++	closedir(dir);
++	if (!seen)
++		return -1;
++	return (long long)(ticks * 1000ULL / (unsigned long long)hz);
++#else
++	(void)pgid;
++	return -1;
++#endif
+ }
+ 
+ static void pump(int fds[3], int arts[3], int nr, int feed_to, int feed_from,
+@@ -1037,6 +1132,8 @@
+ {
+ 	struct pollfd pfd[4];
+ 	unsigned long long captured = 0, term_at = 0, last_data = 0;
++	unsigned long long cpu_seen_at = 0;   /* when the group's CPU was last sampled */
++	long long cpu_mark = -1;              /* what it read then; -1 = not yet, or unreadable */
+ 	long quota_used[3] = { 0, 0, 0 };
+ 	int open_count = 0, phase = 0, i;
+ 	char buf[16384];
+@@ -1064,6 +1161,31 @@
+ 		}
+ 		if (idle_ms > 0 && last_data == 0)
+ 			last_data = now;   /* silence counts from the start, not from data */
++		if (phase == 0 && idle_ms > 0) {
++			/* Work counts as activity too. The group's CPU time is sampled a few
++			 * times per idle window (never more than about once a second), and a
++			 * step of at least 2% of one core since the last sample means the
++			 * guest is computing, however quiet it is: the silence starts over. */
++			unsigned long long every = (unsigned long long)idle_ms / 4;
++
++			if (every < 250)
++				every = 250;
++			if (every > 5000)
++				every = 5000;
++			if (cpu_seen_at == 0 || now - cpu_seen_at >= every) {
++				long long cpu = group_cpu_ms(pid);
++				long long need = (long long)(now - cpu_seen_at) / 50;
++
++				if (need < 10)
++					need = 10;
++				if (cpu_seen_at != 0 && cpu >= 0 && cpu_mark >= 0 && cpu - cpu_mark >= need) {
++					last_data = now;
++					m->idle_cpu_resets++;
++				}
++				cpu_mark = cpu;
++				cpu_seen_at = now;
++			}
++		}
+ 		if (phase == 0 && idle_ms > 0 && last_data
+ 		 && (long)now - (long)last_data >= idle_ms
+ 		) {
+diff --git a/libbb/appletlib.c b/libbb/appletlib.c
+--- a/libbb/appletlib.c
++++ b/libbb/appletlib.c
+@@ -975,6 +975,8 @@
+ 			CAP_FEATURE(ENABLE_RUN, "error-ids");
+ 			CAP_FEATURE(ENABLE_RUN, "stamp-ns");
+ 			CAP_FEATURE(ENABLE_RUN, "idle-timeout");
++			/* --idle-timeout counts CPU use as activity, not output alone */
++			CAP_FEATURE(ENABLE_RUN, "idle-cpu");
+ 			CAP_FEATURE(ENABLE_LOG, "log-query");
+ 			CAP_FEATURE(ENABLE_MARK, "mark");
+ 			CAP_FEATURE(ENABLE_OUTLINE, "outline");

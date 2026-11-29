@@ -1,0 +1,201 @@
+diff --git a/coreutils/ln.c b/coreutils/ln.c
+index 080ba14..2e8d73f 100644
+--- a/coreutils/ln.c
++++ b/coreutils/ln.c
+@@ -21,7 +21,7 @@
+ /* http://www.opengroup.org/onlinepubs/007904975/utilities/ln.html */
+ 
+ //usage:#define ln_trivial_usage
+-//usage:       "[-sfnbtv] [-S SUF] TARGET... LINK|DIR"
++//usage:       "[-sfnbrtv] [-S SUF] TARGET... LINK|DIR"
+ //usage:#define ln_full_usage "\n\n"
+ //usage:       "Create a link LINK or DIR/TARGET to the specified TARGET(s)\n"
+ //usage:     "\n	-s	Make symlinks instead of hardlinks"
+@@ -30,6 +30,7 @@
+ //usage:     "\n	-b	Make a backup of the target (if exists) before link operation"
+ //usage:     "\n	-S SUF	Use suffix instead of ~ when making backup files"
+ //usage:     "\n	-T	Treat LINK as a file, not DIR"
++//usage:     "\n	-r	Create symlinks relative to the link location"
+ //usage:     "\n	-v	Verbose"
+ //usage:
+ //usage:#define ln_example_usage
+@@ -48,6 +49,143 @@
+ #define LN_SUFFIX           (1 << 4)
+ #define LN_VERBOSE          (1 << 5)
+ #define LN_LINKFILE         (1 << 6)
++#define LN_RELATIVE         (1 << 7)
++
++/* Collapse "//", "." and ".." in an absolute path, lexically.  Symlinks are
++ * not resolved: -r works for dangling targets too. */
++static char *normalize_abs(const char *path)
++{
++	char *copy = xstrdup(path);
++	char **comp = NULL;
++	unsigned n = 0, i;
++	char *p, *out;
++	size_t len;
++
++	for (p = strtok(copy, "/"); p; p = strtok(NULL, "/")) {
++		if (strcmp(p, ".") == 0)
++			continue;
++		if (strcmp(p, "..") == 0) {
++			if (n)
++				n--;
++			continue;
++		}
++		comp = xrealloc_vector(comp, 4, n);
++		comp[n++] = p;
++	}
++	len = 2;
++	for (i = 0; i < n; i++)
++		len += strlen(comp[i]) + 1;
++	out = xmalloc(len);
++	p = out;
++	*p = '\0';
++	for (i = 0; i < n; i++) {
++		*p++ = '/';
++		p = stpcpy(p, comp[i]);
++	}
++	if (n == 0)
++		*p++ = '/';
++	*p = '\0';
++	free(comp);
++	free(copy);
++	return out;
++}
++
++/* GNU ln -r: the stored symlink target, resolved from the link's directory,
++ * must name the same path as TARGET resolved from the current directory.
++ * Directories are resolved with realpath() so /tmp and /private/tmp spell the
++ * same place; a dangling target keeps its last component. */
++static char *relative_to(const char *target, const char *linkpath)
++{
++	char *cwd = xrealloc_getcwd_or_warn(NULL);
++	char *t = (target[0] == '/') ? xstrdup(target) : concat_path_file(cwd, target);
++	char *l = (linkpath[0] == '/') ? xstrdup(linkpath) : concat_path_file(cwd, linkpath);
++	char *ldir = xstrdup(l);
++	char *slash, *real, *tres, *lres, *tcopy, *lcopy, *p, *out;
++	char *tc[256], *lc[256];
++	unsigned tn = 0, ln = 0, common = 0, i;
++	size_t len;
++
++	slash = strrchr(ldir, '/');
++	if (slash && slash != ldir)
++		*slash = '\0';
++	else if (slash)
++		ldir[1] = '\0';
++
++	real = xmalloc_realpath(ldir);
++	lres = normalize_abs(real ? real : ldir);
++	free(real);
++
++	real = xmalloc_realpath(t);
++	if (real) {
++		tres = normalize_abs(real);
++		free(real);
++	} else {
++		/* dangling target: resolve the directory, keep the basename */
++		char *tdir = xstrdup(t);
++		char *base = NULL;
++		char *dreal;
++		char *tslash = strrchr(tdir, '/');
++
++		if (tslash) {
++			base = xstrdup(tslash + 1);
++			*tslash = '\0';
++		}
++		dreal = xmalloc_realpath(tdir[0] ? tdir : (char *)"/");
++		if (dreal) {
++			char *joined = concat_path_file(dreal, base ? base : "");
++			tres = normalize_abs(joined);
++			free(joined);
++			free(dreal);
++		} else {
++			char *joined = concat_path_file(tdir, base ? base : "");
++			tres = normalize_abs(joined);
++			free(joined);
++		}
++		free(base);
++		free(tdir);
++	}
++
++	tcopy = xstrdup(tres);
++	lcopy = xstrdup(lres);
++	for (p = strtok(tcopy, "/"); p && tn < ARRAY_SIZE(tc); p = strtok(NULL, "/"))
++		tc[tn++] = p;
++	for (p = strtok(lcopy, "/"); p && ln < ARRAY_SIZE(lc); p = strtok(NULL, "/"))
++		lc[ln++] = p;
++	while (common < tn && common < ln && strcmp(tc[common], lc[common]) == 0)
++		common++;
++
++	len = 2;
++	for (i = common; i < ln; i++)
++		len += 3;                       /* "../" */
++	for (i = common; i < tn; i++)
++		len += strlen(tc[i]) + 1;
++	out = xmalloc(len);
++	p = out;
++	*p = '\0';
++	for (i = common; i < ln; i++) {
++		memcpy(p, "../", 3);
++		p += 3;
++	}
++	for (i = common; i < tn; i++) {
++		p = stpcpy(p, tc[i]);
++		*p++ = '/';
++	}
++	if (p == out)
++		*p++ = '.';
++	else
++		p--;                            /* drop the trailing '/' */
++	*p = '\0';
++
++	free(tcopy);
++	free(lcopy);
++	free(tres);
++	free(lres);
++	free(ldir);
++	free(t);
++	free(l);
++	free(cwd);
++	return out;
++}
+ 
+ int ln_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int ln_main(int argc, char **argv)
+@@ -58,10 +196,11 @@ int ln_main(int argc, char **argv)
+ 	char *src_name;
+ 	char *src;
+ 	char *suffix = (char*)"~";
++	char *rel_target;
+ 	struct stat statbuf;
+ 	int (*link_func)(const char *, const char *);
+ 
+-	opts = getopt32(argv, "^" "sfnbS:vT" "\0" "-1", &suffix);
++	opts = getopt32(argv, "^" "sfnbS:vTr" "\0" "-1", &suffix);
+ /*
+ 	-s, --symbolic		make symbolic links instead of hard links
+ 	-f, --force		remove existing destination files
+@@ -149,6 +288,14 @@ int ln_main(int argc, char **argv)
+ 			link_func = symlink;
+ 		}
+ 
++		rel_target = NULL;
++		if (opts & LN_RELATIVE) {
++			if (!(opts & LN_SYMLINK))
++				bb_error_msg_and_die("--relative requires --symbolic");
++			rel_target = relative_to(*argv, src);
++			*argv = rel_target;
++		}
++
+ 		if (opts & LN_VERBOSE) {
+ 			printf("'%s' -> '%s'\n", src, *argv);
+ 		}
+@@ -158,6 +305,7 @@ int ln_main(int argc, char **argv)
+ 			status = EXIT_FAILURE;
+ 		}
+ 
++		free(rel_target);
+ 		free(src_name);
+ 	} while ((++argv)[1]);
+ 

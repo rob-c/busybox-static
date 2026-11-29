@@ -280,11 +280,14 @@ PTY_MARK=parent rt --pty --env PTY_MARK=child --quiet -- "$BB" sh -c \
 ck "S8.5 --env overrides an inherited variable" "child" "$(cat "$T/o")"
 rt --pty --env PTY_ONCE=1 --quiet -- "$BB" sh -c 'env | grep -c ^PTY_ONCE=' > "$T/o"
 ck "S8.6 --env adds the variable once" "1" "$(cat "$T/o")"
-"$BB" env | "$BB" sort > env.pipe
+# both sides go through `run`, so run's own variables appear on both and the
+# comparison is about the pty path, not about run adding its metadata
+"$BB" run --quiet -- "$BB" env | "$BB" sort > env.pipe
 "$BB" timeout 30 "$BB" run --pty --quiet -- "$BB" env < /dev/null | "$BB" sort > env.pty
 rm -f env.pipe.d env.pty.d
-"$BB" grep -v -e '^_=' env.pipe > env.pipe.d 2>/dev/null
-"$BB" grep -v -e '^_=' env.pty > env.pty.d 2>/dev/null
+# run's own per-invocation metadata differs by design between two runs
+"$BB" grep -v -e '^_=' -e '^BUSYBOX_RUN_' env.pipe > env.pipe.d 2>/dev/null
+"$BB" grep -v -e '^_=' -e '^BUSYBOX_RUN_' env.pty > env.pty.d 2>/dev/null
 ck "S8.7 the environment is identical to a pipe run" "" \
 	"$("$BB" diff env.pipe.d env.pty.d 2>&1)"
 rt --pty --quiet -- "$BB" sh -c 'echo ${HOME:+home}' > "$T/o"

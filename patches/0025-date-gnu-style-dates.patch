@@ -1,0 +1,562 @@
+diff --git a/coreutils/date.c b/coreutils/date.c
+index ef482af..8887b79 100644
+--- a/coreutils/date.c
++++ b/coreutils/date.c
+@@ -99,6 +99,7 @@
+ //usage:     "\n	-u		Work in UTC (don't convert to local time)"
+ //usage:     "\n	[-s] TIME	Set time to TIME"
+ //usage:     "\n	-d TIME		Display TIME, not 'now'"
++//usage:     "\n	-f FILE		Read dates from FILE, one per line"
+ //usage:	IF_FEATURE_DATE_ISOFMT(
+ //usage:     "\n	-D FMT		FMT (strptime format) for -s/-d TIME conversion"
+ ////////^^^^^^^^^^^^^^^^^^^^^^ busybox invention, not compat
+@@ -108,13 +109,16 @@
+ //usage:	IF_FEATURE_DATE_ISOFMT(
+ //usage:     "\n	-I[SPEC]	Output ISO-8601 date"
+ //usage:     "\n			SPEC=date (default), hours, minutes, seconds or ns"
++//usage:     "\n	--rfc-3339=SPEC	Output RFC-3339 date (date, seconds or ns)"
+ //usage:	)
+ //usage:     "\n"
+ //usage:     "\nRecognized TIME formats:"
+ //usage:     "\n	@seconds_since_1970"
+ //usage:     "\n	hh:mm[:ss]"
+ //usage:     "\n	[YYYY.]MM.DD-hh:mm[:ss]"
+-//usage:     "\n	YYYY-MM-DD hh:mm[:ss]"
++//usage:     "\n	YYYY-MM-DD[Thh:mm[:ss]][Z|+hh:mm]"
++//usage:     "\n	[+|-]N unit ... [ago]	unit: sec min hour day week month year"
++//usage:     "\n	now, today, midnight, noon, yesterday, tomorrow"
+ //usage:     "\n	[[[[[YY]YY]MM]DD]hh]mm[.ss]"
+ //usage:	IF_FEATURE_DATE_COMPAT(
+ //usage:     "\n	'date TIME' form accepts MMDDhhmm[[YY]YY][.ss] instead"
+@@ -136,8 +140,10 @@ enum {
+ 	OPT_UTC       = (1 << 2), /* u */
+ 	OPT_DATE      = (1 << 3), /* d */
+ 	OPT_REFERENCE = (1 << 4), /* r */
+-	OPT_ISO8601   = (1 << 5) * ENABLE_FEATURE_DATE_ISOFMT, /* I */
+-	OPT_STR2DT    = (1 << 6) * ENABLE_FEATURE_DATE_ISOFMT, /* D */
++	OPT_FILE      = (1 << 5), /* f */
++	OPT_ISO8601   = (1 << 6) * ENABLE_FEATURE_DATE_ISOFMT, /* I */
++	OPT_STR2DT    = (1 << 7) * ENABLE_FEATURE_DATE_ISOFMT, /* D */
++	OPT_RFC3339   = (1 << 8) * ENABLE_FEATURE_DATE_ISOFMT, /* --rfc-3339 */
+ };
+ 
+ #if ENABLE_LONG_OPTS
+@@ -148,6 +154,11 @@ static const char date_longopts[] ALIGN1 =
+ 		"utc\0"       No_argument       "u"
+ 	/*	"universal\0" No_argument       "u" */
+ 		"date\0"      Required_argument "d"
++		"file\0"      Required_argument "f"
++		IF_FEATURE_DATE_ISOFMT(
++		"iso-8601\0"  Optional_argument "I"
++		"rfc-3339\0"  Required_argument "Y"
++		)
+ 		"reference\0" Required_argument "r"
+ 		;
+ #endif
+@@ -159,6 +170,345 @@ static const char date_longopts[] ALIGN1 =
+  * - after xasprintf we use other xfuncs
+  */
+ 
++/* ---------------- GNU-style date strings (coreutils parity) ----------------
++ *
++ * date -d/-s accepted only a handful of fixed layouts.  Coreutils also takes
++ * ISO-8601 with a timezone, "now"/"today"/"yesterday"/"tomorrow", and
++ * relative expressions such as "2 days ago" or "+3 hours", optionally after
++ * an absolute base ("@1700000000 1 day").  Everything below is plain C plus
++ * mktime()/localtime(), so it behaves the same with musl and libSystem; the
++ * only platform-dependent part is the TZ value the caller already set.
++ */
++
++/* Days since 1970-01-01 for a proleptic Gregorian date.  Portable stand-in
++ * for timegm(), which needs feature macros on some libcs. */
++static long long days_from_civil(long long y, unsigned m, unsigned d)
++{
++	long long era;
++	unsigned yoe, doy, doe;
++
++	y -= (m <= 2);
++	era = (y >= 0 ? y : y - 399) / 400;
++	yoe = (unsigned)(y - era * 400);                      /* [0, 399] */
++	doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1; /* [0, 365] */
++	doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;          /* [0, 146096] */
++	return era * 146097 + (long long)doe - 719468;
++}
++
++static time_t tm_to_utc(const struct tm *tm)
++{
++	long long days = days_from_civil(tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday);
++	return (time_t)(days * 86400 + tm->tm_hour * 3600 + tm->tm_min * 60 + tm->tm_sec);
++}
++
++enum {
++	RU_SEC, RU_MIN, RU_HOUR, RU_DAY, RU_WEEK, RU_MONTH, RU_YEAR
++};
++
++struct rel_unit {
++	long n;
++	unsigned unit;
++};
++
++static const char *skip_blank(const char *p)
++{
++	while (*p == ' ' || *p == '\t')
++		p++;
++	return p;
++}
++
++/* Longest-prefix match of a unit word; plural "s" allowed. */
++static int word_unit(const char *w, size_t len)
++{
++	static const struct { const char *name; unsigned unit; } units[] = {
++		{ "second", RU_SEC }, { "sec", RU_SEC }, { "s", RU_SEC },
++		{ "minute", RU_MIN }, { "min", RU_MIN }, { "m", RU_MIN },
++		{ "hour", RU_HOUR }, { "hr", RU_HOUR }, { "h", RU_HOUR },
++		{ "day", RU_DAY }, { "d", RU_DAY },
++		{ "week", RU_WEEK }, { "wk", RU_WEEK }, { "w", RU_WEEK },
++		{ "month", RU_MONTH }, { "mo", RU_MONTH },
++		{ "year", RU_YEAR }, { "yr", RU_YEAR }, { "y", RU_YEAR },
++	};
++	unsigned i;
++
++	for (i = 0; i < ARRAY_SIZE(units); i++) {
++		size_t n = strlen(units[i].name);
++		if (len >= n && strncmp(w, units[i].name, n) == 0
++		 && (len == n || (len == n + 1 && w[n] == 's'))
++		) {
++			return (int)units[i].unit;
++		}
++	}
++	return -1;
++}
++
++/* Parse "[+|-]N unit ... [ago]".  Returns 0 and advances *pp on success. */
++static int parse_rel_units(const char **pp, struct rel_unit *steps,
++		unsigned max, unsigned *count, int *neg)
++{
++	const char *p = skip_blank(*pp);
++	unsigned n = 0;
++
++	*neg = 0;
++	for (;;) {
++		char *end;
++		long v;
++		size_t wl;
++		int u;
++		int sgn = 1;
++
++		p = skip_blank(p);
++		if (*p == '\0')
++			break;
++		if (strncmp(p, "ago", 3) == 0 && !isalpha((unsigned char)p[3])) {
++			*neg = 1;
++			p += 3;
++			if (*skip_blank(p) != '\0')
++				return -1;
++			break;
++		}
++		if (*p == '+') {
++			p++;
++		} else if (*p == '-') {
++			sgn = -1;
++			p++;
++		}
++		p = skip_blank(p);
++		v = strtol(p, &end, 10);
++		if (end == p)
++			return -1;
++		p = skip_blank(end);
++		wl = strspn(p, "abcdefghijklmnopqrstuvwxyz");
++		if (wl == 3 && strncmp(p, "ago", 3) == 0) {
++			*neg = 1;
++			p += 3;
++			if (*skip_blank(p) != '\0')
++				return -1;
++			break;
++		}
++		u = word_unit(p, wl);
++		if (u < 0 || n == max)
++			return -1;
++		p += wl;
++		steps[n].n = sgn * v;
++		steps[n].unit = (unsigned)u;
++		n++;
++	}
++	if (n == 0)
++		return -1;
++	*count = n;
++	*pp = p;
++	return 0;
++}
++
++/* Apply each step and renormalise through mktime(), like coreutils does, so
++ * month arithmetic follows the same overflow rules (Jan 31 + 1 month). */
++static void apply_rel_units(struct tm *tm, const struct rel_unit *steps,
++		unsigned n, int neg)
++{
++	unsigned i;
++
++	for (i = 0; i < n; i++) {
++		long v = neg ? -steps[i].n : steps[i].n;
++		time_t t;
++
++		switch (steps[i].unit) {
++		case RU_SEC:   tm->tm_sec  += v; break;
++		case RU_MIN:   tm->tm_min  += v; break;
++		case RU_HOUR:  tm->tm_hour += v; break;
++		case RU_DAY:   tm->tm_mday += v; break;
++		case RU_WEEK:  tm->tm_mday += 7 * v; break;
++		case RU_MONTH: tm->tm_mon  += v; break;
++		case RU_YEAR:  tm->tm_year += v; break;
++		}
++		tm->tm_isdst = -1;
++		t = mktime(tm);
++		if (t == (time_t)-1)
++			return;
++		*tm = *localtime(&t);
++	}
++}
++
++#define ISD(x) ((x) >= '0' && (x) <= '9')
++#define D2(x)  (((x)[0] - '0') * 10 + ((x)[1] - '0'))
++
++/* Absolute prefix: @epoch, now/today/midnight/noon/yesterday/tomorrow,
++ * or ISO-8601 with optional time and timezone. */
++static int parse_abs_date(const char **pp, struct tm *tm, time_t *out)
++{
++	const char *p = skip_blank(*pp);
++	int y, mo, d;
++	int have_tz = 0;
++	long tz_off = 0;
++
++	if (*p == '@') {
++		char *end;
++		long long v;
++
++		p++;
++		v = strtoll(p, &end, 10);
++		if (end == p)
++			return -1;
++		*out = (time_t)v;
++		*tm = *localtime(out);
++		*pp = end;
++		return 0;
++	}
++	if (strncmp(p, "now", 3) == 0 && !isalpha((unsigned char)p[3])) {
++		*out = time(NULL);
++		*tm = *localtime(out);
++		*pp = p + 3;
++		return 0;
++	}
++	if (strncmp(p, "today", 5) == 0 && !isalpha((unsigned char)p[5])) {
++		tm->tm_hour = tm->tm_min = tm->tm_sec = 0;
++		*pp = p + 5;
++	} else if (strncmp(p, "midnight", 8) == 0 && !isalpha((unsigned char)p[8])) {
++		tm->tm_hour = tm->tm_min = tm->tm_sec = 0;
++		*pp = p + 8;
++	} else if (strncmp(p, "noon", 4) == 0 && !isalpha((unsigned char)p[4])) {
++		tm->tm_hour = 12;
++		tm->tm_min = tm->tm_sec = 0;
++		*pp = p + 4;
++	} else if (strncmp(p, "yesterday", 9) == 0 && !isalpha((unsigned char)p[9])) {
++		tm->tm_hour = tm->tm_min = tm->tm_sec = 0;
++		tm->tm_mday -= 1;
++		*pp = p + 9;
++	} else if (strncmp(p, "tomorrow", 8) == 0 && !isalpha((unsigned char)p[8])) {
++		tm->tm_hour = tm->tm_min = tm->tm_sec = 0;
++		tm->tm_mday += 1;
++		*pp = p + 8;
++	} else {
++		/* Strict YYYY-MM-DD */
++		if (!(ISD(p[0]) && ISD(p[1]) && ISD(p[2]) && ISD(p[3])
++		   && p[4] == '-' && ISD(p[5]) && ISD(p[6])
++		   && p[7] == '-' && ISD(p[8]) && ISD(p[9])))
++			return -1;
++		y = D2(p) * 100 + D2(p + 2);
++		mo = D2(p + 5);
++		d = D2(p + 8);
++		if (mo < 1 || mo > 12 || d < 1 || d > 31)
++			return -1;
++		tm->tm_year = y - 1900;
++		tm->tm_mon = mo - 1;
++		tm->tm_mday = d;
++		tm->tm_hour = tm->tm_min = tm->tm_sec = 0;
++		p += 10;
++		if (*p == 'T' || *p == 't' || *p == ' ') {
++			const char *q = p + 1;
++			if (ISD(q[0]) && ISD(q[1]) && q[2] == ':' && ISD(q[3]) && ISD(q[4])) {
++				int hh = D2(q);
++				int mi = D2(q + 3);
++				int ss = 0;
++				q += 5;
++				if (*q == ':' && ISD(q[1]) && ISD(q[2])) {
++					ss = D2(q + 1);
++					q += 3;
++					if (*q == '.') {
++						q++;
++						while (ISD(*q))
++							q++;
++					}
++				}
++				if (hh > 23 || mi > 59 || ss > 60)
++					return -1;
++				tm->tm_hour = hh;
++				tm->tm_min = mi;
++				tm->tm_sec = ss;
++				p = q;
++			}
++		}
++		/* A timezone may be separated from the time by blanks, but a
++		 * relative step ("+ 1 day") starts with a sign that is not
++		 * followed by digits. */
++		{
++			const char *q = skip_blank(p);
++			if ((*q == 'Z' || *q == 'z')
++			 || ((*q == '+' || *q == '-') && ISD(q[1]) && ISD(q[2]))
++			) {
++				p = q;
++			}
++		}
++		if (*p == 'Z' || *p == 'z') {
++			have_tz = 1;
++			p++;
++		} else if (*p == '+' || *p == '-') {
++			int sgn = (*p == '-') ? -1 : 1;
++			const char *q = p + 1;
++			int oh, om = 0;
++			if (!(ISD(q[0]) && ISD(q[1])))
++				return -1;
++			oh = D2(q);
++			q += 2;
++			if (*q == ':')
++				q++;
++			if (ISD(q[0]) && ISD(q[1])) {
++				om = D2(q);
++				q += 2;
++			}
++			tz_off = sgn * (oh * 3600 + om * 60);
++			have_tz = 1;
++			p = q;
++		}
++		tm->tm_isdst = -1;
++		if (have_tz)
++			*out = tm_to_utc(tm) - tz_off;
++		else {
++			*out = mktime(tm);
++			if (*out == (time_t)-1)
++				return -1;
++		}
++		*tm = *localtime(out);
++		*pp = p;
++		return 0;
++	}
++
++	/* "today" and friends */
++	tm->tm_isdst = -1;
++	*out = mktime(tm);
++	if (*out == (time_t)-1)
++		return -1;
++	*tm = *localtime(out);
++	return 0;
++}
++
++#undef ISD
++#undef D2
++
++/* Returns 0 when the string was understood.  Falls back to the legacy
++ * parse_datestr() formats on -1. */
++static int parse_date_gnu(const char *s, struct tm *tm, time_t *out)
++{
++	const char *p = skip_blank(s);
++	struct rel_unit steps[16];
++	unsigned nsteps = 0;
++	int neg = 0;
++	int have_abs;
++
++	have_abs = (parse_abs_date(&p, tm, out) == 0);
++	if (!have_abs) {
++		/* Relative-only expressions start with a digit or a sign.
++		 * Anything else (hh:mm, MMDDhhmm, ...) is left to the
++		 * legacy parser. */
++		if (!isdigit((unsigned char)*p) && *p != '+' && *p != '-')
++			return -1;
++	}
++	p = skip_blank(p);
++	if (*p != '\0') {
++		if (parse_rel_units(&p, steps, ARRAY_SIZE(steps), &nsteps, &neg) != 0)
++			return -1;
++		apply_rel_units(tm, steps, nsteps, neg);
++	}
++	if (!have_abs || nsteps) {
++		tm->tm_isdst = -1;
++		*out = mktime(tm);
++		if (*out == (time_t)-1)
++			return -1;
++		*tm = *localtime(out);
++	}
++	return 0;
++}
++
+ int date_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int date_main(int argc UNUSED_PARAM, char **argv)
+ {
+@@ -167,27 +517,39 @@ int date_main(int argc UNUSED_PARAM, char **argv)
+ 	char buf_fmt_dt2str[64];
+ 	unsigned opt;
+ 	int isofmt = -1;
++	int rfc3339 = -1;
++	char *rfc_arg = NULL;
+ 	char *date_str;
+ 	char *fmt_dt2str;
+ 	char *fmt_str2dt;
+ 	char *filename;
++	char *fname = NULL;
++	FILE *date_file = NULL;
++	char *date_line = NULL;
+ 	char *isofmt_arg = NULL;
+ 
+ 	opt = getopt32long(argv, "^"
+-			"Rs:ud:r:"
+-			IF_FEATURE_DATE_ISOFMT("I::D:")
++			"Rs:ud:r:f:"
++			IF_FEATURE_DATE_ISOFMT("I::D:Y:")
+ 			"\0"
+-			"d--s:s--d"
++			"d--s:s--d:d--f:f--d"
+ 			IF_FEATURE_DATE_ISOFMT(":R--I:I--R"),
+ 			date_longopts,
+-			&date_str, &date_str, &filename
+-			IF_FEATURE_DATE_ISOFMT(, &isofmt_arg, &fmt_str2dt)
++			&date_str, &date_str, &filename, &fname
++			IF_FEATURE_DATE_ISOFMT(, &isofmt_arg, &fmt_str2dt, &rfc_arg)
+ 	);
+ 	argv += optind;
+ 
+ 	if (opt & OPT_UTC)
+ 		putenv((char*)"TZ=UTC0");
+ 
++	if (ENABLE_FEATURE_DATE_ISOFMT && (opt & OPT_RFC3339)) {
++		static const char rfcformats[] ALIGN1 =
++			"date\0""seconds\0ns\0";
++		rfc3339 = index_in_substrings(rfcformats, rfc_arg);
++		if (rfc3339 < 0)
++			bb_show_usage();
++	}
+ 	if (ENABLE_FEATURE_DATE_ISOFMT && (opt & OPT_ISO8601)) {
+ 		isofmt = 0; /* default is date */
+ 		if (isofmt_arg) {
+@@ -204,7 +566,7 @@ int date_main(int argc UNUSED_PARAM, char **argv)
+ 		fmt_dt2str = &argv[0][1]; /* skip over the '+' */
+ 		argv++;
+ 	}
+-	if (!(opt & (OPT_SET | OPT_DATE))) { /* neither -s TIME nor -d TIME? */
++	if (!(opt & (OPT_SET | OPT_DATE | OPT_FILE))) { /* none of -s/-d/-f? */
+ 		opt |= OPT_SET;
+ 		date_str = argv[0]; /* can be NULL */
+ 		if (date_str) {
+@@ -238,9 +600,25 @@ int date_main(int argc UNUSED_PARAM, char **argv)
+ 	if (*argv)
+ 		bb_show_usage();
+ 
++	/* -f FILE: every line is parsed like -d, output in the same format */
++	if (opt & OPT_FILE) {
++		date_file = fopen_or_warn_stdin(fname);
++		if (!date_file)
++			return EXIT_FAILURE;
++	}
++
+ 	/* Now we have parsed all the information except the date format
+ 	 * which depends on whether the clock is being set or read */
+ 
++ next_date:
++	if (date_file) {
++		free(date_line);
++		date_line = xmalloc_fgetline(date_file);
++		if (!date_line)
++			return EXIT_SUCCESS;
++		date_str = date_line;
++	}
++
+ 	if (opt & OPT_REFERENCE) {
+ 		struct stat statbuf;
+ 		xstat(filename, &statbuf);
+@@ -267,24 +645,32 @@ int date_main(int argc UNUSED_PARAM, char **argv)
+ 	/* If date string is given, update tm_time, and maybe set date */
+ 	if (date_str != NULL) {
+ 		int check_dst = 1;
+-		/* Zero out fields - take her back to midnight! */
+-		tm_time.tm_sec = 0;
+-		tm_time.tm_min = 0;
+-		tm_time.tm_hour = 0;
+ 
+ 		/* Process any date input to UNIX time since 1 Jan 1970 */
+ 		if (ENABLE_FEATURE_DATE_ISOFMT && (opt & OPT_STR2DT)) {
++			/* Zero out fields - take her back to midnight! */
++			tm_time.tm_sec = 0;
++			tm_time.tm_min = 0;
++			tm_time.tm_hour = 0;
+ 			if (strptime(date_str, fmt_str2dt, &tm_time) == NULL)
+ 				bb_error_msg_and_die(bb_msg_invalid_date, date_str);
++			tm_time.tm_isdst = -1;
++			ts.tv_sec = validate_tm_time(date_str, &tm_time);
++		} else if (parse_date_gnu(date_str, &tm_time, &ts.tv_sec) == 0) {
++			/* GNU-style absolute and/or relative expression */
+ 		} else {
++			/* Legacy fixed layouts */
++			/* Zero out fields - take her back to midnight! */
++			tm_time.tm_sec = 0;
++			tm_time.tm_min = 0;
++			tm_time.tm_hour = 0;
+ 			check_dst = parse_datestr(date_str, &tm_time);
++			/* Correct any day of week and day of year etc. fields */
++			/* Be sure to recheck dst (but not if date is UTC) */
++			if (check_dst)
++				tm_time.tm_isdst = -1;
++			ts.tv_sec = validate_tm_time(date_str, &tm_time);
+ 		}
+-
+-		/* Correct any day of week and day of year etc. fields */
+-		/* Be sure to recheck dst (but not if date is UTC) */
+-		if (check_dst)
+-			tm_time.tm_isdst = -1;
+-		ts.tv_sec = validate_tm_time(date_str, &tm_time);
+ 		ts.tv_nsec = 0;
+ 
+ 		/* if setting time, set it */
+@@ -299,7 +685,28 @@ int date_main(int argc UNUSED_PARAM, char **argv)
+ 	if (fmt_dt2str == NULL) {
+ 		int i;
+ 		fmt_dt2str = buf_fmt_dt2str;
+-		if (ENABLE_FEATURE_DATE_ISOFMT && isofmt >= 0) {
++		if (ENABLE_FEATURE_DATE_ISOFMT && rfc3339 >= 0) {
++			/* GNU: "YYYY-MM-DD HH:MM:SS+hh:mm"; date-only when asked.
++			 * The offset is resolved into the format string with the
++			 * same %z + ':' trick the -I branch uses. */
++			char *p = fmt_dt2str;
++			p = stpcpy(p, "%Y-%m-%d");
++			if (rfc3339 >= 1) {
++				int n;
++				p = stpcpy(p, " %H:%M:%S");
++				if (rfc3339 == 2)
++					p += sprintf(p, ".%09u", (unsigned)ts.tv_nsec);
++				n = strftime(p, 8, "%z", &tm_time);
++				p += n;
++				if (n == 5 && (p[-5] == '+' || p[-5] == '-')) {
++					p[0] = p[-1];
++					p[-1] = p[-2];
++					p[-2] = ':';
++					p++;
++				}
++				*p = '\0';
++			}
++		} else if (ENABLE_FEATURE_DATE_ISOFMT && isofmt >= 0) {
+ 			/* -I[SPEC]: 0:date 1:hours 2:minutes 3:seconds 4:ns*/
+ 			strcpy(fmt_dt2str, "%Y-%m-%dT%H:%M:%S");
+ 			i = 8 + 3 * isofmt;
+@@ -383,5 +790,7 @@ int date_main(int argc UNUSED_PARAM, char **argv)
+ 	}
+ 	puts(date_buf);
+ 
++	if (date_file)
++		goto next_date;
+ 	return EXIT_SUCCESS;
+ }

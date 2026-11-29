@@ -1,0 +1,2447 @@
+diff --git a/miscutils/checkpoint.c b/miscutils/checkpoint.c
+new file mode 100644
+index 0000000..11081f6
+--- /dev/null
++++ b/miscutils/checkpoint.c
+@@ -0,0 +1,512 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * checkpoint - content-addressed save/restore for files, without a VCS.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config CHECKPOINT
++//config:	bool "checkpoint (10 kb)"
++//config:	default y
++//config:	help
++//config:	Save file contents under .busybox-agent/objects by sha256 and
++//config:	restore them later. The undo button for a multi-step edit loop.
++
++//applet:IF_CHECKPOINT(APPLET(checkpoint, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_CHECKPOINT) += checkpoint.o
++
++//usage:#define checkpoint_trivial_usage
++//usage:       "[-d DIR] save PATH... | list | restore PATH [--version H|--tag T] [--dry-run] | diff PATH"
++//usage:#define checkpoint_full_usage "\n\n"
++//usage:       "Content-addressed file snapshots under DIR (default .busybox-agent)"
++//usage:     "\n	-d, --dir DIR	Store directory (default .busybox-agent)"
++//usage:     "\n	--tag T		Label this save / select this tag"
++//usage:     "\n	--version H	Restore this sha256 instead of the latest"
++//usage:     "\n	--dry-run	restore: report, write nothing"
++//usage:     "\n	--format FMT	text (default) or json"
++
++#include <sys/file.h>
++#include "libbb.h"
++
++#define DEF_DIR ".busybox-agent"
++
++static const char *store_dir = DEF_DIR;
++static const char *opt_tag;
++static const char *opt_ver;
++static int dry_run;
++static int json;
++static int had_error;
++
++static char *refs_path(void)
++{
++	return xasprintf("%s/refs", store_dir);
++}
++
++static char *objects_dir(void)
++{
++	return xasprintf("%s/objects", store_dir);
++}
++
++static char *object_path(const char *hex)
++{
++	return xasprintf("%s/objects/%s", store_dir, hex);
++}
++
++/* Escape backslash, tab and newline for the tab-separated refs file. */
++static char *esc(const char *s)
++{
++	char *out = xmalloc(strlen(s) * 2 + 1);
++	char *p = out;
++
++	for (; *s; s++) {
++		if (*s == '\\') {
++			*p++ = '\\';
++			*p++ = '\\';
++		} else if (*s == '\t') {
++			*p++ = '\\';
++			*p++ = 't';
++		} else if (*s == '\n') {
++			*p++ = '\\';
++			*p++ = 'n';
++		} else {
++			*p++ = *s;
++		}
++	}
++	*p = '\0';
++	return out;
++}
++
++static void unesc(char *s)
++{
++	char *p = s;
++
++	while (*s) {
++		if (*s == '\\' && s[1]) {
++			s++;
++			*p++ = (*s == 't') ? '\t' : (*s == 'n') ? '\n' : *s;
++			s++;
++			continue;
++		}
++		*p++ = *s++;
++	}
++	*p = '\0';
++}
++
++static void json_str(const char *s)
++{
++	putchar('"');
++	if (s) {
++		for (; *s; s++) {
++			unsigned char c = (unsigned char)*s;
++			if (c == '"' || c == '\\') {
++				putchar('\\');
++				putchar(c);
++			} else if (c == '\n') {
++				fputs("\\n", stdout);
++			} else if (c >= 0x20) {
++				putchar(c);
++			}
++		}
++	}
++	putchar('"');
++}
++
++static void hash_stream(int fd, char out65[65])
++{
++	sha256_ctx_t ctx;
++	uint8_t raw[32];
++	char buf[8192];
++	ssize_t n;
++	unsigned i;
++
++	sha256_begin(&ctx);
++	while ((n = safe_read(fd, buf, sizeof(buf))) > 0)
++		sha256_hash(&ctx, buf, n);
++	sha256_end(&ctx, raw);
++	for (i = 0; i < 32; i++)
++		sprintf(out65 + i * 2, "%02x", raw[i]);
++	out65[64] = '\0';
++}
++
++/* Copy fd to a fresh object file and return its sha256 (hex). */
++static void store_object(int sfd, char hex[65])
++{
++	sha256_ctx_t ctx;
++	uint8_t raw[32];
++	char buf[8192];
++	char *tmpl, *final;
++	ssize_t n;
++	unsigned i;
++	int tfd;
++
++	tmpl = xasprintf("%s/objects/tmp.XXXXXX", store_dir);
++	tfd = xmkstemp(tmpl);
++	sha256_begin(&ctx);
++	while ((n = safe_read(sfd, buf, sizeof(buf))) > 0) {
++		sha256_hash(&ctx, buf, n);
++		if (full_write(tfd, buf, n) != n)
++			bb_simple_perror_msg_and_die("write");
++	}
++	sha256_end(&ctx, raw);
++	for (i = 0; i < 32; i++)
++		sprintf(hex + i * 2, "%02x", raw[i]);
++	hex[64] = '\0';
++	fsync(tfd);
++	close(tfd);
++	final = object_path(hex);
++	if (rename(tmpl, final) != 0)
++		bb_simple_perror_msg_and_die(final);
++	free(final);
++	free(tmpl);
++}
++
++static void refs_append(const char *hex, off_t size, unsigned mode,
++		time_t mtime, const char *tag, const char *path)
++{
++	char *escpath = esc(path);
++	char *esctag = esc(tag ? tag : "");
++	char *line = xasprintf("%s\t%lld\t%04o\t%lld\t%s\t%s\n",
++			hex, (long long)size, mode & 07777,
++			(long long)mtime, esctag, escpath);
++	char *rp = refs_path();
++	int fd = open(rp, O_WRONLY | O_CREAT | O_APPEND, 0600);
++
++	if (fd < 0)
++		bb_simple_perror_msg_and_die(rp);
++	flock(fd, LOCK_EX);
++	if (full_write(fd, line, strlen(line)) != (ssize_t)strlen(line))
++		bb_simple_perror_msg_and_die(rp);
++	flock(fd, LOCK_UN);
++	close(fd);
++	free(line);
++	free(esctag);
++	free(escpath);
++	free(rp);
++}
++
++struct ref {
++	char hex[65];
++	off_t size;
++	unsigned mode;
++	time_t mtime;
++	char *tag;
++	char *path;
++};
++
++/* Read the next ref line into r; returns 0 at EOF. */
++static int ref_read(FILE *fp, struct ref *r)
++{
++	char *line = xmalloc_fgetline(fp);
++	char *fields[6];
++	int i;
++
++	if (!line)
++		return 0;
++	for (i = 0; i < 5; i++) {
++		fields[i] = line;
++		line = strchr(line, '\t');
++		if (!line)
++			break;
++		*line++ = '\0';
++	}
++	if (i < 5) {
++		free(fields[0]);
++		return ref_read(fp, r);
++	}
++	fields[5] = line;
++	safe_strncpy(r->hex, fields[0], sizeof(r->hex));
++	r->size = (off_t)strtoll(fields[1], NULL, 10);
++	r->mode = (unsigned)strtoul(fields[2], NULL, 8);
++	r->mtime = (time_t)strtoll(fields[3], NULL, 10);
++	r->tag = xstrdup(fields[4]);
++	unesc(r->tag);
++	r->path = xstrdup(fields[5]);
++	unesc(r->path);
++	free(fields[0]);
++	return 1;
++}
++
++static void ref_free(struct ref *r)
++{
++	free(r->tag);
++	free(r->path);
++}
++
++static int cmd_save(char **paths)
++{
++	unsigned n = 0;
++
++	{
++		char *od = objects_dir();
++		bb_make_directory(store_dir, 0700, FILEUTILS_RECUR);
++		bb_make_directory(od, 0700, FILEUTILS_RECUR);
++		free(od);
++	}
++	for (; *paths; paths++) {
++		struct stat st;
++		char *path = *paths;
++		int fd;
++
++		if (lstat(path, &st) != 0) {
++			bb_perror_msg("%s", path);
++			had_error = 1;
++			continue;
++		}
++		if (!S_ISREG(st.st_mode)) {
++			bb_error_msg("%s: not a regular file", path);
++			had_error = 1;
++			continue;
++		}
++		fd = open(path, O_RDONLY);
++		if (fd < 0) {
++			bb_perror_msg("%s", path);
++			had_error = 1;
++			continue;
++		}
++		{
++			char hex[65];
++			store_object(fd, hex);
++			close(fd);
++			refs_append(hex, st.st_size, st.st_mode, st.st_mtime, opt_tag, path);
++			if (!json)
++				printf("saved %s version=sha256:%s\n", path, hex);
++			n++;
++		}
++	}
++	if (json)
++		printf("{\"schema\":1,\"status\":\"%s\",\"saved\":%u}\n",
++				had_error ? "error" : "ok", n);
++	return had_error ? EXIT_FAILURE : EXIT_SUCCESS;
++}
++
++static int cmd_list(void)
++{
++	char *rp = refs_path();
++	FILE *fp = fopen_for_read(rp);
++	struct ref r;
++	unsigned n = 0;
++	int first = 1;
++
++	if (!fp) {
++		bb_perror_msg("%s", rp);
++		free(rp);
++		return EXIT_FAILURE;
++	}
++	if (json)
++		fputs("{\"schema\":1,\"refs\":[", stdout);
++	while (ref_read(fp, &r)) {
++		if (!opt_tag || strcmp(r.tag, opt_tag) == 0) {
++			if (json) {
++				if (!first)
++					putchar(',');
++				first = 0;
++				fputs("{\"path\":", stdout);
++				json_str(r.path);
++				printf(",\"version\":\"sha256:%s\",\"size\":%lld,\"mode\":\"%04o\",\"tag\":",
++						r.hex, (long long)r.size, r.mode);
++				json_str(r.tag);
++				putchar('}');
++			} else {
++				printf("%s version=sha256:%s size=%lld tag=%s\n",
++						r.path, r.hex, (long long)r.size, r.tag);
++			}
++			n++;
++		}
++		ref_free(&r);
++	}
++	fclose(fp);
++	if (json)
++		printf("],\"count\":%u}\n", n);
++	free(rp);
++	return EXIT_SUCCESS;
++}
++
++/* Latest ref for path, optionally restricted by tag or version. */
++static int find_ref(const char *path, struct ref *out)
++{
++	char *rp = refs_path();
++	FILE *fp = fopen_for_read(rp);
++	struct ref r;
++	int found = 0;
++
++	free(rp);
++	if (!fp)
++		return 0;
++	while (ref_read(fp, &r)) {
++		int match = (strcmp(r.path, path) == 0)
++			&& (!opt_tag || strcmp(r.tag, opt_tag) == 0)
++			&& (!opt_ver || strcmp(r.hex, opt_ver) == 0
++				|| (strncmp(opt_ver, "sha256:", 7) == 0
++					&& strcmp(r.hex, opt_ver + 7) == 0));
++		if (match) {
++			ref_free(out);
++			*out = r;
++			found = 1;
++			continue;
++		}
++		ref_free(&r);
++	}
++	fclose(fp);
++	return found;
++}
++
++static int cmd_restore(const char *path)
++{
++	struct ref r;
++	char *obj, *tmpl;
++	int ofd, ifd;
++	struct stat st;
++	char buf[8192];
++	ssize_t n;
++	unsigned mode = 0644;
++
++	memset(&r, 0, sizeof(r));
++	if (!find_ref(path, &r)) {
++		if (json)
++			fputs("{\"schema\":1,\"status\":\"error\",\"code\":\"NOT_FOUND\"}\n", stdout);
++		else
++			bb_error_msg("%s: no checkpoint", path);
++		return EXIT_FAILURE;
++	}
++	if (lstat(path, &st) == 0) {
++		if (S_ISLNK(st.st_mode)) {
++			bb_error_msg("%s: refusing to restore through a symlink", path);
++			ref_free(&r);
++			return EXIT_FAILURE;
++		}
++		mode = st.st_mode & 07777;
++	}
++	if (dry_run) {
++		if (json)
++			printf("{\"schema\":1,\"status\":\"ok\",\"dry_run\":true,\"path\":\"%s\",\"version\":\"sha256:%s\"}\n",
++					path, r.hex);
++		else
++			printf("would restore %s version=sha256:%s\n", path, r.hex);
++		ref_free(&r);
++		return EXIT_SUCCESS;
++	}
++	obj = object_path(r.hex);
++	ifd = open(obj, O_RDONLY);
++	if (ifd < 0) {
++		bb_perror_msg("%s", obj);
++		free(obj);
++		ref_free(&r);
++		return EXIT_FAILURE;
++	}
++	tmpl = xasprintf("%s.XXXXXX", path);
++	ofd = xmkstemp(tmpl);
++	while ((n = safe_read(ifd, buf, sizeof(buf))) > 0) {
++		if (full_write(ofd, buf, n) != n)
++			bb_simple_perror_msg_and_die("write");
++	}
++	close(ifd);
++	fchmod(ofd, mode);
++	fsync(ofd);
++	close(ofd);
++	if (rename(tmpl, path) != 0)
++		bb_simple_perror_msg_and_die(path);
++	free(tmpl);
++	free(obj);
++	if (json)
++		printf("{\"schema\":1,\"status\":\"ok\",\"path\":\"%s\",\"version\":\"sha256:%s\"}\n",
++				path, r.hex);
++	else
++		printf("restored %s version=sha256:%s\n", path, r.hex);
++	ref_free(&r);
++	return EXIT_SUCCESS;
++}
++
++static int cmd_diff(const char *path)
++{
++	struct ref r;
++	char cur[65];
++	int fd, same, exists = 1;
++
++	memset(&r, 0, sizeof(r));
++	if (!find_ref(path, &r)) {
++		if (json)
++			fputs("{\"schema\":1,\"status\":\"error\",\"code\":\"NOT_FOUND\"}\n", stdout);
++		else
++			bb_error_msg("%s: no checkpoint", path);
++		return EXIT_FAILURE;
++	}
++	fd = open(path, O_RDONLY);
++	if (fd < 0) {
++		exists = 0;
++		cur[0] = '\0';
++	} else {
++		hash_stream(fd, cur);
++		close(fd);
++	}
++	same = exists && strcmp(cur, r.hex) == 0;
++	if (json)
++		printf("{\"schema\":1,\"status\":\"ok\",\"path\":\"%s\",\"changed\":%s,\"version\":\"sha256:%s\",\"current\":",
++				path, same ? "false" : "true", r.hex);
++	else
++		printf("%s changed=%s version=sha256:%s current=sha256:%s\n",
++				path, same ? "false" : "true", r.hex, exists ? cur : "missing");
++	if (json) {
++		if (exists) {
++			putchar('"');
++			fputs(cur, stdout);
++			putchar('"');
++		} else {
++			fputs("null", stdout);
++		}
++		fputs("}\n", stdout);
++	}
++	ref_free(&r);
++	return same ? EXIT_SUCCESS : EXIT_FAILURE;
++}
++
++int checkpoint_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int checkpoint_main(int argc UNUSED_PARAM, char **argv)
++{
++	char *opt_d = NULL, *opt_t = NULL, *opt_v = NULL, *opt_f = NULL;
++	const char *cmd;
++	static const char ckpt_longopts[] ALIGN1 =
++		"dir\0"      Required_argument "d"
++		"tag\0"      Required_argument "t"
++		"version\0"  Required_argument "v"
++		"dry-run\0"  No_argument       "n"
++		"format\0"   Required_argument "f"
++		;
++
++	xfunc_error_retval = 2;
++
++	getopt32long(argv, "d:t:v:nf:", ckpt_longopts,
++			&opt_d, &opt_t, &opt_v, &opt_f);
++	argv += optind;
++
++	if (opt_d)
++		store_dir = opt_d;
++	opt_tag = opt_t;
++	opt_ver = opt_v;
++	if (opt_f) {
++		if (strcmp(opt_f, "json") == 0)
++			json = 1;
++		else if (strcmp(opt_f, "text") != 0)
++			bb_error_msg_and_die("unknown format \"%s\"", opt_f);
++	}
++	{
++		unsigned opts = option_mask32;
++		dry_run = (opts & (1 << 3)) != 0; /* n */
++	}
++
++	cmd = argv[0];
++	if (!cmd)
++		bb_show_usage();
++	if (strcmp(cmd, "save") == 0) {
++		if (!argv[1])
++			bb_show_usage();
++		return cmd_save(argv + 1);
++	}
++	if (strcmp(cmd, "list") == 0)
++		return cmd_list();
++	if (strcmp(cmd, "restore") == 0 || strcmp(cmd, "diff") == 0) {
++		if (!argv[1] || argv[2])
++			bb_show_usage();
++		return (cmd[0] == 'r') ? cmd_restore(argv[1]) : cmd_diff(argv[1]);
++	}
++	bb_show_usage();
++}
+diff --git a/miscutils/csv.c b/miscutils/csv.c
+new file mode 100644
+index 0000000..739f405
+--- /dev/null
++++ b/miscutils/csv.c
+@@ -0,0 +1,329 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * csv - RFC 4180 reader that emits JSON records (or TSV).
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config CSV
++//config:	bool "csv (4 kb)"
++//config:	default y
++//config:	help
++//config:	Parse CSV/TSV (quoted fields, embedded newlines) and print rows as
++//config:	NDJSON objects or tab-separated text. Replaces fragile awk -F,.
++
++//applet:IF_CSV(APPLET(csv, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_CSV) += csv.o
++
++//usage:#define csv_trivial_usage
++//usage:       "[-d CHAR] [--header] [--columns LIST] [-f FMT] [FILE]"
++//usage:#define csv_full_usage "\n\n"
++//usage:       "Parse CSV and print rows"
++//usage:     "\n	-d CHAR		Delimiter (default ,)"
++//usage:     "\n	-H, --header	First row is the header (JSON keys)"
++//usage:     "\n	-c, --columns LIST	1-based indices or header names, comma separated"
++//usage:     "\n	-f, --format FMT	text (TSV, default) or json (NDJSON)"
++
++#include "libbb.h"
++
++struct row {
++	char **fields;
++	unsigned nf;
++};
++
++static char delim = ',';
++static int header_mode, json;
++static char *columns_opt;
++static struct row hdr;
++static int *select_idx;
++static unsigned nselect;
++static unsigned lineno;
++static int first_pass;
++static int parse_error;
++
++static void json_str_n(const char *s, size_t n)
++{
++	size_t i;
++
++	putchar('"');
++	for (i = 0; i < n; i++) {
++		unsigned char c = (unsigned char)s[i];
++		if (c == '"' || c == '\\') {
++			putchar('\\');
++			putchar(c);
++		} else if (c == '\n') {
++			fputs("\\n", stdout);
++		} else if (c == '\r') {
++			fputs("\\r", stdout);
++		} else if (c == '\t') {
++			fputs("\\t", stdout);
++		} else if (c >= 0x20) {
++			putchar(c);
++		}
++	}
++	putchar('"');
++}
++
++static int selected(unsigned idx)
++{
++	unsigned i;
++
++	if (!nselect)
++		return 1;
++	for (i = 0; i < nselect; i++)
++		if (select_idx[i] == (int)idx)
++			return 1;
++	return 0;
++}
++
++static void emit_row(char **f, unsigned nf, unsigned rowidx)
++{
++	unsigned i;
++
++	if (header_mode && rowidx == 0) {
++		if (!hdr.fields) {
++			hdr.nf = nf;
++			hdr.fields = xmalloc(sizeof(char *) * (nf ? nf : 1));
++			for (i = 0; i < nf; i++)
++				hdr.fields[i] = xstrdup(f[i]);
++		}
++		return;
++	}
++	if (first_pass)
++		return;
++	if (json) {
++		if (header_mode) {
++			int first = 1;
++			putchar('{');
++			for (i = 0; i < nf; i++) {
++				if (!selected(i))
++					continue;
++				if (!first)
++					putchar(',');
++				first = 0;
++				json_str_n(hdr.fields && i < hdr.nf ? hdr.fields[i] : "", 
++						hdr.fields && i < hdr.nf ? strlen(hdr.fields[i]) : 0);
++				putchar(':');
++				json_str_n(f[i], strlen(f[i]));
++			}
++			fputs("}\n", stdout);
++		} else {
++			int first = 1;
++			fputs("{\"row\":", stdout);
++			printf("%u,\"fields\":[", rowidx + 1);
++			for (i = 0; i < nf; i++) {
++				if (!selected(i))
++					continue;
++				if (!first)
++					putchar(',');
++				first = 0;
++				json_str_n(f[i], strlen(f[i]));
++			}
++			fputs("]}\n", stdout);
++		}
++	} else {
++		int first = 1;
++		for (i = 0; i < nf; i++) {
++			if (!selected(i))
++				continue;
++			if (!first)
++				putchar('\t');
++			first = 0;
++			fputs(f[i], stdout);
++		}
++		putchar('\n');
++	}
++}
++
++static int parse(const char *data, size_t len)
++{
++	char *field = NULL;
++	size_t flen = 0, fcap = 0;
++	char **fields = NULL;
++	unsigned nf = 0;
++	int in_quotes = 0;
++	size_t i;
++
++	for (i = 0; i <= len; i++) {
++		unsigned char c = (i < len) ? (unsigned char)data[i] : 0;
++		int end_field = 0, end_row = 0;
++
++		if (in_quotes) {
++			if (c == '"') {
++				if (i + 1 < len && data[i + 1] == '"') {
++					i++;
++					c = '"';
++				} else {
++					in_quotes = 0;
++					continue;
++				}
++			} else if (c == '\0' && i == len) {
++				parse_error = 1;
++				break;
++			}
++			goto append;
++		}
++		if (c == '"' && flen == 0) {
++			in_quotes = 1;
++			continue;
++		}
++		if (c == (unsigned char)delim) {
++			end_field = 1;
++		} else if (c == '\n') {
++			end_field = 1;
++			end_row = 1;
++			if (flen && field[flen - 1] == '\r')
++				flen--;
++		} else if (c == '\0' && i == len) {
++			if (!flen && nf == 0)
++				break;
++			end_field = 1;
++			end_row = 1;
++		} else {
++ append:
++			if (flen + 1 >= fcap) {
++				fcap = fcap ? fcap * 2 : 32;
++				field = xrealloc(field, fcap);
++			}
++			field[flen++] = (char)c;
++			continue;
++		}
++		if (end_field) {
++			fields = xrealloc_vector(fields, 4, nf);
++			fields[nf] = xmalloc(flen + 1);
++			memcpy(fields[nf], field, flen);
++			fields[nf][flen] = '\0';
++			nf++;
++			flen = 0;
++		}
++		if (end_row) {
++			unsigned k;
++
++			emit_row(fields, nf, lineno++);
++			for (k = 0; k < nf; k++)
++				free(fields[k]);
++			nf = 0;
++			if (i == len)
++				break;
++		}
++	}
++	free(fields);
++	free(field);
++	return parse_error ? -1 : 0;
++}
++
++static void resolve_columns(void)
++{
++	char *copy = xstrdup(columns_opt);
++	char *tok, *saveptr = NULL;
++
++	for (tok = strtok_r(copy, ",", &saveptr); tok; tok = strtok_r(NULL, ",", &saveptr)) {
++		int idx = -1;
++		char *end;
++		long v = strtol(tok, &end, 10);
++
++		if (*end == '\0') {
++			idx = (int)v - 1;
++		} else {
++			unsigned i;
++			for (i = 0; i < hdr.nf; i++)
++				if (strcmp(hdr.fields[i], tok) == 0) {
++					idx = (int)i;
++					break;
++				}
++		}
++		if (idx < 0)
++			bb_error_msg_and_die("unknown column '%s'", tok);
++		select_idx = xrealloc_vector(select_idx, 4, nselect);
++		select_idx[nselect++] = idx;
++	}
++	free(copy);
++}
++
++int csv_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int csv_main(int argc UNUSED_PARAM, char **argv)
++{
++	char *opt_d = NULL, *opt_c = NULL, *opt_f = NULL;
++	unsigned opts;
++	int fd = STDIN_FILENO;
++	struct stat st;
++	char *data;
++	size_t len;
++	static const char csv_longopts[] ALIGN1 =
++		"header\0"  No_argument       "H"
++		"columns\0" Required_argument "c"
++		"format\0"  Required_argument "f"
++		"delimiter\0" Required_argument "d"
++		;
++
++	xfunc_error_retval = 2;
++	opts = getopt32long(argv, "Hc:f:d:", csv_longopts, &opt_c, &opt_f, &opt_d);
++	header_mode = (opts & (1 << 0)) != 0;
++	argv += optind;
++	if (opt_d) {
++		if (opt_d[0] && !opt_d[1])
++			delim = opt_d[0];
++		else
++			bb_error_msg_and_die("delimiter must be one character");
++	}
++	if (opt_f) {
++		if (strcmp(opt_f, "json") == 0)
++			json = 1;
++		else if (strcmp(opt_f, "text") != 0)
++			bb_error_msg_and_die("unknown format \"%s\"", opt_f);
++	}
++	columns_opt = opt_c;
++
++	if (argv[0]) {
++		if (argv[1])
++			bb_show_usage();
++		fd = open(argv[0], O_RDONLY);
++		if (fd < 0) {
++			bb_perror_msg("%s", argv[0]);
++			return EXIT_FAILURE;
++		}
++	}
++	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
++		/* stdin/pipe: read in chunks into a growing buffer */
++		size_t cap = 65536, n = 0;
++		ssize_t r;
++		data = xmalloc(cap);
++		while ((r = safe_read(fd, data + n, cap - n)) > 0) {
++			n += r;
++			if (n == cap) {
++				cap *= 2;
++				data = xrealloc(data, cap);
++			}
++		}
++		len = n;
++	} else {
++		data = xmalloc(st.st_size + 1);
++		len = full_read(fd, data, st.st_size);
++	}
++	if (fd != STDIN_FILENO)
++		close(fd);
++
++	/* With --header the first row must be known before --columns names
++	 * can be resolved: pass 1 collects it and prints nothing, pass 2 emits. */
++	if (header_mode && columns_opt) {
++		first_pass = 1;
++		if (parse(data, len) != 0) {
++			bb_error_msg("malformed CSV");
++			free(data);
++			return EXIT_FAILURE;
++		}
++		resolve_columns();
++		lineno = 0;
++		first_pass = 0;
++	}
++	if (parse(data, len) != 0) {
++		if (!json)
++			bb_error_msg("malformed CSV");
++		else
++			fputs("{\"schema\":1,\"status\":\"error\",\"code\":\"INVALID_ARGUMENT\",\"message\":\"malformed CSV\"}\n", stdout);
++		free(data);
++		return EXIT_FAILURE;
++	}
++	free(data);
++	fflush_stdout_and_exit(EXIT_SUCCESS);
++}
+diff --git a/miscutils/diffstat.c b/miscutils/diffstat.c
+new file mode 100644
+index 0000000..d182691
+--- /dev/null
++++ b/miscutils/diffstat.c
+@@ -0,0 +1,187 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * diffstat - per-file +/- counts from a unified diff.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config DIFFSTAT
++//config:	bool "diffstat (3 kb)"
++//config:	default y
++//config:	help
++//config:	Read a unified diff (from FILE or stdin) and report lines added and
++//config:	removed per file, as text or schema-1 JSON.
++
++//applet:IF_DIFFSTAT(APPLET(diffstat, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_DIFFSTAT) += diffstat.o
++
++//usage:#define diffstat_trivial_usage
++//usage:       "[-f FMT] [FILE]"
++//usage:#define diffstat_full_usage "\n\n"
++//usage:       "Count added/removed lines per file in a unified diff"
++//usage:     "\n	-f, --format FMT	text (default) or json"
++
++#include "libbb.h"
++
++struct filecount {
++	char *path;
++	unsigned added, removed;
++	int binary;
++};
++
++static struct filecount *files;
++static unsigned nfiles, afiles;
++static unsigned total_added, total_removed;
++
++static void json_str(const char *s)
++{
++	putchar('"');
++	for (; *s; s++) {
++		unsigned char c = (unsigned char)*s;
++		if (c == '"' || c == '\\') {
++			putchar('\\');
++			putchar(c);
++		} else if (c >= 0x20) {
++			putchar(c);
++		}
++	}
++	putchar('"');
++}
++
++static struct filecount *cur(void)
++{
++	if (!nfiles)
++		return NULL;
++	return &files[nfiles - 1];
++}
++
++static void start_file(const char *path)
++{
++	files = xrealloc_vector(files, 4, nfiles);
++	files[nfiles].path = xstrdup(path);
++	files[nfiles].added = 0;
++	files[nfiles].removed = 0;
++	files[nfiles].binary = 0;
++	nfiles++;
++}
++
++/* Strip a leading a/ or b/ and any trailing timestamp. */
++static char *clean_path(const char *s)
++{
++	char *p = xstrdup(s);
++	char *tab = strchr(p, '\t');
++
++	if (tab)
++		*tab = '\0';
++	if (p[0] && p[1] == '/')
++		memmove(p, p + 2, strlen(p + 2) + 1);
++	return p;
++}
++
++int diffstat_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int diffstat_main(int argc UNUSED_PARAM, char **argv)
++{
++	char *opt_f = NULL;
++	FILE *fp = stdin;
++	char *line;
++	char *minus_path = NULL;
++	unsigned i;
++	int json = 0;
++	static const char ds_longopts[] ALIGN1 =
++		"format\0" Required_argument "f"
++		;
++
++	xfunc_error_retval = 2;
++	getopt32long(argv, "f:", ds_longopts, &opt_f);
++	argv += optind;
++	if (opt_f) {
++		if (strcmp(opt_f, "json") == 0)
++			json = 1;
++		else if (strcmp(opt_f, "text") != 0)
++			bb_error_msg_and_die("unknown format \"%s\"", opt_f);
++	}
++	if (argv[0]) {
++		if (argv[1])
++			bb_show_usage();
++		fp = fopen_for_read(argv[0]);
++		if (!fp)
++			bb_perror_msg_and_die("%s", argv[0]);
++	}
++
++	while ((line = xmalloc_fgetline(fp)) != NULL) {
++		if (strncmp(line, "--- ", 4) == 0) {
++			free(minus_path);
++			minus_path = xstrdup(line + 4);
++			free(line);
++			continue;
++		}
++		if (strncmp(line, "+++ ", 4) == 0) {
++			char *p = clean_path(line + 4);
++			char *m = minus_path ? clean_path(minus_path) : NULL;
++			start_file((p[0] && strcmp(p, "/dev/null") != 0) ? p : (m ? m : p));
++			free(p);
++			free(m);
++			free(line);
++			continue;
++		}
++		if (strncmp(line, "Binary files ", 13) == 0 && strstr(line, " differ")) {
++			char *p = xstrdup(line);
++			char *a = p + 13;
++			char *sep = strstr(a, " and ");
++
++			if (sep) {
++				*sep = '\0';
++				start_file(a);
++				if (cur())
++					cur()->binary = 1;
++			}
++			free(p);
++			free(line);
++			continue;
++		}
++		if (strncmp(line, "@@", 2) == 0) {
++			free(line);
++			continue;
++		}
++		if (!cur()) {
++			free(line);
++			continue;
++		}
++		if (line[0] == '+' && line[1] != '+') {
++			cur()->added++;
++			total_added++;
++		} else if (line[0] == '-' && line[1] != '-') {
++			cur()->removed++;
++			total_removed++;
++		}
++		free(line);
++	}
++	if (fp != stdin)
++		fclose(fp);
++	free(minus_path);
++
++	if (json) {
++		fputs("{\"schema\":1,\"files\":[", stdout);
++		for (i = 0; i < nfiles; i++) {
++			if (i)
++				putchar(',');
++			fputs("{\"path\":", stdout);
++			json_str(files[i].path);
++			printf(",\"added\":%u,\"removed\":%u,\"binary\":%s}",
++					files[i].added, files[i].removed,
++					files[i].binary ? "true" : "false");
++		}
++		printf("],\"added\":%u,\"removed\":%u,\"count\":%u}\n",
++				total_added, total_removed, nfiles);
++	} else {
++		for (i = 0; i < nfiles; i++) {
++			if (files[i].binary)
++				printf("%s binary\n", files[i].path);
++			else
++				printf("%s +%u -%u\n", files[i].path,
++						files[i].added, files[i].removed);
++		}
++		printf("total +%u -%u files=%u\n", total_added, total_removed, nfiles);
++	}
++	fflush_stdout_and_exit(EXIT_SUCCESS);
++}
+diff --git a/miscutils/file.c b/miscutils/file.c
+new file mode 100644
+index 0000000..9bce1da
+--- /dev/null
++++ b/miscutils/file.c
+@@ -0,0 +1,209 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * file - identify a file from its first bytes (magic-lite).
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config FILE
++//config:	bool "file (4 kb)"
++//config:	default y
++//config:	help
++//config:	Report a file's type from its magic bytes: ELF, Mach-O, archive,
++//config:	compressed data, image, PDF, SQLite, text (with line endings) or binary.
++
++//applet:IF_FILE(APPLET(file, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_FILE) += file.o
++
++//usage:#define file_trivial_usage
++//usage:       "[-b] [--mime] [-f FMT] FILE..."
++//usage:#define file_full_usage "\n\n"
++//usage:       "Identify FILEs from their magic bytes"
++//usage:     "\n	-b, --brief	Print only the type"
++//usage:     "\n	--mime		Print the MIME type instead of the description"
++//usage:     "\n	-f, --format FMT	text (default) or json"
++
++#include "libbb.h"
++
++static const char *mime_of(const char *type)
++{
++	if (strcmp(type, "empty") == 0) return "inode/x-empty";
++	if (strcmp(type, "ELF") == 0) return "application/x-executable";
++	if (strcmp(type, "Mach-O") == 0) return "application/x-mach-binary";
++	if (strcmp(type, "ar archive") == 0) return "application/x-archive";
++	if (strcmp(type, "Zip archive") == 0) return "application/zip";
++	if (strcmp(type, "gzip compressed data") == 0) return "application/gzip";
++	if (strcmp(type, "XZ compressed data") == 0) return "application/x-xz";
++	if (strcmp(type, "Zstandard compressed data") == 0) return "application/zstd";
++	if (strcmp(type, "bzip2 compressed data") == 0) return "application/x-bzip2";
++	if (strcmp(type, "PNG image data") == 0) return "image/png";
++	if (strcmp(type, "JPEG image data") == 0) return "image/jpeg";
++	if (strcmp(type, "GIF image data") == 0) return "image/gif";
++	if (strcmp(type, "PDF document") == 0) return "application/pdf";
++	if (strcmp(type, "SQLite 3.x database") == 0) return "application/vnd.sqlite3";
++	if (strcmp(type, "UTF-16 text") == 0) return "text/plain; charset=utf-16";
++	if (strncmp(type, "ASCII text", 10) == 0) return "text/plain";
++	if (strncmp(type, "text", 4) == 0) return "text/plain";
++	return "application/octet-stream";
++}
++
++static void classify(const char *buf, size_t n, char *type, size_t typesz,
++		int *binary)
++{
++	size_t i;
++	unsigned ctrl = 0, high = 0;
++	int crlf = 0, lf = 0;
++
++	*binary = 0;
++	if (n == 0) {
++		safe_strncpy(type, "empty", typesz);
++		return;
++	}
++#define HAS(lit) (n >= sizeof(lit) - 1 && memcmp(buf, lit, sizeof(lit) - 1) == 0)
++	if (HAS("\x7f" "ELF"))
++		safe_strncpy(type, "ELF", typesz);
++	else if (HAS("\xcf\xfa\xed\xfe") || HAS("\xce\xfa\xed\xfe")
++	      || HAS("\xfe\xed\xfa\xcf") || HAS("\xfe\xed\xfa\xce")
++	      || HAS("\xca\xfe\xba\xbe"))
++		safe_strncpy(type, "Mach-O", typesz);
++	else if (HAS("!<arch>\n"))
++		safe_strncpy(type, "ar archive", typesz);
++	else if (HAS("PK\x03\x04") || HAS("PK\x05\x06"))
++		safe_strncpy(type, "Zip archive", typesz);
++	else if (HAS("\x1f\x8b"))
++		safe_strncpy(type, "gzip compressed data", typesz);
++	else if (HAS("\xfd" "7zXZ\x00"))
++		safe_strncpy(type, "XZ compressed data", typesz);
++	else if (HAS("\x28\xb5\x2f\xfd"))
++		safe_strncpy(type, "Zstandard compressed data", typesz);
++	else if (HAS("BZh"))
++		safe_strncpy(type, "bzip2 compressed data", typesz);
++	else if (HAS("\x89PNG\r\n\x1a\n"))
++		safe_strncpy(type, "PNG image data", typesz);
++	else if (HAS("\xff\xd8\xff"))
++		safe_strncpy(type, "JPEG image data", typesz);
++	else if (HAS("GIF8"))
++		safe_strncpy(type, "GIF image data", typesz);
++	else if (HAS("%PDF-"))
++		safe_strncpy(type, "PDF document", typesz);
++	else if (HAS("SQLite format 3\x00"))
++		safe_strncpy(type, "SQLite 3.x database", typesz);
++	else if (HAS("\xff\xfe") || HAS("\xfe\xff"))
++		safe_strncpy(type, "UTF-16 text", typesz);
++	else {
++		for (i = 0; i < n; i++) {
++			unsigned char c = (unsigned char)buf[i];
++			if (c == '\0') {
++				*binary = 1;
++				break;
++			}
++			if (c < 0x20 && c != '\n' && c != '\r' && c != '\t' && c != '\f'
++			 && c != '\b' && c != 0x1b)
++				ctrl++;
++			else if (c >= 0x80)
++				high++;
++			if (c == '\n') {
++				if (i && buf[i - 1] == '\r')
++					crlf++;
++				else
++					lf++;
++			}
++		}
++		if (!*binary && (ctrl * 10 > n * 3))
++			*binary = 1;
++		if (*binary) {
++			safe_strncpy(type, "data", typesz);
++		} else if (high) {
++			safe_strncpy(type, "text (non-ASCII)", typesz);
++		} else if (crlf && lf) {
++			safe_strncpy(type, "ASCII text, mixed line endings", typesz);
++		} else if (crlf) {
++			safe_strncpy(type, "ASCII text, CRLF line endings", typesz);
++		} else {
++			safe_strncpy(type, "ASCII text", typesz);
++		}
++	}
++#undef HAS
++}
++
++static void json_str(const char *s)
++{
++	putchar('"');
++	for (; *s; s++) {
++		unsigned char c = (unsigned char)*s;
++		if (c == '"' || c == '\\') {
++			putchar('\\');
++			putchar(c);
++		} else if (c >= 0x20) {
++			putchar(c);
++		}
++	}
++	putchar('"');
++}
++
++int file_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int file_main(int argc UNUSED_PARAM, char **argv)
++{
++	char *opt_f = NULL;
++	unsigned opts;
++	int json = 0, brief = 0, mime = 0;
++	int rc = EXIT_SUCCESS;
++	static const char file_longopts[] ALIGN1 =
++		"brief\0"  No_argument       "b"
++		"mime\0"   No_argument       "m"
++		"format\0" Required_argument "f"
++		;
++
++	xfunc_error_retval = 2;
++	opts = getopt32long(argv, "bmf:", file_longopts, &opt_f);
++	brief = (opts & (1 << 0)) != 0;
++	mime = (opts & (1 << 1)) != 0;
++	if (opt_f) {
++		if (strcmp(opt_f, "json") == 0)
++			json = 1;
++		else if (strcmp(opt_f, "text") != 0)
++			bb_error_msg_and_die("unknown format \"%s\"", opt_f);
++	}
++	argv += optind;
++	if (!argv[0])
++		bb_show_usage();
++
++	for (; *argv; argv++) {
++		char buf[4096];
++		char type[64];
++		struct stat st;
++		int fd, binary;
++		ssize_t n;
++
++		fd = open(*argv, O_RDONLY);
++		if (fd < 0) {
++			bb_perror_msg("%s", *argv);
++			rc = EXIT_FAILURE;
++			continue;
++		}
++		n = safe_read(fd, buf, sizeof(buf));
++		if (fstat(fd, &st) != 0)
++			st.st_size = -1;
++		close(fd);
++		if (n < 0) {
++			bb_perror_msg("%s", *argv);
++			rc = EXIT_FAILURE;
++			continue;
++		}
++		classify(buf, (size_t)n, type, sizeof(type), &binary);
++		if (json) {
++			fputs("{\"schema\":1,\"path\":", stdout);
++			json_str(*argv);
++			fputs(",\"type\":", stdout);
++			json_str(type);
++			fputs(",\"mime\":", stdout);
++			json_str(mime_of(type));
++			printf(",\"size\":%lld}\n", (long long)st.st_size);
++		} else if (brief) {
++			puts(mime ? mime_of(type) : type);
++		} else {
++			printf("%s: %s\n", *argv, mime ? mime_of(type) : type);
++		}
++	}
++	fflush_stdout_and_exit(rc);
++}
+diff --git a/miscutils/files.c b/miscutils/files.c
+new file mode 100644
+index 0000000..1173782
+--- /dev/null
++++ b/miscutils/files.c
+@@ -0,0 +1,378 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * files - bounded file inventory for tools.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config FILES
++//config:	bool "files (8 kb)"
++//config:	default y
++//config:	help
++//config:	List files as records: path, type, size, mode, mtime, optional
++//config:	sha256 and line endings, with a byte budget and a continuation.
++
++//applet:IF_FILES(APPLET(files, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_FILES) += files.o
++
++//usage:#define files_trivial_usage
++//usage:       "[-seLv] [-B N] [--glob PAT] [--exclude PAT] [--type f|d|l]"
++//usage:       " [--max-depth N] [--changed-since T] [--after PATH] [DIR...]"
++//usage:#define files_full_usage "\n\n"
++//usage:       "List files as records (one path per line; --format json: NDJSON records)"
++//usage:     "\n	-G, --glob PAT	Only paths matching PAT"
++//usage:     "\n	-X, --exclude PAT	Skip paths matching PAT"
++//usage:     "\n	-t, --type T	Only f (file), d (dir) or l (symlink)"
++//usage:     "\n	-m, --max-depth N	Descend at most N levels (default: all)"
++//usage:     "\n	-c, --changed-since T	Only entries with mtime >= T (epoch, @epoch, YYYY-MM-DD)"
++//usage:     "\n	-s, --sha256	Include sha256 for regular files"
++//usage:     "\n	-e, --eol	Include line endings for regular files"
++//usage:     "\n	-L, --follow	Follow symlinks to directories"
++//usage:     "\n	-v, --include-vcs	Include .git/.hg/.svn (skipped by default)"
++//usage:     "\n	-A, --after PATH	Resume after PATH (from a truncated result)"
++//usage:     "\n	-B, --max-bytes N	Output budget (default 65536)"
++//usage:     "\n	-f, --format FMT	text (default) or json"
++
++#include "libbb.h"
++#include <fnmatch.h>
++
++struct rec {
++	char *path;
++	off_t size;
++	time_t mtime;
++	unsigned mode;
++	char type;
++};
++
++static struct rec *recs;
++static unsigned nrecs, arecs;
++static const char *opt_glob, *opt_excl, *opt_after;
++static char type_filter;
++static int want_sha, want_eol, follow_links, include_vcs;
++static int max_depth = INT_MAX;
++static time_t since;
++static int have_since;
++static int had_error;
++
++static int cmp_rec(const void *a, const void *b)
++{
++	return strcmp(((const struct rec *)a)->path, ((const struct rec *)b)->path);
++}
++
++static void add_rec(const char *path, const struct stat *st, char type)
++{
++	recs = xrealloc_vector(recs, 4, nrecs);
++	recs[nrecs].path = xstrdup(path);
++	recs[nrecs].size = st->st_size;
++	recs[nrecs].mtime = st->st_mtime;
++	recs[nrecs].mode = st->st_mode;
++	recs[nrecs].type = type;
++	nrecs++;
++}
++
++static char type_of(mode_t m)
++{
++	if (S_ISREG(m))
++		return 'f';
++	if (S_ISDIR(m))
++		return 'd';
++	if (S_ISLNK(m))
++		return 'l';
++	return 'o';
++}
++
++static const char *type_name(char t)
++{
++	return t == 'f' ? "file" : t == 'd' ? "dir" : t == 'l' ? "link" : "other";
++}
++
++static void walk(const char *dir, int depth)
++{
++	DIR *d;
++	struct dirent *de;
++
++	if (depth > max_depth)
++		return;
++	d = opendir(dir);
++	if (!d) {
++		bb_perror_msg("%s", dir);
++		had_error = 1;
++		return;
++	}
++	while ((de = readdir(d)) != NULL) {
++		char *path;
++		struct stat lst, st;
++		char t;
++
++		if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
++			continue;
++		if (!include_vcs
++		 && (strcmp(de->d_name, ".git") == 0
++		  || strcmp(de->d_name, ".hg") == 0
++		  || strcmp(de->d_name, ".svn") == 0)
++		) {
++			continue;
++		}
++		path = (strcmp(dir, ".") == 0)
++			? xstrdup(de->d_name)
++			: concat_path_file(dir, de->d_name);
++		if (lstat(path, &lst) != 0) {
++			bb_perror_msg("%s", path);
++			had_error = 1;
++			free(path);
++			continue;
++		}
++		st = lst;
++		if (S_ISLNK(lst.st_mode) && follow_links) {
++			struct stat tmp;
++			if (stat(path, &tmp) == 0)
++				st = tmp;
++		}
++		t = type_of(st.st_mode);
++		if ((opt_glob && fnmatch(opt_glob, path, 0) != 0)
++		 || (opt_excl && fnmatch(opt_excl, path, 0) == 0)
++		 || (type_filter && t != type_filter)
++		 || (have_since && st.st_mtime < since)
++		) {
++			goto descend;
++		}
++		add_rec(path, &st, t);
++ descend:
++		if (S_ISDIR(st.st_mode))
++			walk(path, depth + 1);
++		free(path);
++	}
++	closedir(d);
++}
++
++static time_t parse_since(const char *s)
++{
++	int y, mo, d;
++
++	if (s[0] == '@')
++		return (time_t)strtoll(s + 1, NULL, 10);
++	if (sscanf(s, "%4d-%2d-%2d", &y, &mo, &d) == 3) {
++		struct tm tm;
++		memset(&tm, 0, sizeof(tm));
++		tm.tm_year = y - 1900;
++		tm.tm_mon = mo - 1;
++		tm.tm_mday = d;
++		tm.tm_isdst = -1;
++		return mktime(&tm);
++	}
++	return (time_t)strtoll(s, NULL, 10);
++}
++
++static int hash_file(const char *path, char out65[65])
++{
++	sha256_ctx_t ctx;
++	uint8_t raw[32];
++	char buf[4096];
++	ssize_t n;
++	int fd;
++	unsigned i;
++
++	fd = open(path, O_RDONLY);
++	if (fd < 0)
++		return -1;
++	sha256_begin(&ctx);
++	while ((n = safe_read(fd, buf, sizeof(buf))) > 0)
++		sha256_hash(&ctx, buf, n);
++	close(fd);
++	sha256_end(&ctx, raw);
++	for (i = 0; i < 32; i++)
++		sprintf(out65 + i * 2, "%02x", raw[i]);
++	out65[64] = '\0';
++	return 0;
++}
++
++/* "lf"/"crlf"/"mixed"/"none"; "binary" when a NUL byte is seen. */
++static void eol_file(const char *path, const char **style, int *final_nl)
++{
++	char buf[4096];
++	ssize_t n;
++	int fd;
++	unsigned crlf = 0, lf = 0;
++	int binary = 0, prev = 0;
++
++	fd = open(path, O_RDONLY);
++	if (fd < 0) {
++		*style = "none";
++		*final_nl = 0;
++		return;
++	}
++	while ((n = safe_read(fd, buf, sizeof(buf))) > 0) {
++		ssize_t i;
++		for (i = 0; i < n; i++) {
++			if (buf[i] == '\0')
++				binary = 1;
++			if (buf[i] == '\n') {
++				if (i ? buf[i - 1] == '\r' : prev == '\r')
++					crlf++;
++				else
++					lf++;
++			}
++		}
++		prev = buf[n - 1];
++	}
++	close(fd);
++	if (binary) {
++		*style = "binary";
++		*final_nl = (prev == '\n');
++		return;
++	}
++	*style = (crlf && lf) ? "mixed" : crlf ? "crlf" : lf ? "lf" : "none";
++	*final_nl = (prev == '\n');
++}
++
++static void json_str(const char *s)
++{
++	putchar('"');
++	for (; *s; s++) {
++		unsigned char c = (unsigned char)*s;
++		if (c == '"' || c == '\\') {
++			putchar('\\');
++			putchar(c);
++		} else if (c == '\n') {
++			fputs("\\n", stdout);
++		} else if (c >= 0x20) {
++			putchar(c);
++		}
++	}
++	putchar('"');
++}
++
++int files_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int files_main(int argc UNUSED_PARAM, char **argv)
++{
++	char *opt_g = NULL, *opt_x = NULL, *opt_t = NULL, *opt_m = NULL;
++	char *opt_c = NULL, *opt_a = NULL, *opt_B = NULL, *opt_f = NULL;
++	unsigned opts;
++	int json = 0;
++	size_t budget = 65536, used = 0;
++	unsigned i, printed = 0;
++	int truncated = 0;
++	const char *last;
++	static const char files_longopts[] ALIGN1 =
++		"glob\0"          Required_argument "G"
++		"exclude\0"       Required_argument "X"
++		"type\0"          Required_argument "t"
++		"max-depth\0"     Required_argument "m"
++		"changed-since\0" Required_argument "c"
++		"after\0"         Required_argument "A"
++		"max-bytes\0"     Required_argument "B"
++		"format\0"        Required_argument "f"
++		"sha256\0"        No_argument       "s"
++		"eol\0"           No_argument       "e"
++		"follow\0"        No_argument       "L"
++		"include-vcs\0"   No_argument       "v"
++		;
++
++	xfunc_error_retval = 2;   /* usage errors exit 2 */
++
++	opts = getopt32long(argv, "G:X:t:m:c:A:B:f:seLv", files_longopts,
++			&opt_g, &opt_x, &opt_t, &opt_m, &opt_c, &opt_a, &opt_B, &opt_f);
++	argv += optind;
++
++	opt_glob = opt_g;
++	opt_excl = opt_x;
++	opt_after = opt_a;
++	want_sha = (opts & (1 << 8)) != 0;   /* s */
++	want_eol = (opts & (1 << 9)) != 0;   /* e */
++	follow_links = (opts & (1 << 10)) != 0; /* L */
++	include_vcs = (opts & (1 << 11)) != 0;  /* v */
++
++	if (opt_t) {
++		if (opt_t[0] && !opt_t[1] && strchr("fdl", opt_t[0]))
++			type_filter = opt_t[0];
++		else
++			bb_error_msg_and_die("--type needs f, d or l");
++	}
++	if (opt_m)
++		max_depth = xatoi_range(opt_m, 1, INT_MAX);
++	if (opt_c) {
++		since = parse_since(opt_c);
++		have_since = 1;
++	}
++	if (opt_B)
++		budget = (size_t)strtoul(opt_B, NULL, 10);
++	if (opt_f) {
++		if (strcmp(opt_f, "json") == 0)
++			json = 1;
++		else if (strcmp(opt_f, "text") != 0)
++			bb_error_msg_and_die("unknown format \"%s\"", opt_f);
++	}
++
++	if (!argv[0]) {
++		static char *dot[] = { (char *)".", NULL };
++		argv = dot;
++	}
++	for (i = 0; argv[i]; i++)
++		walk(argv[i], 1);
++
++	qsort(recs, nrecs, sizeof(recs[0]), cmp_rec);
++
++	last = opt_after;
++	if (json)
++		fputs("{\"schema\":1,\"records\":[", stdout);
++	for (i = 0; i < nrecs; i++) {
++		char sha[65];
++		const char *eol = NULL;
++		int final_nl = 0;
++		size_t need = strlen(recs[i].path) + 160;
++
++		if (opt_after && strcmp(recs[i].path, opt_after) <= 0)
++			continue;
++		/* Always emit at least one record: a caller with a tiny budget
++		 * still needs a cursor to continue from. */
++		if (used + need > budget && printed > 0) {
++			truncated = 1;
++			break;
++		}
++		used += need;
++		if (json) {
++			if (printed)
++				putchar(',');
++			fputs("{\"path\":", stdout);
++			json_str(recs[i].path);
++			printf(",\"type\":\"%s\",\"size\":%lld,\"mode\":\"%04o\",\"mtime\":%lld",
++					type_name(recs[i].type),
++					(long long)recs[i].size,
++					recs[i].mode & 07777,
++					(long long)recs[i].mtime);
++			if (want_sha && recs[i].type == 'f' && hash_file(recs[i].path, sha) == 0)
++				printf(",\"sha256\":\"%s\"", sha);
++			if (want_eol && recs[i].type == 'f') {
++				eol_file(recs[i].path, &eol, &final_nl);
++				printf(",\"eol\":\"%s\",\"final_newline\":%s",
++						eol, final_nl ? "true" : "false");
++			}
++			putchar('}');
++		} else {
++			puts(recs[i].path);
++		}
++		printed++;
++		last = recs[i].path;
++	}
++	if (json) {
++		printf("],\"count\":%u,\"truncated\":%s,\"next\":",
++				printed, truncated ? "true" : "false");
++		if (truncated && last) {
++			fputs("{\"after\":", stdout);
++			json_str(last);
++			putchar('}');
++		} else {
++			fputs("null", stdout);
++		}
++		printf(",\"errors\":%d}\n", had_error);
++	} else if (truncated) {
++		fprintf(stderr, "files: truncated=true next=--after %s\n", last ? last : "");
++	}
++
++	if (ENABLE_FEATURE_CLEAN_UP) {
++		for (i = 0; i < nrecs; i++)
++			free(recs[i].path);
++		free(recs);
++	}
++	fflush_stdout_and_exit(had_error ? EXIT_FAILURE : EXIT_SUCCESS);
++}
+diff --git a/miscutils/plan.c b/miscutils/plan.c
+new file mode 100644
+index 0000000..4536626
+--- /dev/null
++++ b/miscutils/plan.c
+@@ -0,0 +1,408 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * plan - persistent task state for multi-step work.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config PLAN
++//config:	bool "plan (5 kb)"
++//config:	default y
++//config:	help
++//config:	Keep a small todo list on disk so a multi-step job survives
++//config:	between calls: add, next, done, list and status.
++
++//applet:IF_PLAN(APPLET(plan, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_PLAN) += plan.o
++
++//usage:#define plan_trivial_usage
++//usage:       "[-p FILE] add TEXT... | next | done ID[,ID] | list [--status S] | status"
++//usage:#define plan_full_usage "\n\n"
++//usage:       "Persistent task state, atomic under a lock"
++//usage:     "\n	-p, --plan FILE	State file (default .busybox-agent/plan.tsv)"
++//usage:     "\n	-S, --status S	For list: todo, doing or done"
++//usage:     "\n	-f, --format FMT	text (default) or json"
++
++#include <sys/file.h>
++#include "libbb.h"
++
++#define DEF_PLAN ".busybox-agent/plan.tsv"
++
++struct item {
++	int id;
++	char state[8];
++	char *text;
++};
++
++static struct item *items;
++static unsigned nitems, aitems;
++static const char *plan_file = DEF_PLAN;
++static const char *status_filter;
++static int json;
++static int had_error;
++
++static char *esc(const char *s)
++{
++	char *out = xmalloc(strlen(s) * 2 + 1);
++	char *p = out;
++
++	for (; *s; s++) {
++		if (*s == '\\') {
++			*p++ = '\\';
++			*p++ = '\\';
++		} else if (*s == '\t') {
++			*p++ = '\\';
++			*p++ = 't';
++		} else if (*s == '\n') {
++			*p++ = '\\';
++			*p++ = 'n';
++		} else {
++			*p++ = *s;
++		}
++	}
++	*p = '\0';
++	return out;
++}
++
++static void unesc(char *s)
++{
++	char *p = s;
++
++	while (*s) {
++		if (*s == '\\' && s[1]) {
++			s++;
++			*p++ = (*s == 't') ? '\t' : (*s == 'n') ? '\n' : *s;
++			s++;
++			continue;
++		}
++		*p++ = *s++;
++	}
++	*p = '\0';
++}
++
++static void json_str(const char *s)
++{
++	putchar('"');
++	for (; *s; s++) {
++		unsigned char c = (unsigned char)*s;
++		if (c == '"' || c == '\\') {
++			putchar('\\');
++			putchar(c);
++		} else if (c == '\n') {
++			fputs("\\n", stdout);
++		} else if (c >= 0x20) {
++			putchar(c);
++		}
++	}
++	putchar('"');
++}
++
++static void load(void)
++{
++	FILE *fp = fopen_for_read(plan_file);
++	char *line;
++
++	nitems = 0;
++	if (!fp)
++		return;
++	while ((line = xmalloc_fgetline(fp)) != NULL) {
++		char *t1 = strchr(line, '\t');
++		char *t2;
++
++		if (!t1) {
++			free(line);
++			continue;
++		}
++		*t1++ = '\0';
++		t2 = strchr(t1, '\t');
++		if (!t2) {
++			free(line);
++			continue;
++		}
++		*t2++ = '\0';
++		items = xrealloc_vector(items, 4, nitems);
++		items[nitems].id = atoi(line);
++		safe_strncpy(items[nitems].state, t1, sizeof(items[nitems].state));
++		items[nitems].text = xstrdup(t2);
++		nitems++;
++		free(line);
++	}
++	fclose(fp);
++}
++
++static int lock_plan(void)
++{
++	char *lpath;
++	int fd;
++	char *dir = xstrdup(plan_file);
++	char *slash = strrchr(dir, '/');
++
++	if (slash) {
++		*slash = '\0';
++		bb_make_directory(dir, 0700, FILEUTILS_RECUR);
++	}
++	free(dir);
++	lpath = xasprintf("%s.lock", plan_file);
++	fd = open(lpath, O_RDWR | O_CREAT, 0600);
++
++	if (fd < 0) {
++		bb_perror_msg("%s", lpath);
++		free(lpath);
++		return -1;
++	}
++	flock(fd, LOCK_EX);
++	free(lpath);
++	return fd;
++}
++
++static int save(void)
++{
++	char *dir = xstrdup(plan_file);
++	char *slash = strrchr(dir, '/');
++	char *tmpl;
++	int fd;
++	unsigned i;
++
++	if (slash) {
++		*slash = '\0';
++		bb_make_directory(dir, 0700, FILEUTILS_RECUR);
++	}
++	free(dir);
++	tmpl = xasprintf("%s.XXXXXX", plan_file);
++	fd = xmkstemp(tmpl);
++	for (i = 0; i < nitems; i++) {
++		char *e = esc(items[i].text);
++		char *line = xasprintf("%d\t%s\t%s\n", items[i].id, items[i].state, e);
++		full_write(fd, line, strlen(line));
++		free(line);
++		free(e);
++	}
++	fsync(fd);
++	close(fd);
++	if (rename(tmpl, plan_file) != 0) {
++		bb_perror_msg("%s", plan_file);
++		had_error = 1;
++	}
++	free(tmpl);
++	return had_error ? -1 : 0;
++}
++
++static struct item *find_item(int id)
++{
++	unsigned i;
++
++	for (i = 0; i < nitems; i++)
++		if (items[i].id == id)
++			return &items[i];
++	return NULL;
++}
++
++static int cmd_add(char **words)
++{
++	char *text;
++	int id = 0;
++	int lk;
++	unsigned i, len = 0;
++
++	for (i = 0; words[i]; i++)
++		len += strlen(words[i]) + 1;
++	text = xmalloc(len + 1);
++	text[0] = '\0';
++	for (i = 0; words[i]; i++) {
++		if (i)
++			strcat(text, " ");
++		strcat(text, words[i]);
++	}
++
++	lk = lock_plan();
++	load();
++	for (i = 0; i < nitems; i++)
++		if (items[i].id > id)
++			id = items[i].id;
++	id++;
++	items = xrealloc_vector(items, 4, nitems);
++	items[nitems].id = id;
++	safe_strncpy(items[nitems].state, "todo", sizeof(items[nitems].state));
++	items[nitems].text = text;
++	nitems++;
++	save();
++	close(lk);
++	if (json) {
++		printf("{\"schema\":1,\"status\":\"%s\",\"id\":%d,\"state\":\"todo\",\"text\":",
++				had_error ? "error" : "ok", id);
++		json_str(text);
++		fputs("}\n", stdout);
++	} else {
++		printf("added %d: %s\n", id, text);
++	}
++	return had_error ? EXIT_FAILURE : EXIT_SUCCESS;
++}
++
++static void print_item(const struct item *it)
++{
++	if (json) {
++		printf("{\"id\":%d,\"state\":", it->id);
++		json_str(it->state);
++		fputs(",\"text\":", stdout);
++		json_str(it->text);
++		putchar('}');
++	} else {
++		printf("%d %s %s\n", it->id, it->state, it->text);
++	}
++}
++
++static int cmd_next(void)
++{
++	struct item *it = NULL;
++	int lk;
++	unsigned i;
++
++	lk = lock_plan();
++	load();
++	for (i = 0; i < nitems; i++) {
++		if (strcmp(items[i].state, "todo") == 0) {
++			it = &items[i];
++			break;
++		}
++	}
++	if (!it) {
++		close(lk);
++		if (json)
++			fputs("{\"schema\":1,\"status\":\"error\",\"code\":\"EMPTY\"}\n", stdout);
++		else
++			bb_error_msg("no open item");
++		return EXIT_FAILURE;
++	}
++	safe_strncpy(it->state, "doing", sizeof(it->state));
++	save();
++	close(lk);
++	if (json) {
++		fputs("{\"schema\":1,\"status\":\"ok\",\"item\":", stdout);
++		print_item(it);
++		fputs("}\n", stdout);
++	} else {
++		print_item(it);
++	}
++	return had_error ? EXIT_FAILURE : EXIT_SUCCESS;
++}
++
++static int cmd_done(const char *ids)
++{
++	char *copy = xstrdup(ids);
++	char *tok, *saveptr = NULL;
++	int lk;
++	int rc = EXIT_SUCCESS;
++
++	lk = lock_plan();
++	load();
++	for (tok = strtok_r(copy, ",", &saveptr); tok; tok = strtok_r(NULL, ",", &saveptr)) {
++		struct item *it = find_item(atoi(tok));
++
++		if (!it) {
++			bb_error_msg("no item %s", tok);
++			rc = EXIT_FAILURE;
++			continue;
++		}
++		safe_strncpy(it->state, "done", sizeof(it->state));
++		if (json)
++			printf("{\"schema\":1,\"status\":\"ok\",\"id\":%d}\n", it->id);
++		else
++			printf("done %d\n", it->id);
++	}
++	if (save() != 0)
++		rc = EXIT_FAILURE;
++	close(lk);
++	free(copy);
++	return rc;
++}
++
++static int cmd_list(void)
++{
++	unsigned i;
++	int first = 1;
++
++	load();
++	if (json)
++		fputs("{\"schema\":1,\"items\":[", stdout);
++	for (i = 0; i < nitems; i++) {
++		if (status_filter && strcmp(items[i].state, status_filter) != 0)
++			continue;
++		if (json) {
++			if (!first)
++				putchar(',');
++			first = 0;
++		}
++		print_item(&items[i]);
++	}
++	if (json)
++		fputs("]}\n", stdout);
++	return EXIT_SUCCESS;
++}
++
++static int cmd_status(void)
++{
++	unsigned i, todo = 0, doing = 0, done = 0;
++
++	load();
++	for (i = 0; i < nitems; i++) {
++		if (strcmp(items[i].state, "todo") == 0)
++			todo++;
++		else if (strcmp(items[i].state, "doing") == 0)
++			doing++;
++		else if (strcmp(items[i].state, "done") == 0)
++			done++;
++	}
++	if (json)
++		printf("{\"schema\":1,\"todo\":%u,\"doing\":%u,\"done\":%u,\"total\":%u}\n",
++				todo, doing, done, nitems);
++	else
++		printf("todo=%u doing=%u done=%u total=%u\n", todo, doing, done, nitems);
++	return EXIT_SUCCESS;
++}
++
++int plan_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int plan_main(int argc UNUSED_PARAM, char **argv)
++{
++	char *opt_p = NULL, *opt_f = NULL, *opt_status = NULL;
++	const char *cmd;
++	static const char plan_longopts[] ALIGN1 =
++		"plan\0"    Required_argument "p"
++		"format\0"  Required_argument "f"
++		"status\0"  Required_argument "S"
++		;
++
++	xfunc_error_retval = 2;
++	getopt32long(argv, "p:f:S:", plan_longopts, &opt_p, &opt_f, &opt_status);
++	argv += optind;
++
++	if (opt_p)
++		plan_file = opt_p;
++	status_filter = opt_status;
++	if (opt_f) {
++		if (strcmp(opt_f, "json") == 0)
++			json = 1;
++		else if (strcmp(opt_f, "text") != 0)
++			bb_error_msg_and_die("unknown format \"%s\"", opt_f);
++	}
++
++	cmd = argv[0];
++	if (!cmd)
++		bb_show_usage();
++	if (strcmp(cmd, "add") == 0) {
++		if (!argv[1])
++			bb_show_usage();
++		return cmd_add(argv + 1);
++	}
++	if (strcmp(cmd, "next") == 0)
++		return cmd_next();
++	if (strcmp(cmd, "done") == 0) {
++		if (!argv[1])
++			bb_show_usage();
++		return cmd_done(argv[1]);
++	}
++	if (strcmp(cmd, "list") == 0)
++		return cmd_list();
++	if (strcmp(cmd, "status") == 0)
++		return cmd_status();
++	bb_show_usage();
++}
+diff --git a/miscutils/search.c b/miscutils/search.c
+new file mode 100644
+index 0000000..cfbb329
+--- /dev/null
++++ b/miscutils/search.c
+@@ -0,0 +1,382 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * search - bounded recursive text search for tools.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config SEARCH
++//config:	bool "search (14 kb)"
++//config:	default y
++//config:	help
++//config:	Recursive literal/regexp search with match and byte budgets,
++//config:	context lines and NDJSON records. grep's contract, bounded.
++
++//applet:IF_SEARCH(APPLET(search, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_SEARCH) += search.o
++
++//usage:#define search_trivial_usage
++//usage:       "[-Filc] [-C N] [--glob PAT] [--max-matches N] [--max-bytes N] [-f FMT] PATTERN [PATH...]"
++//usage:#define search_full_usage "\n\n"
++//usage:       "Search files for PATTERN (POSIX ERE unless -F)"
++//usage:     "\n	-F	PATTERN is literal"
++//usage:     "\n	-i	Ignore case"
++//usage:     "\n	-l	Only print paths with a match"
++//usage:     "\n	-c	Only print a count per file"
++//usage:     "\n	-C N	Print N context lines"
++//usage:     "\n	-G, --glob PAT	Only search paths matching PAT"
++//usage:     "\n	-X, --exclude PAT	Skip paths matching PAT"
++//usage:     "\n	-m, --max-matches N	Stop after N matches (default 1000)"
++//usage:     "\n	-B, --max-bytes N	Output budget (default 65536)"
++//usage:     "\n	-f, --format FMT	text (default) or json (NDJSON)"
++//usage:     "\nExit: 0 match, 1 no match, 2 usage"
++
++#include "libbb.h"
++#include <fnmatch.h>
++#include <regex.h>
++
++#define DEF_MAX_MATCHES 1000
++#define DEF_MAX_BYTES 65536
++#define DEF_MAX_FILE (16 * 1024 * 1024)
++
++static const char *opt_glob, *opt_excl;
++static int literal, icase, only_files, only_count, json;
++static long ctx = 0;
++static long max_matches = DEF_MAX_MATCHES;
++static size_t max_bytes = DEF_MAX_BYTES;
++static size_t max_file = DEF_MAX_FILE;
++static long nmatch;
++static size_t out_bytes;
++static int truncated;
++static int had_error;
++static regex_t re;
++static int have_re;
++
++static void json_str(const char *s, size_t n)
++{
++	size_t i;
++
++	putchar('"');
++	for (i = 0; i < n; i++) {
++		unsigned char c = (unsigned char)s[i];
++		if (c == '"' || c == '\\') {
++			putchar('\\');
++			putchar(c);
++		} else if (c == '\n') {
++			fputs("\\n", stdout);
++		} else if (c >= 0x20) {
++			putchar(c);
++		}
++	}
++	putchar('"');
++}
++
++/* Case-insensitive literal search. */
++static int ci_contains(const char *hay, size_t hlen, const char *needle, size_t nlen)
++{
++	size_t i;
++
++	if (nlen == 0)
++		return 1;
++	if (nlen > hlen)
++		return 0;
++	for (i = 0; i + nlen <= hlen; i++) {
++		size_t j;
++		for (j = 0; j < nlen; j++) {
++			if (tolower((unsigned char)hay[i + j]) != tolower((unsigned char)needle[j]))
++				break;
++		}
++		if (j == nlen)
++			return 1;
++	}
++	return 0;
++}
++
++/* literal path: re holds nothing; the pattern is in a global */
++static const char *lit_pat;
++static size_t lit_len;
++
++static int line_matches2(const char *line, size_t len)
++{
++	if (literal) {
++		if (icase)
++			return ci_contains(line, len, lit_pat, lit_len);
++		return memmem(line, len, lit_pat, lit_len) != NULL;
++	}
++	{
++		char *tmp = xmalloc(len + 1);
++		int r;
++		memcpy(tmp, line, len);
++		tmp[len] = '\0';
++		r = regexec(&re, tmp, 0, NULL, 0) == 0;
++		free(tmp);
++		return r;
++	}
++}
++
++static int search_buf(const char *path, const char *data, size_t len)
++{
++	size_t *starts;
++	unsigned nlines = 0, i;
++	size_t off;
++	long file_matches = 0;
++	long last_printed = -1;
++	int printed_any = 0;
++
++	if (len && memchr(data, '\0', len < 4096 ? len : 4096))
++		return 0; /* binary */
++
++	starts = xmalloc(sizeof(starts[0]) * (len / 2 + 2));
++	starts[nlines++] = 0;
++	for (off = 0; off < len; off++)
++		if (data[off] == '\n' && off + 1 < len)
++			starts[nlines++] = off + 1;
++
++	for (i = 0; i < nlines; i++) {
++		size_t s = starts[i];
++		size_t e = (i + 1 < nlines) ? starts[i + 1] - 1 : len;
++		size_t tlen;
++		char *text;
++
++		while (e > s && (data[e - 1] == '\n' || data[e - 1] == '\r'))
++			e--;
++		if (!line_matches2(data + s, e - s))
++			continue;
++		file_matches++;
++		nmatch++;
++		if (only_count || only_files)
++			continue;
++		{
++			unsigned lo = (i > (unsigned)ctx) ? i - ctx : 0;
++			unsigned hi = i + ctx;
++			unsigned k;
++			if (hi >= nlines)
++				hi = nlines - 1;
++			for (k = lo; k <= hi; k++) {
++				size_t ls = starts[k];
++				size_t le = (k + 1 < nlines) ? starts[k + 1] - 1 : len;
++				int is_match = (k == i);
++				while (le > ls && (data[le - 1] == '\n' || data[le - 1] == '\r'))
++					le--;
++				if ((long)k <= last_printed)
++					continue;
++				if (!json && printed_any && (long)k > last_printed + 1)
++					printf("--\n");
++				if (json) {
++					fputs("{\"schema\":1,\"path\":", stdout);
++					json_str(path, strlen(path));
++					printf(",\"line\":%u,\"match\":%s,\"text\":", k + 1, is_match ? "true" : "false");
++					json_str(data + ls, le - ls);
++					fputs("}\n", stdout);
++				} else {
++					text = xmalloc(le - ls + 1);
++					memcpy(text, data + ls, le - ls);
++					text[le - ls] = '\0';
++					printf("%s%c%u%c%s\n", path,
++							is_match ? ':' : '-', k + 1,
++							is_match ? ':' : '-', text);
++					free(text);
++				}
++				last_printed = k;
++				printed_any = 1;
++				out_bytes += (le - ls) + strlen(path) + 32;
++				if (out_bytes > max_bytes) {
++					truncated = 1;
++					break;
++				}
++			}
++		}
++		if (truncated || nmatch >= max_matches) {
++			if (nmatch >= max_matches)
++				truncated = 1;
++			break;
++		}
++	}
++	free(starts);
++	if (only_files && file_matches) {
++		if (json) {
++			fputs("{\"schema\":1,\"path\":", stdout);
++			json_str(path, strlen(path));
++			fputs(",\"count\":1}\n", stdout);
++		} else {
++			puts(path);
++		}
++	}
++	if (only_count) {
++		if (json) {
++			fputs("{\"schema\":1,\"path\":", stdout);
++			json_str(path, strlen(path));
++			printf(",\"count\":%ld}\n", file_matches);
++		} else {
++			printf("%s:%ld\n", path, file_matches);
++		}
++	}
++	return file_matches > 0;
++}
++
++static int cmp_name(const void *a, const void *b)
++{
++	return strcmp(*(char *const *)a, *(char *const *)b);
++}
++
++static void search_path(const char *path)
++{
++	struct stat st;
++
++	if (lstat(path, &st) != 0) {
++		bb_perror_msg("%s", path);
++		had_error = 1;
++		return;
++	}
++	if (S_ISDIR(st.st_mode)) {
++		DIR *d = opendir(path);
++		struct dirent *de;
++		char **names = NULL;
++		unsigned nnames = 0, k;
++
++		if (!d) {
++			bb_perror_msg("%s", path);
++			had_error = 1;
++			return;
++		}
++		/* Deterministic order: collect, sort, then walk. */
++		while ((de = readdir(d)) != NULL) {
++			if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
++				continue;
++			if (strcmp(de->d_name, ".git") == 0 || strcmp(de->d_name, ".hg") == 0
++			 || strcmp(de->d_name, ".svn") == 0)
++				continue;
++			names = xrealloc_vector(names, 4, nnames);
++			names[nnames++] = xstrdup(de->d_name);
++		}
++		closedir(d);
++		qsort(names, nnames, sizeof(names[0]), cmp_name);
++		for (k = 0; k < nnames && !truncated; k++) {
++			char *child;
++			struct stat cst;
++
++			child = (strcmp(path, ".") == 0)
++				? xstrdup(names[k])
++				: concat_path_file(path, names[k]);
++			if (lstat(child, &cst) != 0) {
++				bb_perror_msg("%s", child);
++				had_error = 1;
++				free(child);
++				continue;
++			}
++			/* Exclude applies to everything; --glob only decides which
++			 * files to search, never which directories to enter. */
++			if ((opt_excl && fnmatch(opt_excl, child, 0) == 0)
++			 || (opt_glob && !S_ISDIR(cst.st_mode)
++			     && fnmatch(opt_glob, child, 0) != 0)) {
++				free(child);
++				continue;
++			}
++			search_path(child);
++			free(child);
++		}
++		for (k = 0; k < nnames; k++)
++			free(names[k]);
++		free(names);
++		return;
++	}
++	if (!S_ISREG(st.st_mode))
++		return;
++	if (st.st_size > (off_t)max_file) {
++		if (json) {
++			fputs("{\"schema\":1,\"path\":", stdout);
++			json_str(path, strlen(path));
++			fputs(",\"status\":\"skipped\",\"reason\":\"file too large\"}\n", stdout);
++		}
++		return;
++	}
++	{
++		int fd = open(path, O_RDONLY);
++		char *data;
++		size_t len;
++
++		if (fd < 0) {
++			bb_perror_msg("%s", path);
++			had_error = 1;
++			return;
++		}
++		data = xmalloc(st.st_size + 1);
++		len = full_read(fd, data, st.st_size);
++		close(fd);
++		search_buf(path, data, len);
++		free(data);
++	}
++}
++
++int search_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int search_main(int argc UNUSED_PARAM, char **argv)
++{
++	char *opt_g = NULL, *opt_x = NULL, *opt_c = NULL, *opt_m = NULL;
++	char *opt_B = NULL, *opt_f = NULL;
++	const char *pattern;
++	unsigned opts;
++	static const char search_longopts[] ALIGN1 =
++		"glob\0"        Required_argument "G"
++		"exclude\0"     Required_argument "X"
++		"max-matches\0" Required_argument "m"
++		"max-bytes\0"   Required_argument "B"
++		"format\0"      Required_argument "f"
++		;
++
++	xfunc_error_retval = 2;
++	opts = getopt32long(argv, "FilcC:G:X:m:B:f:", search_longopts,
++			&opt_c, &opt_g, &opt_x, &opt_m, &opt_B, &opt_f);
++	literal = (opts & (1 << 0)) != 0;   /* F */
++	icase = (opts & (1 << 1)) != 0;     /* i */
++	only_files = (opts & (1 << 2)) != 0; /* l */
++	only_count = (opts & (1 << 3)) != 0; /* c */
++	ctx = 0;
++	if (opt_c)
++		ctx = atoi(opt_c);
++	opt_glob = opt_g;
++	opt_excl = opt_x;
++	if (opt_m)
++		max_matches = atol(opt_m);
++	if (opt_B)
++		max_bytes = (size_t)strtoul(opt_B, NULL, 10);
++	if (opt_f) {
++		if (strcmp(opt_f, "json") == 0)
++			json = 1;
++		else if (strcmp(opt_f, "text") != 0)
++			bb_error_msg_and_die("unknown format \"%s\"", opt_f);
++	}
++	argv += optind;
++	pattern = argv[0];
++	if (!pattern)
++		bb_show_usage();
++	lit_pat = pattern;
++	lit_len = strlen(pattern);
++	if (!literal) {
++		int flags = REG_EXTENDED | REG_NOSUB | (icase ? REG_ICASE : 0);
++		int r = regcomp(&re, pattern, flags);
++		if (r != 0) {
++			char buf[128];
++			regerror(r, &re, buf, sizeof(buf));
++			bb_error_msg_and_die("%s", buf);
++		}
++		have_re = 1;
++	}
++	if (!argv[1]) {
++		static char *dot[] = { (char *)".", NULL };
++		argv = dot;
++	} else {
++		argv++;
++	}
++	for (; *argv && !truncated; argv++)
++		search_path(*argv);
++	if (have_re)
++		regfree(&re);
++	if (json) {
++		printf("{\"schema\":1,\"status\":\"%s\",\"matches\":%ld,\"truncated\":%s,\"errors\":%d}\n",
++				had_error ? "error" : "ok", nmatch,
++				truncated ? "true" : "false", had_error);
++	} else if (truncated) {
++		fprintf(stderr, "search: truncated=true matches=%ld\n", nmatch);
++	}
++	return nmatch ? EXIT_SUCCESS : EXIT_FAILURE;
++}

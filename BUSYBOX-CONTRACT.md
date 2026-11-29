@@ -492,6 +492,16 @@ run --timeout 600 --idle-timeout 60 -- make -j8
 Shipped as `-W/--idle-timeout SECS`; the text summary gains `idle=true`, and a guest that
 keeps producing output runs to completion. Pinned by `tests/timeline-query.sh` section Q6.
 
+**Idle means no output *and* no CPU use** (feature `idle-cpu`). The first version tested
+output alone, so a compile, a link or a test that prints nothing while it works died like a
+hang: a loop that had used 2961 ms of CPU in 3038 ms was killed by `--idle-timeout 3`, and
+so was a command whose output went to a file. Now the CPU time of the guest's process group
+is sampled a few times per idle window, and a step of at least 2% of one core restarts the
+silence. A guest that blocks — on a read, a lock, a child that never exits — uses none and
+is still ended on time; one that computed and then blocked is ended one idle window after
+it stopped. Read from `proc_pid_rusage` on Darwin and `/proc/<pid>/stat` on Linux; a
+descendant that left the guest's process group is not counted.
+
 ### 9.3 Instrumented guests
 
 ```sh
@@ -555,7 +565,7 @@ Pinned by `tests/timeline-query.sh` section Q5.
 ### 9.9 Feature advertisement — [done]
 
 `--caps .features` now lists `brief`, `timeline`, `pty`, `brief-json`, `error-ids`,
-`stamp-ns`, `idle-timeout`, `log-query` beside the original eight, so a client can
+`stamp-ns`, `idle-timeout`, `idle-cpu`, `log-query` beside the original eight, so a client can
 feature-detect instead of assuming one build's shape. Pinned by section Q7.
 
 ### 9.10 Smaller gaps — [done]

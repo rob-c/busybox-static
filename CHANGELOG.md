@@ -4,6 +4,97 @@ Project releases of `busybox-static` on top of upstream busybox
 (`1.39.0.git`). The upstream applet set is unchanged except where noted; the
 `patches/` series is the record of every local change.
 
+## 0.7.0 — 2026-11-29
+
+- **`run --idle-timeout` no longer kills a guest that is working.** Idle was "no output
+  for N seconds" and nothing else, so silent CPU-bound work — a compile, a link, a test, a
+  simulation, anything whose output goes to a file — was ended exactly like a hang.
+  Measured: a loop with 2961 ms of CPU in 3038 ms, killed as idle by `--idle-timeout 3`.
+  The deadline now also reads the CPU time of the guest's process group (a few samples per
+  idle window) and restarts the silence whenever it has advanced by 2% of one core or more.
+  A real hang uses no CPU and is ended as before; work at 5% of a core is left alone.
+  Advertised as feature `idle-cpu` in `--caps`. Patch `0023`.
+- **`xxd -s N` at exactly EOF no longer dumps the file a second time.** The shared
+  dump engine (`libbb/dump.c`) subtracted `st_size` from the skip and returned with the
+  stream still at byte 0, so `xxd -s 16 f` on a 16-byte file printed the whole file again
+  under address `00000010`; `hexdump -s`/`hd -s` had the same defect. The whole-file skip
+  now tells `next()` that the file is consumed, which moves on to the next file and, with
+  none, prints nothing. `od -j` already refused a skip past EOF and is unchanged; `-s`
+  past EOF was already empty. Patch `0024`.
+- **Coreutils parity for four applets.** `date -d` now takes GNU-style strings:
+  ISO-8601 with `T`/`Z`/`±hh:mm` (plus fractional seconds), `now`/`today`/`yesterday`/
+  `tomorrow`/`midnight`/`noon`, and relative steps (`2 days ago`, `+3 hours`) after an
+  `@epoch` or ISO base. Month arithmetic goes through `mktime()` like coreutils, so
+  `2023-01-31 1 month` is `2023-03-03` and a DST day is 23 or 25 hours, not 24. Every
+  legacy layout still parses (14-case comparison against the previous binary: identical).
+  `cut --complement` selects everything *not* listed; overlapping ranges are unioned first,
+  and complementing a full selection prints one empty line per input line. `seq -f FMT`
+  prints each number through exactly one `printf(3)` floating conversion, rejecting `%d`,
+  two-directive formats and a format with no directive (`-f` with `-w` is an error, as in
+  coreutils). `ln -r` stores a relative symlink target, resolving the link's directory
+  with `realpath()` so `/tmp` and `/private/tmp` agree, and keeping a dangling basename
+  (`../nope`). Patches `0025` (date), `0026` (cut), `0027` (seq), `0029` (ln).
+- **`date -f FILE`** (added to patch `0025`): every line is parsed like `-d` and printed
+  through the same `+FMT`/`-I` format, so a file of `@epoch`, ISO and relative strings can
+  be converted in one call. `-f -` reads stdin; a bad line dies with the same
+  `invalid date` message; `-d` and `-f` are mutually exclusive, as in coreutils.
+- **`uniq -D`** (patch `0030`): print every line of each duplicate group, not just the
+  first as `-d` does. The group is buffered, so `-D -c` puts the count before each line
+  and `-z` still NUL-terminates. `-d`, `-u` and `-c` output is unchanged.
+- **GNU long aliases** (regenerated `0003`): `ln --relative` maps to the `-r` from `0029`,
+  and `seq --equal-width`/`--separator` map to the existing `-w`/`-s`. The shared table
+  stays the only place a long name is declared, so the aliases cost one row each.
+- **Capability discovery tells the truth.** `--caps --format json` now derives its features from
+  `ENABLE_*` and includes why/check/snapshot/patchcheck/bench/column plus the seven new
+  applets; `--caps --tools` emits one NDJSON record per agent applet
+  (`name`, `usage`, `exit_codes`, `budget`). `why APPLET` checks the applet table first, so an
+  enabled applet is never reported "disabled" again, and an absent one reports `absent` with
+  the `.config` line or a hint to pass `-C build/<target>/.config`. Patch `0033`.
+- **Seven applets for long tool-driven work** (patch `0032`): `files` (sorted inventory with
+  mode/size/mtime, optional sha256 and EOL, `--glob/--exclude/--type/--max-depth/--changed-since`,
+  byte budget and `--after` continuation), `checkpoint` (content-addressed save/list/restore/diff
+  under `.busybox-agent/objects`, atomic restore, symlink refusal), `plan` (NDJSON-ish task state
+  with add/next/done/list/status, atomic under a lock), `search` (bounded literal/ERE with
+  `-l/-c/-C`, `--glob`, `--max-matches/--max-bytes`, NDJSON, binary skip), `csv` (RFC 4180 →
+  NDJSON or TSV, `--header`, `--columns` by index or name), `file` (magic-byte type and MIME,
+  `--brief/--mime/--json`) and `diffstat` (per-file +/- from a unified diff, text or JSON).
+- **Editing and verification verbs.** `replace` gained `--lines A:B --with STR|--with-file FILE`,
+  `--delete-lines A:B`, `--insert-before STR --text STR` and `--insert-after`; it keeps the
+  all-or-nothing preflight, `--sha256`, `--dry-run` and atomic write. `check` gained `--list`,
+  `--only NAME`, and per-case JSON `status`/`duration_ms`. `peek` gained `--eol` (lf/crlf/mixed/
+  none/binary plus `final_newline`), while `-l 5:9,40:60` and `--diff HASH` were already present.
+- **`dd status=progress`** (patch `0031`): one CR-terminated line per second on stderr
+  (`N bytes (…) copied, T s`), followed by a newline before the summary. The first line
+  cannot appear before one second has elapsed, so a fast `dd bs=1M count=4` prints exactly
+  what it did before; `status=none` still silences everything.
+- **`date --rfc-3339=date|seconds|ns` and `--iso-8601[=SPEC]`** (patch `0025`): GNU's long
+  spellings. RFC-3339 uses a space separator and a `+hh:mm` offset; `ns` prints nine digits
+  (all zero without `CONFIG_FEATURE_DATE_NANO`, which this build leaves off). `--iso-8601`
+  maps onto the existing `-I`, so `--iso-8601=seconds` is `-Iseconds`.
+- **`ls --time-style=full-iso|long-iso|iso|locale|+FMT`** (patch `0003`, which owns `ls.c`):
+  `--time-style=X` and `--time-style X` both work. The option has no free bit — ls already
+  uses all 32 of `option_mask32` and the 33rd is the ignored `-k` — so it is peeled off
+  `argv` before `getopt32long` instead of adding a table row. `iso` prints the year for
+  files older than six months, like coreutils; the default and `--full-time` are unchanged.
+- **`xxd` closed four of its gaps.** `-u` upper-cases the hex digits (and the `0X` prefix
+  in `-i`, matching vim), `-s +N` is accepted as `-s N`, `-s -N` starts N bytes before EOF
+  (and `-r -s -N` subtracts N from the dump's addresses), and `xxd IN OUT` writes to a
+  file. Patch `0028`; the remaining gaps (`-b -e -E -d -C -v`, `-a` autoskip, `-r`
+  strictness, the `-i` trailing comma) are listed by the suite as GAP.
+- **`tests/coreutils-parity.sh`**: 88 checks for the applets above — pinned `@epoch`
+  date arithmetic, ISO/timezone forms, legacy layouts, month and year overflow, `-f`
+  batch files and stdin, `--rfc-3339`/`--iso-8601`, `--complement` on fields/bytes/chars with overlaps and a full
+  selection, `seq -f` goldens and its errors, `uniq -D` with and without `-c`, and
+  `ln -r` at one and two levels plus a dangling target and the `--relative` alias,
+  `dd status=progress` on a slow pipe, and `ls --time-style` in every spelling. Every check
+  runs under `TZ=UTC0` in a temporary tree, so it is identical on musl and libSystem.
+- **`tests/xxd.sh`**: 85 conformance checks for the advertised xxd surface — dump goldens
+  for `-g -c -l -s -o -p -ps -i -u`, reverse round-trips on six corpora, fixed dumps with
+  gaps/descending offsets/CRLF/ASCII columns, `-s` at the EOF edge and from EOF on a file
+  and on stdin, the `xxd IN OUT` form, and the error paths. `--ref /usr/bin/xxd` adds a
+  differential matrix and fails on any divergence outside the 11 known gaps, which are
+  printed as `GAP`.
+
 ## 0.6.1 — `json --set`/`--delete`, and compact timeline stamps
 
 - **`json` can write.** `json -f FILE -g .a.b --set --value 42` sets a member
