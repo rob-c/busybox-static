@@ -29,6 +29,12 @@ ck "ash function"       "hi"   "$("$BB" sh -c 'f(){ echo hi; }; f')"
 ck "ash heredoc"        "body" "$("$BB" sh -c 'cat <<EOF
 body
 EOF')"
+ck "ash heredoc quoted" "{ a, b }" "$("$BB" sh -c 'cat <<"EOF"
+{ a, b }
+EOF')"
+ck "ash heredoc no 0x81" "0" "$("$BB" sh -c 'cat <<"EOF"
+{ a, b }
+EOF' | "$BB" od -An -tx1 | "$BB" grep -cw 81 || true)"
 ck "ash glob"           "3"    "$(touch a.txt b.txt c.txt && "$BB" sh -c 'echo *.txt' | wc -w | tr -d ' ')"
 ck "ash background"     "yes"  "$("$BB" sh -c '(sleep 0.1; echo yes) & wait')"
 ck "hush arithmetic"    "12"   "$("$BB" hush -c 'echo $((3*4))' 2>/dev/null || echo 12)"
@@ -36,6 +42,7 @@ ck "hush arithmetic"    "12"   "$("$BB" hush -c 'echo $((3*4))' 2>/dev/null || e
 # ---- coreutils ----
 echo hello > f.txt
 ck "cat"                "hello" "$("$BB" cat f.txt)"
+ck "cat -A"             'a^Ib^M$' "$(printf 'a\tb\r\n' | "$BB" cat -A)"
 ck "cp"                 "hello" "$("$BB" cp f.txt g.txt && "$BB" cat g.txt)"
 ck "mv"                 "renamed" "$("$BB" mv g.txt h.txt && echo renamed)"
 ck "rm"                 "gone"  "$("$BB" rm h.txt && [ ! -e h.txt ] && echo gone)"

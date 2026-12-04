@@ -1,0 +1,512 @@
+--- a/shell/ash.c
++++ b/shell/ash.c
+@@ -13526,8 +13526,12 @@
+ 			goto loop;              /* continue outer loop */
+ 		case CWORD:
+ #if ENABLE_ASH_BASH_COMPAT
+-			/* A quoted {, } or , must not take part in brace expansion */
+-			if ((synstack->syntax == SQSYNTAX || synstack->syntax == DQSYNTAX)
++			/* A quoted {, } or , must not take part in brace expansion.
++			 * Skip heredocs / expandstr (eofmark != NULL): brace expansion
++			 * never runs there, and quoted heredocs (NHERE) bypass expansion
++			 * completely so CTLESC would leak verbatim as 0x81. */
++			if (eofmark == NULL
++			 && (synstack->syntax == SQSYNTAX || synstack->syntax == DQSYNTAX)
+ 			 && (c == '{' || c == '}' || c == ',')
+ 			) {
+ 				USTPUTC(CTLESC, out);
+--- a/coreutils/run.c
++++ b/coreutils/run.c
+@@ -30,7 +30,9 @@
+ //usage:       "Run PROG, capture stdout/stderr separately, print a bounded view"
+ //usage:     "\n	-T, --timeout SECS	Kill the process group after SECS"
+ //usage:     "\n	-k, --kill-after SECS	Grace period before SIGKILL (default 2)"
+-//usage:     "\n	-W, --idle-timeout SECS	Kill after SECS with no output and no CPU use"
++//usage:     "\n	-W, --idle-timeout SECS	Kill after SECS with no output and no local"
++//usage:     "\n			process-group CPU (does not see Docker daemon,"
++//usage:     "\n			remote SSH/HTTP servers, or detached daemons)"
+ //usage:     "\n	-J, --jsonl		Emit one JSON object per line, as it arrives"
+ //usage:     "\n	--jsonl-chunks		With --jsonl, also flush partial lines on idle"
+ //usage:     "\n	-B, --max-bytes N	View budget (default 12000)"
+@@ -270,13 +272,14 @@
+ 	char *ecwd = escape_meta_val(m->cwd);
+ 	char *s = xasprintf(
+ 			"cmd=%s\ncwd=%s\nstate=%s\nduration_ms=%ld\nchild_exit_ms=%ld\n"
+-			"exit_code=%d\nsignal=%d\ntimed_out=%d\nidle=%d\ncancelled=%d\n"
+-			"capture_complete=%d\nstdout_bytes=%llu\nstderr_bytes=%llu\npgid=%ld\n"
++			"exit_code=%d\nsignal=%d\ntimed_out=%d\nidle=%d\nidle_cpu_resets=%d\n"
++			"cancelled=%d\ncapture_complete=%d\nstdout_bytes=%llu\nstderr_bytes=%llu\npgid=%ld\n"
+ 			"pty=%d\npty_slave=%s\npty_rows=%d\npty_cols=%d\n"
+ 			"stderr_merged=%d\n",
+ 			ecmd, ecwd, m->finished ? "done" : "running",
+ 			m->duration_ms, m->child_exit_ms, m->exit_code, m->term_sig,
+-			m->timed_out, m->idle_out, m->cancelled, m->capture_complete,
++			m->timed_out, m->idle_out, m->idle_cpu_resets,
++			m->cancelled, m->capture_complete,
+ 			m->out_bytes, m->err_bytes, m->finished ? child_pgid : 0L,
+ 			m->pty, m->pty_slave ? m->pty_slave : "",
+ 			m->pty_rows, m->pty_cols, m->stderr_merged);
+@@ -2396,10 +2399,13 @@
+ 	{
+ 		unsigned i;
+ 		for (i = 0; argv[i]; i++) {
+-			if (i)
+-				cmdline = xasprintf("%s %s", cmdline, argv[i]);
+-			else
++			if (i) {
++				char *prev = cmdline;
++				cmdline = xasprintf("%s %s", prev, argv[i]);
++				free(prev);
++			} else {
+ 				cmdline = xstrdup(argv[i]);
++			}
+ 		}
+ 	}
+ 	m.cmd = cmdline ? cmdline : xstrdup("");
+@@ -2937,10 +2943,16 @@
+ 		} else if (jsonl_on) {
+ 			/* nothing: a NDJSON consumer reads the events and the exit event */
+ 		} else if (tl.on) {
+-			printf("run=R%u exit_code=%d timed_out=%s cancelled=%s idle=%s duration_ms=%ld\n",
++			printf("run=R%u exit_code=%d timed_out=%s cancelled=%s idle=%s",
+ 					id, m.exit_code, m.timed_out ? "true" : "false",
+ 					m.cancelled ? "true" : "false",
+-					m.idle_out ? "true" : "false", m.duration_ms);
++					m.idle_out ? "true" : "false");
++			if (m.idle_out || m.idle_cpu_resets > 0)
++				printf(" idle_cpu_resets=%d", m.idle_cpu_resets);
++			printf(" duration_ms=%ld", m.duration_ms);
++			if (m.child_exit_ms >= 0 && m.child_exit_ms != m.duration_ms)
++				printf(" child_exit_ms=%ld", m.child_exit_ms);
++			putchar('\n');
+ 			printf("timeline_lines=%u shown=%u truncated=%s stamp=%s res_ns=%u\n",
+ 					tl.n, tl_text_shown(),
+ 					(tl.truncated || tl.n > tl_shown_count()) ? "true" : "false",
+@@ -2974,10 +2986,16 @@
+ 			} else
+ 				dump_bounded(p2, (size_t)budget / 4, 0, "stderr");
+ 		} else {
+-			printf("run=R%u exit_code=%d timed_out=%s cancelled=%s idle=%s duration_ms=%ld\n",
++			printf("run=R%u exit_code=%d timed_out=%s cancelled=%s idle=%s",
+ 					id, m.exit_code, m.timed_out ? "true" : "false",
+ 					m.cancelled ? "true" : "false",
+-					m.idle_out ? "true" : "false", m.duration_ms);
++					m.idle_out ? "true" : "false");
++			if (m.idle_out || m.idle_cpu_resets > 0)
++				printf(" idle_cpu_resets=%d", m.idle_cpu_resets);
++			printf(" duration_ms=%ld", m.duration_ms);
++			if (m.child_exit_ms >= 0 && m.child_exit_ms != m.duration_ms)
++				printf(" child_exit_ms=%ld", m.child_exit_ms);
++			putchar('\n');
+ 			printf("captured_bytes=%llu stdout=%llu stderr=%llu capture_complete=%s "
+ 					"view_truncated=%s\n",
+ 					m.out_bytes + m.err_bytes, m.out_bytes, m.err_bytes,
+@@ -3028,10 +3046,12 @@
+ 	}
+ 	if (jsonl_on) {
+ 		printf("{\"event\":\"exit\",\"run\":\"R%u\",\"exit_code\":%d,"
+-				"\"timed_out\":%s,\"cancelled\":%s,\"idle\":%s,\"duration_ms\":%ld}\n",
++				"\"timed_out\":%s,\"cancelled\":%s,\"idle\":%s,"
++				"\"idle_cpu_resets\":%d,\"child_exit_ms\":%ld,\"duration_ms\":%ld}\n",
+ 				id, m.exit_code, m.timed_out ? "true" : "false",
+ 				m.cancelled ? "true" : "false",
+-				m.idle_out ? "true" : "false", m.duration_ms);
++				m.idle_out ? "true" : "false",
++				m.idle_cpu_resets, m.child_exit_ms, m.duration_ms);
+ 	}
+ 	if (opt_prune) {
+ 		unsigned keep = (unsigned)strtoul(opt_prune, NULL, 10);
+--- a/editors/replace.c
++++ b/editors/replace.c
+@@ -90,6 +90,10 @@
+ 	unsigned cand[8];
+ 	char *cand_text[8];
+ 	unsigned ncand;
++	unsigned near[8];
++	char *near_text[8];
++	unsigned nnear;
++	const char *near_hint;   /* "crlf_vs_lf", "whitespace", "near_match", or NULL */
+ 	char old_ver[65];
+ 	char new_ver[65];
+ 	size_t sha_prefix_len;   /* >0 when --sha256 was given as a prefix */
+@@ -107,9 +111,15 @@
+ 		free(o->cand_text[i]);
+ 		o->cand_text[i] = NULL;
+ 	}
++	for (i = 0; i < o->nnear && i < 8; i++) {
++		free(o->near_text[i]);
++		o->near_text[i] = NULL;
++	}
+ 	o->msg = NULL;
+ 	o->diff.p = NULL;
+ 	o->ncand = 0;
++	o->nnear = 0;
++	o->near_hint = NULL;
+ }
+ 
+ static char *extract_line_at(const char *data, size_t len, size_t off)
+@@ -164,6 +174,291 @@
+ 		if (d[i] == '\n')
+ 			n++;
+ 	return n;
++}
++
++static void near_record(struct outcome *o, const char *data, size_t len,
++		unsigned lineno, size_t off)
++{
++	unsigned i;
++
++	if (o->nnear >= 8)
++		return;
++	for (i = 0; i < o->nnear; i++) {
++		if (o->near[i] == lineno)
++			return;
++	}
++	o->near[o->nnear] = lineno;
++	o->near_text[o->nnear] = extract_line_at(data, len, off);
++	o->nnear++;
++}
++
++static char *collapse_ws_line(const char *s, size_t len, size_t *out_len)
++{
++	size_t i = 0, end = len;
++	char *buf;
++	size_t w = 0;
++	int in_ws = 0;
++
++	while (i < end && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r'))
++		i++;
++	while (end > i && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r'))
++		end--;
++	buf = xmalloc((end - i) + 1);
++	for (; i < end; i++) {
++		if (s[i] == ' ' || s[i] == '\t') {
++			if (!in_ws) {
++				buf[w++] = ' ';
++				in_ws = 1;
++			}
++		} else {
++			buf[w++] = s[i];
++			in_ws = 0;
++		}
++	}
++	buf[w] = '\0';
++	*out_len = w;
++	return buf;
++}
++
++/* Check whether consecutive lines of `old_sub` match lines of `data` starting
++ * at `start_off` when each line's leading/trailing/internal spaces & tabs are
++ * normalized. */
++static int block_matches_ws_norm(const char *data, size_t len, size_t start_off,
++		const char *old_sub, size_t olen)
++{
++	size_t dp = start_off, op = 0;
++	unsigned lines_checked = 0;
++
++	while (op < olen) {
++		size_t ols = op, ole;
++		size_t dls = dp, dle;
++		char *co, *cd;
++		size_t col, cdl;
++		int eq;
++
++		while (op < olen && old_sub[op] != '\n')
++			op++;
++		ole = op;
++		if (ole > ols && old_sub[ole - 1] == '\r')
++			ole--;
++		if (op < olen && old_sub[op] == '\n')
++			op++;
++		/* A trailing empty line after the final '\n' in old_sub is not a line */
++		if (ols == ole && op == olen && lines_checked > 0)
++			break;
++		if (dp >= len)
++			return 0;
++		while (dp < len && data[dp] != '\n')
++			dp++;
++		dle = dp;
++		if (dle > dls && data[dle - 1] == '\r')
++			dle--;
++		if (dp < len && data[dp] == '\n')
++			dp++;
++
++		co = collapse_ws_line(old_sub + ols, ole - ols, &col);
++		cd = collapse_ws_line(data + dls, dle - dls, &cdl);
++		eq = (col == cdl && memcmp(co, cd, col) == 0);
++		free(co);
++		free(cd);
++		if (!eq)
++			return 0;
++		lines_checked++;
++	}
++	return lines_checked > 0;
++}
++
++static unsigned find_near_matches(const char *data, size_t len,
++		const char *old, int is_regex, struct outcome *o)
++{
++	size_t olen;
++
++	if (is_regex || !old || !old[0] || !data || len == 0)
++		return 0;
++	olen = strlen(old);
++
++	/* 1. Check for CRLF vs LF mismatch: exact match once '\r' is ignored. */
++	if (memchr(old, '\r', olen) != NULL || memchr(data, '\r', len) != NULL) {
++		char *nocr = xmalloc(olen + 1);
++		size_t nlen = 0, i;
++
++		for (i = 0; i < olen; i++) {
++			if (old[i] != '\r')
++				nocr[nlen++] = old[i];
++		}
++		nocr[nlen] = '\0';
++		if (nlen > 0) {
++			for (i = 0; i < len && o->nnear < 8; i++) {
++				size_t di, ni;
++				if (data[i] != nocr[0])
++					continue;
++				di = i;
++				ni = 0;
++				while (di < len && ni < nlen) {
++					if (data[di] == '\r') {
++						di++;
++						continue;
++					}
++					if (data[di] != nocr[ni])
++						break;
++					di++;
++					ni++;
++				}
++				if (ni == nlen)
++					near_record(o, data, len, line_of_off(data, i), i);
++			}
++		}
++		free(nocr);
++		if (o->nnear > 0) {
++			o->near_hint = "crlf_vs_lf";
++			return o->nnear;
++		}
++	}
++
++	/* 2. Extract the first non-empty trimmed line of `old`. */
++	{
++		size_t op = 0, raw_s = 0, raw_e = 0, ts = 0, te = 0;
++		size_t nlen = 0;
++		int has_nl = (memchr(old, '\n', olen) != NULL);
++		int saw_ws_diff = 0;
++		size_t dp = 0;
++		unsigned lineno = 1;
++
++		while (op < olen) {
++			size_t ls = op, le, a, b;
++			while (op < olen && old[op] != '\n')
++				op++;
++			le = op;
++			if (le > ls && old[le - 1] == '\r')
++				le--;
++			a = ls;
++			b = le;
++			while (a < b && (old[a] == ' ' || old[a] == '\t'))
++				a++;
++			while (b > a && (old[b - 1] == ' ' || old[b - 1] == '\t'))
++				b--;
++			if (b > a) {
++				raw_s = ls;
++				raw_e = le;
++				ts = a;
++				te = b;
++				nlen = b - a;
++				break;
++			}
++			if (op < olen && old[op] == '\n')
++				op++;
++		}
++		if (nlen == 0)
++			return 0;
++
++		/* Pass A: exact match against trimmed lines of `data`. */
++		while (dp < len && o->nnear < 8) {
++			size_t dls = dp, dle, da, db;
++			while (dp < len && data[dp] != '\n')
++				dp++;
++			dle = dp;
++			if (dle > dls && data[dle - 1] == '\r')
++				dle--;
++			da = dls;
++			db = dle;
++			while (da < db && (data[da] == ' ' || data[da] == '\t'))
++				da++;
++			while (db > da && (data[db - 1] == ' ' || data[db - 1] == '\t'))
++				db--;
++			if ((db - da) == nlen && memcmp(data + da, old + ts, nlen) == 0) {
++				near_record(o, data, len, lineno, dls);
++				if ((dle - dls) != (raw_e - raw_s)
++				 || memcmp(data + dls, old + raw_s, raw_e - raw_s) != 0) {
++					saw_ws_diff = 1;
++				} else if (has_nl
++				 && block_matches_ws_norm(data, len, dls, old + raw_s, olen - raw_s)) {
++					saw_ws_diff = 1;
++				}
++			}
++			if (dp < len && data[dp] == '\n') {
++				dp++;
++				lineno++;
++			}
++		}
++
++		/* Pass B: whitespace-collapsed line equality. */
++		if (o->nnear == 0) {
++			size_t cnlen = 0;
++			char *cneedle = collapse_ws_line(old + ts, nlen, &cnlen);
++			dp = 0;
++			lineno = 1;
++			while (dp < len && o->nnear < 8) {
++				size_t dls = dp, dle, cdlen = 0;
++				char *cd;
++				while (dp < len && data[dp] != '\n')
++					dp++;
++				dle = dp;
++				if (dle > dls && data[dle - 1] == '\r')
++					dle--;
++				cd = collapse_ws_line(data + dls, dle - dls, &cdlen);
++				if (cdlen == cnlen && memcmp(cd, cneedle, cnlen) == 0) {
++					near_record(o, data, len, lineno, dls);
++					saw_ws_diff = 1;
++				}
++				free(cd);
++				if (dp < len && data[dp] == '\n') {
++					dp++;
++					lineno++;
++				}
++			}
++			free(cneedle);
++		}
++
++		/* Pass C: trimmed first-line substring match (bounded, len >= 3). */
++		if (o->nnear == 0 && nlen >= 3) {
++			dp = 0;
++			lineno = 1;
++			while (dp < len && o->nnear < 8) {
++				size_t dls = dp, dle;
++				while (dp < len && data[dp] != '\n')
++					dp++;
++				dle = dp;
++				if (dle > dls && data[dle - 1] == '\r')
++					dle--;
++				if (find_bytes(data + dls, dle - dls, old + ts, nlen, 0) != NULL) {
++					near_record(o, data, len, lineno, dls);
++					if (ts != raw_s || te != raw_e)
++						saw_ws_diff = 1;
++				}
++				if (dp < len && data[dp] == '\n') {
++					dp++;
++					lineno++;
++				}
++			}
++		}
++
++		if (o->nnear > 0)
++			o->near_hint = saw_ws_diff ? "whitespace" : "near_match";
++	}
++	return o->nnear;
++}
++
++static const char *near_hint_desc(const char *hint)
++{
++	if (!hint)
++		return "near match";
++	if (strcmp(hint, "crlf_vs_lf") == 0)
++		return "CRLF vs LF line endings";
++	if (strcmp(hint, "whitespace") == 0)
++		return "whitespace/indentation differs";
++	return "first line matches";
++}
++
++static void format_near_lines(const struct outcome *o, char *buf, size_t bufsz)
++{
++	unsigned i;
++
++	buf[0] = '\0';
++	for (i = 0; i < o->nnear && i < 8; i++) {
++		char one[16];
++		snprintf(one, sizeof(one), "%s%u", i ? "," : "", o->near[i]);
++		strncat(buf, one, bufsz - strlen(buf) - 1);
++	}
+ }
+ 
+ static void json_write_str(const char *s, size_t n)
+@@ -498,8 +793,15 @@
+ 	if ((long)nm != e->expect) {
+ 		if (nm == 0) {
+ 			o->code = (char *)"NOT_FOUND";
+-			o->msg = xasprintf("expected %ld occurrence(s), found none",
+-					e->expect);
++			if (find_near_matches(data, len, e->old, e->regex, o) > 0) {
++				char near_s[128];
++				format_near_lines(o, near_s, sizeof(near_s));
++				o->msg = xasprintf("expected %ld occurrence(s), found none; nearest lines: %s (%s)",
++						e->expect, near_s, near_hint_desc(o->near_hint));
++			} else {
++				o->msg = xasprintf("expected %ld occurrence(s), found none",
++						e->expect);
++			}
+ 		} else {
+ 			char cand[128];
+ 			unsigned ci;
+@@ -660,6 +962,13 @@
+ 					fprintf(stderr, "  %u | %s\n", o->cand[ci], o->cand_text[ci]);
+ 			}
+ 		}
++		if (o->nnear) {
++			unsigned ni;
++			for (ni = 0; ni < o->nnear; ni++) {
++				if (o->near_text[ni])
++					fprintf(stderr, "  %u | %s\n", o->near[ni], o->near_text[ni]);
++			}
++		}
+ 		fputs("No files changed.\n", stderr);
+ 		return;
+ 	}
+@@ -700,6 +1009,24 @@
+ 			}
+ 			putchar(']');
+ 		}
++		if (o->nnear) {
++			unsigned i;
++			fputs(",\"nearest_lines\":[", stdout);
++			for (i = 0; i < o->nnear; i++)
++				printf("%s%u", i ? "," : "", o->near[i]);
++			putchar(']');
++			fputs(",\"nearest_line_texts\":[", stdout);
++			for (i = 0; i < o->nnear; i++) {
++				printf("%s{\"n\":%u,\"text\":", i ? "," : "", o->near[i]);
++				bb_json_write_str(stdout, o->near_text[i] ? o->near_text[i] : "");
++				putchar('}');
++			}
++			putchar(']');
++			if (o->near_hint) {
++				fputs(",\"mismatch_hint\":", stdout);
++				bb_json_write_str(stdout, o->near_hint);
++			}
++		}
+ 		if (open_brace)
+ 			putchar('}');
+ 		return;
+@@ -876,7 +1203,14 @@
+ 		if (exp >= 0 && (long)nm != exp) {
+ 			if (nm == 0) {
+ 				o->code = (char *)"NOT_FOUND";
+-				o->msg = xasprintf("edit %u: expected %ld occurrence(s), found none", ei, exp);
++				if (find_near_matches(data, len, old_s, is_re, o) > 0) {
++					char near_s[128];
++					format_near_lines(o, near_s, sizeof(near_s));
++					o->msg = xasprintf("edit %u: expected %ld occurrence(s), found none; nearest lines: %s (%s)",
++							ei, exp, near_s, near_hint_desc(o->near_hint));
++				} else {
++					o->msg = xasprintf("edit %u: expected %ld occurrence(s), found none", ei, exp);
++				}
+ 			} else {
+ 				char cand[128];
+ 				unsigned ci;

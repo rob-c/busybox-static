@@ -4,6 +4,21 @@ Project releases of `busybox-static` on top of upstream busybox
 (`1.39.0.git`). The upstream applet set is unchanged except where noted; the
 `patches/` series is the record of every local change.
 
+## 0.8.1 — 2026-12-04
+
+- **`sh` (`ash`) quoted heredocs no longer inject `0x81` (`CTLESC`) before `{`, `,`, `}` (P0, patch `0046`).**
+  - The bash-compat brace-expansion parser (`readtoken1` `case CWORD:` in `shell/ash.c`) previously emitted `CTLESC` for `{`, `}`, `,` whenever `SQSYNTAX` or `DQSYNTAX` was active, including quoted heredocs (`<<'EOF'`, `<<"EOF"`, `<<\EOF`, `<<-'EOF'`). Because `NHERE` bypasses expansion, the raw `0x81` bytes leaked verbatim into output files.
+  - Gating the `CTLESC` escape on `eofmark == NULL` eliminates the corruption while keeping quoted brace suppression (`echo '{a,b}'`, `echo "{a,b}"`, `echo \{a,b\}`) and unquoted brace expansion (`echo {a,b}`) intact.
+- **`run` text header and `--help` diagnostics for `idle-cpu` and detached grandchildren (patch `0046`).**
+  - Both standard and timeline (`-t`) `run=` text headers now emit `idle_cpu_resets=N` whenever `idle=true` or `idle_cpu_resets > 0`, and `child_exit_ms=N` whenever `child_exit_ms != duration_ms`.
+  - `meta` and `--jsonl` exit events now also include `idle_cpu_resets` (and `child_exit_ms` in `--jsonl`).
+  - `run --help` now explicitly notes that `-W` / `--idle-timeout` tracks only local process-group CPU (not Docker daemon containers, remote SSH/HTTP servers, or detached daemons).
+  - Fixed a small leak in `run`'s `cmdline` assembly loop.
+- **`replace` `NOT_FOUND` near-match / whitespace / CRLF diagnostics (patch `0046`).**
+  - Both single-edit and transactional (`--request -`) `NOT_FOUND` failures now run a bounded near-match check and report `nearest_lines`, `nearest_line_texts`, and `mismatch_hint` (`"crlf_vs_lf"`, `"whitespace"`, or `"near_match"`) in JSON output, plus human-readable nearest lines and hints on stderr in text mode.
+- **Permanent regression coverage (`tests/bugfix-0.8.1.sh` & `test.sh`).**
+  - Added 73 checks covering quoted/unquoted/UTF-8 heredocs, `run` text header `idle_cpu_resets` & `child_exit_ms`, `run` `meta` integrity (16 KB+ commands, multi-line spoofed `state=`/`exit_code=`/`pgid=` fields, detached `--pty-split --run-dir`), `replace` near-match hints, and `cat -A` / `-v` / `-e` / `-t` (`CONFIG_FEATURE_CATV`) on Darwin and Linux.
+
 ## 0.8.0 — 2026-12-04
 
 - **macOS / Linux parity fixes (`0041`, `0045`)**:
