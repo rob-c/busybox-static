@@ -86,6 +86,36 @@ if [[ -n "$ZIGTRIPLE" ]]; then
 		"CONFIG_SEARCH=y"
 		"CONFIG_CSV=y"
 		"CONFIG_DIFFSTAT=y"
+		"CONFIG_WRITEFILE=y"
+		"CONFIG_ZIP=y"
+		"CONFIG_HTTP=y"
+		"CONFIG_PORTS=y"
+		"CONFIG_TOML=y"
+		"CONFIG_DOTENV=y"
+		"CONFIG_CODEC=y"
+		"CONFIG_SEMVER=y"
+		"CONFIG_LUA=y"
+		"CONFIG_SQLITE=y"
+		"CONFIG_ZSTD=y"
+		"CONFIG_UNZSTD=y"
+		"CONFIG_ZSTDCAT=y"
+		"CONFIG_JOB=y"
+		"CONFIG_AST=y"
+		"CONFIG_INDEX=y"
+		"CONFIG_YAML=y"
+		"CONFIG_CERT=y"
+		"CONFIG_XML=y"
+		"CONFIG_FSWATCH=y"
+		"CONFIG_CODESTAT=y"
+		"CONFIG_PROCINFO=y"
+		# ar: upstream says "needs to be improved"; its long-name archives
+		# are unreadable by BSD/GNU ar, so it is deliberately off (see docs).
+		"CONFIG_AR=n"
+		"CONFIG_FEATURE_AR_CREATE=n"
+		"CONFIG_FEATURE_AR_LONG_FILENAMES=n"
+		"CONFIG_UNCOMPRESS=y"
+		"CONFIG_UNLZOP=y"
+		"CONFIG_LZOPCAT=y"
 		# tc.c still uses the CBQ qdisc API, removed from Linux kernel headers
 		# (sched_cbq was deleted in Linux 6.x), so it cannot compile here.
 		"CONFIG_TC=n"
@@ -136,6 +166,36 @@ else
 		"CONFIG_SEARCH=y"
 		"CONFIG_CSV=y"
 		"CONFIG_DIFFSTAT=y"
+		"CONFIG_WRITEFILE=y"
+		"CONFIG_ZIP=y"
+		"CONFIG_HTTP=y"
+		"CONFIG_PORTS=y"
+		"CONFIG_TOML=y"
+		"CONFIG_DOTENV=y"
+		"CONFIG_CODEC=y"
+		"CONFIG_SEMVER=y"
+		"CONFIG_LUA=y"
+		"CONFIG_SQLITE=y"
+		"CONFIG_ZSTD=y"
+		"CONFIG_UNZSTD=y"
+		"CONFIG_ZSTDCAT=y"
+		"CONFIG_JOB=y"
+		"CONFIG_AST=y"
+		"CONFIG_INDEX=y"
+		"CONFIG_YAML=y"
+		"CONFIG_CERT=y"
+		"CONFIG_XML=y"
+		"CONFIG_FSWATCH=y"
+		"CONFIG_CODESTAT=y"
+		"CONFIG_PROCINFO=y"
+		# ar: upstream says "needs to be improved"; its long-name archives
+		# are unreadable by BSD/GNU ar, so it is deliberately off (see docs).
+		"CONFIG_AR=n"
+		"CONFIG_FEATURE_AR_CREATE=n"
+		"CONFIG_FEATURE_AR_LONG_FILENAMES=n"
+		"CONFIG_UNCOMPRESS=y"
+		"CONFIG_UNLZOP=y"
+		"CONFIG_LZOPCAT=y"
 		# Applets ported to macOS in patch 0004.  They must be listed here,
 		# not just edited into build/<target>/.config: build-all.sh wipes the
 		# build dirs, so anything set only in a .config is lost on a clean
@@ -169,13 +229,43 @@ else
 		# iostat needs IOKit, which would add a second dylib
 		EXTRA_CONFIG+=("CONFIG_IOSTAT=n"
 		"CONFIG_LSBLK=n")
+		EXTRA_LDLIBS_BASE=""
 	else
 		# nslookup uses ns_get16/ns_parserr etc, which Darwin's libresolv
 		# only exports as res_9_ns_* (so they must be linked explicitly)
 		# -framework IOKit: public on every supported macOS, used by iostat
-		EXTRA_CONFIG+=("CONFIG_EXTRA_LDLIBS=\"-lresolv -Wl,-framework,IOKit -Wl,-framework,CoreFoundation\"")
+		EXTRA_LDLIBS_BASE="-lresolv -Wl,-framework,IOKit -Wl,-framework,CoreFoundation"
 	fi
 fi
+
+# Build embedded pure-C vendor libraries (Lua 5.4, SQLite 3, zstd, PCRE2, libyaml, Mbed TLS 3.6, tree-sitter)
+# unless NO_VENDOR=1 or vendor/ sources are absent.
+EXTRA_CFLAGS_VAL=""
+EXTRA_LDFLAGS_VAL=""
+EXTRA_LDLIBS_VAL="${EXTRA_LDLIBS_BASE:-}"
+if [[ -z "$ZIGTRIPLE" ]]; then
+	# Mach-O dead stripping reclaims unused vendor archive code (equivalent to Linux --gc-sections)
+	EXTRA_LDFLAGS_VAL="-Wl,-dead_strip"
+fi
+if [[ "${NO_VENDOR:-0}" != 1 ]] && [[ -d "$ROOT/vendor/lua" ]]; then
+	if [[ -n "$ZIGTRIPLE" ]]; then
+		VENDOR_CC="zig cc -target $ZIGTRIPLE"
+	else
+		VENDOR_CC="cc -arch $DARCH -mmacosx-version-min=$MINV"
+	fi
+	"$ROOT/vendor/build-vendor.sh" "$BUILD" "$VENDOR_CC" "$LLVM_BIN/llvm-ar" "$LLVM_BIN/llvm-ranlib"
+	EXTRA_CFLAGS_VAL="-DBB_VENDOR_LUA -DBB_VENDOR_SQLITE -DBB_VENDOR_ZSTD -DBB_VENDOR_PCRE2 -DBB_VENDOR_TREESITTER -I$ROOT/vendor/lua -I$ROOT/vendor/sqlite -I$ROOT/vendor/zstd/lib -I$ROOT/vendor/pcre2/src -I$ROOT/vendor/treesitter/runtime/include"
+	if [[ -d "$ROOT/vendor/libyaml/include" ]]; then
+		EXTRA_CFLAGS_VAL="$EXTRA_CFLAGS_VAL -DBB_VENDOR_YAML -I$ROOT/vendor/libyaml/include"
+	fi
+	if [[ -d "$ROOT/vendor/mbedtls/include" ]]; then
+		EXTRA_CFLAGS_VAL="$EXTRA_CFLAGS_VAL -DBB_VENDOR_MBEDTLS -I$ROOT/vendor/mbedtls/include"
+	fi
+	EXTRA_LDLIBS_VAL="${EXTRA_LDLIBS_VAL:+$EXTRA_LDLIBS_VAL }-L$BUILD/vendor -lbb_vendor"
+fi
+EXTRA_CONFIG+=("CONFIG_EXTRA_CFLAGS=\"$EXTRA_CFLAGS_VAL\"")
+EXTRA_CONFIG+=("CONFIG_EXTRA_LDFLAGS=\"$EXTRA_LDFLAGS_VAL\"")
+EXTRA_CONFIG+=("CONFIG_EXTRA_LDLIBS=\"$EXTRA_LDLIBS_VAL\"")
 
 echo "==> [$TARGET] configuring"
 if [[ ! -f "$BUILD/.config" ]]; then
@@ -206,18 +296,19 @@ for kv in "${EXTRA_CONFIG[@]}"; do
 	set_cfg "${kv%%=*}" "${kv#*=}"
 done
 
-# kconfig re-derives CONFIG_FEATURE_DEFAULT_PASSWD_ALGO during oldconfig, so
-# the value has to be written after it or mkpasswd --help shows "(default )".
-for kv in "CONFIG_FEATURE_DEFAULT_PASSWD_ALGO=\"des\""; do
-	set_cfg "${kv%%=*}" "${kv#*=}"
-done
-
 if [[ "$TARGET" == darwin-* ]]; then
 	# Linux-kernel-only applets cannot build against the Darwin SDK
 	"$ROOT/prune/apply-off.sh" "$BUILD" "$ROOT/prune/darwin-off.txt" >/dev/null
 else
 	make -C "$SRC" O="$BUILD" oldconfig </dev/null >/dev/null 2>&1 || true
 fi
+
+# kconfig re-derives CONFIG_FEATURE_DEFAULT_PASSWD_ALGO during every oldconfig
+# (including the one prune/apply-off.sh runs for darwin), so write it last, after
+# both branches: an empty value silently made mkpasswd default to md5, not des.
+for kv in "CONFIG_FEATURE_DEFAULT_PASSWD_ALGO=\"des\""; do
+	set_cfg "${kv%%=*}" "${kv#*=}"
+done
 
 echo "==> [$TARGET] building (-j$JOBS)"
 make -C "$SRC" O="$BUILD" -j"$JOBS" "${TOOLCHAIN[@]}" 2>&1 \

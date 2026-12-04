@@ -56,6 +56,11 @@ P="busybox-static-${BASEVER}-${SHA}"
 tar -czf "$OUT/${P}-src.tar.gz" -C "$SRC" --exclude=.git .
 echo "    source tarball (patched working tree, includes untracked files)"
 
+if [[ -d "$ROOT/vendor/lua" ]]; then
+	tar -czf "$OUT/${P}-vendor-src.tar.gz" -C "$ROOT" --exclude='vendor/.cache' vendor
+	echo "    vendor source tarball (embedded pure-C libraries + build scripts)"
+fi
+
 # ---- patch series, individually, so they are readable on GitHub -------------
 for p in "$ROOT"/patches/*.patch; do
 	cp "$p" "$OUT/${P}-$(basename "$p")"
@@ -119,13 +124,20 @@ Built from busybox git master with the patch series in this repository.
 
 BusyBox is **GPL version 2 only** (see LICENSE in the source tarball). These
 binaries are therefore distributed under GPLv2, and the complete corresponding
-source is attached: \`${P}-src.tar.gz\` (patched busybox), \`${P}-*.patch\` (the
-patch series), \`${P}-configs.tar.gz\` (the .config of every target). Build
-scripts are in the repository at this tag.
+source is attached: \`${P}-src.tar.gz\` (patched busybox), \`${P}-vendor-src.tar.gz\`
+(embedded pure-C vendor libraries), \`${P}-*.patch\` (the patch series), and
+\`${P}-configs.tar.gz\` (the .config of every target). Build scripts are in the
+repository at this tag.
+
+Embedded vendor libraries statically linked into the binaries are all
+GPLv2-compatible: Lua 5.4.7 (MIT), SQLite 3.49.1 (Public Domain), zstd 1.5.7
+(BSD-3-Clause), PCRE2 10.45 (BSD-3-Clause), libyaml 0.2.5 (MIT), Mbed TLS 3.6.3
+LTS (selected under GPL-2.0-or-later), and tree-sitter 0.25.3 + 14 grammars
+(MIT).
 
 The Linux binaries statically contain musl (MIT) and compiler-rt
 (Apache-2.0 WITH LLVM-exception). The Darwin binaries link Apple's
-libSystem and, except the \`-pure\` builds, libresolv.
+libSystem and, except the \`-pure\` builds, libresolv and IOKit/CoreFoundation.
 
 ## Assets
 

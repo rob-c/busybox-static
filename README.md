@@ -503,6 +503,12 @@ Runnable against any built binary:
 ./tests/xxd.sh             dist/darwin-arm64/bin/busybox # 85 xxd checks (122 with --ref)
 ./tests/coreutils-parity.sh dist/darwin-arm64/bin/busybox # 88 date/cut/seq/dd/ls/ln/uniq checks
 ./tests/llm-support.sh     dist/darwin-arm64/bin/busybox # 79 llm-support checks
+./tests/leaks.sh          dist/darwin-arm64/bin/busybox # leak report (leaks/LSan)
+./tests/tier1-run-edit.sh  dist/darwin-arm64/bin/busybox # 38 Tier 1 checks
+./tests/tier2-upgrades.sh  dist/darwin-arm64/bin/busybox # 36 Tier 2 checks
+./tests/tier3-coding-applets.sh dist/darwin-arm64/bin/busybox # 41 Tier 3 checks
+./tests/tier4-embedded.sh  dist/darwin-arm64/bin/busybox # 42 Tier 4 embedded checks
+./tests/tier-abc-next.sh   dist/darwin-arm64/bin/busybox # 65 Tier A-C checks
 ./stress.sh                dist/darwin-arm64/bin/busybox   # per-applet stability
 ./adversarial.sh           dist/darwin-arm64/bin/busybox   # ~1270 hostile-input checks
 ```

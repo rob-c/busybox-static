@@ -79,7 +79,7 @@ rt --pty-nope -- true > /dev/null 2>&1; ck "S1.8 unknown --pty-nope is an error"
 
 # ==================================================== S2 terminal identity
 sec "S2 the guest really has a terminal"
-rt -D "$T/d.2" --pty --quiet -- "$BB" sh -c 'tty' > "$T/o"
+rt -D "$T/d.2" --pty --quiet -- "$BB" sh -c '"$BB" tty' > "$T/o"
 ck "S2.1 tty is a device path" yes "$(has "$(cat "$T/o")" '/dev/')"
 rt --pty --quiet -- "$BB" sh -c '[ -t 0 ] && echo y' > "$T/o"
 ck "S2.2 isatty(0)" "y" "$(cat "$T/o")"
@@ -335,7 +335,7 @@ sec "S10 isolation and hygiene"
 # instead of lucky.
 rm -f "$T/go"
 for i in 1 2 3; do
-	rt --pty --quiet -- "$BB" sh -c "tty > $T/t.$i; while [ ! -f $T/go ]; do sleep 0.02; done" \
+	rt --pty --quiet -- "$BB" sh -c "\"\$BB\" tty > $T/t.$i; while [ ! -f $T/go ]; do sleep 0.02; done" \
 		> /dev/null 2>&1 &
 done
 for _i in $(seq 1 250); do
@@ -388,7 +388,7 @@ ck "S10.9 --error-ids reads ids from the merged stream" yes \
 
 # ==================================================== S11 the sh dispatch
 sec "S11 sh --pty"
-out="$("$BB" timeout 30 "$BB" sh --pty -c '[ -t 1 ] && tty' < /dev/null 2>&1)"
+out="$("$BB" timeout 30 "$BB" sh --pty -c '[ -t 1 ] && "$BB" tty' < /dev/null 2>&1)"
 ck "S11.1 sh --pty gives the shell a terminal" "yes" \
 	"$(has "$out" '/dev/')"
 sizeout="$("$BB" timeout 30 "$BB" sh --pty --pty-size 40x12 -c 'stty size' \

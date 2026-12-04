@@ -1,0 +1,3161 @@
+Tier 2 upgrades: tree flags, .gitignore in files/search/snapshot, waitfor TLS + --file-match, outline spans/filters/imports + tree-sitter AST backend, search -P PCRE2, brief -E/--strip-ansi/--head-tail, doctor --project, plan/checkpoint JSON escaping, and zip creator applet.
+
+diff --git a/archival/zip.c b/archival/zip.c
+new file mode 100644
+--- /dev/null
++++ b/archival/zip.c
+@@ -0,0 +1,461 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * zip - create standard ZIP archives (Store and RFC 1951 Fixed-Huffman Deflate).
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config ZIP
++//config:	bool "zip (7 kb)"
++//config:	default y
++//config:	help
++//config:	Create standard Info-ZIP archives supporting Store (-0) and
++//config:	Deflate compression, recursion (-r), and junk paths (-j).
++
++//applet:IF_ZIP(APPLET(zip, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_ZIP) += zip.o
++
++//usage:#define zip_trivial_usage
++//usage:       "[-rqj0-9] ARCHIVE.zip FILE..."
++//usage:#define zip_full_usage "\n\n"
++//usage:       "Create a ZIP archive"
++//usage:     "\n	-r	Recurse into directories"
++//usage:     "\n	-q	Quiet mode"
++//usage:     "\n	-j	Junk (do not record) directory names"
++//usage:     "\n	-0	Store only (no compression)"
++//usage:     "\n	-1..-9	Deflate compression (default)"
++
++#include "libbb.h"
++
++/* ---------- minimal RFC 1951 fixed-Huffman LZ77 deflate ---------- */
++
++struct bitw {
++	uint8_t *buf;
++	size_t len, cap;
++	uint32_t acc;
++	int bits;
++};
++
++static void bw_put(struct bitw *w, uint32_t val, int nbits)
++{
++	w->acc |= (val << w->bits);
++	w->bits += nbits;
++	while (w->bits >= 8) {
++		if (w->len >= w->cap) {
++			w->cap = w->cap ? w->cap * 2 : 4096;
++			w->buf = xrealloc(w->buf, w->cap);
++		}
++		w->buf[w->len++] = (uint8_t)(w->acc & 0xff);
++		w->acc >>= 8;
++		w->bits -= 8;
++	}
++}
++
++static void bw_flush(struct bitw *w)
++{
++	if (w->bits > 0)
++		bw_put(w, 0, 8 - w->bits);
++}
++
++static uint32_t bitrev(uint32_t v, int n)
++{
++	uint32_t r = 0;
++	while (n--) {
++		r = (r << 1) | (v & 1);
++		v >>= 1;
++	}
++	return r;
++}
++
++static void emit_litlen(struct bitw *w, unsigned sym)
++{
++	if (sym <= 143)
++		bw_put(w, bitrev(0x30 + sym, 8), 8);
++	else if (sym <= 255)
++		bw_put(w, bitrev(0x190 + (sym - 144), 9), 9);
++	else if (sym <= 279)
++		bw_put(w, bitrev(sym - 256, 7), 7);
++	else
++		bw_put(w, bitrev(0xc0 + (sym - 280), 8), 8);
++}
++
++static void emit_len(struct bitw *w, unsigned len)
++{
++	static const uint16_t base[29] = {
++		3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,
++		35,43,51,59,67,83,99,115,131,163,195,227,258
++	};
++	static const uint8_t extra[29] = {
++		0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,
++		3,3,3,3,4,4,4,4,5,5,5,5,0
++	};
++	int i = 28;
++	while (i > 0 && len < base[i])
++		i--;
++	emit_litlen(w, (unsigned)(257 + i));
++	if (extra[i])
++		bw_put(w, len - base[i], extra[i]);
++}
++
++static void emit_dist(struct bitw *w, unsigned dist)
++{
++	static const uint16_t base[30] = {
++		1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,
++		257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577
++	};
++	static const uint8_t extra[30] = {
++		0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,
++		7,7,8,8,9,9,10,10,11,11,12,12,13,13
++	};
++	int i = 29;
++	while (i > 0 && dist < base[i])
++		i--;
++	bw_put(w, bitrev((uint32_t)i, 5), 5);
++	if (extra[i])
++		bw_put(w, dist - base[i], extra[i]);
++}
++
++/* Raw deflate using a 32K hash table + fixed Huffman block (BFINAL=1, BTYPE=01). */
++static uint8_t *deflate_raw(const uint8_t *src, size_t len, size_t *out_len)
++{
++	enum { HSIZE = 16384, HMASK = HSIZE - 1, WIN = 32768 };
++	struct bitw w = { NULL, 0, 0, 0, 0 };
++	int *head = xmalloc(HSIZE * sizeof(int));
++	size_t i = 0;
++
++	memset(head, -1, HSIZE * sizeof(int));
++	bw_put(&w, 1, 1); /* BFINAL = 1 */
++	bw_put(&w, 1, 2); /* BTYPE  = 01 (fixed Huffman) */
++
++	while (i < len) {
++		unsigned best_len = 0, best_dist = 0;
++
++		if (i + 3 <= len) {
++			unsigned h = (((unsigned)src[i] << 8) ^ ((unsigned)src[i + 1] << 4) ^ src[i + 2]) & HMASK;
++			int prev = head[h];
++			head[h] = (int)i;
++			if (prev >= 0 && i - (size_t)prev <= WIN) {
++				size_t p = (size_t)prev;
++				size_t maxl = len - i;
++				size_t ml = 0;
++				if (maxl > 258)
++					maxl = 258;
++				while (ml < maxl && src[p + ml] == src[i + ml])
++					ml++;
++				if (ml >= 3) {
++					best_len = (unsigned)ml;
++					best_dist = (unsigned)(i - p);
++				}
++			}
++		}
++		if (best_len >= 3) {
++			size_t k;
++			emit_len(&w, best_len);
++			emit_dist(&w, best_dist);
++			for (k = 1; k < best_len && i + k + 3 <= len; k++) {
++				unsigned h = (((unsigned)src[i + k] << 8) ^ ((unsigned)src[i + k + 1] << 4) ^ src[i + k + 2]) & HMASK;
++				head[h] = (int)(i + k);
++			}
++			i += best_len;
++		} else {
++			emit_litlen(&w, src[i]);
++			i++;
++		}
++	}
++	emit_litlen(&w, 256); /* end of block */
++	bw_flush(&w);
++	free(head);
++	*out_len = w.len;
++	return w.buf;
++}
++
++/* ---------- ZIP container ---------- */
++
++struct cd_ent {
++	char *name;
++	uint32_t crc;
++	uint32_t comp_size;
++	uint32_t uncomp_size;
++	uint32_t local_off;
++	uint16_t method;
++	uint16_t dos_time;
++	uint16_t dos_date;
++	uint32_t ext_attr;
++};
++
++static struct cd_ent *ents;
++static unsigned nents, cap_ents;
++static int opt_recurse, opt_quiet, opt_junk, opt_store;
++static FILE *zfp;
++static uint32_t cur_off;
++
++static void put16(FILE *fp, uint16_t v)
++{
++	uint8_t b[2] = { (uint8_t)(v & 0xff), (uint8_t)(v >> 8) };
++	fwrite(b, 1, 2, fp);
++}
++
++static void put32(FILE *fp, uint32_t v)
++{
++	uint8_t b[4] = {
++		(uint8_t)(v & 0xff), (uint8_t)((v >> 8) & 0xff),
++		(uint8_t)((v >> 16) & 0xff), (uint8_t)((v >> 24) & 0xff)
++	};
++	fwrite(b, 1, 4, fp);
++}
++
++static void to_dos_time(time_t t, uint16_t *dt, uint16_t *dd)
++{
++	struct tm *tm = localtime(&t);
++	if (!tm || tm->tm_year < 80) {
++		*dt = 0;
++		*dd = (1 << 5) | 1;
++		return;
++	}
++	*dt = (uint16_t)((tm->tm_hour << 11) | (tm->tm_min << 5) | (tm->tm_sec / 2));
++	*dd = (uint16_t)(((tm->tm_year - 80) << 9) | ((tm->tm_mon + 1) << 5) | tm->tm_mday);
++}
++
++static char *archive_name(const char *path, int is_dir)
++{
++	const char *p = path;
++	char *s;
++	size_t l;
++
++	if (opt_junk && !is_dir) {
++		const char *sl = strrchr(p, '/');
++		if (sl) p = sl + 1;
++	}
++	while (p[0] == '.' && p[1] == '/')
++		p += 2;
++	while (*p == '/')
++		p++;
++	s = xstrdup(p);
++	l = strlen(s);
++	if (is_dir && l > 0 && s[l - 1] != '/') {
++		s = xrealloc(s, l + 2);
++		s[l] = '/';
++		s[l + 1] = '\0';
++	}
++	return s;
++}
++
++static void add_entry_data(const char *arcname, const uint8_t *data, size_t len,
++		const struct stat *st, int is_dir)
++{
++	uint32_t crc = 0;
++	uint8_t *comp = NULL;
++	const uint8_t *payload = data;
++	size_t clen = len;
++	uint16_t method = 0;
++	uint16_t dt, dd;
++	size_t nlen = strlen(arcname);
++	struct cd_ent *e;
++
++	if (len > 0) {
++		crc = ~crc32_block_endian0(0xffffffffU, data, len, global_crc32_table);
++		if (!opt_store && !is_dir && len > 16) {
++			size_t dlen = 0;
++			comp = deflate_raw(data, len, &dlen);
++			if (comp && dlen < len) {
++				payload = comp;
++				clen = dlen;
++				method = 8;
++			}
++		}
++	}
++	to_dos_time(st->st_mtime, &dt, &dd);
++
++	if (nents >= cap_ents) {
++		cap_ents = cap_ents ? cap_ents * 2 : 32;
++		ents = xrealloc(ents, cap_ents * sizeof(ents[0]));
++	}
++	e = &ents[nents++];
++	e->name = xstrdup(arcname);
++	e->crc = crc;
++	e->comp_size = (uint32_t)clen;
++	e->uncomp_size = (uint32_t)len;
++	e->local_off = cur_off;
++	e->method = method;
++	e->dos_time = dt;
++	e->dos_date = dd;
++	e->ext_attr = ((uint32_t)(st->st_mode & 0177777) << 16) | (is_dir ? 0x10U : 0U);
++
++	/* Local file header */
++	put32(zfp, 0x04034b50U);
++	put16(zfp, 20);
++	put16(zfp, 0);
++	put16(zfp, method);
++	put16(zfp, dt);
++	put16(zfp, dd);
++	put32(zfp, crc);
++	put32(zfp, (uint32_t)clen);
++	put32(zfp, (uint32_t)len);
++	put16(zfp, (uint16_t)nlen);
++	put16(zfp, 0);
++	fwrite(arcname, 1, nlen, zfp);
++	if (clen > 0)
++		fwrite(payload, 1, clen, zfp);
++	cur_off += (uint32_t)(30 + nlen + clen);
++	free(comp);
++
++	if (!opt_quiet) {
++		if (method == 8 && len > 0)
++			printf("  adding: %s (deflated %u%%)\n", arcname,
++					(unsigned)((len - clen) * 100 / len));
++		else
++			printf("  adding: %s (stored 0%%)\n", arcname);
++	}
++}
++
++static int add_path(const char *path)
++{
++	struct stat st;
++
++	if (stat(path, &st) != 0) {
++		bb_perror_msg("%s", path);
++		return 1;
++	}
++	if (S_ISDIR(st.st_mode)) {
++		DIR *d;
++		struct dirent *de;
++		int rc = 0;
++
++		if (!opt_junk && strcmp(path, ".") != 0) {
++			char *an = archive_name(path, 1);
++			if (an[0])
++				add_entry_data(an, NULL, 0, &st, 1);
++			free(an);
++		}
++		if (!opt_recurse)
++			return 0;
++		d = opendir(path);
++		if (!d) {
++			bb_perror_msg("%s", path);
++			return 1;
++		}
++		while ((de = readdir(d)) != NULL) {
++			char *child;
++			if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
++				continue;
++			child = concat_path_file(path, de->d_name);
++			rc |= add_path(child);
++			free(child);
++		}
++		closedir(d);
++		return rc;
++	}
++	if (S_ISREG(st.st_mode)) {
++		int fd = open(path, O_RDONLY);
++		uint8_t *buf = NULL;
++		size_t len = (size_t)st.st_size;
++		char *an;
++
++		if (fd < 0) {
++			bb_perror_msg("%s", path);
++			return 1;
++		}
++		if (len > 0) {
++			buf = xmalloc(len);
++			if (full_read(fd, buf, len) != (ssize_t)len) {
++				close(fd);
++				free(buf);
++				bb_perror_msg("%s", path);
++				return 1;
++			}
++		}
++		close(fd);
++		an = archive_name(path, 0);
++		add_entry_data(an, buf, len, &st, 0);
++		free(an);
++		free(buf);
++	}
++	return 0;
++}
++
++int zip_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int zip_main(int argc UNUSED_PARAM, char **argv)
++{
++	unsigned opts;
++	const char *out_path;
++	char *tmp_path;
++	int i, rc = 0;
++	uint32_t cd_start, cd_size;
++
++	opts = getopt32(argv, "rqj0123456789");
++	opt_recurse = (opts & (1 << 0)) != 0;
++	opt_quiet   = (opts & (1 << 1)) != 0;
++	opt_junk    = (opts & (1 << 2)) != 0;
++	opt_store   = (opts & (1 << 3)) != 0;
++	argv += optind;
++
++	if (!argv[0] || !argv[1])
++		bb_show_usage();
++	out_path = argv[0];
++	argv++;
++
++	if (!global_crc32_table)
++		global_crc32_table = crc32_filltable(NULL, 0);
++
++	tmp_path = xasprintf("%s.zip.%u", out_path, (unsigned)getpid());
++	zfp = xfopen_for_write(tmp_path);
++	cur_off = 0;
++	nents = 0;
++
++	for (i = 0; argv[i]; i++)
++		rc |= add_path(argv[i]);
++
++	/* Central directory */
++	cd_start = cur_off;
++	for (i = 0; i < (int)nents; i++) {
++		struct cd_ent *e = &ents[i];
++		size_t nlen = strlen(e->name);
++
++		put32(zfp, 0x02014b50U);
++		put16(zfp, (3 << 8) | 20); /* Unix, v2.0 */
++		put16(zfp, 20);
++		put16(zfp, 0);
++		put16(zfp, e->method);
++		put16(zfp, e->dos_time);
++		put16(zfp, e->dos_date);
++		put32(zfp, e->crc);
++		put32(zfp, e->comp_size);
++		put32(zfp, e->uncomp_size);
++		put16(zfp, (uint16_t)nlen);
++		put16(zfp, 0);
++		put16(zfp, 0);
++		put16(zfp, 0);
++		put16(zfp, 0);
++		put32(zfp, e->ext_attr);
++		put32(zfp, e->local_off);
++		fwrite(e->name, 1, nlen, zfp);
++		cur_off += (uint32_t)(46 + nlen);
++		free(e->name);
++	}
++	cd_size = cur_off - cd_start;
++	/* End of central directory */
++	put32(zfp, 0x06054b50U);
++	put16(zfp, 0);
++	put16(zfp, 0);
++	put16(zfp, (uint16_t)nents);
++	put16(zfp, (uint16_t)nents);
++	put32(zfp, cd_size);
++	put32(zfp, cd_start);
++	put16(zfp, 0);
++
++	if (fflush(zfp) != 0 || ferror(zfp) || fclose(zfp) != 0) {
++		unlink(tmp_path);
++		free(tmp_path);
++		free(ents);
++		bb_perror_msg_and_die("write %s", out_path);
++	}
++	if (rename(tmp_path, out_path) != 0) {
++		unlink(tmp_path);
++		free(tmp_path);
++		free(ents);
++		bb_perror_msg_and_die("rename %s", out_path);
++	}
++	free(tmp_path);
++	free(ents);
++	return rc ? EXIT_FAILURE : EXIT_SUCCESS;
++}
+diff --git a/miscutils/tree.c b/miscutils/tree.c
+--- a/miscutils/tree.c
++++ b/miscutils/tree.c
+@@ -1,11 +1,13 @@
+ /* vi: set sw=4 ts=4: */
+ /*
+  * Copyright (C) 2022 Roger Knecht <rknecht@pm.me>
++ * Extended for coding-agent ergonomics (-L, -a, -d, -I, -f, --gitignore,
++ * --noreport, -J/--format json).
+  *
+  * Licensed under GPLv2, see file LICENSE in this source tree.
+  */
+ //config:config TREE
+-//config:	bool "tree (2.5 kb)"
++//config:	bool "tree (4 kb)"
+ //config:	default y
+ //config:	help
+ //config:	List files and directories in a tree structure.
+@@ -14,19 +16,93 @@
+ 
+ //kbuild:lib-$(CONFIG_TREE) += tree.o
+ 
+-//usage:#define tree_trivial_usage NOUSAGE_STR
+-//usage:#define tree_full_usage ""
++//usage:#define tree_trivial_usage
++//usage:       "[-adflJ] [-L DEPTH] [-I PAT] [--gitignore] [--noreport] [--format FMT] [DIR...]"
++//usage:#define tree_full_usage "\n\n"
++//usage:       "List contents of directories in a tree-like format"
++//usage:     "\n	-a		All files (including dotfiles)"
++//usage:     "\n	-d		List directories only"
++//usage:     "\n	-f		Print full path prefix for each file"
++//usage:     "\n	-l		Follow symlinks to directories"
++//usage:     "\n	-L DEPTH	Max display depth of the directory tree"
++//usage:     "\n	-I PAT		Exclude entries matching PAT (|-separated globs)"
++//usage:     "\n	--gitignore	Skip entries matched by .gitignore"
++//usage:     "\n	--noreport	Omit the summary line"
++//usage:     "\n	-J, -F json	Emit JSON tree"
+ 
+ #include "libbb.h"
+ #include "common_bufsiz.h"
+ #include "unicode.h"
++#include "json_write.h"
++#include "gitignore.h"
++#include <fnmatch.h>
+ 
+ #define prefix_buf bb_common_bufsiz1
+ 
+-static void tree_print(unsigned count[2], const char* directory_name, char* prefix_pos)
++static int opt_all;
++static int opt_dirs_only;
++static int opt_full_path;
++static int opt_follow;
++static int opt_noreport;
++static int opt_gitignore;
++static int opt_json;
++static int max_depth = INT_MAX;
++static const char *opt_ignore;
++static struct bb_gitignore *gi_ctx;
++
++/* Match '|'-separated glob patterns (GNU tree -I semantics). */
++static int match_ignore_pat(const char *name)
+ {
+-	struct dirent **entries;
+-	int index, size;
++	const char *p = opt_ignore;
++
++	if (!p || !*p)
++		return 0;
++	while (*p) {
++		const char *bar = strchr(p, '|');
++		size_t len = bar ? (size_t)(bar - p) : strlen(p);
++		char *one = xstrndup(p, len);
++		int hit = (fnmatch(one, name, 0) == 0);
++		free(one);
++		if (hit)
++			return 1;
++		if (!bar)
++			break;
++		p = bar + 1;
++	}
++	return 0;
++}
++
++static int filter_entry(const char *name, const char *rel, int is_dir)
++{
++	if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
++		return 1;
++	if (!opt_all && name[0] == '.')
++		return 1;
++	if (opt_dirs_only && !is_dir)
++		return 1;
++	if (match_ignore_pat(name))
++		return 1;
++	if (gi_ctx && bb_gitignore_match(gi_ctx, rel, is_dir))
++		return 1;
++	return 0;
++}
++
++struct tentry {
++	char *name;
++	char *rel;
++	char *full;
++	char *link_target;
++	int is_dir;
++	int is_link;
++};
++
++static void tree_walk(unsigned count[2], const char *dir_path, const char *rel_prefix,
++		const char *display_name, char *prefix_pos, int depth)
++{
++	struct dirent **entries = NULL;
++	struct tentry *kept = NULL;
++	int size, idx, nkept = 0, i;
++	unsigned gmark = 0;
+ 	const char *bar = "|   ";
+ 	const char *mid = "|-- ";
+ 	const char *end = "`-- ";
+@@ -39,93 +115,204 @@
+ 	}
+ #endif
+ 
+-	// read directory entries
+-	size = scandir(directory_name, &entries, NULL, alphasort);
++	if (gi_ctx) {
++		gmark = bb_gitignore_mark(gi_ctx);
++		bb_gitignore_load_dir(gi_ctx, dir_path, rel_prefix);
++	}
+ 
++	size = scandir(dir_path, &entries, NULL, alphasort);
+ 	if (size < 0) {
+-		fputs_stdout(directory_name);
+-		puts(" [error opening dir]");
++		if (opt_json) {
++			fputs("{\"type\":\"directory\",\"name\":", stdout);
++			bb_json_write_str(stdout, display_name);
++			fputs(",\"error\":\"error opening dir\",\"contents\":[]}", stdout);
++		} else {
++			printf("%s [error opening dir]\n", display_name);
++		}
++		if (gi_ctx)
++			bb_gitignore_pop(gi_ctx, gmark);
+ 		return;
+ 	}
+ 
+-	// print directory name
+-	puts(directory_name);
++	if (opt_json) {
++		fputs("{\"type\":\"directory\",\"name\":", stdout);
++		bb_json_write_str(stdout, display_name);
++		fputs(",\"contents\":[", stdout);
++	} else {
++		puts(display_name);
++	}
+ 
+-	// switch to sub directory
+-	xchdir(directory_name);
++	if (depth < max_depth) {
++		kept = xzalloc(sizeof(kept[0]) * (size ? (size_t)size : 1));
++		for (idx = 0; idx < size; idx++) {
++			const char *nm = entries[idx]->d_name;
++			char *full = (strcmp(dir_path, "/") == 0)
++				? xasprintf("/%s", nm)
++				: xasprintf("%s/%s", dir_path, nm);
++			char *rel = rel_prefix[0]
++				? xasprintf("%s/%s", rel_prefix, nm)
++				: xstrdup(nm);
++			struct stat lst, st;
++			int is_link = 0, is_dir = 0;
+ 
+-	// print all directory entries
+-	for (index = 0; index < size;) {
+-		struct dirent *dirent = entries[index++];
++			if (lstat(full, &lst) == 0) {
++				is_link = S_ISLNK(lst.st_mode);
++				st = lst;
++				if (is_link && opt_follow && stat(full, &st) == 0)
++					is_dir = S_ISDIR(st.st_mode);
++				else
++					is_dir = S_ISDIR(lst.st_mode);
++			}
++			if (filter_entry(nm, rel, is_dir)) {
++				free(full);
++				free(rel);
++				continue;
++			}
++			kept[nkept].name = xstrdup(nm);
++			kept[nkept].rel = rel;
++			kept[nkept].full = full;
++			kept[nkept].is_dir = is_dir;
++			kept[nkept].is_link = is_link;
++			if (is_link)
++				kept[nkept].link_target = xmalloc_readlink(full);
++			nkept++;
++		}
++	}
++	for (idx = 0; idx < size; idx++)
++		free(entries[idx]);
++	free(entries);
+ 
+-		// filter hidden files and directories
+-		if (dirent->d_name[0] != '.') {
+-			int status;
+-			struct stat statBuf;
++	for (i = 0; i < nkept; i++) {
++		int is_last = (i + 1 == nkept);
++		const char *label = opt_full_path ? kept[i].full : kept[i].name;
+ 
+-//TODO: when -l is implemented, use stat, not lstat, if -l
+-			status = lstat(dirent->d_name, &statBuf);
+-
+-			if (index == size) {
+-				strcpy(prefix_pos, end);
++		if (opt_json) {
++			if (i > 0)
++				putchar(',');
++			if (kept[i].is_dir) {
++				count[0]++;
++				tree_walk(count, kept[i].full, kept[i].rel, label, prefix_pos, depth + 1);
++			} else if (kept[i].is_link) {
++				count[1]++;
++				fputs("{\"type\":\"link\",\"name\":", stdout);
++				bb_json_write_str(stdout, label);
++				fputs(",\"target\":", stdout);
++				bb_json_write_str_or_null(stdout, kept[i].link_target);
++				putchar('}');
+ 			} else {
+-				strcpy(prefix_pos, mid);
++				count[1]++;
++				fputs("{\"type\":\"file\",\"name\":", stdout);
++				bb_json_write_str(stdout, label);
++				putchar('}');
+ 			}
++		} else {
++			strcpy(prefix_pos, is_last ? end : mid);
+ 			fputs_stdout(prefix_buf);
+-
+-			if (status == 0 && S_ISLNK(statBuf.st_mode)) {
+-				// handle symlink
+-				char* symlink_path = xmalloc_readlink(dirent->d_name);
+-				printf("%s -> %s\n", dirent->d_name, symlink_path);
+-				free(symlink_path);
++			if (kept[i].is_link && !kept[i].is_dir) {
++				printf("%s -> %s\n", label, kept[i].link_target ? kept[i].link_target : "");
+ 				count[1]++;
+-			} else if (status == 0 && S_ISDIR(statBuf.st_mode)
+-			 && (prefix_pos - prefix_buf) < (COMMON_BUFSIZE - 16)
+-			) {
+-				// handle directory
+-				char* pos;
+-				if (index == size) {
+-					pos = stpcpy(prefix_pos, "    ");
+-				} else {
+-					pos = stpcpy(prefix_pos, bar);
+-				}
+-				tree_print(count, dirent->d_name, pos);
++			} else if (kept[i].is_dir && (prefix_pos - prefix_buf) < (COMMON_BUFSIZE - 16)) {
++				char *pos = stpcpy(prefix_pos, is_last ? "    " : bar);
+ 				count[0]++;
++				tree_walk(count, kept[i].full, kept[i].rel, label, pos, depth + 1);
+ 			} else {
+-				// handle file
+-				puts(dirent->d_name);
+-				count[1]++;
++				puts(label);
++				if (kept[i].is_dir)
++					count[0]++;
++				else
++					count[1]++;
+ 			}
+ 		}
+-
+-		// release directory entry
+-		free(dirent);
++		free(kept[i].name);
++		free(kept[i].rel);
++		free(kept[i].full);
++		free(kept[i].link_target);
+ 	}
++	free(kept);
+ 
+-	// release directory array
+-	free(entries);
+-
+-	// switch to parent directory
+-	xchdir("..");
++	if (opt_json)
++		fputs("]}", stdout);
++	if (gi_ctx)
++		bb_gitignore_pop(gi_ctx, gmark);
+ }
+ 
+ int tree_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int tree_main(int argc UNUSED_PARAM, char **argv)
+ {
+ 	unsigned count[2] = { 0, 0 };
++	char *opt_L = NULL, *opt_I = NULL, *opt_F = NULL;
++	unsigned opts;
++	int i, j = 1;
++	static const char tree_longopts[] ALIGN1 =
++		"format\0"   Required_argument "F"
++		;
+ 
+ 	setup_common_bufsiz();
+ 	init_unicode();
+ 
+-	if (!argv[1])
+-		*argv-- = (char*)".";
++	/* Peel GNU tree long flags cleanly */
++	for (i = 1; argv[i]; i++) {
++		if (strcmp(argv[i], "--gitignore") == 0) {
++			opt_gitignore = 1;
++			continue;
++		}
++		if (strcmp(argv[i], "--noreport") == 0) {
++			opt_noreport = 1;
++			continue;
++		}
++		argv[j++] = argv[i];
++	}
++	argv[j] = NULL;
+ 
+-	// list directories given as command line arguments
+-	while (*(++argv))
+-		tree_print(count, *argv, prefix_buf);
++	opts = getopt32long(argv, "adflJL:I:F:", tree_longopts, &opt_L, &opt_I, &opt_F);
++	opt_all       = (opts & (1 << 0)) != 0;
++	opt_dirs_only = (opts & (1 << 1)) != 0;
++	opt_full_path = (opts & (1 << 2)) != 0;
++	opt_follow    = (opts & (1 << 3)) != 0;
++	opt_json      = (opts & (1 << 4)) != 0;
++	opt_ignore    = opt_I;
++	if (opt_L) {
++		max_depth = xatoi_range(opt_L, 1, INT_MAX);
++	}
++	if (opt_F) {
++		if (strcmp(opt_F, "json") == 0)
++			opt_json = 1;
++		else if (strcmp(opt_F, "text") != 0)
++			bb_error_msg_and_die("unknown format \"%s\"", opt_F);
++	}
++	argv += optind;
+ 
+-	// print statistic
+-	printf("\n%u directories, %u files\n", count[0], count[1]);
++	if (opt_gitignore) {
++		gi_ctx = bb_gitignore_new();
++		bb_gitignore_add_vcs_defaults(gi_ctx);
++	}
+ 
++	if (opt_json)
++		putchar('[');
++	if (!argv[0]) {
++		tree_walk(count, ".", "", ".", prefix_buf, 0);
++	} else {
++		int first = 1;
++		while (*argv) {
++			if (opt_json && !first)
++				putchar(',');
++			first = 0;
++			tree_walk(count, *argv, "", *argv, prefix_buf, 0);
++			argv++;
++		}
++	}
++
++	if (opt_json) {
++		if (!opt_noreport)
++			printf(",{\"type\":\"report\",\"directories\":%u,\"files\":%u}", count[0], count[1]);
++		puts("]");
++	} else if (!opt_noreport) {
++		if (opt_dirs_only)
++			printf("\n%u directories\n", count[0]);
++		else
++			printf("\n%u directories, %u files\n", count[0], count[1]);
++	}
++
++	bb_gitignore_free(gi_ctx);
+ 	return EXIT_SUCCESS;
+ }
+diff --git a/miscutils/files.c b/miscutils/files.c
+--- a/miscutils/files.c
++++ b/miscutils/files.c
+@@ -17,9 +17,9 @@
+ 
+ //usage:#define files_trivial_usage
+ //usage:       "[-seLv] [-B N] [--glob PAT] [--exclude PAT] [--type f|d|l]"
+-//usage:       " [--max-depth N] [--changed-since T] [--after PATH] [DIR...]"
++//usage:       " [--max-depth N] [--changed-since T] [--after PATH] [--no-ignore] [DIR...]"
+ //usage:#define files_full_usage "\n\n"
+-//usage:       "List files as records (one path per line; --format json: NDJSON records)"
++//usage:       "List files as records (text, json object, or ndjson)"
+ //usage:     "\n	-G, --glob PAT	Only paths matching PAT"
+ //usage:     "\n	-X, --exclude PAT	Skip paths matching PAT"
+ //usage:     "\n	-t, --type T	Only f (file), d (dir) or l (symlink)"
+@@ -29,11 +29,14 @@
+ //usage:     "\n	-e, --eol	Include line endings for regular files"
+ //usage:     "\n	-L, --follow	Follow symlinks to directories"
+ //usage:     "\n	-v, --include-vcs	Include .git/.hg/.svn (skipped by default)"
++//usage:     "\n	--no-ignore	Do not apply .gitignore rules"
+ //usage:     "\n	-A, --after PATH	Resume after PATH (from a truncated result)"
+ //usage:     "\n	-B, --max-bytes N	Output budget (default 65536)"
+-//usage:     "\n	-f, --format FMT	text (default) or json"
++//usage:     "\n	-f, --format FMT	text (default), json or ndjson"
+ 
+ #include "libbb.h"
++#include "json_write.h"
++#include "gitignore.h"
+ #include <fnmatch.h>
+ 
+ struct rec {
+@@ -48,7 +51,8 @@
+ static unsigned nrecs, arecs;
+ static const char *opt_glob, *opt_excl, *opt_after;
+ static char type_filter;
+-static int want_sha, want_eol, follow_links, include_vcs;
++static int want_sha, want_eol, follow_links, include_vcs, no_ignore;
++static struct bb_gitignore *gi_ctx;
+ static int max_depth = INT_MAX;
+ static time_t since;
+ static int have_since;
+@@ -86,21 +90,28 @@
+ 	return t == 'f' ? "file" : t == 'd' ? "dir" : t == 'l' ? "link" : "other";
+ }
+ 
+-static void walk(const char *dir, int depth)
++static void walk(const char *dir, const char *rel_base, int depth)
+ {
+ 	DIR *d;
+ 	struct dirent *de;
++	unsigned gmark = 0;
+ 
+ 	if (depth > max_depth)
+ 		return;
++	if (gi_ctx) {
++		gmark = bb_gitignore_mark(gi_ctx);
++		bb_gitignore_load_dir(gi_ctx, dir, rel_base);
++	}
+ 	d = opendir(dir);
+ 	if (!d) {
++		if (gi_ctx)
++			bb_gitignore_pop(gi_ctx, gmark);
+ 		bb_perror_msg("%s", dir);
+ 		had_error = 1;
+ 		return;
+ 	}
+ 	while ((de = readdir(d)) != NULL) {
+-		char *path;
++		char *path, *rel;
+ 		struct stat lst, st;
+ 		char t;
+ 
+@@ -116,10 +127,12 @@
+ 		path = (strcmp(dir, ".") == 0)
+ 			? xstrdup(de->d_name)
+ 			: concat_path_file(dir, de->d_name);
++		rel = rel_base[0] ? xasprintf("%s/%s", rel_base, de->d_name) : xstrdup(de->d_name);
+ 		if (lstat(path, &lst) != 0) {
+ 			bb_perror_msg("%s", path);
+ 			had_error = 1;
+ 			free(path);
++			free(rel);
+ 			continue;
+ 		}
+ 		st = lst;
+@@ -128,6 +141,11 @@
+ 			if (stat(path, &tmp) == 0)
+ 				st = tmp;
+ 		}
++		if (gi_ctx && bb_gitignore_match(gi_ctx, rel, S_ISDIR(st.st_mode))) {
++			free(path);
++			free(rel);
++			continue;
++		}
+ 		t = type_of(st.st_mode);
+ 		if ((opt_glob && fnmatch(opt_glob, path, 0) != 0)
+ 		 || (opt_excl && fnmatch(opt_excl, path, 0) == 0)
+@@ -139,10 +157,13 @@
+ 		add_rec(path, &st, t);
+  descend:
+ 		if (S_ISDIR(st.st_mode))
+-			walk(path, depth + 1);
++			walk(path, rel, depth + 1);
+ 		free(path);
++		free(rel);
+ 	}
+ 	closedir(d);
++	if (gi_ctx)
++		bb_gitignore_pop(gi_ctx, gmark);
+ }
+ 
+ static time_t parse_since(const char *s)
+@@ -227,19 +248,7 @@
+ 
+ static void json_str(const char *s)
+ {
+-	putchar('"');
+-	for (; *s; s++) {
+-		unsigned char c = (unsigned char)*s;
+-		if (c == '"' || c == '\\') {
+-			putchar('\\');
+-			putchar(c);
+-		} else if (c == '\n') {
+-			fputs("\\n", stdout);
+-		} else if (c >= 0x20) {
+-			putchar(c);
+-		}
+-	}
+-	putchar('"');
++	bb_json_write_str(stdout, s);
+ }
+ 
+ int files_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+@@ -248,7 +257,7 @@
+ 	char *opt_g = NULL, *opt_x = NULL, *opt_t = NULL, *opt_m = NULL;
+ 	char *opt_c = NULL, *opt_a = NULL, *opt_B = NULL, *opt_f = NULL;
+ 	unsigned opts;
+-	int json = 0;
++	int fmt = 0; /* 0 text, 1 json, 2 ndjson */
+ 	size_t budget = 65536, used = 0;
+ 	unsigned i, printed = 0;
+ 	int truncated = 0;
+@@ -269,6 +278,17 @@
+ 		;
+ 
+ 	xfunc_error_retval = 2;   /* usage errors exit 2 */
++	{
++		int k, j = 1;
++		for (k = 1; argv[k]; k++) {
++			if (strcmp(argv[k], "--no-ignore") == 0) {
++				no_ignore = 1;
++				continue;
++			}
++			argv[j++] = argv[k];
++		}
++		argv[j] = NULL;
++	}
+ 
+ 	opts = getopt32long(argv, "G:X:t:m:c:A:B:f:seLv", files_longopts,
+ 			&opt_g, &opt_x, &opt_t, &opt_m, &opt_c, &opt_a, &opt_B, &opt_f);
+@@ -298,22 +318,28 @@
+ 		budget = (size_t)strtoul(opt_B, NULL, 10);
+ 	if (opt_f) {
+ 		if (strcmp(opt_f, "json") == 0)
+-			json = 1;
++			fmt = 1;
++		else if (strcmp(opt_f, "ndjson") == 0)
++			fmt = 2;
+ 		else if (strcmp(opt_f, "text") != 0)
+ 			bb_error_msg_and_die("unknown format \"%s\"", opt_f);
+ 	}
+ 
++	if (!no_ignore)
++		gi_ctx = bb_gitignore_new();
+ 	if (!argv[0]) {
+ 		static char *dot[] = { (char *)".", NULL };
+ 		argv = dot;
+ 	}
+ 	for (i = 0; argv[i]; i++)
+-		walk(argv[i], 1);
++		walk(argv[i], "", 1);
++	bb_gitignore_free(gi_ctx);
++	gi_ctx = NULL;
+ 
+ 	qsort(recs, nrecs, sizeof(recs[0]), cmp_rec);
+ 
+ 	last = opt_after;
+-	if (json)
++	if (fmt == 1)
+ 		fputs("{\"schema\":1,\"records\":[", stdout);
+ 	for (i = 0; i < nrecs; i++) {
+ 		char sha[65];
+@@ -330,8 +356,8 @@
+ 			break;
+ 		}
+ 		used += need;
+-		if (json) {
+-			if (printed)
++		if (fmt == 1 || fmt == 2) {
++			if (fmt == 1 && printed)
+ 				putchar(',');
+ 			fputs("{\"path\":", stdout);
+ 			json_str(recs[i].path);
+@@ -347,14 +373,17 @@
+ 				printf(",\"eol\":\"%s\",\"final_newline\":%s",
+ 						eol, final_nl ? "true" : "false");
+ 			}
+-			putchar('}');
++			if (fmt == 2)
++				fputs("}\n", stdout);
++			else
++				putchar('}');
+ 		} else {
+ 			puts(recs[i].path);
+ 		}
+ 		printed++;
+ 		last = recs[i].path;
+ 	}
+-	if (json) {
++	if (fmt == 1) {
+ 		printf("],\"count\":%u,\"truncated\":%s,\"next\":",
+ 				printed, truncated ? "true" : "false");
+ 		if (truncated && last) {
+@@ -365,6 +394,17 @@
+ 			fputs("null", stdout);
+ 		}
+ 		printf(",\"errors\":%d}\n", had_error);
++	} else if (fmt == 2) {
++		printf("{\"schema\":1,\"status\":\"%s\",\"count\":%u,\"truncated\":%s,\"next\":",
++				had_error ? "error" : "ok", printed, truncated ? "true" : "false");
++		if (truncated && last) {
++			fputs("{\"after\":", stdout);
++			json_str(last);
++			putchar('}');
++		} else {
++			fputs("null", stdout);
++		}
++		printf(",\"errors\":%d}\n", had_error);
+ 	} else if (truncated) {
+ 		fprintf(stderr, "files: truncated=true next=--after %s\n", last ? last : "");
+ 	}
+diff --git a/miscutils/search.c b/miscutils/search.c
+--- a/miscutils/search.c
++++ b/miscutils/search.c
+@@ -16,31 +16,40 @@
+ //kbuild:lib-$(CONFIG_SEARCH) += search.o
+ 
+ //usage:#define search_trivial_usage
+-//usage:       "[-Filc] [-C N] [--glob PAT] [--max-matches N] [--max-bytes N] [-f FMT] PATTERN [PATH...]"
++//usage:       "[-FPilc] [-C N] [--glob PAT] [--max-matches N] [--max-bytes N] [-f FMT] PATTERN [PATH...]"
+ //usage:#define search_full_usage "\n\n"
+-//usage:       "Search files for PATTERN (POSIX ERE unless -F)"
++//usage:       "Search files for PATTERN (POSIX ERE unless -F or -P)"
+ //usage:     "\n	-F	PATTERN is literal"
++//usage:     "\n	-P	PATTERN is Perl-compatible regex (PCRE2)"
+ //usage:     "\n	-i	Ignore case"
+ //usage:     "\n	-l	Only print paths with a match"
+ //usage:     "\n	-c	Only print a count per file"
+ //usage:     "\n	-C N	Print N context lines"
+ //usage:     "\n	-G, --glob PAT	Only search paths matching PAT"
+ //usage:     "\n	-X, --exclude PAT	Skip paths matching PAT"
++//usage:     "\n	--no-ignore	Do not apply .gitignore rules"
+ //usage:     "\n	-m, --max-matches N	Stop after N matches (default 1000)"
+ //usage:     "\n	-B, --max-bytes N	Output budget (default 65536)"
+ //usage:     "\n	-f, --format FMT	text (default) or json (NDJSON)"
+ //usage:     "\nExit: 0 match, 1 no match, 2 usage"
+ 
+ #include "libbb.h"
++#include "json_write.h"
++#include "gitignore.h"
+ #include <fnmatch.h>
+ #include <regex.h>
++#ifdef BB_VENDOR_PCRE2
++#define PCRE2_CODE_UNIT_WIDTH 8
++#define PCRE2_STATIC
++#include "pcre2.h"
++#endif
+ 
+ #define DEF_MAX_MATCHES 1000
+ #define DEF_MAX_BYTES 65536
+ #define DEF_MAX_FILE (16 * 1024 * 1024)
+ 
+ static const char *opt_glob, *opt_excl;
+-static int literal, icase, only_files, only_count, json;
++static int literal, use_pcre, icase, only_files, only_count, json;
+ static long ctx = 0;
+ static long max_matches = DEF_MAX_MATCHES;
+ static size_t max_bytes = DEF_MAX_BYTES;
+@@ -49,26 +58,18 @@
+ static size_t out_bytes;
+ static int truncated;
+ static int had_error;
++static int no_ignore;
++static struct bb_gitignore *gi_ctx;
+ static regex_t re;
+ static int have_re;
++#ifdef BB_VENDOR_PCRE2
++static pcre2_code *pcre_re;
++static pcre2_match_data *pcre_md;
++#endif
+ 
+ static void json_str(const char *s, size_t n)
+ {
+-	size_t i;
+-
+-	putchar('"');
+-	for (i = 0; i < n; i++) {
+-		unsigned char c = (unsigned char)s[i];
+-		if (c == '"' || c == '\\') {
+-			putchar('\\');
+-			putchar(c);
+-		} else if (c == '\n') {
+-			fputs("\\n", stdout);
+-		} else if (c >= 0x20) {
+-			putchar(c);
+-		}
+-	}
+-	putchar('"');
++	bb_json_write_str_n(stdout, s, n);
+ }
+ 
+ /* Case-insensitive literal search. */
+@@ -103,6 +104,11 @@
+ 			return ci_contains(line, len, lit_pat, lit_len);
+ 		return memmem(line, len, lit_pat, lit_len) != NULL;
+ 	}
++#ifdef BB_VENDOR_PCRE2
++	if (use_pcre && pcre_re) {
++		return pcre2_match(pcre_re, (PCRE2_SPTR)line, len, 0, 0, pcre_md, NULL) >= 0;
++	}
++#endif
+ 	{
+ 		char *tmp = xmalloc(len + 1);
+ 		int r;
+@@ -126,6 +132,10 @@
+ 	if (len && memchr(data, '\0', len < 4096 ? len : 4096))
+ 		return 0; /* binary */
+ 
++	/* Fast whole-buffer literal prefilter: skip line splitting for non-matching files. */
++	if (literal && !icase && lit_len > 0 && memmem(data, len, lit_pat, lit_len) == NULL)
++		return 0;
++
+ 	starts = xmalloc(sizeof(starts[0]) * (len / 2 + 2));
+ 	starts[nlines++] = 0;
+ 	for (off = 0; off < len; off++)
+@@ -219,7 +229,7 @@
+ 	return strcmp(*(char *const *)a, *(char *const *)b);
+ }
+ 
+-static void search_path(const char *path)
++static void search_path(const char *path, const char *rel_base)
+ {
+ 	struct stat st;
+ 
+@@ -229,12 +239,20 @@
+ 		return;
+ 	}
+ 	if (S_ISDIR(st.st_mode)) {
+-		DIR *d = opendir(path);
++		DIR *d;
+ 		struct dirent *de;
+ 		char **names = NULL;
+ 		unsigned nnames = 0, k;
++		unsigned gmark = 0;
+ 
++		if (gi_ctx) {
++			gmark = bb_gitignore_mark(gi_ctx);
++			bb_gitignore_load_dir(gi_ctx, path, rel_base);
++		}
++		d = opendir(path);
+ 		if (!d) {
++			if (gi_ctx)
++				bb_gitignore_pop(gi_ctx, gmark);
+ 			bb_perror_msg("%s", path);
+ 			had_error = 1;
+ 			return;
+@@ -252,32 +270,43 @@
+ 		closedir(d);
+ 		qsort(names, nnames, sizeof(names[0]), cmp_name);
+ 		for (k = 0; k < nnames && !truncated; k++) {
+-			char *child;
++			char *child, *rel;
+ 			struct stat cst;
+ 
+ 			child = (strcmp(path, ".") == 0)
+ 				? xstrdup(names[k])
+ 				: concat_path_file(path, names[k]);
++			rel = rel_base[0] ? xasprintf("%s/%s", rel_base, names[k]) : xstrdup(names[k]);
+ 			if (lstat(child, &cst) != 0) {
+ 				bb_perror_msg("%s", child);
+ 				had_error = 1;
+ 				free(child);
++				free(rel);
+ 				continue;
+ 			}
++			if (gi_ctx && bb_gitignore_match(gi_ctx, rel, S_ISDIR(cst.st_mode))) {
++				free(child);
++				free(rel);
++				continue;
++			}
+ 			/* Exclude applies to everything; --glob only decides which
+ 			 * files to search, never which directories to enter. */
+ 			if ((opt_excl && fnmatch(opt_excl, child, 0) == 0)
+ 			 || (opt_glob && !S_ISDIR(cst.st_mode)
+ 			     && fnmatch(opt_glob, child, 0) != 0)) {
+ 				free(child);
++				free(rel);
+ 				continue;
+ 			}
+-			search_path(child);
++			search_path(child, rel);
+ 			free(child);
++			free(rel);
+ 		}
+ 		for (k = 0; k < nnames; k++)
+ 			free(names[k]);
+ 		free(names);
++		if (gi_ctx)
++			bb_gitignore_pop(gi_ctx, gmark);
+ 		return;
+ 	}
+ 	if (!S_ISREG(st.st_mode))
+@@ -316,6 +345,7 @@
+ 	const char *pattern;
+ 	unsigned opts;
+ 	static const char search_longopts[] ALIGN1 =
++		"pcre\0"        No_argument       "P"
+ 		"glob\0"        Required_argument "G"
+ 		"exclude\0"     Required_argument "X"
+ 		"max-matches\0" Required_argument "m"
+@@ -324,12 +354,24 @@
+ 		;
+ 
+ 	xfunc_error_retval = 2;
+-	opts = getopt32long(argv, "FilcC:G:X:m:B:f:", search_longopts,
++	{
++		int k, j = 1;
++		for (k = 1; argv[k]; k++) {
++			if (strcmp(argv[k], "--no-ignore") == 0) {
++				no_ignore = 1;
++				continue;
++			}
++			argv[j++] = argv[k];
++		}
++		argv[j] = NULL;
++	}
++	opts = getopt32long(argv, "FPilcC:G:X:m:B:f:", search_longopts,
+ 			&opt_c, &opt_g, &opt_x, &opt_m, &opt_B, &opt_f);
+ 	literal = (opts & (1 << 0)) != 0;   /* F */
+-	icase = (opts & (1 << 1)) != 0;     /* i */
+-	only_files = (opts & (1 << 2)) != 0; /* l */
+-	only_count = (opts & (1 << 3)) != 0; /* c */
++	use_pcre = (opts & (1 << 1)) != 0;  /* P */
++	icase = (opts & (1 << 2)) != 0;     /* i */
++	only_files = (opts & (1 << 3)) != 0; /* l */
++	only_count = (opts & (1 << 4)) != 0; /* c */
+ 	ctx = 0;
+ 	if (opt_c)
+ 		ctx = atoi(opt_c);
+@@ -352,14 +394,32 @@
+ 	lit_pat = pattern;
+ 	lit_len = strlen(pattern);
+ 	if (!literal) {
+-		int flags = REG_EXTENDED | REG_NOSUB | (icase ? REG_ICASE : 0);
+-		int r = regcomp(&re, pattern, flags);
+-		if (r != 0) {
+-			char buf[128];
+-			regerror(r, &re, buf, sizeof(buf));
+-			bb_error_msg_and_die("%s", buf);
++		if (use_pcre) {
++#ifdef BB_VENDOR_PCRE2
++			int errnum = 0;
++			PCRE2_SIZE erroff = 0;
++			uint32_t pflags = PCRE2_UTF | (icase ? PCRE2_CASELESS : 0);
++			pcre_re = pcre2_compile((PCRE2_SPTR)pattern, PCRE2_ZERO_TERMINATED,
++					pflags, &errnum, &erroff, NULL);
++			if (!pcre_re) {
++				PCRE2_UCHAR errbuf[128];
++				pcre2_get_error_message(errnum, errbuf, sizeof(errbuf));
++				bb_error_msg_and_die("pcre2 error at %u: %s", (unsigned)erroff, (char *)errbuf);
++			}
++			pcre_md = pcre2_match_data_create_from_pattern(pcre_re, NULL);
++#else
++			bb_error_msg_and_die("-P requires PCRE2 support");
++#endif
++		} else {
++			int flags = REG_EXTENDED | REG_NOSUB | (icase ? REG_ICASE : 0);
++			int r = regcomp(&re, pattern, flags);
++			if (r != 0) {
++				char buf[128];
++				regerror(r, &re, buf, sizeof(buf));
++				bb_error_msg_and_die("%s", buf);
++			}
++			have_re = 1;
+ 		}
+-		have_re = 1;
+ 	}
+ 	if (!argv[1]) {
+ 		static char *dot[] = { (char *)".", NULL };
+@@ -367,10 +427,18 @@
+ 	} else {
+ 		argv++;
+ 	}
++	if (!no_ignore)
++		gi_ctx = bb_gitignore_new();
+ 	for (; *argv && !truncated; argv++)
+-		search_path(*argv);
++		search_path(*argv, "");
++	bb_gitignore_free(gi_ctx);
++	gi_ctx = NULL;
+ 	if (have_re)
+ 		regfree(&re);
++#ifdef BB_VENDOR_PCRE2
++	if (pcre_md) { pcre2_match_data_free(pcre_md); pcre_md = NULL; }
++	if (pcre_re) { pcre2_code_free(pcre_re); pcre_re = NULL; }
++#endif
+ 	if (json) {
+ 		printf("{\"schema\":1,\"status\":\"%s\",\"matches\":%ld,\"truncated\":%s,\"errors\":%d}\n",
+ 				had_error ? "error" : "ok", nmatch,
+diff --git a/miscutils/snapshot.c b/miscutils/snapshot.c
+--- a/miscutils/snapshot.c
++++ b/miscutils/snapshot.c
+@@ -17,15 +17,18 @@
+ //kbuild:lib-$(CONFIG_SNAPSHOT) += snapshot.o
+ 
+ //usage:#define snapshot_trivial_usage
+-//usage:       "[-d DIR] [-o FILE] [--diff A B] [--format json]"
++//usage:       "[-d DIR] [-o FILE] [--diff A B] [--no-ignore] [--format json]"
+ //usage:#define snapshot_full_usage "\n\n"
+ //usage:       "Hash a tree, or diff two saved snapshots\n"
+ //usage:     "\n	-d DIR	Tree to walk (default: .)"
+ //usage:     "\n	-o FILE	Write the snapshot to FILE instead of stdout"
+ //usage:     "\n	--diff A B	Compare two snapshot files"
++//usage:     "\n	--no-ignore	Do not apply .gitignore rules"
+ //usage:     "\n	--format json	Structured output (schema 1)"
+ 
+ #include "libbb.h"
++#include "json_write.h"
++#include "gitignore.h"
+ 
+ static const char snap_longopts[] ALIGN1 =
+ 	"dir\0"    Required_argument "d"
+@@ -83,18 +86,25 @@
+ 	bin2hex(out64, (char *)res, 32);
+ }
+ 
+-static void walk(struct entlist *l, const char *base, const char *rel, int depth)
++static void walk(struct entlist *l, struct bb_gitignore *gi, const char *base, const char *rel, int depth)
+ {
+ 	DIR *d;
+ 	struct dirent *de;
+ 	char *dirpath = rel[0] ? xasprintf("%s/%s", base, rel) : xstrdup(base);
++	unsigned gmark = 0;
+ 
+ 	if (depth > 32) {
+ 		free(dirpath);
+ 		return;
+ 	}
++	if (gi) {
++		gmark = bb_gitignore_mark(gi);
++		bb_gitignore_load_dir(gi, dirpath, rel);
++	}
+ 	d = opendir(dirpath);
+ 	if (!d) {
++		if (gi)
++			bb_gitignore_pop(gi, gmark);
+ 		free(dirpath);
+ 		return;
+ 	}
+@@ -114,8 +124,13 @@
+ 			free(child_rel);
+ 			continue;
+ 		}
++		if (gi && bb_gitignore_match(gi, child_rel, S_ISDIR(st.st_mode))) {
++			free(full);
++			free(child_rel);
++			continue;
++		}
+ 		if (S_ISDIR(st.st_mode)) {
+-			walk(l, base, child_rel, depth + 1);
++			walk(l, gi, base, child_rel, depth + 1);
+ 			free(child_rel);
+ 		} else if (S_ISREG(st.st_mode)) {
+ 			char h[65];
+@@ -128,6 +143,8 @@
+ 		free(full);
+ 	}
+ 	closedir(d);
++	if (gi)
++		bb_gitignore_pop(gi, gmark);
+ 	free(dirpath);
+ }
+ 
+@@ -154,16 +171,7 @@
+ 
+ static void json_str(const char *s)
+ {
+-	putchar('"');
+-	for (; *s; s++) {
+-		if (*s == '"' || *s == '\\')
+-			printf("\\%c", *s);
+-		else if ((unsigned char)*s < 0x20)
+-			printf("\\u%04x", (unsigned char)*s);
+-		else
+-			putchar(*s);
+-	}
+-	putchar('"');
++	bb_json_write_str(stdout, s);
+ }
+ 
+ int snapshot_main_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+@@ -171,11 +179,22 @@
+ {
+ 	const char *opt_dir = NULL, *opt_out = NULL, *opt_diff = NULL, *opt_fmt = NULL;
+ 	struct entlist l = { NULL, 0, 0 };
+-	int json_out, rc = 0;
++	int json_out, no_ignore = 0, rc = 0;
+ 	unsigned i;
+ 	FILE *out;
+ 
+ 	xfunc_error_retval = 2;
++	{
++		int k, j = 1;
++		for (k = 1; argv[k]; k++) {
++			if (strcmp(argv[k], "--no-ignore") == 0) {
++				no_ignore = 1;
++				continue;
++			}
++			argv[j++] = argv[k];
++		}
++		argv[j] = NULL;
++	}
+ 	getopt32long(argv, "d:o:D:F:", snap_longopts, &opt_dir, &opt_out, &opt_diff, &opt_fmt);
+ 	xfunc_error_retval = 1;   /* past option parsing: failures are operational */
+ 	json_out = opt_fmt && strcmp(opt_fmt, "json") == 0;
+@@ -271,7 +290,15 @@
+ 			fflush_stdout_and_exit(1);
+ 		}
+ 	}
+-	walk(&l, opt_dir ? opt_dir : ".", "", 0);
++	{
++		struct bb_gitignore *gi = NULL;
++		if (!no_ignore) {
++			gi = bb_gitignore_new();
++			bb_gitignore_add_vcs_defaults(gi);
++		}
++		walk(&l, gi, opt_dir ? opt_dir : ".", "", 0);
++		bb_gitignore_free(gi);
++	}
+ 	qsort(l.v, l.n, sizeof(l.v[0]), cmp_ent);
+ 
+ 	out = opt_out ? xfopen_for_write(opt_out) : stdout;
+diff --git a/miscutils/waitfor.c b/miscutils/waitfor.c
+--- a/miscutils/waitfor.c
++++ b/miscutils/waitfor.c
+@@ -15,15 +15,17 @@
+ //kbuild:lib-$(CONFIG_WAITFOR) += waitfor.o
+ 
+ //usage:#define waitfor_trivial_usage
+-//usage:       "[-T SECS] {--file PATH | --tcp HOST:PORT | --unix PATH | --http URL}"
++//usage:       "[-T SECS] {--file PATH | --tcp HOST:PORT | --unix PATH | --http URL | --glob PAT | --exec CMD | --file-match PATH --literal STR}"
+ //usage:#define waitfor_full_usage "\n\n"
+ //usage:       "Wait until a readiness condition holds, or the deadline expires"
+ //usage:     "\n	-f, --file PATH		Wait for PATH to exist"
+ //usage:     "\n	-t, --tcp HOST:PORT	Wait for a TCP connect to succeed"
+ //usage:     "\n	-u, --unix PATH		Wait for a unix socket to accept"
+-//usage:     "\n	-H, --http URL		Wait for an HTTP status (http:// only)"
++//usage:     "\n	-H, --http URL		Wait for an HTTP/HTTPS status (in-tree TLS)"
+ //usage:     "\n	-G, --glob PATTERN	Wait for a path matching PATTERN to exist"
+ //usage:     "\n	-x, --exec CMD		Wait until CMD exits 0"
++//usage:     "\n	--file-match PATH	Wait for --literal STR to appear in PATH"
++//usage:     "\n	--literal STR		Literal text to match in --file-match PATH"
+ //usage:     "\n	-e, --expect CODE	Expected HTTP status (default 200)"
+ //usage:     "\n	-T, --timeout SECS	Overall deadline (default 20)"
+ //usage:     "\n	-i, --interval MS	Initial poll interval (default 20)"
+@@ -31,12 +33,13 @@
+ //usage:     "\n"
+ //usage:     "\nExit: 0 ready, 3 timeout/cancelled, 1 invalid input, 2 usage error"
+ //usage:     "\nA TCP connect proves the port accepts connections, not that the"
+-//usage:     "\napplication behind it is ready. https:// needs wget --spider."
++//usage:     "\napplication behind it is ready."
+ 
+ #include <sys/un.h>
+ #include <glob.h>
+ #include <sys/wait.h>
+ #include "libbb.h"
++#include "json_write.h"
+ 
+ enum {
+ 	DEFAULT_TIMEOUT_MS = 20000,
+@@ -50,11 +53,14 @@
+ 	const char *file;
+ 	const char *unix_path;
+ 	const char *http;
++	const char *file_match;
++	const char *literal;
+ 	const char *target;
+ 	char *host;
+ 	char *path;
+ 	int port;
+-	int kind;           /* 0 file, 1 tcp, 2 unix, 3 http */
++	int is_https;
++	int kind;           /* 0 file, 1 tcp, 2 unix, 3 http, 4 glob, 5 exec, 6 file-match */
+ 	long expect;
+ 	long timeout_ms;
+ 	long interval_ms;
+@@ -75,19 +81,7 @@
+ 
+ static void json_str(const char *s)
+ {
+-	putchar('"');
+-	for (; *s; s++) {
+-		unsigned char c = (unsigned char)*s;
+-		if (c == '"' || c == '\\') {
+-			putchar('\\');
+-			putchar(c);
+-		} else if (c == '\n') {
+-			fputs("\\n", stdout);
+-		} else if (c >= 0x20) {
+-			putchar(c);
+-		}
+-	}
+-	putchar('"');
++	bb_json_write_str(stdout, s);
+ }
+ 
+ static int wait_file(const char *path)
+@@ -97,6 +91,28 @@
+ 	return stat(path, &st) == 0;
+ }
+ 
++static int wait_file_match(const char *path, const char *lit)
++{
++	int fd;
++	size_t len = 0, llen;
++	char *buf;
++	int hit = 0;
++
++	if (!path || !lit || !*lit)
++		return 0;
++	fd = open(path, O_RDONLY);
++	if (fd < 0)
++		return 0;
++	llen = strlen(lit);
++	buf = bb_read_fd_all(fd, 16 * 1024 * 1024, &len);
++	close(fd);
++	if (buf) {
++		hit = (len >= llen && memmem(buf, len, lit, llen) != NULL);
++		free(buf);
++	}
++	return hit;
++}
++
+ /* Connect with its own timeout, so a single attempt cannot eat the deadline. */
+ static int wait_unix(const char *path)
+ {
+@@ -196,57 +212,122 @@
+ 	}
+ 	free(lsa);
+ 
+-	snprintf(req, sizeof(req),
+-			"GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n"
+-			"User-Agent: busybox-waitfor\r\n\r\n",
+-			o->path, o->host);
+-	need = strlen(req);
+-	off = 0;
+-	while (off < need) {
+-		r = write(fd, req + off, need - off);
+-		if (r < 0) {
+-			if (errno == EINTR)
+-				continue;
++	{
++		pid_t tls_pid = -1;
++		int iofd = fd;
++
++#if ENABLE_TLS
++		if (o->is_https) {
++			int sp[2];
++			if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) {
++				close(fd);
++				return 0;
++			}
++			/* Clear O_NONBLOCK for TLS helper */
++			fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
++			fflush_all();
++			tls_pid = fork();
++			if (tls_pid < 0) {
++				close(sp[0]);
++				close(sp[1]);
++				close(fd);
++				return 0;
++			}
++			if (tls_pid == 0) {
++				tls_state_t *tls;
++				int nul;
++				close(sp[0]);
++				xmove_fd(sp[1], 0);
++				xdup2(0, 1);
++				nul = open("/dev/null", O_WRONLY);
++				if (nul >= 0) {
++					dup2(nul, 2);
++					if (nul > 2) close(nul);
++				}
++				tls = new_tls_state();
++				tls->ifd = tls->ofd = fd;
++				tls_handshake(tls, o->host);
++				tls_run_copy_loop(tls, TLSLOOP_EXIT_ON_LOCAL_EOF);
++				_exit(0);
++			}
++			close(sp[1]);
+ 			close(fd);
+-			return 0;
++			iofd = sp[0];
+ 		}
+-		off += (size_t)r;
+-	}
+-
+-	tv.tv_sec = timeout_ms / 1000;
+-	tv.tv_usec = (timeout_ms % 1000) * 1000;
+-	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+-
+-	buf = xmalloc(HTTP_MAX_HEADER);
+-	buf[0] = '\0';
+-	while (used < HTTP_MAX_HEADER - 1) {
+-		r = read(fd, buf + used, HTTP_MAX_HEADER - 1 - used);
+-		if (r <= 0)
+-			break;
+-		used += (size_t)r;
++#endif
++		snprintf(req, sizeof(req),
++				"GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n"
++				"User-Agent: busybox-waitfor\r\n\r\n",
++				o->path, o->host);
++		need = strlen(req);
++		off = 0;
++		while (off < need) {
++			r = write(iofd, req + off, need - off);
++			if (r < 0) {
++				if (errno == EINTR)
++					continue;
++				close(iofd);
++				if (tls_pid > 0) {
++					kill(tls_pid, SIGKILL);
++					waitpid(tls_pid, NULL, 0);
++				}
++				return 0;
++			}
++			off += (size_t)r;
++		}
++
++		tv.tv_sec = timeout_ms / 1000;
++		tv.tv_usec = (timeout_ms % 1000) * 1000;
++		setsockopt(iofd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++
++		buf = xmalloc(HTTP_MAX_HEADER);
++		buf[0] = '\0';
++		while (used < HTTP_MAX_HEADER - 1) {
++			struct pollfd rpfd = { iofd, POLLIN, 0 };
++			if (poll(&rpfd, 1, timeout_ms) <= 0)
++				break;
++			r = read(iofd, buf + used, HTTP_MAX_HEADER - 1 - used);
++			if (r <= 0)
++				break;
++			used += (size_t)r;
++			buf[used] = '\0';
++			if (strstr(buf, "\r\n\r\n") || strstr(buf, "\n\n"))
++				break;
++		}
+ 		buf[used] = '\0';
+-		if (strstr(buf, "\r\n\r\n") || strstr(buf, "\n\n"))
+-			break;
++		if (used > 5 && strncmp(buf, "HTTP/", 5) == 0) {
++			const char *sp = strchr(buf, ' ');
++			if (sp)
++				status = atoi(sp + 1);
++		}
++		close(iofd);
++		if (tls_pid > 0) {
++			kill(tls_pid, SIGKILL);
++			waitpid(tls_pid, NULL, 0);
++		}
++		free(buf);
+ 	}
+-	buf[used] = '\0';
+-	if (used > 5 && strncmp(buf, "HTTP/", 5) == 0) {
+-		const char *sp = strchr(buf, ' ');
+-		if (sp)
+-			status = atoi(sp + 1);
+-	}
+-	close(fd);
+-	free(buf);
+ 	return status;
+ }
+ 
+-/* host, port and path out of http://HOST[:PORT]/PATH */
++/* host, port and path out of http[s]://HOST[:PORT]/PATH */
+ static void parse_http(struct opts *o)
+ {
+-	const char *p = o->http + 7;    /* past "http://" */
+-	const char *slash = strchr(p, '/');
+-	const char *colon = strchr(p, ':');
++	const char *p;
++	const char *slash, *colon;
+ 
+-	o->port = 80;
++	if (strncmp(o->http, "https://", 8) == 0) {
++		o->is_https = 1;
++		p = o->http + 8;
++		o->port = 443;
++	} else {
++		o->is_https = 0;
++		p = o->http + 7;
++		o->port = 80;
++	}
++	slash = strchr(p, '/');
++	colon = strchr(p, ':');
++
+ 	if (colon && (!slash || colon < slash)) {
+ 		o->host = xstrndup(p, (size_t)(colon - p));
+ 		o->port = atoi(colon + 1);
+@@ -271,6 +352,8 @@
+ 	char *opt_timeout = NULL;
+ 	char *opt_interval = NULL;
+ 	char *opt_fmt = NULL;
++	char *opt_fmatch = NULL;
++	char *opt_literal = NULL;
+ 	unsigned opts;
+ 	struct opts o;
+ 	unsigned long long deadline, start;
+@@ -291,6 +374,21 @@
+ 		;
+ 
+ 	xfunc_error_retval = 2;
++	{
++		int k, j = 1;
++		for (k = 1; argv[k]; k++) {
++			if (strcmp(argv[k], "--file-match") == 0 && argv[k + 1]) {
++				opt_fmatch = argv[++k];
++				continue;
++			}
++			if (strcmp(argv[k], "--literal") == 0 && argv[k + 1]) {
++				opt_literal = argv[++k];
++				continue;
++			}
++			argv[j++] = argv[k];
++		}
++		argv[j] = NULL;
++	}
+ 
+ 	opts = getopt32long(argv, "f:t:u:H:G:x:e:T:i:F:", waitfor_longopts,
+ 			&opt_file, &opt_tcp, &opt_unix, &opt_http, &opt_glob, &opt_exec, &opt_expect,
+@@ -324,15 +422,22 @@
+ 	if (o.interval_ms > MAX_INTERVAL_MS)
+ 		o.interval_ms = MAX_INTERVAL_MS;
+ 
+-	if ((!!opt_file + !!opt_tcp + !!opt_unix + !!opt_http + !!opt_glob + !!opt_exec) != 1)
+-		bb_error_msg_and_die("exactly one of --file/--tcp/--unix/--http/--glob/--exec is required");
++	if ((!!opt_file + !!opt_tcp + !!opt_unix + !!opt_http + !!opt_glob + !!opt_exec + !!opt_fmatch) != 1)
++		bb_error_msg_and_die("exactly one of --file/--tcp/--unix/--http/--glob/--exec/--file-match is required");
+ 
+ 	o.file = opt_file;
+ 	o.unix_path = opt_unix;
+ 	o.http = opt_http;
++	o.file_match = opt_fmatch;
++	o.literal = opt_literal;
+ 	if (opt_file) {
+ 		o.kind = 0;
+ 		o.target = opt_file;
++	} else if (opt_fmatch) {
++		if (!opt_literal || !*opt_literal)
++			bb_error_msg_and_die("--file-match requires --literal STR");
++		o.kind = 6;
++		o.target = opt_fmatch;
+ 	} else if (opt_glob) {
+ 		o.kind = 4;
+ 		o.target = opt_glob;
+@@ -343,9 +448,12 @@
+ 		o.kind = 2;
+ 		o.target = opt_unix;
+ 	} else if (opt_http) {
+-		if (strncmp(opt_http, "http://", 7) != 0)
+-			bb_error_msg_and_die("only http:// is handled here; "
+-					"use `wget --spider` for https://");
++		if (strncmp(opt_http, "http://", 7) != 0
++#if ENABLE_TLS
++		 && strncmp(opt_http, "https://", 8) != 0
++#endif
++		)
++			bb_error_msg_and_die("URL must start with http:// or https://");
+ 		o.kind = 3;
+ 		o.target = opt_http;
+ 		parse_http(&o);
+@@ -362,7 +470,7 @@
+ 		o.target = xasprintf("%s:%d", o.host, o.port);
+ 	}
+ 
+-	bb_signals((1 << (SIGINT - 1)) | (1 << (SIGTERM - 1)), on_sig);
++	bb_signals((1 << SIGINT) | (1 << SIGTERM), on_sig);
+ 
+ 	start = monotonic_us();
+ 	deadline = start + (unsigned long long)o.timeout_ms * 1000ULL;
+@@ -380,6 +488,7 @@
+ 		case 0: ready = wait_file(o.file); break;
+ 		case 1: ready = wait_tcp(o.host, o.port, CONNECT_TIMEOUT_MS); break;
+ 		case 2: ready = wait_unix(o.unix_path); break;
++		case 6: ready = wait_file_match(o.file_match, o.literal); break;
+ 		case 5: {
+ 			pid_t pid;
+ 			int st;
+@@ -442,11 +551,11 @@
+ 				ready ? "true" : "false",
+ 				o.kind == 0 ? "file" : o.kind == 1 ? "tcp" :
+ 				o.kind == 2 ? "unix" : o.kind == 4 ? "glob" :
+-				o.kind == 5 ? "exec" : "http");
++				o.kind == 5 ? "exec" : o.kind == 6 ? "file-match" : "http");
+ 		json_str(o.target);
+ 		printf(",\"attempts\":%ld,\"elapsed_ms\":%ld", attempt, elapsed_ms);
+ 		if (o.kind == 3)
+-			printf(",\"status\":%d,\"expect\":%ld", last_status, o.expect);
++			printf(",\"http_status\":%d,\"expect\":%ld", last_status, o.expect);
+ 		if (!ready)
+ 			printf(",\"code\":\"%s\"",
+ 					bb_got_signal ? "CANCELLED" : "TIMEOUT");
+@@ -456,7 +565,7 @@
+ 				ready ? "true" : "false",
+ 				o.kind == 0 ? "file" : o.kind == 1 ? "tcp" :
+ 				o.kind == 2 ? "unix" : o.kind == 4 ? "glob" :
+-				o.kind == 5 ? "exec" : "http",
++				o.kind == 5 ? "exec" : o.kind == 6 ? "file-match" : "http",
+ 				o.target, attempt, elapsed_ms);
+ 		if (o.kind == 3)
+ 			printf(" status=%d expect=%ld", last_status, o.expect);
+diff --git a/miscutils/outline.c b/miscutils/outline.c
+--- a/miscutils/outline.c
++++ b/miscutils/outline.c
+@@ -19,16 +19,32 @@
+ //kbuild:lib-$(CONFIG_OUTLINE) += outline.o
+ 
+ //usage:#define outline_trivial_usage
+-//usage:       "[-f FMT] FILE..."
++//usage:       "[-f FMT] [-k KIND] [-q NAME] [--imports] [--no-ast] FILE..."
+ //usage:#define outline_full_usage "\n\n"
+-//usage:       "List definitions with line, byte offset and version"
++//usage:       "List definitions with line, end_line, byte offset and version"
+ //usage:     "\n"
+-//usage:     "\n	-f FMT	text (default) or json"
++//usage:     "\n	-f, --format FMT	text (default) or json"
++//usage:     "\n	-k, --kind KIND		Only definitions of kind KIND"
++//usage:     "\n	-q, --query NAME	Only definitions whose name contains NAME"
++//usage:     "\n	-I, --imports		Include imports/includes/requires"
++//usage:     "\n	--no-ast		Use line heuristic instead of tree-sitter AST"
+ //usage:     "\n"
+ //usage:     "\nExit: 0 ok, 1 unreadable file, 2 usage error"
+ 
+ #include "libbb.h"
+ #include "json_read.h"
++#include "json_write.h"
++#ifdef BB_VENDOR_TREESITTER
++#include "tree_sitter/api.h"
++extern const TSLanguage *tree_sitter_c(void);
++extern const TSLanguage *tree_sitter_python(void);
++extern const TSLanguage *tree_sitter_javascript(void);
++extern const TSLanguage *tree_sitter_typescript(void);
++extern const TSLanguage *tree_sitter_tsx(void);
++extern const TSLanguage *tree_sitter_go(void);
++extern const TSLanguage *tree_sitter_rust(void);
++extern const TSLanguage *tree_sitter_bash(void);
++#endif
+ 
+ 
+ /* libbb has the primitives; the hex form is what both callers want. */
+@@ -47,29 +63,175 @@
+ }
+ 
+ 
+-/* A local escaper: json_read.h does not export one and this applet does not
+- * link the applets that keep a static copy. */
+ static void json_out_str(const char *s, size_t n)
+ {
+-	size_t i;
++	bb_json_write_str_n(stdout, s, n);
++}
+ 
+-	putchar('"');
+-	for (i = 0; i < n; i++) {
+-		unsigned char c = (unsigned char)s[i];
++static int ext_is(const char *path, const char *ext)
++{
++	size_t pl = strlen(path), el = strlen(ext);
++	return pl >= el && strcmp(path + pl - el, ext) == 0;
++}
+ 
+-		if (c == '"' || c == '\\') {
+-			putchar('\\'); putchar((char)c);
+-		} else if (c == '\n') {
+-			fputs("\\n", stdout);
+-		} else if (c == '\t') {
+-			fputs("\\t", stdout);
+-		} else if (c < 0x20) {
+-			printf("\\u%04x", c);
+-		} else {
+-			putchar((char)c);
++static int is_py_file(const char *path)
++{
++	return ext_is(path, ".py") || ext_is(path, ".pyi");
++}
++
++static int is_md_file(const char *path)
++{
++	return ext_is(path, ".md") || ext_is(path, ".markdown");
++}
++
++/* Estimate end line and end byte for a definition starting at (start, line_no). */
++static void find_def_span(const char *path, const char *data, size_t len,
++		size_t start, size_t line_no, const char *kind,
++		size_t *end_line_out, size_t *end_byte_out)
++{
++	size_t i = start, cur_line = line_no;
++	size_t line_end = start;
++
++	while (line_end < len && data[line_end] != '\n')
++		line_end++;
++	*end_line_out = line_no;
++	*end_byte_out = line_end;
++
++	if (strcmp(kind, "import") == 0)
++		return;
++
++	if (is_md_file(path) && strcmp(kind, "heading") == 0) {
++		/* Section extends until next heading of same or higher level */
++		unsigned lvl = 0;
++		size_t p = start;
++		while (p < line_end && (data[p] == ' ' || data[p] == '\t')) p++;
++		while (p < line_end && data[p] == '#') { lvl++; p++; }
++		i = (line_end < len) ? line_end + 1 : len;
++		while (i < len) {
++			size_t ls = i, le = i, hl = 0;
++			cur_line++;
++			while (le < len && data[le] != '\n') le++;
++			p = ls;
++			while (p < le && data[p] == '#') { hl++; p++; }
++			if (hl > 0 && hl <= lvl && p < le && data[p] == ' ') {
++				*end_line_out = cur_line - 1;
++				*end_byte_out = (ls > 0) ? ls - 1 : 0;
++				return;
++			}
++			*end_line_out = cur_line;
++			*end_byte_out = le;
++			i = (le < len) ? le + 1 : len;
+ 		}
++		return;
+ 	}
+-	putchar('"');
++
++	if (is_py_file(path)) {
++		/* Indentation-based block: ends at next non-empty, non-comment line with <= base indent */
++		size_t base_ind = 0;
++		while (start + base_ind < line_end && (data[start + base_ind] == ' ' || data[start + base_ind] == '\t'))
++			base_ind++;
++		i = (line_end < len) ? line_end + 1 : len;
++		while (i < len) {
++			size_t ls = i, le = i, ind = 0;
++			cur_line++;
++			while (le < len && data[le] != '\n') le++;
++			while (ls + ind < le && (data[ls + ind] == ' ' || data[ls + ind] == '\t'))
++				ind++;
++			if (ls + ind < le && data[ls + ind] != '#') {
++				if (ind <= base_ind)
++					return;
++				*end_line_out = cur_line;
++				*end_byte_out = le;
++			}
++			i = (le < len) ? le + 1 : len;
++		}
++		return;
++	}
++
++	/* Brace-delimited languages (C/C++/JS/TS/Go/Rust/Java/Shell): scan up to 64 KB */
++	{
++		int depth = 0, seen_brace = 0, in_str = 0, in_chr = 0, in_lc = 0, in_bc = 0;
++		size_t limit = len;
++		if (limit > start + 65536)
++			limit = start + 65536;
++		for (i = start; i < limit; i++) {
++			char c = data[i];
++			if (c == '\n') {
++				cur_line++;
++				in_lc = 0;
++				if (!seen_brace && cur_line > line_no + 8)
++					return;
++				continue;
++			}
++			if (in_lc) continue;
++			if (in_bc) {
++				if (c == '*' && i + 1 < limit && data[i + 1] == '/') {
++					in_bc = 0;
++					i++;
++				}
++				continue;
++			}
++			if (in_str) {
++				if (c == '\\' && i + 1 < limit) { i++; continue; }
++				if (c == '"') in_str = 0;
++				continue;
++			}
++			if (in_chr) {
++				if (c == '\\' && i + 1 < limit) { i++; continue; }
++				if (c == '\'') in_chr = 0;
++				continue;
++			}
++			if (c == '/' && i + 1 < limit && data[i + 1] == '/') { in_lc = 1; i++; continue; }
++			if (c == '/' && i + 1 < limit && data[i + 1] == '*') { in_bc = 1; i++; continue; }
++			if (c == '"') { in_str = 1; continue; }
++			if (c == '\'') { in_chr = 1; continue; }
++			if (c == '{') {
++				depth++;
++				seen_brace = 1;
++			} else if (c == '}' && seen_brace) {
++				depth--;
++				if (depth <= 0) {
++					*end_line_out = cur_line;
++					*end_byte_out = i + 1;
++					return;
++				}
++			}
++		}
++	}
++}
++
++static const char *import_of(const char *line, size_t len, const char **name, size_t *name_len)
++{
++	const char *p = line, *end = line + len;
++	while (p < end && (*p == ' ' || *p == '\t')) p++;
++	if (p >= end)
++		return NULL;
++	if ((size_t)(end - p) > 9 && strncmp(p, "#include ", 9) == 0) {
++		p += 9;
++		while (p < end && (*p == ' ' || *p == '\t')) p++;
++		*name = p;
++		*name_len = (size_t)(end - p);
++		return "import";
++	}
++	if ((size_t)(end - p) > 7 && strncmp(p, "import ", 7) == 0) {
++		p += 7;
++		*name = p;
++		*name_len = (size_t)(end - p);
++		return "import";
++	}
++	if ((size_t)(end - p) > 5 && strncmp(p, "from ", 5) == 0 && memmem(p, (size_t)(end - p), " import ", 8)) {
++		p += 5;
++		*name = p;
++		*name_len = (size_t)(end - p);
++		return "import";
++	}
++	if ((size_t)(end - p) > 4 && strncmp(p, "use ", 4) == 0 && memchr(p, ';', (size_t)(end - p))) {
++		p += 4;
++		*name = p;
++		*name_len = (size_t)(end - p);
++		return "import";
++	}
++	return NULL;
+ }
+ 
+ enum { MAX_DEFS = 4000 };
+@@ -313,23 +475,417 @@
+ 			*name = id;
+ 			*name_len = (size_t)(id_end - id);
+ 			return "function";
++		}
++	}
++}
++
++#ifdef BB_VENDOR_TREESITTER
++struct ts_emit_ctx {
++	const char *data;
++	size_t len;
++	int json;
++	int want_imports;
++	const char *opt_kind;
++	const char *opt_query;
++	size_t defs;
++};
++
++static const TSLanguage *ts_lang_for_path(const char *path)
++{
++	if (ext_is(path, ".c") || ext_is(path, ".h"))
++		return tree_sitter_c();
++	if (ext_is(path, ".py") || ext_is(path, ".pyi"))
++		return tree_sitter_python();
++	if (ext_is(path, ".js") || ext_is(path, ".jsx") || ext_is(path, ".mjs") || ext_is(path, ".cjs"))
++		return tree_sitter_javascript();
++	if (ext_is(path, ".ts") || ext_is(path, ".mts") || ext_is(path, ".cts"))
++		return tree_sitter_typescript();
++	if (ext_is(path, ".tsx"))
++		return tree_sitter_tsx();
++	if (ext_is(path, ".go"))
++		return tree_sitter_go();
++	if (ext_is(path, ".rs"))
++		return tree_sitter_rust();
++	if (ext_is(path, ".sh") || ext_is(path, ".bash"))
++		return tree_sitter_bash();
++	return NULL;
++}
++
++static void ts_emit_def(struct ts_emit_ctx *ctx, const char *kind,
++		TSNode span_node, const char *name, size_t name_len)
++{
++	TSPoint sp, ep;
++	uint32_t sb, eb;
++
++	if (!name || name_len == 0 || ctx->defs >= MAX_DEFS)
++		return;
++	if (ctx->opt_kind && strcmp(kind, ctx->opt_kind) != 0)
++		return;
++	if (ctx->opt_query) {
++		size_t ql = strlen(ctx->opt_query);
++		if (ql > name_len || memmem(name, name_len, ctx->opt_query, ql) == NULL)
++			return;
++	}
++	sp = ts_node_start_point(span_node);
++	ep = ts_node_end_point(span_node);
++	sb = ts_node_start_byte(span_node);
++	eb = ts_node_end_byte(span_node);
++	if (ctx->json) {
++		printf("%s{\"kind\":\"%s\",\"line\":%u,\"end_line\":%u,\"byte\":%u,\"end_byte\":%u,\"name\":",
++				ctx->defs ? "," : "", kind,
++				(unsigned)(sp.row + 1), (unsigned)(ep.row + 1),
++				(unsigned)sb, (unsigned)eb);
++		json_out_str(name, name_len);
++		putchar('}');
++	} else {
++		printf("%u:%s:%u:%.*s\n", (unsigned)(sp.row + 1), kind,
++				(unsigned)sb, (int)name_len, name);
++	}
++	ctx->defs++;
++}
++
++static TSNode ts_find_c_decl_ident(TSNode n)
++{
++	int guard = 16;
++
++	while (!ts_node_is_null(n) && guard-- > 0) {
++		const char *t = ts_node_type(n);
++		if (strcmp(t, "identifier") == 0 || strcmp(t, "type_identifier") == 0 || strcmp(t, "field_identifier") == 0)
++			return n;
++		{
++			TSNode d = ts_node_child_by_field_name(n, "declarator", 10);
++			if (!ts_node_is_null(d)) {
++				n = d;
++				continue;
++			}
++		}
++		{
++			uint32_t i, nc = ts_node_named_child_count(n);
++			TSNode found = {0};
++			for (i = 0; i < nc; i++) {
++				TSNode ch = ts_node_named_child(n, i);
++				const char *ct = ts_node_type(ch);
++				if (strcmp(ct, "identifier") == 0 || strcmp(ct, "type_identifier") == 0
++				 || strcmp(ct, "function_declarator") == 0 || strcmp(ct, "pointer_declarator") == 0
++				 || strcmp(ct, "parenthesized_declarator") == 0) {
++					found = ch;
++					break;
++				}
++			}
++			if (!ts_node_is_null(found)) {
++				n = found;
++				continue;
++			}
++		}
++		break;
++	}
++	return n;
++}
++
++static void ts_node_text(const struct ts_emit_ctx *ctx, TSNode n, const char **out, size_t *out_len)
++{
++	uint32_t sb = ts_node_start_byte(n);
++	uint32_t eb = ts_node_end_byte(n);
++
++	if (sb <= eb && eb <= ctx->len) {
++		*out = ctx->data + sb;
++		*out_len = (size_t)(eb - sb);
++	} else {
++		*out = NULL;
++		*out_len = 0;
++	}
++}
++
++static void ts_walk(struct ts_emit_ctx *ctx, TSNode node, int depth)
++{
++	const char *t;
++	uint32_t i, nc;
++
++	if (ts_node_is_null(node) || depth > 32 || ctx->defs >= MAX_DEFS)
++		return;
++
++	t = ts_node_type(node);
++
++	/* Graceful fallback on syntax-error / unknown-directive nodes (e.g., mixed-language
++	 * snippets or Markdown headings inside .c files): run line heuristic on those lines. */
++	if (strcmp(t, "ERROR") == 0 || strcmp(t, "preproc_call") == 0 || (depth == 1 && ts_node_has_error(node))) {
++		uint32_t sb = ts_node_start_byte(node);
++		uint32_t eb = ts_node_end_byte(node);
++		size_t pos = sb, line_no = ts_node_start_point(node).row + 1;
++		while (pos > 0 && ctx->data[pos - 1] != '\n')
++			pos--;
++		while (pos < eb && pos < ctx->len && ctx->defs < MAX_DEFS) {
++			size_t ls = pos, le = pos;
++			const char *name = NULL, *kind;
++			size_t name_len = 0;
++			while (le < ctx->len && ctx->data[le] != '\n')
++				le++;
++			kind = kind_of("", ctx->data + ls, le - ls, &name, &name_len);
++			if (kind && name && name_len > 0) {
++				int ok = 1;
++				if (ctx->opt_kind && strcmp(kind, ctx->opt_kind) != 0)
++					ok = 0;
++				if (ok && ctx->opt_query) {
++					size_t ql = strlen(ctx->opt_query);
++					if (ql > name_len || memmem(name, name_len, ctx->opt_query, ql) == NULL)
++						ok = 0;
++				}
++				if (ok) {
++					size_t end_line = line_no, end_byte = le;
++					find_def_span("", ctx->data, ctx->len, ls, line_no, kind, &end_line, &end_byte);
++					if (ctx->json) {
++						printf("%s{\"kind\":\"%s\",\"line\":%u,\"end_line\":%u,\"byte\":%u,\"end_byte\":%u,\"name\":",
++								ctx->defs ? "," : "", kind, (unsigned)line_no, (unsigned)end_line,
++								(unsigned)ls, (unsigned)end_byte);
++						json_out_str(name, name_len);
++						putchar('}');
++					} else {
++						printf("%u:%s:%u:%.*s\n", (unsigned)line_no, kind,
++								(unsigned)ls, (int)name_len, name);
++					}
++					ctx->defs++;
++				}
++			}
++			pos = (le < ctx->len) ? le + 1 : ctx->len;
++			line_no++;
+ 		}
++		return;
+ 	}
++
++	/* Imports (when -I / --imports requested) */
++	if (ctx->want_imports && (
++	    strcmp(t, "preproc_include") == 0
++	 || strcmp(t, "import_statement") == 0
++	 || strcmp(t, "import_from_statement") == 0
++	 || strcmp(t, "import_declaration") == 0
++	 || strcmp(t, "use_declaration") == 0)) {
++		const char *s;
++		size_t sl;
++		ts_node_text(ctx, node, &s, &sl);
++		/* Strip trailing newline/semicolon and limit to first line */
++		{
++			const char *nl = s ? memchr(s, '\n', sl) : NULL;
++			if (nl) sl = (size_t)(nl - s);
++		}
++		ts_emit_def(ctx, "import", node, s, sl);
++		return;
++	}
++
++	/* Functions / methods */
++	if (strcmp(t, "function_definition") == 0
++	 || strcmp(t, "function_declaration") == 0
++	 || strcmp(t, "generator_function_declaration") == 0
++	 || strcmp(t, "method_definition") == 0
++	 || strcmp(t, "method_declaration") == 0
++	 || strcmp(t, "function_item") == 0) {
++		TSNode name_node = ts_node_child_by_field_name(node, "name", 4);
++		if (ts_node_is_null(name_node)) {
++			TSNode decl = ts_node_child_by_field_name(node, "declarator", 10);
++			if (!ts_node_is_null(decl))
++				name_node = ts_find_c_decl_ident(decl);
++		}
++		if (!ts_node_is_null(name_node)) {
++			const char *s, *fkind = "function";
++			size_t sl;
++			if (strcmp(t, "function_definition") == 0) {
++				TSNode tn = ts_node_child_by_field_name(node, "type", 4);
++				if (!ts_node_is_null(tn)) {
++					const char *ts;
++					size_t tsl;
++					ts_node_text(ctx, tn, &ts, &tsl);
++					if (tsl == 5 && memcmp(ts, "class", 5) == 0)
++						fkind = "class";
++				}
++			}
++			ts_node_text(ctx, name_node, &s, &sl);
++			ts_emit_def(ctx, fkind, node, s, sl);
++		}
++		/* Do not recurse into function bodies except Python nested defs / JS classes */
++		return;
++	}
++
++	/* Classes */
++	if (strcmp(t, "class_definition") == 0
++	 || strcmp(t, "class_declaration") == 0
++	 || strcmp(t, "abstract_class_declaration") == 0) {
++		TSNode name_node = ts_node_child_by_field_name(node, "name", 4);
++		if (!ts_node_is_null(name_node)) {
++			const char *s;
++			size_t sl;
++			ts_node_text(ctx, name_node, &s, &sl);
++			ts_emit_def(ctx, "class", node, s, sl);
++		}
++		/* Recurse into class body to pick up methods */
++		{
++			TSNode body = ts_node_child_by_field_name(node, "body", 4);
++			if (!ts_node_is_null(body))
++				ts_walk(ctx, body, depth + 1);
++		}
++		return;
++	}
++
++	/* Structs / unions / enums (C/Rust) */
++	if (strcmp(t, "struct_specifier") == 0
++	 || strcmp(t, "union_specifier") == 0
++	 || strcmp(t, "enum_specifier") == 0
++	 || strcmp(t, "struct_item") == 0
++	 || strcmp(t, "enum_item") == 0
++	 || strcmp(t, "enum_declaration") == 0) {
++		TSNode body = ts_node_child_by_field_name(node, "body", 4);
++		TSNode name_node = ts_node_child_by_field_name(node, "name", 4);
++		/* Skip forward refs like 'struct foo *x' in C that have no body */
++		if ((strcmp(t, "struct_specifier") == 0 || strcmp(t, "union_specifier") == 0 || strcmp(t, "enum_specifier") == 0)
++		 && ts_node_is_null(body))
++			return;
++		if (!ts_node_is_null(name_node)) {
++			const char *kind = (t[0] == 'u') ? "union" : (t[0] == 'e') ? "enum" : "struct";
++			const char *s;
++			size_t sl;
++			ts_node_text(ctx, name_node, &s, &sl);
++			ts_emit_def(ctx, kind, node, s, sl);
++		}
++		return;
++	}
++
++	/* Interfaces / traits / types (TS/Rust/Go/C) */
++	if (strcmp(t, "interface_declaration") == 0
++	 || strcmp(t, "trait_item") == 0) {
++		TSNode name_node = ts_node_child_by_field_name(node, "name", 4);
++		if (!ts_node_is_null(name_node)) {
++			const char *s;
++			size_t sl;
++			ts_node_text(ctx, name_node, &s, &sl);
++			ts_emit_def(ctx, "interface", node, s, sl);
++		}
++		return;
++	}
++
++	if (strcmp(t, "type_alias_declaration") == 0
++	 || strcmp(t, "type_item") == 0
++	 || strcmp(t, "type_spec") == 0
++	 || strcmp(t, "type_definition") == 0) {
++		TSNode name_node = ts_node_child_by_field_name(node, "name", 4);
++		const char *kind = "type";
++		if (ts_node_is_null(name_node)) {
++			TSNode decl = ts_node_child_by_field_name(node, "declarator", 10);
++			if (!ts_node_is_null(decl))
++				name_node = ts_find_c_decl_ident(decl);
++		}
++		if (strcmp(t, "type_spec") == 0) {
++			TSNode type_val = ts_node_child_by_field_name(node, "type", 4);
++			if (!ts_node_is_null(type_val)) {
++				const char *vt = ts_node_type(type_val);
++				if (strcmp(vt, "struct_type") == 0) kind = "struct";
++				else if (strcmp(vt, "interface_type") == 0) kind = "interface";
++			}
++		}
++		if (!ts_node_is_null(name_node)) {
++			const char *s;
++			size_t sl;
++			ts_node_text(ctx, name_node, &s, &sl);
++			ts_emit_def(ctx, kind, node, s, sl);
++		}
++		return;
++	}
++
++	/* Rust impl blocks: recurse into declaration_list to capture methods */
++	if (strcmp(t, "impl_item") == 0) {
++		TSNode body = ts_node_child_by_field_name(node, "body", 4);
++		if (!ts_node_is_null(body))
++			ts_walk(ctx, body, depth + 1);
++		return;
++	}
++
++	/* JS/TS top-level const foo = (...) => { ... } */
++	if (strcmp(t, "variable_declarator") == 0 && depth <= 3) {
++		TSNode val = ts_node_child_by_field_name(node, "value", 5);
++		if (!ts_node_is_null(val)) {
++			const char *vt = ts_node_type(val);
++			if (strcmp(vt, "arrow_function") == 0 || strcmp(vt, "function_expression") == 0 || strcmp(vt, "function") == 0) {
++				TSNode name_node = ts_node_child_by_field_name(node, "name", 4);
++				if (!ts_node_is_null(name_node)) {
++					const char *s;
++					size_t sl;
++					ts_node_text(ctx, name_node, &s, &sl);
++					ts_emit_def(ctx, "function", node, s, sl);
++				}
++				return;
++			}
++		}
++	}
++
++	nc = ts_node_named_child_count(node);
++	for (i = 0; i < nc && ctx->defs < MAX_DEFS; i++)
++		ts_walk(ctx, ts_node_named_child(node, i), depth + 1);
+ }
+ 
++static int outline_with_treesitter(const char *path, const char *data, size_t len,
++		int json, int want_imports, const char *opt_kind, const char *opt_query,
++		size_t *defs_out)
++{
++	const TSLanguage *lang = ts_lang_for_path(path);
++	TSParser *parser;
++	TSTree *tree;
++	TSNode root;
++	struct ts_emit_ctx ctx;
++
++	if (!lang)
++		return 0;
++	parser = ts_parser_new();
++	if (!parser)
++		return 0;
++	if (!ts_parser_set_language(parser, lang)) {
++		ts_parser_delete(parser);
++		return 0;
++	}
++	tree = ts_parser_parse_string(parser, NULL, data, (uint32_t)len);
++	if (!tree) {
++		ts_parser_delete(parser);
++		return 0;
++	}
++	root = ts_tree_root_node(tree);
++	memset(&ctx, 0, sizeof(ctx));
++	ctx.data = data;
++	ctx.len = len;
++	ctx.json = json;
++	ctx.want_imports = want_imports;
++	ctx.opt_kind = opt_kind;
++	ctx.opt_query = opt_query;
++	ts_walk(&ctx, root, 0);
++	*defs_out = ctx.defs;
++	ts_tree_delete(tree);
++	ts_parser_delete(parser);
++	return 1;
++}
++#endif
++
+ int outline_main_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int outline_main_main(int argc UNUSED_PARAM, char **argv)
+ {
+ 	static const char outline_longopts[] ALIGN1 =
+-		"format\0" Required_argument "f"
++		"format\0"  Required_argument "f"
++		"kind\0"    Required_argument "k"
++		"query\0"   Required_argument "q"
++		"imports\0" No_argument       "I"
+ 		;
+-	char *opt_fmt = NULL;
+-	int json = 0, first = 1, rc = 0;
++	char *opt_fmt = NULL, *opt_kind = NULL, *opt_query = NULL;
++	int json = 0, want_imports = 0, no_ast = 0, first = 1, rc = 0;
+ 	unsigned opts;
+ 
+ 	xfunc_error_retval = 2;
+-	opts = getopt32long(argv, "f:", outline_longopts, &opt_fmt);
+-	(void)opts;
++	{
++		int k, j = 1;
++		for (k = 1; argv[k]; k++) {
++			if (strcmp(argv[k], "--no-ast") == 0) {
++				no_ast = 1;
++				continue;
++			}
++			argv[j++] = argv[k];
++		}
++		argv[j] = NULL;
++	}
++	opts = getopt32long(argv, "f:k:q:I", outline_longopts, &opt_fmt, &opt_kind, &opt_query);
++	want_imports = (opts & (1 << 3)) != 0;
+ 	argv += optind;
+ 	if (opt_fmt) {
+ 		if (strcmp(opt_fmt, "json") == 0)
+@@ -347,6 +903,7 @@
+ 		size_t len = 0, i = 0, line_no = 0, defs = 0;
+ 		char hex[65];
+ 		int fd = open(*argv, O_RDONLY);
++		int used_ast = 0;
+ 
+ 		if (fd < 0) {
+ 			bb_perror_msg("%s", *argv);
+@@ -376,8 +933,16 @@
+ 		} else {
+ 			printf("%s version=sha256:%s\n", *argv, hex);
+ 		}
++#ifdef BB_VENDOR_TREESITTER
++		if (!no_ast) {
++			used_ast = outline_with_treesitter(*argv, data, len, json,
++					want_imports, opt_kind, opt_query, &defs);
++		}
++#else
++		(void)no_ast;
++#endif
+ 		char *keep_joined;
+-		while (i < len && defs < MAX_DEFS) {
++		while (!used_ast && i < len && defs < MAX_DEFS) {
+ 			size_t start = i, l;
+ 
+ 			keep_joined = NULL;
+@@ -431,20 +996,35 @@
+ 				}
+ 				kind = kind_of(*argv, joined ? joined : src, joined_len,
+ 						&name, &name_len);
++				if (!kind && want_imports)
++					kind = import_of(src, l, &name, &name_len);
+ 				/* `name` points into `joined`: freed after the print below */
+ 				keep_joined = joined;
+ 			}
+ 			if (kind) {
+-				if (json) {
+-					printf("%s{\"kind\":\"%s\",\"line\":%u,\"byte\":%u,\"name\":",
+-							defs ? "," : "", kind, (unsigned)line_no, (unsigned)start);
+-					json_out_str(name, name_len);
+-					putchar('}');
+-				} else {
+-					printf("%u:%s:%u:%.*s\n", (unsigned)line_no, kind,
+-							(unsigned)start, (int)name_len, name);
++				int match_ok = 1;
++				if (opt_kind && strcmp(kind, opt_kind) != 0)
++					match_ok = 0;
++				if (match_ok && opt_query) {
++					size_t ql = strlen(opt_query);
++					if (ql > name_len || memmem(name, name_len, opt_query, ql) == NULL)
++						match_ok = 0;
+ 				}
+-				defs++;
++				if (match_ok) {
++					size_t end_line = line_no, end_byte = start + l;
++					find_def_span(*argv, data, len, start, line_no, kind, &end_line, &end_byte);
++					if (json) {
++						printf("%s{\"kind\":\"%s\",\"line\":%u,\"end_line\":%u,\"byte\":%u,\"end_byte\":%u,\"name\":",
++								defs ? "," : "", kind, (unsigned)line_no, (unsigned)end_line,
++								(unsigned)start, (unsigned)end_byte);
++						json_out_str(name, name_len);
++						putchar('}');
++					} else {
++						printf("%u:%s:%u:%.*s\n", (unsigned)line_no, kind,
++								(unsigned)start, (int)name_len, name);
++					}
++					defs++;
++				}
+ 			}
+ 			free(keep_joined);
+ 			if (i < len)
+diff --git a/miscutils/brief.c b/miscutils/brief.c
+--- a/miscutils/brief.c
++++ b/miscutils/brief.c
+@@ -53,7 +53,10 @@
+ //usage:     "\n	-m N	Show only groups seen at least N times (implies -d)"
+ //usage:     "\n	-o STR	Show only records containing STR (repeatable, OR)"
+ //usage:     "\n	-x STR	Drop records containing STR (repeatable, OR)"
+-//usage:     "\n	-R STR	A record starts at each line containing literal STR"
++//usage:     "\n	-R STR	A record starts at each line containing literal STR (or ERE with -E)"
++//usage:     "\n	-E, --regex	Treat -o, -x, -k and -R patterns as POSIX ERE regexes"
++//usage:     "\n	--strip-ansi	Strip ANSI escape codes before matching and grouping"
++//usage:     "\n	--head-tail	When budget cuts, keep 75% head and 25% tail of records"
+ //usage:     "\n	-q	Bare records: no \"Nx \" and no \"+ \" prefix"
+ //usage:     "\n	-k STR	Keep records containing STR verbatim, never merged"
+ //usage:     "\n	-f LIST	Show only these 1-based fields (1,3-4); input may be reformatted"
+@@ -93,6 +96,7 @@
+ //usage:     "\nrecord itself - no count prefix, no trailing newline."
+ 
+ #include "libbb.h"
++#include <regex.h>
+ 
+ #define BRIEF_MAX_SAMPLES 8
+ #define BRIEF_MAX_FRANGES 32
+@@ -521,9 +525,13 @@
+ 	size_t in_bytes;
+ 
+ 	unsigned budget, max_recs, max_samples, top_n, min_count;
+-	int dedupe, skeleton, bare;
++	int dedupe, skeleton, bare, use_regex, strip_ansi, head_tail;
+ 	const char *sep;
+ 	const char *keep, *record_pat;
++	regex_t re_keep, re_record;
++	int has_re_keep, has_re_record;
++	regex_t *re_only, *re_without;
++	unsigned n_re_only, n_re_without;
+ 	llist_t *only, *without;
+ 	const struct fw *fr;
+ 	unsigned nfr;
+@@ -548,10 +556,60 @@
+ 		trunc_by = why;
+ }
+ 
+-/* 1 when any pattern in the list occurs in the record. Substrings, not regex:
+- * a pattern that has to be escaped is a pattern an agent gets wrong. */
+-static int pat_hit(llist_t *list, const char *h, size_t hn)
++static int match_one_re(const regex_t *re, const char *h, size_t hn)
++{
++	char *tmp = xmalloc(hn + 1);
++	int r;
++	size_t i;
++
++	for (i = 0; i < hn; i++)
++		tmp[i] = h[i] ? h[i] : ' ';
++	tmp[hn] = '\0';
++	r = (regexec(re, tmp, 0, NULL, 0) == 0);
++	free(tmp);
++	return r;
++}
++
++static size_t strip_ansi_inplace(char *s, size_t len)
+ {
++	size_t r = 0, w = 0;
++
++	while (r < len) {
++		if ((unsigned char)s[r] == 0x1b && r + 1 < len) {
++			if (s[r + 1] == '[') {
++				r += 2;
++				while (r < len && !((unsigned char)s[r] >= 0x40 && (unsigned char)s[r] <= 0x7e))
++					r++;
++				if (r < len) r++;
++				continue;
++			}
++			if (s[r + 1] == ']') {
++				r += 2;
++				while (r < len) {
++					if (s[r] == '\007') { r++; break; }
++					if (s[r] == 0x1b && r + 1 < len && s[r + 1] == '\\') { r += 2; break; }
++					r++;
++				}
++				continue;
++			}
++		}
++		s[w++] = s[r++];
++	}
++	return w;
++}
++
++/* 1 when any pattern in the list occurs in the record. Substrings by default,
++ * or POSIX ERE when -E/--regex is enabled. */
++static int pat_hit(llist_t *list, const regex_t *res, unsigned nres, const char *h, size_t hn)
++{
++	if (st.use_regex) {
++		unsigned k;
++		for (k = 0; k < nres; k++) {
++			if (match_one_re(&res[k], h, hn))
++				return 1;
++		}
++		return 0;
++	}
+ 	for (; list; list = list->link) {
+ 		if (list->data && mem_contains(h, hn, list->data))
+ 			return 1;
+@@ -615,13 +673,13 @@
+ 
+ 	/* -o/-x act before the table, so -n cannot fill up with records the
+ 	 * caller did not ask for and hide the ones it did. */
+-	if (st.only && !pat_hit(st.only, p, n)) {
++	if (st.only && !pat_hit(st.only, st.re_only, st.n_re_only, p, n)) {
+ 		note_loss(TB_SELECTION);
+ 		st.dropped_records++;
+ 		st.dropped_lines += nl;
+ 		return;
+ 	}
+-	if (st.without && pat_hit(st.without, p, n)) {
++	if (st.without && pat_hit(st.without, st.re_without, st.n_re_without, p, n)) {
+ 		note_loss(TB_SELECTION);
+ 		st.dropped_records++;
+ 		st.dropped_lines += nl;
+@@ -629,7 +687,7 @@
+ 	}
+ 	st.matched++;
+ 
+-	kept = st.keep && mem_contains(p, n, st.keep);
++	kept = st.keep && (st.has_re_keep ? match_one_re(&st.re_keep, p, n) : mem_contains(p, n, st.keep));
+ 	if (kept) {
+ 		/* -k: printed verbatim, never merged with another record */
+ 		if (nitems >= st.max_recs) {
+@@ -799,6 +857,25 @@
+ 	unsigned flags;
+ 
+ 	xfunc_error_retval = 2; /* usage errors, until input is opened */
++	{
++		int k, j = 1;
++		for (k = 1; argv[k]; k++) {
++			if (strcmp(argv[k], "-E") == 0 || strcmp(argv[k], "--regex") == 0) {
++				st.use_regex = 1;
++				continue;
++			}
++			if (strcmp(argv[k], "--strip-ansi") == 0) {
++				st.strip_ansi = 1;
++				continue;
++			}
++			if (strcmp(argv[k], "--head-tail") == 0) {
++				st.head_tail = 1;
++				continue;
++			}
++			argv[j++] = argv[k];
++		}
++		argv[j] = NULL;
++	}
+ 	flags = getopt32long(argv, "dsk:f:S:B:n:a:F:c:t:m:q|o:*x:*R:i:", brief_longopts,
+ 			&st.keep, &opt_fields, &opt_sep,
+ 			&opt_bytes, &opt_recs, &opt_samples, &opt_fmt,
+@@ -857,6 +934,33 @@
+ 	 * aggregate without -d must not silently produce a pass-through. */
+ 	st.dedupe = st.skeleton || (flags & OPT_d) != 0 || ncb || top_n || min_count > 1;
+ 
++	if (st.use_regex) {
++		int rflags = REG_EXTENDED | REG_NOSUB | REG_NEWLINE;
++		llist_t *lp;
++		if (st.keep) {
++			if (regcomp(&st.re_keep, st.keep, rflags) != 0)
++				bb_error_msg_and_die("bad regex for -k: %s", st.keep);
++			st.has_re_keep = 1;
++		}
++		if (st.record_pat) {
++			if (regcomp(&st.re_record, st.record_pat, rflags) != 0)
++				bb_error_msg_and_die("bad regex for -R: %s", st.record_pat);
++			st.has_re_record = 1;
++		}
++		for (lp = st.only; lp; lp = lp->link) {
++			st.re_only = xrealloc(st.re_only, (st.n_re_only + 1) * sizeof(regex_t));
++			if (regcomp(&st.re_only[st.n_re_only], lp->data, rflags) != 0)
++				bb_error_msg_and_die("bad regex for -o: %s", lp->data);
++			st.n_re_only++;
++		}
++		for (lp = st.without; lp; lp = lp->link) {
++			st.re_without = xrealloc(st.re_without, (st.n_re_without + 1) * sizeof(regex_t));
++			if (regcomp(&st.re_without[st.n_re_without], lp->data, rflags) != 0)
++				bb_error_msg_and_die("bad regex for -x: %s", lp->data);
++			st.n_re_without++;
++		}
++	}
++
+ 	xfunc_error_retval = 1;
+ 
+ 	for (;;) {
+@@ -886,13 +990,17 @@
+ 				break;
+ 			st.lines_in++;
+ 			st.in_bytes += len + 1;
++			if (st.strip_ansi)
++				len = strip_ansi_inplace(line, len);
+ 			if (memchr(line, 0, len))
+ 				st.nul_lines++;
+ 			/* A new line opens a new record: always without -R, and
+ 			 * only when it matches the start pattern with -R. */
+ 			if (st.cur_nl && (!st.record_pat
+ 					|| st.cur.len >= BRIEF_MAX_RECORD
+-					|| mem_contains(line, len, st.record_pat)))
++					|| (st.has_re_record
++						? match_one_re(&st.re_record, line, len)
++						: mem_contains(line, len, st.record_pat))))
+ 				flush_record();
+ 			if (st.cur_nl)
+ 				sb_addch(&st.cur, '\n');
+@@ -998,6 +1106,59 @@
+ 		}
+ 		for (i = oi + 1; i < nitems; i++)
+ 			st.dropped_lines += items[order[i]].lines;
++		/* Under --head-tail, reserve up to 25% of budget for the trailing items. */
++		if (st.head_tail && budget >= 128 && oi + 1 < nitems) {
++			size_t tail_cap = budget / 4;
++			size_t head_cap = budget - tail_cap;
++			size_t tail_used = 0;
++			unsigned ti = nitems;
++			char *tbuf = NULL;
++			size_t tlen = 0;
++
++			/* Trim head body back to head_cap on a newline boundary if needed */
++			if (body && body_len > head_cap) {
++				size_t cut = head_cap;
++				while (cut > 0 && body[cut - 1] != '\n')
++					cut--;
++				body_len = cut;
++			}
++			while (ti > oi + 1) {
++				struct item *tit = &items[order[ti - 1]];
++				struct sbuf rec = { 0 };
++				if (tit->count < st.min_count) { ti--; continue; }
++				render_record(&rec, &tit->smp[0], tit->count, 1);
++				if (tail_used + rec.len > tail_cap) {
++					free(rec.p);
++					break;
++				}
++				/* Prepend rec to tbuf */
++				{
++					char *nb = xmalloc(rec.len + tlen + 1);
++					memcpy(nb, rec.p, rec.len);
++					if (tlen) memcpy(nb + rec.len, tbuf, tlen);
++					nb[rec.len + tlen] = '\0';
++					free(tbuf);
++					tbuf = nb;
++					tlen += rec.len;
++					tail_used += rec.len;
++				}
++				tit->shown = 1;
++				shown_groups++;
++				free(rec.p);
++				ti--;
++			}
++			if (tbuf && tlen) {
++				char mark[96];
++				int mlen = snprintf(mark, sizeof(mark), "... [%u records omitted] ...\n",
++						ti > oi ? ti - oi : 0);
++				body = xrealloc(body, body_len + (size_t)mlen + tlen + 1);
++				memcpy(body + body_len, mark, (size_t)mlen);
++				body_len += (size_t)mlen;
++				memcpy(body + body_len, tbuf, tlen);
++				body_len += tlen;
++				free(tbuf);
++			}
++		}
+ 		break;
+ 	}
+ 
+diff --git a/miscutils/doctor.c b/miscutils/doctor.c
+--- a/miscutils/doctor.c
++++ b/miscutils/doctor.c
+@@ -16,17 +16,20 @@
+ //kbuild:lib-$(CONFIG_DOCTOR) += doctor.o
+ 
+ //usage:#define doctor_trivial_usage
+-//usage:       "[-d TOOL,TOOL...] [-F FMT]"
++//usage:       "[-bp] [-d TOOL,TOOL...] [-F FMT]"
+ //usage:#define doctor_full_usage "\n\n"
+ //usage:       "Report the runtime environment without dumping secrets"
+ //usage:     "\n	-b, --build	Also report toolchain and tree layout"
++//usage:     "\n	-p, --project	Probe project manifests, VCS, runtimes and disk space"
+ //usage:     "\n	-d, --deps LIST	Comma-separated tools to locate"
+ //usage:     "\n	-F, --format FMT	text (default) or json"
+ 
++#include <sys/statvfs.h>
+ #if defined(__APPLE__)
+ # include <mach-o/dyld.h>
+ #endif
+ #include "libbb.h"
++#include "json_write.h"
+ 
+ /* CONFIG_BUSYBOX_EXEC_PATH is "/proc/self/exe" even on Darwin; ask dyld there. */
+ static char *self_exe(void)
+@@ -48,17 +51,47 @@
+ 
+ static void json_write_str(const char *s)
+ {
+-	putchar('"');
+-	for (; *s; s++) {
+-		unsigned char c = (unsigned char)*s;
+-		if (c == '"' || c == '\\') {
+-			putchar('\\');
+-			putchar(c);
+-		} else if (c >= 0x20) {
+-			putchar(c);
++	bb_json_write_str(stdout, s);
++}
++
++/* Walk upward from cwd to locate .git and read its HEAD ref. */
++static void probe_git(const char *cwd, char **root_out, char **branch_out)
++{
++	char *cur = xstrdup(cwd ? cwd : ".");
++
++	*root_out = NULL;
++	*branch_out = NULL;
++	for (;;) {
++		char *g = xasprintf("%s/.git", cur);
++		struct stat st;
++		if (lstat(g, &st) == 0) {
++			char *hp = xasprintf("%s/.git/HEAD", cur);
++			char *hd = xmalloc_open_read_close(hp, NULL);
++			*root_out = xstrdup(cur);
++			if (hd) {
++				char *nl = strchr(hd, '\n');
++				if (nl) *nl = '\0';
++				if (is_prefixed_with(hd, "ref: refs/heads/"))
++					*branch_out = xstrdup(hd + 16);
++				else if (is_prefixed_with(hd, "ref: "))
++					*branch_out = xstrdup(hd + 5);
++				else
++					*branch_out = xstrndup(hd, 12);
++				free(hd);
++			}
++			free(hp);
++			free(g);
++			break;
+ 		}
++		free(g);
++		{
++			char *sl = strrchr(cur, '/');
++			if (!sl || sl == cur)
++				break;
++			*sl = '\0';
++		}
+ 	}
+-	putchar('"');
++	free(cur);
+ }
+ 
+ /* PATH lookup without executing anything. */
+@@ -121,20 +154,21 @@
+ {
+ 	char *opt_deps = NULL, *opt_fmt = NULL;
+ 	unsigned opts;
+-	int json = 0, want_build = 0;
++	int json = 0, want_build = 0, want_project = 0;
+ 	char *cwd, *exe, *tmpdir = NULL;
+ 	int tmp_ok;
+ 	const char *deps;
+ 
+ 	static const char doctor_longopts[] ALIGN1 =
+-		"build\0"  No_argument       "b"
+-		"deps\0"   Required_argument "d"
+-		"format\0" Required_argument "F"
++		"build\0"   No_argument       "b"
++		"project\0" No_argument       "p"
++		"deps\0"    Required_argument "d"
++		"format\0"  Required_argument "F"
+ 		;
+ 
+ 	xfunc_error_retval = 2;
+ 
+-	opts = getopt32long(argv, "bd:F:", doctor_longopts, &opt_deps, &opt_fmt);
++	opts = getopt32long(argv, "bpd:F:", doctor_longopts, &opt_deps, &opt_fmt);
+ 	(void)opts;
+ 	if (opt_fmt) {
+ 		if (strcmp(opt_fmt, "json") == 0)
+@@ -149,7 +183,8 @@
+ 		exe = xstrdup(bb_busybox_exec_path);
+ 	tmp_ok = tmp_writable(&tmpdir);
+ 	deps = opt_deps ? opt_deps : "git,make,python3";
+-	want_build = (opts & 1) != 0;    /* b */
++	want_build = (opts & 1) != 0;      /* b */
++	want_project = (opts & 2) != 0;    /* p */
+ 
+ 	if (json) {
+ 		printf("{\"schema\":1,\"platform\":\"%s\",\"cwd\":",
+@@ -196,13 +231,14 @@
+ 			}
+ 			free(copy);
+ 		}
++		putchar('}');
+ 		if (want_build) {
+ 			static const char *const tools[] = {
+ 				"cc", "clang", "llvm-ar", "llvm-nm", "llvm-strip",
+ 				"zig", "make", "git", NULL };
+ 			unsigned i;
+ 
+-			fputs("},\"build\":{\"tools\":{", stdout);
++			fputs(",\"build\":{\"tools\":{", stdout);
+ 			for (i = 0; tools[i]; i++) {
+ 				char *hit = find_tool(tools[i]);
+ 				if (i)
+@@ -219,9 +255,51 @@
+ 					access("src/Makefile", F_OK) == 0 ? "true" : "false",
+ 					access("build", F_OK) == 0 ? "true" : "false",
+ 					access("patches", F_OK) == 0 ? "true" : "false");
+-		} else {
+-			putchar('}');
+ 		}
++		if (want_project) {
++			static const char *const manifests[] = {
++				"package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
++				"pyproject.toml", "requirements.txt", "uv.lock",
++				"Cargo.toml", "Cargo.lock", "go.mod", "Makefile", "justfile",
++				"CMakeLists.txt", "Dockerfile", ".gitignore", NULL
++			};
++			static const char *const runtimes[] = {
++				"python", "python3", "node", "go", "cargo", "rustc", "uv", "rg", "fd", "jq", NULL
++			};
++			char *groot = NULL, *gbranch = NULL;
++			struct statvfs vfs;
++			unsigned long long free_mb = 0;
++			unsigned i;
++			int first = 1;
++
++			probe_git(cwd, &groot, &gbranch);
++			if (statvfs(cwd ? cwd : ".", &vfs) == 0)
++				free_mb = ((unsigned long long)vfs.f_bavail * (unsigned long long)vfs.f_frsize) / (1024ULL * 1024ULL);
++			fputs(",\"project\":{\"git_root\":", stdout);
++			bb_json_write_str_or_null(stdout, groot);
++			fputs(",\"git_branch\":", stdout);
++			bb_json_write_str_or_null(stdout, gbranch);
++			printf(",\"disk_free_mb\":%llu,\"manifests\":[", free_mb);
++			for (i = 0; manifests[i]; i++) {
++				if (access(manifests[i], F_OK) == 0) {
++					if (!first) putchar(',');
++					first = 0;
++					json_write_str(manifests[i]);
++				}
++			}
++			fputs("],\"runtimes\":{", stdout);
++			for (i = 0; runtimes[i]; i++) {
++				char *hit = find_tool(runtimes[i]);
++				if (i) putchar(',');
++				json_write_str(runtimes[i]);
++				putchar(':');
++				bb_json_write_str_or_null(stdout, hit);
++				free(hit);
++			}
++			fputs("}}", stdout);
++			free(groot);
++			free(gbranch);
++		}
+ 		fputs("}\n", stdout);
+ 	} else {
+ 		printf("platform=%s\n",
+@@ -271,6 +349,35 @@
+ 					access("build", F_OK) == 0 ? "yes" : "no",
+ 					access("patches", F_OK) == 0 ? "yes" : "no");
+ 		}
++		if (want_project) {
++			static const char *const manifests[] = {
++				"package.json", "pyproject.toml", "Cargo.toml", "go.mod",
++				"Makefile", "justfile", "CMakeLists.txt", "Dockerfile", NULL
++			};
++			char *groot = NULL, *gbranch = NULL;
++			struct statvfs vfs;
++			unsigned long long free_mb = 0;
++			unsigned i;
++
++			probe_git(cwd, &groot, &gbranch);
++			if (statvfs(cwd ? cwd : ".", &vfs) == 0)
++				free_mb = ((unsigned long long)vfs.f_bavail * (unsigned long long)vfs.f_frsize) / (1024ULL * 1024ULL);
++			printf("git_root=%s\ngit_branch=%s\ndisk_free_mb=%llu\nmanifests=",
++					groot ? groot : "-", gbranch ? gbranch : "-", free_mb);
++			{
++				int first = 1;
++				for (i = 0; manifests[i]; i++) {
++					if (access(manifests[i], F_OK) == 0) {
++						printf("%s%s", first ? "" : ",", manifests[i]);
++						first = 0;
++					}
++				}
++				if (first) fputs("-", stdout);
++				putchar('\n');
++			}
++			free(groot);
++			free(gbranch);
++		}
+ 	}
+ 	fflush(stdout);
+ 	free(cwd);
+diff --git a/miscutils/plan.c b/miscutils/plan.c
+--- a/miscutils/plan.c
++++ b/miscutils/plan.c
+@@ -25,6 +25,7 @@
+ 
+ #include <sys/file.h>
+ #include "libbb.h"
++#include "json_write.h"
+ 
+ #define DEF_PLAN ".busybox-agent/plan.tsv"
+ 
+@@ -82,19 +83,7 @@
+ 
+ static void json_str(const char *s)
+ {
+-	putchar('"');
+-	for (; *s; s++) {
+-		unsigned char c = (unsigned char)*s;
+-		if (c == '"' || c == '\\') {
+-			putchar('\\');
+-			putchar(c);
+-		} else if (c == '\n') {
+-			fputs("\\n", stdout);
+-		} else if (c >= 0x20) {
+-			putchar(c);
+-		}
+-	}
+-	putchar('"');
++	bb_json_write_str(stdout, s);
+ }
+ 
+ static void load(void)
+diff --git a/miscutils/checkpoint.c b/miscutils/checkpoint.c
+--- a/miscutils/checkpoint.c
++++ b/miscutils/checkpoint.c
+@@ -27,6 +27,7 @@
+ 
+ #include <sys/file.h>
+ #include "libbb.h"
++#include "json_write.h"
+ 
+ #define DEF_DIR ".busybox-agent"
+ 
+@@ -94,21 +95,7 @@
+ 
+ static void json_str(const char *s)
+ {
+-	putchar('"');
+-	if (s) {
+-		for (; *s; s++) {
+-			unsigned char c = (unsigned char)*s;
+-			if (c == '"' || c == '\\') {
+-				putchar('\\');
+-				putchar(c);
+-			} else if (c == '\n') {
+-				fputs("\\n", stdout);
+-			} else if (c >= 0x20) {
+-				putchar(c);
+-			}
+-		}
+-	}
+-	putchar('"');
++	bb_json_write_str(stdout, s ? s : "");
+ }
+ 
+ static void hash_stream(int fd, char out65[65])

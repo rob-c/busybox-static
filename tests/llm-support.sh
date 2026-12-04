@@ -156,7 +156,7 @@ ckc 'csv embedded newline' '"note":"line1\nline2"' "$($BB csv -H -f json t.csv |
 
 # -------------------------------------------------------------------- file
 : > empty.bin
-printf '\x89PNG\r\n\x1a\nxxxx' > p.png
+printf '\211PNG\015\012\032\012xxxx' > p.png
 printf 'BZh9' > z.bz2
 printf 'hello\r\n' > crlf.txt
 ck 'file empty' 'empty.bin: empty' "$($BB file empty.bin)"

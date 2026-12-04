@@ -4,6 +4,38 @@ Project releases of `busybox-static` on top of upstream busybox
 (`1.39.0.git`). The upstream applet set is unchanged except where noted; the
 `patches/` series is the record of every local change.
 
+## 0.8.0 — 2026-12-04
+
+- **macOS / Linux parity fixes (`0041`, `0045`)**:
+  - `xmalloc_ttyname()` now allocates `PATH_MAX` with a Darwin `F_GETPATH` fallback,
+    eliminating sandbox `ERANGE` failures in `tty` / `run --pty` (`tests/pty.sh`: 100/100).
+  - `check` reads `STDIN_FILENO` directly instead of opening `"/dev/stdin"` (fixing macOS
+    sandbox `EPERM` when stdin is redirected) and frees its allocations on exit.
+- **Tiers 1–4 coding-agent applets and embedded pure-C libraries (`0036`–`0040`)**:
+  - Shared `json_write` and `.gitignore` matcher (`files`, `search`, `snapshot`, `tree`,
+    `codestat`, `ast`).
+  - `run`/`log` live primitives (`--stream`, `--jsonl-chunks`, `--ready-file`, `--run-dir`),
+    `replace` transactional multi-edit & `candidate_lines`, `patchapply`, `diffstat --hunks`,
+    `writefile`, `tree`, `waitfor --file-match`, `outline` spans + tree-sitter AST,
+    `brief -E/--strip-ansi/--head-tail`, `doctor --project`, `zip`.
+  - Structured coding-agent applets: `http`, `ports`, `toml`, `dotenv`, `codec`, `semver`.
+  - Embedded pure-C vendor libraries (`vendor/fetch-vendor.sh`, `vendor/build-vendor.sh`):
+    `lua` (Lua 5.4.7 + `bb.*` helpers), `sqlite` (SQLite 3.49.1 with JSON1/FTS5), `zstd` /
+    `unzstd` / `zstdcat` (zstd 1.5.7), PCRE2 10.45 (`search -P`), tree-sitter 0.25.3.
+- **Tiers A–C expansion (`0042`–`0044`)**:
+  - **Tier A**: Seamless `tar --zstd` / `.tar.zst` / `tar -a`, `run -t --brief`,
+    `run --jsonl-chunks` `idle_ms`, `run --ctl PATH` (`0600` control FIFO), `job`
+    background job supervisor, and `peek` `--around`/`--from-byte` + JSON key fixes.
+  - **Tier B**: Expanded tree-sitter to 14 MIT grammars (+C++, Java, JSON, YAML, HTML, CSS),
+    `ast` (`def`/`query`/`diff`/`dump`/`langs`), `outline` C++/Java AST, `index`
+    incremental SQLite FTS5 + tree-sitter workspace symbol index, expanded `lua` `bb.*`
+    bindings, and `sqlite --import TABLE=FILE` (CSV/TSV/JSON/NDJSON).
+  - **Tier C**: `yaml` (libyaml 0.2.5), `json --gron`/`--ungron`, Mbed TLS 3.6.3 LTS
+    (selected under GPL-2.0-or-later) powering native HTTPS TLS 1.3/1.2 in `http`, X.509
+    `cert inspect`/`verify`, and `codec jwt-verify` (HS256/RS256/ES256); plus pure-C `xml`
+    (XML & forgiving HTML5 DOM with CSS/XPath-lite selectors), `fswatch` (`kqueue`/`inotify`),
+    `codestat`, `procinfo` (`libproc`/`/proc`), and `search --replace` (with PCRE2 `$1`).
+
 ## 0.7.0 — 2026-11-29
 
 - **`run --idle-timeout` no longer kills a guest that is working.** Idle was "no output
@@ -44,6 +76,22 @@ Project releases of `busybox-static` on top of upstream busybox
 - **GNU long aliases** (regenerated `0003`): `ln --relative` maps to the `-r` from `0029`,
   and `seq --equal-width`/`--separator` map to the existing `-w`/`-s`. The shared table
   stays the only place a long name is declared, so the aliases cost one row each.
+- **Three applets a busybox user expects are now built** (config only, every target):
+  `uncompress` (.Z), `unlzop` and `lzopcat` (both were already compiled as part of
+  `lzop`, just not linked as applets). Census at the time of writing: upstream defines
+  467 applet names, the Linux build has 434, the Darwin build 286; of Linux's 33 missing
+  names 28 are SELinux/MTD/tc/reiser/`inotifyd` kernel-only applets. `ar` stays off: its
+  long-name archives are unreadable by BSD/GNU `ar` (`/usr/bin/ar x` reports
+  `a.txt/: No such file`), and upstream marks it "needs to be improved".
+- **Leak fixes found by ASan/LSan and macOS `leaks`.** The decompressed usage table
+  (~80 KB) was freed only under `FEATURE_CLEAN_UP`, so every `--help`/usage error leaked
+  it; it is now freed unconditionally. `replace --lines` handed `xmemdup`'d text to
+  `collect_matches()`, which reads it with `strlen()` — a heap-buffer-overflow ASan
+  reported as `READ of size 5`; it is `xstrndup`'d now, and the verb strings are freed.
+  The hexdump/xxd/od engine never released its format units or block buffers: new
+  `bb_dump_free()` plus a `PR.own_fmt` flag, called from all three applets. `xxd -r`
+  leaked the dumper it allocated and never closed its input; both fixed. `tests/leaks.sh`
+  runs a 46-command corpus under `leaks --atExit` (Darwin) or LeakSanitizer (Linux ASan).
 - **Capability discovery tells the truth.** `--caps --format json` now derives its features from
   `ENABLE_*` and includes why/check/snapshot/patchcheck/bench/column plus the seven new
   applets; `--caps --tools` emits one NDJSON record per agent applet

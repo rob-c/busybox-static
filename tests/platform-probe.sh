@@ -51,7 +51,10 @@ hash() { "$BB" sha256sum | "$BB" cut -d' ' -f1; }
 probe() {
 	app=$1; label=$2; shift 2
 	# the applet, not a PATH lookup: keep the probe inside this binary
-	"$BB" timeout -s KILL 5 "$BB" "$app" "$@" > "$T/o" 2> "$T/e" < /dev/null
+	# clear any run context: BUSYBOX_RUN_DIR makes `mark` write a file instead of
+	# printing, which the other platform (outside a run) cannot reproduce
+	BUSYBOX_RUN_DIR= BUSYBOX_RUN_ID= BUSYBOX_RUN_CWD= \
+		"$BB" timeout -s KILL 5 "$BB" "$app" "$@" > "$T/o" 2> "$T/e" < /dev/null
 	rc=$?
 	# normalise: the binary path, the temp dir and timings must not leak in
 	"$BB" sed -e "s#$BB#BUSYBOX#g" -e "s#$T#TMP#g" \

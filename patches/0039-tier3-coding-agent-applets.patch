@@ -1,0 +1,3260 @@
+Tier 3 pure-C coding-agent applets: http, ports, toml, dotenv, codec, and semver.
+
+diff --git a/networking/http.c b/networking/http.c
+new file mode 100644
+--- /dev/null
++++ b/networking/http.c
+@@ -0,0 +1,620 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * http - bounded HTTP/HTTPS client for coding agents (uses in-tree TLS).
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config HTTP
++//config:	bool "http (8 kb)"
++//config:	default y
++//config:	help
++//config:	Bounded HTTP/HTTPS client with custom methods, headers, body,
++//config:	chunked decoding, redirects, deadline, and schema-1 JSON output.
++
++//applet:IF_HTTP(APPLET(http, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_HTTP) += http.o
++
++//usage:#define http_trivial_usage
++//usage:       "[-X METHOD] [-H 'K: V']... [-d DATA | --data-file FILE] [-Lif] [-T SECS] [-B N] [-o FILE] [-F FMT] URL"
++//usage:#define http_full_usage "\n\n"
++//usage:       "Send an HTTP/HTTPS request with bounded output"
++//usage:     "\n	-X, --method METHOD	HTTP method (default GET, or POST with -d)"
++//usage:     "\n	-H, --header 'K: V'	Add request header (repeatable)"
++//usage:     "\n	-d, --data STR		Request body string"
++//usage:     "\n	--data-file FILE	Read request body from FILE ('-' for stdin)"
++//usage:     "\n	-L, --location		Follow redirects (up to 10)"
++//usage:     "\n	-i, --include		Include response headers in text output"
++//usage:     "\n	-f, --fail		Exit 1 on HTTP status >= 400"
++//usage:     "\n	-T, --timeout SECS	Overall deadline (default 30)"
++//usage:     "\n	-B, --max-bytes N	Max body bytes printed (default 65536)"
++//usage:     "\n	-o, --output FILE	Write full response body to FILE"
++//usage:     "\n	-F, --format FMT	text (default) or json"
++//usage:     "\n"
++//usage:     "\nExit: 0 ok, 1 error/HTTP>=400 with -f, 2 usage, 3 timeout"
++
++#include <sys/wait.h>
++#include "libbb.h"
++#include "json_write.h"
++
++struct url_parts {
++	int is_https;
++	char *host;
++	int port;
++	char *path;
++};
++
++static int parse_url(const char *url, struct url_parts *u)
++{
++	const char *p, *slash, *colon, *bracket;
++
++	memset(u, 0, sizeof(*u));
++	if (strncmp(url, "https://", 8) == 0) {
++		u->is_https = 1;
++		p = url + 8;
++		u->port = 443;
++	} else if (strncmp(url, "http://", 7) == 0) {
++		u->is_https = 0;
++		p = url + 7;
++		u->port = 80;
++	} else {
++		return -1;
++	}
++	slash = strchr(p, '/');
++	if (*p == '[') {
++		bracket = strchr(p, ']');
++		if (!bracket || (slash && bracket > slash))
++			return -1;
++		u->host = xstrndup(p + 1, (size_t)(bracket - (p + 1)));
++		if (bracket[1] == ':')
++			u->port = atoi(bracket + 2);
++	} else {
++		colon = strchr(p, ':');
++		if (colon && (!slash || colon < slash)) {
++			u->host = xstrndup(p, (size_t)(colon - p));
++			u->port = atoi(colon + 1);
++		} else {
++			u->host = xstrndup(p, slash ? (size_t)(slash - p) : strlen(p));
++		}
++	}
++	u->path = xstrdup(slash ? slash : "/");
++	if (!u->host[0] || u->port <= 0 || u->port > 65535) {
++		free(u->host);
++		free(u->path);
++		return -1;
++	}
++	return 0;
++}
++
++static void free_url(struct url_parts *u)
++{
++	free(u->host);
++	free(u->path);
++}
++
++static char *decode_chunked(const char *src, size_t len, size_t *out_len)
++{
++	char *out = xmalloc(len + 1);
++	size_t i = 0, w = 0;
++
++	while (i < len) {
++		char *endp = NULL;
++		unsigned long csz;
++		const char *nl = memchr(src + i, '\n', len - i);
++		char line[64];
++		size_t ll;
++
++		if (!nl)
++			break;
++		ll = (size_t)(nl - (src + i));
++		if (ll >= sizeof(line))
++			ll = sizeof(line) - 1;
++		memcpy(line, src + i, ll);
++		line[ll] = '\0';
++		csz = strtoul(line, &endp, 16);
++		i = (size_t)(nl - src) + 1;
++		if (csz == 0)
++			break;
++		if (i + csz > len)
++			csz = len - i;
++		memcpy(out + w, src + i, csz);
++		w += csz;
++		i += csz;
++		if (i < len && src[i] == '\r') i++;
++		if (i < len && src[i] == '\n') i++;
++	}
++	out[w] = '\0';
++	*out_len = w;
++	return out;
++}
++
++struct http_resp {
++	int status;
++	char *headers_raw;
++	size_t headers_len;
++	char *location;
++	int chunked;
++	char *body;
++	size_t body_len;
++};
++
++static int do_one_request(const char *url, const char *method,
++		char **req_hdrs, unsigned n_req_hdrs,
++		const char *req_body, size_t req_body_len,
++		unsigned long long deadline_ms, struct http_resp *resp,
++		int *timed_out_out)
++{
++	struct url_parts u;
++	len_and_sockaddr *lsa;
++	int fd, flags, iofd;
++	pid_t tls_pid = -1;
++	char *raw = NULL;
++	size_t raw_len = 0, raw_cap = 0;
++	const char *sep;
++	size_t hdr_end;
++
++	memset(resp, 0, sizeof(*resp));
++	if (parse_url(url, &u) != 0)
++		return -2;
++#if !ENABLE_TLS
++	if (u.is_https) {
++		free_url(&u);
++		return -3;
++	}
++#endif
++	lsa = host2sockaddr(u.host, u.port);
++	if (!lsa) {
++		free_url(&u);
++		return -1;
++	}
++	fd = socket(lsa->u.sa.sa_family, SOCK_STREAM, 0);
++	if (fd < 0) {
++		free(lsa);
++		free_url(&u);
++		return -1;
++	}
++	flags = fcntl(fd, F_GETFL, 0);
++	fcntl(fd, F_SETFL, flags | O_NONBLOCK);
++	if (connect(fd, &lsa->u.sa, lsa->len) != 0) {
++		int err = 0;
++		socklen_t el = sizeof(err);
++		struct pollfd pfd;
++		long rem = (long)(deadline_ms - (monotonic_us() / 1000ULL));
++
++		if (errno != EINPROGRESS || rem <= 0) {
++			if (rem <= 0) *timed_out_out = 1;
++			close(fd);
++			free(lsa);
++			free_url(&u);
++			return -1;
++		}
++		pfd.fd = fd;
++		pfd.events = POLLOUT;
++		pfd.revents = 0;
++		if (poll(&pfd, 1, (int)rem) <= 0
++		 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) != 0
++		 || err != 0) {
++			if ((monotonic_us() / 1000ULL) >= deadline_ms)
++				*timed_out_out = 1;
++			close(fd);
++			free(lsa);
++			free_url(&u);
++			return -1;
++		}
++	}
++	free(lsa);
++	fcntl(fd, F_SETFL, flags);
++	iofd = fd;
++
++#if ENABLE_TLS
++	if (u.is_https) {
++		int sp[2];
++		if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) {
++			close(fd);
++			free_url(&u);
++			return -1;
++		}
++		fflush_all();
++		tls_pid = fork();
++		if (tls_pid < 0) {
++			close(sp[0]);
++			close(sp[1]);
++			close(fd);
++			free_url(&u);
++			return -1;
++		}
++		if (tls_pid == 0) {
++			tls_state_t *tls;
++			int nul;
++			close(sp[0]);
++			xmove_fd(sp[1], 0);
++			xdup2(0, 1);
++			nul = open("/dev/null", O_WRONLY);
++			if (nul >= 0) {
++				dup2(nul, 2);
++				if (nul > 2) close(nul);
++			}
++			tls = new_tls_state();
++			tls->ifd = tls->ofd = fd;
++			tls_handshake(tls, u.host);
++			tls_run_copy_loop(tls, TLSLOOP_EXIT_ON_LOCAL_EOF);
++			_exit(0);
++		}
++		close(sp[1]);
++		close(fd);
++		iofd = sp[0];
++	}
++#endif
++
++	/* Build and send HTTP/1.1 request */
++	{
++		size_t hcap = 1024, hlen = 0;
++		char *hbuf = xmalloc(hcap);
++		unsigned i;
++		int has_ua = 0, has_cl = 0;
++		int n;
++
++		if ((u.is_https && u.port != 443) || (!u.is_https && u.port != 80))
++			n = snprintf(hbuf, hcap, "%s %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n",
++					method, u.path, u.host, u.port);
++		else
++			n = snprintf(hbuf, hcap, "%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n",
++					method, u.path, u.host);
++		hlen = (size_t)n;
++		for (i = 0; i < n_req_hdrs; i++) {
++			size_t l = strlen(req_hdrs[i]);
++			if (strncasecmp(req_hdrs[i], "User-Agent:", 11) == 0) has_ua = 1;
++			if (strncasecmp(req_hdrs[i], "Content-Length:", 15) == 0) has_cl = 1;
++			while (hlen + l + 4 > hcap) { hcap *= 2; hbuf = xrealloc(hbuf, hcap); }
++			memcpy(hbuf + hlen, req_hdrs[i], l);
++			hlen += l;
++			hbuf[hlen++] = '\r';
++			hbuf[hlen++] = '\n';
++		}
++		if (!has_ua) {
++			const char *ua = "User-Agent: busybox-http\r\n";
++			size_t l = strlen(ua);
++			while (hlen + l + 64 > hcap) { hcap *= 2; hbuf = xrealloc(hbuf, hcap); }
++			memcpy(hbuf + hlen, ua, l);
++			hlen += l;
++		}
++		if (req_body && !has_cl) {
++			char cl[64];
++			int cln = snprintf(cl, sizeof(cl), "Content-Length: %zu\r\n", req_body_len);
++			while (hlen + (size_t)cln + 4 > hcap) { hcap *= 2; hbuf = xrealloc(hbuf, hcap); }
++			memcpy(hbuf + hlen, cl, (size_t)cln);
++			hlen += (size_t)cln;
++		}
++		while (hlen + 3 > hcap) { hcap *= 2; hbuf = xrealloc(hbuf, hcap); }
++		hbuf[hlen++] = '\r';
++		hbuf[hlen++] = '\n';
++		full_write(iofd, hbuf, hlen);
++		free(hbuf);
++		if (req_body && req_body_len > 0)
++			full_write(iofd, req_body, req_body_len);
++	}
++
++	/* Read response with deadline (capped at 64 MiB) */
++	raw_cap = 8192;
++	raw = xmalloc(raw_cap);
++	for (;;) {
++		struct pollfd pfd = { iofd, POLLIN, 0 };
++		unsigned long long now = monotonic_us() / 1000ULL;
++		long rem = (now < deadline_ms) ? (long)(deadline_ms - now) : 0;
++		int pr;
++		ssize_t r;
++
++		if (rem <= 0) {
++			*timed_out_out = 1;
++			break;
++		}
++		pr = poll(&pfd, 1, (int)rem);
++		if (pr < 0) {
++			if (errno == EINTR) continue;
++			break;
++		}
++		if (pr == 0) {
++			*timed_out_out = 1;
++			break;
++		}
++		if (raw_len + 4096 >= raw_cap) {
++			if (raw_cap >= 64 * 1024 * 1024)
++				break;
++			raw_cap *= 2;
++			raw = xrealloc(raw, raw_cap);
++		}
++		r = read(iofd, raw + raw_len, raw_cap - 1 - raw_len);
++		if (r <= 0)
++			break;
++		raw_len += (size_t)r;
++	}
++	close(iofd);
++	if (tls_pid > 0) {
++		kill(tls_pid, SIGKILL);
++		waitpid(tls_pid, NULL, 0);
++	}
++	free_url(&u);
++
++	if (*timed_out_out || raw_len == 0) {
++		free(raw);
++		return -1;
++	}
++	raw[raw_len] = '\0';
++	sep = strstr(raw, "\r\n\r\n");
++	if (sep) {
++		hdr_end = (size_t)(sep - raw) + 4;
++		resp->headers_len = (size_t)(sep - raw);
++	} else {
++		sep = strstr(raw, "\n\n");
++		if (!sep) {
++			free(raw);
++			return -1;
++		}
++		hdr_end = (size_t)(sep - raw) + 2;
++		resp->headers_len = (size_t)(sep - raw);
++	}
++	resp->headers_raw = xstrndup(raw, resp->headers_len);
++	if (strncmp(resp->headers_raw, "HTTP/", 5) == 0) {
++		const char *sp = strchr(resp->headers_raw, ' ');
++		if (sp)
++			resp->status = atoi(sp + 1);
++	}
++	/* Scan response headers for Location and Transfer-Encoding */
++	{
++		const char *p = resp->headers_raw;
++		while (*p) {
++			const char *nl = strchr(p, '\n');
++			size_t ll = nl ? (size_t)(nl - p) : strlen(p);
++			while (ll > 0 && p[ll - 1] == '\r') ll--;
++			if (ll > 9 && strncasecmp(p, "Location:", 9) == 0) {
++				const char *v = p + 9;
++				while (v < p + ll && (*v == ' ' || *v == '\t')) v++;
++				free(resp->location);
++				resp->location = xstrndup(v, (size_t)(p + ll - v));
++			} else if (ll > 18 && strncasecmp(p, "Transfer-Encoding:", 18) == 0) {
++				if (memmem(p, ll, "chunked", 7) || memmem(p, ll, "Chunked", 7))
++					resp->chunked = 1;
++			}
++			if (!nl) break;
++			p = nl + 1;
++		}
++	}
++	if (resp->chunked) {
++		resp->body = decode_chunked(raw + hdr_end, raw_len - hdr_end, &resp->body_len);
++	} else {
++		resp->body_len = raw_len - hdr_end;
++		resp->body = xmalloc(resp->body_len + 1);
++		if (resp->body_len)
++			memcpy(resp->body, raw + hdr_end, resp->body_len);
++		resp->body[resp->body_len] = '\0';
++	}
++	free(raw);
++	return 0;
++}
++
++static void free_resp(struct http_resp *r)
++{
++	free(r->headers_raw);
++	free(r->location);
++	free(r->body);
++	memset(r, 0, sizeof(*r));
++}
++
++int http_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int http_main(int argc UNUSED_PARAM, char **argv)
++{
++	char *opt_method = NULL, *opt_data = NULL, *opt_dfile = NULL;
++	char *opt_timeout = NULL, *opt_bytes = NULL, *opt_out = NULL, *opt_fmt = NULL;
++	char **hdrs;
++	unsigned nhdrs = 0;
++	int follow_redir = 0, include_hdrs = 0, fail_http = 0, json = 0;
++	double timeout_s = 30.0;
++	size_t max_bytes = 65536;
++	char *body_buf = NULL;
++	size_t body_len = 0;
++	const char *method;
++	char *cur_url;
++	unsigned long long start_ms, deadline_ms;
++	struct http_resp resp;
++	int timed_out = 0, rc = 0, hops = 0;
++
++	static const char http_longopts[] ALIGN1 =
++		"method\0"    Required_argument "X"
++		"data\0"      Required_argument "d"
++		"location\0"  No_argument       "L"
++		"include\0"   No_argument       "i"
++		"fail\0"      No_argument       "f"
++		"timeout\0"   Required_argument "T"
++		"max-bytes\0" Required_argument "B"
++		"output\0"    Required_argument "o"
++		"format\0"    Required_argument "F"
++		;
++
++	xfunc_error_retval = 2;
++	hdrs = xzalloc(sizeof(char *) * ((unsigned)argc + 1));
++	{
++		int i, j = 1;
++		for (i = 1; argv[i]; i++) {
++			if ((strcmp(argv[i], "-H") == 0 || strcmp(argv[i], "--header") == 0) && argv[i + 1]) {
++				hdrs[nhdrs++] = argv[++i];
++				continue;
++			}
++			if (strcmp(argv[i], "--data-file") == 0 && argv[i + 1]) {
++				opt_dfile = argv[++i];
++				continue;
++			}
++			argv[j++] = argv[i];
++		}
++		argv[j] = NULL;
++	}
++	{
++		unsigned opts = getopt32long(argv, "X:d:LifT:B:o:F:", http_longopts,
++				&opt_method, &opt_data, &opt_timeout, &opt_bytes, &opt_out, &opt_fmt);
++		follow_redir = (opts & (1 << 2)) != 0;
++		include_hdrs = (opts & (1 << 3)) != 0;
++		fail_http    = (opts & (1 << 4)) != 0;
++	}
++	argv += optind;
++
++	if (opt_fmt) {
++		if (strcmp(opt_fmt, "json") == 0)
++			json = 1;
++		else if (strcmp(opt_fmt, "text") != 0)
++			bb_error_msg_and_die("unknown format \"%s\"", opt_fmt);
++	}
++	if (opt_timeout) {
++		timeout_s = strtod(opt_timeout, NULL);
++		if (!(timeout_s > 0))
++			bb_error_msg_and_die("bad timeout \"%s\"", opt_timeout);
++	}
++	if (opt_bytes)
++		max_bytes = (size_t)strtoul(opt_bytes, NULL, 10);
++	if (!argv[0] || argv[1])
++		bb_show_usage();
++
++	if (opt_dfile) {
++		int fd = strcmp(opt_dfile, "-") == 0 ? STDIN_FILENO : open(opt_dfile, O_RDONLY);
++		if (fd < 0)
++			bb_perror_msg_and_die("%s", opt_dfile);
++		body_buf = bb_read_fd_all(fd, 64 * 1024 * 1024, &body_len);
++		if (fd != STDIN_FILENO) close(fd);
++		if (!body_buf)
++			bb_perror_msg_and_die("%s", opt_dfile);
++	} else if (opt_data) {
++		body_len = strlen(opt_data);
++		body_buf = xstrndup(opt_data, body_len);
++	}
++	method = opt_method ? opt_method : (body_buf ? "POST" : "GET");
++	cur_url = xstrdup(argv[0]);
++
++	start_ms = monotonic_us() / 1000ULL;
++	deadline_ms = start_ms + (unsigned long long)(timeout_s * 1000.0);
++
++	memset(&resp, 0, sizeof(resp));
++	for (;;) {
++		free_resp(&resp);
++		rc = do_one_request(cur_url, method, hdrs, nhdrs, body_buf, body_len,
++				deadline_ms, &resp, &timed_out);
++		if (rc != 0)
++			break;
++		if (follow_redir && resp.location && hops < 10
++		 && (resp.status == 301 || resp.status == 302 || resp.status == 303
++		  || resp.status == 307 || resp.status == 308)) {
++			char *next_url;
++			if (strncmp(resp.location, "http://", 7) == 0 || strncmp(resp.location, "https://", 8) == 0) {
++				next_url = xstrdup(resp.location);
++			} else {
++				struct url_parts u;
++				parse_url(cur_url, &u);
++				next_url = xasprintf("%s://%s:%d%s%s",
++						u.is_https ? "https" : "http", u.host, u.port,
++						resp.location[0] == '/' ? "" : "/", resp.location);
++				free_url(&u);
++			}
++			free(cur_url);
++			cur_url = next_url;
++			if (resp.status == 303) {
++				method = "GET";
++				free(body_buf);
++				body_buf = NULL;
++				body_len = 0;
++			}
++			hops++;
++			continue;
++		}
++		break;
++	}
++
++	{
++		unsigned long long dur_ms = (monotonic_us() / 1000ULL) - start_ms;
++
++		if (rc != 0) {
++			const char *code = timed_out ? "TIMEOUT" : (rc == -2 ? "INVALID_ARGUMENT" : "NOT_FOUND");
++			const char *msg = timed_out ? "request timed out" :
++					rc == -2 ? "invalid URL" :
++					rc == -3 ? "TLS not enabled" : "connection failed";
++			if (json) {
++				fputs("{\"schema\":1,\"status\":\"error\",\"code\":\"", stdout);
++				fputs(code, stdout);
++				fputs("\",\"message\":", stdout);
++				bb_json_write_str(stdout, msg);
++				printf(",\"duration_ms\":%llu}\n", dur_ms);
++			} else {
++				fprintf(stderr, "http: %s: %s\n", code, msg);
++			}
++			free(cur_url);
++			free(body_buf);
++			free(hdrs);
++			fflush(stdout);
++			return timed_out ? 3 : 1;
++		}
++
++		if (opt_out) {
++			int ofd = open(opt_out, O_WRONLY | O_CREAT | O_TRUNC, 0644);
++			if (ofd < 0 || (resp.body_len > 0 && full_write(ofd, resp.body, resp.body_len) != (ssize_t)resp.body_len)) {
++				if (ofd >= 0) close(ofd);
++				bb_perror_msg_and_die("%s", opt_out);
++			}
++			close(ofd);
++		}
++
++		{
++			size_t shown = resp.body_len > max_bytes ? max_bytes : resp.body_len;
++			int trunc = resp.body_len > max_bytes;
++			int fail = (fail_http && resp.status >= 400);
++
++			if (json) {
++				const char *p = resp.headers_raw;
++				int first_h = 1;
++				printf("{\"schema\":1,\"status\":%d,\"ok\":%s,\"method\":",
++						resp.status, (resp.status >= 200 && resp.status < 300) ? "true" : "false");
++				bb_json_write_str(stdout, method);
++				fputs(",\"url\":", stdout);
++				bb_json_write_str(stdout, cur_url);
++				printf(",\"duration_ms\":%llu,\"headers\":{", dur_ms);
++				if (p) {
++					const char *nl = strchr(p, '\n');
++					p = nl ? nl + 1 : "";
++					while (*p) {
++						const char *e = strchr(p, '\n');
++						size_t ll = e ? (size_t)(e - p) : strlen(p);
++						const char *col;
++						while (ll > 0 && p[ll - 1] == '\r') ll--;
++						col = memchr(p, ':', ll);
++						if (col) {
++							const char *v = col + 1;
++							while (v < p + ll && (*v == ' ' || *v == '\t')) v++;
++							if (!first_h) putchar(',');
++							first_h = 0;
++							bb_json_write_str_n(stdout, p, (size_t)(col - p));
++							putchar(':');
++							bb_json_write_str_n(stdout, v, (size_t)(p + ll - v));
++						}
++						if (!e) break;
++						p = e + 1;
++					}
++				}
++				printf("},\"body_bytes\":%zu,\"shown_bytes\":%zu,\"truncated\":%s,\"body\":",
++						resp.body_len, shown, trunc ? "true" : "false");
++				bb_json_write_str_n(stdout, resp.body ? resp.body : "", shown);
++				fputs("}\n", stdout);
++			} else {
++				if (include_hdrs && resp.headers_raw) {
++					fwrite(resp.headers_raw, 1, resp.headers_len, stdout);
++					fputs("\n\n", stdout);
++				}
++				if (!opt_out && shown > 0)
++					fwrite(resp.body, 1, shown, stdout);
++				if (trunc)
++					fprintf(stderr, "\nhttp: body truncated (%zu of %zu bytes shown)\n",
++							shown, resp.body_len);
++			}
++			free_resp(&resp);
++			free(cur_url);
++			free(body_buf);
++			free(hdrs);
++			fflush(stdout);
++			return fail ? 1 : 0;
++		}
++	}
++}
+diff --git a/procps/ports.c b/procps/ports.c
+new file mode 100644
+--- /dev/null
++++ b/procps/ports.c
+@@ -0,0 +1,410 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * ports - cross-platform listening socket & owning-process inspector.
++ *
++ * Uses libproc on Darwin and /proc/net + /proc/<pid>/fd on Linux.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config PORTS
++//config:	bool "ports (6 kb)"
++//config:	default y
++//config:	help
++//config:	List listening (or all) TCP/UDP sockets with owning PID, command
++//config:	and cwd, identically on macOS and Linux, as text or JSON.
++
++//applet:IF_PORTS(APPLET(ports, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_PORTS) += ports.o
++
++//usage:#define ports_trivial_usage
++//usage:       "[-a] [-p PORT] [--pid PID] [-F FMT]"
++//usage:#define ports_full_usage "\n\n"
++//usage:       "List listening TCP/UDP sockets and their owning processes"
++//usage:     "\n	-a, --all		Include non-listening sockets"
++//usage:     "\n	-p, --port PORT		Filter to local port PORT"
++//usage:     "\n	--pid PID		Filter to process PID"
++//usage:     "\n	-F, --format FMT	text (default) or json"
++
++#include <arpa/inet.h>
++#if defined(__APPLE__)
++# include <libproc.h>
++# include <sys/proc_info.h>
++#endif
++#include "libbb.h"
++#include "json_write.h"
++
++struct sock_rec {
++	char proto[8];
++	char addr[INET6_ADDRSTRLEN];
++	int port;
++	char state[16];
++	int pid;
++	char *comm;
++	char *cwd;
++};
++
++static struct sock_rec *recs;
++static unsigned nrecs, cap_recs;
++static int filter_port = -1;
++static int filter_pid = -1;
++static int show_all = 0;
++
++static void add_sock(const char *proto, const char *addr, int port,
++		const char *state, int pid, const char *comm, const char *cwd)
++{
++	unsigned i;
++	struct sock_rec *r;
++
++	if (filter_port >= 0 && port != filter_port)
++		return;
++	if (filter_pid >= 0 && pid != filter_pid)
++		return;
++	/* Deduplicate identical (proto, addr, port, pid) entries (e.g. dup'd fds) */
++	for (i = 0; i < nrecs; i++) {
++		if (recs[i].pid == pid && recs[i].port == port
++		 && strcmp(recs[i].proto, proto) == 0
++		 && strcmp(recs[i].addr, addr) == 0
++		 && strcmp(recs[i].state, state) == 0)
++			return;
++	}
++	if (nrecs >= cap_recs) {
++		cap_recs = cap_recs ? cap_recs * 2 : 32;
++		recs = xrealloc(recs, cap_recs * sizeof(recs[0]));
++	}
++	r = &recs[nrecs++];
++	memset(r, 0, sizeof(*r));
++	safe_strncpy(r->proto, proto, sizeof(r->proto));
++	safe_strncpy(r->addr, addr, sizeof(r->addr));
++	r->port = port;
++	safe_strncpy(r->state, state, sizeof(r->state));
++	r->pid = pid;
++	r->comm = xstrdup(comm ? comm : "");
++	r->cwd = cwd ? xstrdup(cwd) : NULL;
++}
++
++static int cmp_sock(const void *a, const void *b)
++{
++	const struct sock_rec *x = a, *y = b;
++	if (x->port != y->port) return x->port - y->port;
++	if (x->pid != y->pid) return x->pid - y->pid;
++	return strcmp(x->proto, y->proto);
++}
++
++#if defined(__APPLE__)
++static const char *darwin_tcp_state(int st)
++{
++	switch (st) {
++	case TSI_S_CLOSED:       return "CLOSED";
++	case TSI_S_LISTEN:       return "LISTEN";
++	case TSI_S_SYN_SENT:     return "SYN_SENT";
++	case TSI_S_SYN_RECEIVED: return "SYN_RECV";
++	case TSI_S_ESTABLISHED:  return "ESTABLISHED";
++	case TSI_S__CLOSE_WAIT:  return "CLOSE_WAIT";
++	case TSI_S_FIN_WAIT_1:   return "FIN_WAIT1";
++	case TSI_S_CLOSING:      return "CLOSING";
++	case TSI_S_LAST_ACK:     return "LAST_ACK";
++	case TSI_S_FIN_WAIT_2:   return "FIN_WAIT2";
++	case TSI_S_TIME_WAIT:    return "TIME_WAIT";
++	default:                 return "UNKNOWN";
++	}
++}
++
++static void collect_sockets(void)
++{
++	procps_status_t *proc = NULL;
++
++	while ((proc = procps_scan(proc, PSSCAN_PID | PSSCAN_COMM)) != NULL) {
++		struct proc_fdinfo fds[512];
++		struct proc_vnodepathinfo vpi;
++		const char *cwd = NULL;
++		int nfds, i;
++
++		if (proc->pid == 0)
++			continue;
++		if (filter_pid >= 0 && (int)proc->pid != filter_pid)
++			continue;
++		nfds = proc_pidinfo((int)proc->pid, PROC_PIDLISTFDS, 0, fds, sizeof(fds));
++		if (nfds <= 0)
++			continue;
++		nfds /= (int)sizeof(fds[0]);
++		if (proc_pidinfo((int)proc->pid, PROC_PIDVNODEPATHINFO, 0, &vpi, sizeof(vpi)) > 0
++		 && vpi.pvi_cdir.vip_path[0])
++			cwd = vpi.pvi_cdir.vip_path;
++
++		for (i = 0; i < nfds; i++) {
++			struct socket_fdinfo si;
++			char addr[INET6_ADDRSTRLEN];
++			int port = 0;
++			const char *proto = NULL;
++			const char *state = "LISTEN";
++
++			if (fds[i].proc_fdtype != PROX_FDTYPE_SOCKET)
++				continue;
++			if (proc_pidfdinfo((int)proc->pid, fds[i].proc_fd,
++					PROC_PIDFDSOCKETINFO, &si, sizeof(si)) <= 0)
++				continue;
++			if (si.psi.soi_family != AF_INET && si.psi.soi_family != AF_INET6)
++				continue;
++
++			if (si.psi.soi_kind == SOCKINFO_TCP) {
++				proto = (si.psi.soi_family == AF_INET6) ? "tcp6" : "tcp";
++				state = darwin_tcp_state(si.psi.soi_proto.pri_tcp.tcpsi_state);
++				if (!show_all && si.psi.soi_proto.pri_tcp.tcpsi_state != TSI_S_LISTEN)
++					continue;
++				port = ntohs((uint16_t)si.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport);
++				if (si.psi.soi_family == AF_INET6) {
++					inet_ntop(AF_INET6, &si.psi.soi_proto.pri_tcp.tcpsi_ini.insi_laddr.ina_6,
++							addr, sizeof(addr));
++				} else {
++					inet_ntop(AF_INET, &si.psi.soi_proto.pri_tcp.tcpsi_ini.insi_laddr.ina_46.i46a_addr4,
++							addr, sizeof(addr));
++				}
++			} else if (si.psi.soi_kind == SOCKINFO_IN && si.psi.soi_protocol == IPPROTO_UDP) {
++				proto = (si.psi.soi_family == AF_INET6) ? "udp6" : "udp";
++				state = "BOUND";
++				port = ntohs((uint16_t)si.psi.soi_proto.pri_in.insi_lport);
++				if (port == 0 && !show_all)
++					continue;
++				if (si.psi.soi_family == AF_INET6) {
++					inet_ntop(AF_INET6, &si.psi.soi_proto.pri_in.insi_laddr.ina_6,
++							addr, sizeof(addr));
++				} else {
++					inet_ntop(AF_INET, &si.psi.soi_proto.pri_in.insi_laddr.ina_46.i46a_addr4,
++							addr, sizeof(addr));
++				}
++			} else {
++				continue;
++			}
++			add_sock(proto, addr, port, state, (int)proc->pid, proc->comm, cwd);
++		}
++	}
++}
++#else /* Linux /proc */
++struct ino_owner {
++	unsigned long ino;
++	int pid;
++	char comm[32];
++	char *cwd;
++};
++
++static struct ino_owner *owners;
++static unsigned nowners, cap_owners;
++
++static void scan_proc_owners(void)
++{
++	DIR *pd = opendir("/proc");
++	struct dirent *de;
++
++	if (!pd)
++		return;
++	while ((de = readdir(pd)) != NULL) {
++		int pid;
++		char fddir[64], commp[64], cwdp[64], comm[32] = "";
++		char *cwd = NULL;
++		DIR *fd;
++		struct dirent *fde;
++		FILE *cf;
++
++		if (de->d_name[0] < '0' || de->d_name[0] > '9')
++			continue;
++		pid = atoi(de->d_name);
++		if (pid <= 0) continue;
++		if (filter_pid >= 0 && pid != filter_pid) continue;
++
++		snprintf(commp, sizeof(commp), "/proc/%d/comm", pid);
++		cf = fopen(commp, "r");
++		if (cf) {
++			if (fgets(comm, sizeof(comm), cf)) {
++				char *nl = strchr(comm, '\n');
++				if (nl) *nl = '\0';
++			}
++			fclose(cf);
++		}
++		snprintf(cwdp, sizeof(cwdp), "/proc/%d/cwd", pid);
++		cwd = xmalloc_readlink(cwdp);
++
++		snprintf(fddir, sizeof(fddir), "/proc/%d/fd", pid);
++		fd = opendir(fddir);
++		if (fd) {
++			while ((fde = readdir(fd)) != NULL) {
++				char linkp[96], target[64];
++				ssize_t rl;
++				unsigned long ino;
++
++				if (fde->d_name[0] == '.') continue;
++				snprintf(linkp, sizeof(linkp), "/proc/%d/fd/%s", pid, fde->d_name);
++				rl = readlink(linkp, target, sizeof(target) - 1);
++				if (rl <= 0) continue;
++				target[rl] = '\0';
++				if (sscanf(target, "socket:[%lu]", &ino) == 1) {
++					if (nowners >= cap_owners) {
++						cap_owners = cap_owners ? cap_owners * 2 : 64;
++						owners = xrealloc(owners, cap_owners * sizeof(owners[0]));
++					}
++					owners[nowners].ino = ino;
++					owners[nowners].pid = pid;
++					safe_strncpy(owners[nowners].comm, comm, sizeof(owners[nowners].comm));
++					owners[nowners].cwd = cwd ? xstrdup(cwd) : NULL;
++					nowners++;
++				}
++			}
++			closedir(fd);
++		}
++		free(cwd);
++	}
++	closedir(pd);
++}
++
++static const struct ino_owner *find_owner(unsigned long ino)
++{
++	unsigned i;
++	for (i = 0; i < nowners; i++)
++		if (owners[i].ino == ino)
++			return &owners[i];
++	return NULL;
++}
++
++static const char *linux_tcp_state(unsigned st)
++{
++	static const char *const names[] = {
++		"UNKNOWN", "ESTABLISHED", "SYN_SENT", "SYN_RECV",
++		"FIN_WAIT1", "FIN_WAIT2", "TIME_WAIT", "CLOSE",
++		"CLOSE_WAIT", "LAST_ACK", "LISTEN", "CLOSING"
++	};
++	return st < ARRAY_SIZE(names) ? names[st] : "UNKNOWN";
++}
++
++static void parse_proc_net(const char *path, const char *proto, int is_v6, int is_udp)
++{
++	FILE *fp = fopen(path, "r");
++	char line[512];
++
++	if (!fp)
++		return;
++	if (!fgets(line, sizeof(line), fp)) {
++		fclose(fp);
++		return;
++	}
++	while (fgets(line, sizeof(line), fp)) {
++		char loc[64], rem[64];
++		unsigned state_hex = 0, port = 0;
++		unsigned long ino = 0;
++		char addr[INET6_ADDRSTRLEN] = "";
++		const struct ino_owner *ow;
++
++		if (sscanf(line, "%*d: %63[^:]:%x %63s %x %*s %*s %*s %*s %*s %lu",
++				loc, &port, rem, &state_hex, &ino) < 5)
++			continue;
++		if (!is_udp && !show_all && state_hex != 0x0A)
++			continue;
++		if (is_udp && !show_all && port == 0)
++			continue;
++		if (is_v6) {
++			struct in6_addr a6;
++			uint32_t *w = (uint32_t *)&a6;
++			if (sscanf(loc, "%8x%8x%8x%8x", &w[0], &w[1], &w[2], &w[3]) == 4)
++				inet_ntop(AF_INET6, &a6, addr, sizeof(addr));
++		} else {
++			uint32_t a4 = 0;
++			if (sscanf(loc, "%x", &a4) == 1) {
++				struct in_addr in4;
++				in4.s_addr = a4;
++				inet_ntop(AF_INET, &in4, addr, sizeof(addr));
++			}
++		}
++		ow = find_owner(ino);
++		if (filter_pid >= 0 && !ow)
++			continue;
++		add_sock(proto, addr[0] ? addr : "0.0.0.0", (int)port,
++				is_udp ? "BOUND" : linux_tcp_state(state_hex),
++				ow ? ow->pid : 0, ow ? ow->comm : "", ow ? ow->cwd : NULL);
++	}
++	fclose(fp);
++}
++
++static void collect_sockets(void)
++{
++	unsigned i;
++	scan_proc_owners();
++	parse_proc_net("/proc/net/tcp",  "tcp",  0, 0);
++	parse_proc_net("/proc/net/tcp6", "tcp6", 1, 0);
++	parse_proc_net("/proc/net/udp",  "udp",  0, 1);
++	parse_proc_net("/proc/net/udp6", "udp6", 1, 1);
++	for (i = 0; i < nowners; i++)
++		free(owners[i].cwd);
++	free(owners);
++	owners = NULL;
++	nowners = cap_owners = 0;
++}
++#endif
++
++int ports_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int ports_main(int argc UNUSED_PARAM, char **argv)
++{
++	char *opt_port = NULL, *opt_fmt = NULL;
++	int json = 0;
++	unsigned i, opts;
++	static const char ports_longopts[] ALIGN1 =
++		"all\0"    No_argument       "a"
++		"port\0"   Required_argument "p"
++		"format\0" Required_argument "F"
++		;
++
++	xfunc_error_retval = 2;
++	{
++		int k, j = 1;
++		for (k = 1; argv[k]; k++) {
++			if (strcmp(argv[k], "--pid") == 0 && argv[k + 1]) {
++				filter_pid = atoi(argv[++k]);
++				continue;
++			}
++			argv[j++] = argv[k];
++		}
++		argv[j] = NULL;
++	}
++	opts = getopt32long(argv, "ap:F:", ports_longopts, &opt_port, &opt_fmt);
++	show_all = (opts & 1) != 0;
++	if (opt_port)
++		filter_port = xatoi_range(opt_port, 0, 65535);
++	if (opt_fmt) {
++		if (strcmp(opt_fmt, "json") == 0)
++			json = 1;
++		else if (strcmp(opt_fmt, "text") != 0)
++			bb_error_msg_and_die("unknown format \"%s\"", opt_fmt);
++	}
++
++	collect_sockets();
++	if (nrecs > 1)
++		qsort(recs, nrecs, sizeof(recs[0]), cmp_sock);
++
++	if (json) {
++		fputs("{\"schema\":1,\"sockets\":[", stdout);
++		for (i = 0; i < nrecs; i++) {
++			if (i) putchar(',');
++			printf("{\"proto\":\"%s\",\"addr\":", recs[i].proto);
++			bb_json_write_str(stdout, recs[i].addr);
++			printf(",\"port\":%d,\"state\":\"%s\",\"pid\":%d,\"comm\":",
++					recs[i].port, recs[i].state, recs[i].pid);
++			bb_json_write_str(stdout, recs[i].comm);
++			fputs(",\"cwd\":", stdout);
++			bb_json_write_str_or_null(stdout, recs[i].cwd);
++			putchar('}');
++		}
++		printf("],\"count\":%u}\n", nrecs);
++	} else {
++		printf("%-6s %-22s %-6s %-12s %-7s %s\n", "PROTO", "ADDR", "PORT", "STATE", "PID", "COMM");
++		for (i = 0; i < nrecs; i++) {
++			printf("%-6s %-22s %-6d %-12s %-7d %s\n",
++					recs[i].proto, recs[i].addr, recs[i].port,
++					recs[i].state, recs[i].pid, recs[i].comm);
++		}
++	}
++	for (i = 0; i < nrecs; i++) {
++		free(recs[i].comm);
++		free(recs[i].cwd);
++	}
++	free(recs);
++	fflush(stdout);
++	return 0;
++}
+diff --git a/coreutils/toml.c b/coreutils/toml.c
+new file mode 100644
+--- /dev/null
++++ b/coreutils/toml.c
+@@ -0,0 +1,928 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * toml - parse, query, validate, convert to JSON, and edit TOML files.
++ *
++ * Covers Cargo.toml, pyproject.toml, and standard TOML 1.0 configs:
++ * tables [a.b], array-of-tables [[a.b]], dotted keys, basic/literal/multiline
++ * strings, numbers, booleans, arrays, inline tables, and comments.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config TOML
++//config:	bool "toml (9 kb)"
++//config:	default y
++//config:	help
++//config:	Parse, validate, query and JSON-convert TOML documents (Cargo.toml,
++//config:	pyproject.toml, etc.), with guarded --set and --delete.
++
++//applet:IF_TOML(APPLET(toml, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_TOML) += toml.o
++
++//usage:#define toml_trivial_usage
++//usage:       "[-f FILE] [-g PATH] [-k] [-t] [-n] [-c] [--set --value V|--raw V] [--delete] [--dry-run] [-F FMT]"
++//usage:#define toml_full_usage "\n\n"
++//usage:       "Query, validate, convert, or edit a TOML document"
++//usage:     "\n	-f, --file FILE		Input file (default: stdin)"
++//usage:     "\n	-g, --get PATH		Select value at .a.b[0] (or a.b)"
++//usage:     "\n	-k, --keys		List keys of selected table"
++//usage:     "\n	-t, --type		Print type of selected value"
++//usage:     "\n	-n, --length		Print length/element count"
++//usage:     "\n	-c, --check		Validate syntax only"
++//usage:     "\n	--set			Set PATH to --value STR or --raw TOML_VAL"
++//usage:     "\n	--value STR		String value for --set"
++//usage:     "\n	--raw VAL		Raw TOML literal for --set (int/bool/array)"
++//usage:     "\n	--delete		Remove key at PATH"
++//usage:     "\n	--dry-run		With --set/--delete, print result without writing"
++//usage:     "\n	-F, --format FMT	text (default) or json"
++
++#include "libbb.h"
++#include "json_write.h"
++
++enum tv_type {
++	TV_STR,
++	TV_INT,
++	TV_FLOAT,
++	TV_BOOL,
++	TV_ARRAY,
++	TV_TABLE,
++};
++
++struct tval {
++	enum tv_type type;
++	char *key;           /* member name in parent table, or NULL */
++	char *str;           /* raw literal for int/float/bool, decoded for str */
++	struct tval *child;
++	struct tval *next;
++};
++
++static struct tval *tv_new(enum tv_type t)
++{
++	struct tval *v = xzalloc(sizeof(*v));
++	v->type = t;
++	return v;
++}
++
++static void tv_free(struct tval *v)
++{
++	while (v) {
++		struct tval *nx = v->next;
++		free(v->key);
++		free(v->str);
++		tv_free(v->child);
++		free(v);
++		v = nx;
++	}
++}
++
++static struct tval *tv_get(struct tval *tbl, const char *key)
++{
++	struct tval *c;
++	if (!tbl || tbl->type != TV_TABLE)
++		return NULL;
++	for (c = tbl->child; c; c = c->next)
++		if (c->key && strcmp(c->key, key) == 0)
++			return c;
++	return NULL;
++}
++
++static struct tval *tv_at(struct tval *arr, unsigned idx)
++{
++	struct tval *c;
++	if (!arr || arr->type != TV_ARRAY)
++		return NULL;
++	for (c = arr->child; c && idx; c = c->next, idx--) {}
++	return c;
++}
++
++static unsigned tv_len(const struct tval *v)
++{
++	unsigned n = 0;
++	const struct tval *c;
++	if (!v) return 0;
++	if (v->type == TV_STR) return (unsigned)strlen(v->str ? v->str : "");
++	for (c = v->child; c; c = c->next) n++;
++	return n;
++}
++
++static void tv_append(struct tval *parent, struct tval *child)
++{
++	if (!parent->child) {
++		parent->child = child;
++	} else {
++		struct tval *p = parent->child;
++		while (p->next) p = p->next;
++		p->next = child;
++	}
++}
++
++static struct tval *tv_ensure_table(struct tval *tbl, const char *key)
++{
++	struct tval *c = tv_get(tbl, key);
++	if (c) {
++		if (c->type == TV_ARRAY) {
++			/* Dotted access into [[array_of_tables]] targets the last element */
++			struct tval *last = c->child;
++			while (last && last->next) last = last->next;
++			if (last && last->type == TV_TABLE)
++				return last;
++		}
++		if (c->type == TV_TABLE)
++			return c;
++		return NULL;
++	}
++	c = tv_new(TV_TABLE);
++	c->key = xstrdup(key);
++	tv_append(tbl, c);
++	return c;
++}
++
++struct tparse {
++	const char *p, *end;
++	int line;
++	char *err;
++};
++
++static void tp_err(struct tparse *tp, const char *msg)
++{
++	if (!tp->err)
++		tp->err = xasprintf("line %d: %s", tp->line, msg);
++}
++
++static void skip_ws(struct tparse *tp)
++{
++	while (tp->p < tp->end && (*tp->p == ' ' || *tp->p == '\t' || *tp->p == '\r'))
++		tp->p++;
++}
++
++static void skip_ws_nl(struct tparse *tp)
++{
++	while (tp->p < tp->end) {
++		if (*tp->p == ' ' || *tp->p == '\t' || *tp->p == '\r') {
++			tp->p++;
++		} else if (*tp->p == '\n') {
++			tp->line++;
++			tp->p++;
++		} else if (*tp->p == '#') {
++			while (tp->p < tp->end && *tp->p != '\n') tp->p++;
++		} else {
++			break;
++		}
++	}
++}
++
++static char *parse_string(struct tparse *tp)
++{
++	char q = *tp->p;
++	int multi = 0;
++	char *out = xmalloc(64);
++	size_t len = 0, cap = 64;
++
++	if (tp->p + 2 < tp->end && tp->p[1] == q && tp->p[2] == q) {
++		multi = 1;
++		tp->p += 3;
++		if (tp->p < tp->end && *tp->p == '\r') tp->p++;
++		if (tp->p < tp->end && *tp->p == '\n') { tp->line++; tp->p++; }
++	} else {
++		tp->p++;
++	}
++	while (tp->p < tp->end) {
++		char c = *tp->p++;
++		if (c == '\n') {
++			if (!multi) {
++				tp_err(tp, "unterminated string");
++				free(out);
++				return NULL;
++			}
++			tp->line++;
++		}
++		if (c == q) {
++			if (!multi) {
++				out[len] = '\0';
++				return out;
++			}
++			if (tp->p + 1 < tp->end && tp->p[0] == q && tp->p[1] == q) {
++				tp->p += 2;
++				out[len] = '\0';
++				return out;
++			}
++		}
++		if (q == '"' && c == '\\' && tp->p < tp->end) {
++			char e = *tp->p++;
++			if (e == '\n' || (e == '\r' && tp->p < tp->end && *tp->p == '\n')) {
++				if (e == '\r') tp->p++;
++				tp->line++;
++				while (tp->p < tp->end && (*tp->p == ' ' || *tp->p == '\t' || *tp->p == '\r' || *tp->p == '\n')) {
++					if (*tp->p == '\n') tp->line++;
++					tp->p++;
++				}
++				continue;
++			}
++			switch (e) {
++			case 'n': c = '\n'; break;
++			case 'r': c = '\r'; break;
++			case 't': c = '\t'; break;
++			case 'b': c = '\b'; break;
++			case 'f': c = '\f'; break;
++			case '"': c = '"';  break;
++			case '\\': c = '\\'; break;
++			default: c = e; break;
++			}
++		}
++		if (len + 2 >= cap) { cap *= 2; out = xrealloc(out, cap); }
++		out[len++] = c;
++	}
++	tp_err(tp, "unterminated string");
++	free(out);
++	return NULL;
++}
++
++static char *parse_key_part(struct tparse *tp)
++{
++	skip_ws(tp);
++	if (tp->p >= tp->end)
++		return NULL;
++	if (*tp->p == '"' || *tp->p == '\'')
++		return parse_string(tp);
++	{
++		const char *s = tp->p;
++		while (tp->p < tp->end && (isalnum((unsigned char)*tp->p) || *tp->p == '_' || *tp->p == '-'))
++			tp->p++;
++		if (tp->p == s) {
++			tp_err(tp, "expected key");
++			return NULL;
++		}
++		return xstrndup(s, (size_t)(tp->p - s));
++	}
++}
++
++static struct tval *parse_val(struct tparse *tp, int depth);
++
++static struct tval *parse_array(struct tparse *tp, int depth)
++{
++	struct tval *arr = tv_new(TV_ARRAY);
++	tp->p++; /* '[' */
++	for (;;) {
++		struct tval *el;
++		skip_ws_nl(tp);
++		if (tp->p >= tp->end) { tp_err(tp, "unterminated array"); tv_free(arr); return NULL; }
++		if (*tp->p == ']') { tp->p++; return arr; }
++		el = parse_val(tp, depth + 1);
++		if (!el) { tv_free(arr); return NULL; }
++		tv_append(arr, el);
++		skip_ws_nl(tp);
++		if (tp->p < tp->end && *tp->p == ',') { tp->p++; continue; }
++		if (tp->p < tp->end && *tp->p == ']') { tp->p++; return arr; }
++		tp_err(tp, "expected ',' or ']' in array");
++		tv_free(arr);
++		return NULL;
++	}
++}
++
++static struct tval *parse_inline_table(struct tparse *tp, int depth)
++{
++	struct tval *tbl = tv_new(TV_TABLE);
++	tp->p++; /* '{' */
++	for (;;) {
++		char *k;
++		struct tval *cur = tbl, *v;
++		skip_ws(tp);
++		if (tp->p >= tp->end) { tp_err(tp, "unterminated inline table"); tv_free(tbl); return NULL; }
++		if (*tp->p == '}') { tp->p++; return tbl; }
++		k = parse_key_part(tp);
++		if (!k) { tv_free(tbl); return NULL; }
++		skip_ws(tp);
++		while (tp->p < tp->end && *tp->p == '.') {
++			tp->p++;
++			cur = tv_ensure_table(cur, k);
++			free(k);
++			if (!cur) { tp_err(tp, "key conflict"); tv_free(tbl); return NULL; }
++			k = parse_key_part(tp);
++			if (!k) { tv_free(tbl); return NULL; }
++			skip_ws(tp);
++		}
++		if (tp->p >= tp->end || *tp->p != '=') {
++			free(k);
++			tp_err(tp, "expected '=' in inline table");
++			tv_free(tbl);
++			return NULL;
++		}
++		tp->p++;
++		v = parse_val(tp, depth + 1);
++		if (!v) { free(k); tv_free(tbl); return NULL; }
++		v->key = k;
++		tv_append(cur, v);
++		skip_ws(tp);
++		if (tp->p < tp->end && *tp->p == ',') { tp->p++; continue; }
++		if (tp->p < tp->end && *tp->p == '}') { tp->p++; return tbl; }
++		tp_err(tp, "expected ',' or '}' in inline table");
++		tv_free(tbl);
++		return NULL;
++	}
++}
++
++static struct tval *parse_val(struct tparse *tp, int depth)
++{
++	skip_ws(tp);
++	if (depth > 32) { tp_err(tp, "nesting too deep"); return NULL; }
++	if (tp->p >= tp->end) { tp_err(tp, "expected value"); return NULL; }
++	if (*tp->p == '"' || *tp->p == '\'') {
++		char *s = parse_string(tp);
++		struct tval *v;
++		if (!s) return NULL;
++		v = tv_new(TV_STR);
++		v->str = s;
++		return v;
++	}
++	if (*tp->p == '[') return parse_array(tp, depth);
++	if (*tp->p == '{') return parse_inline_table(tp, depth);
++	{
++		const char *s = tp->p;
++		char *raw;
++		struct tval *v;
++		while (tp->p < tp->end && *tp->p != '\n' && *tp->p != '\r'
++		 && *tp->p != '#' && *tp->p != ',' && *tp->p != ']' && *tp->p != '}')
++			tp->p++;
++		{
++			const char *e = tp->p;
++			while (e > s && (e[-1] == ' ' || e[-1] == '\t')) e--;
++			if (e == s) { tp_err(tp, "empty value"); return NULL; }
++			raw = xstrndup(s, (size_t)(e - s));
++		}
++		if (strcmp(raw, "true") == 0 || strcmp(raw, "false") == 0) {
++			v = tv_new(TV_BOOL);
++			v->str = raw;
++			return v;
++		}
++		/* Check integer / float / date-as-string */
++		{
++			char *clean = xmalloc(strlen(raw) + 1);
++			char *cp = clean;
++			const char *rp;
++			int has_dot = 0, has_exp = 0, is_num = 1;
++			for (rp = raw; *rp; rp++) {
++				if (*rp == '_') continue;
++				if (*rp == '.') has_dot = 1;
++				if (*rp == 'e' || *rp == 'E') has_exp = 1;
++				*cp++ = *rp;
++			}
++			*cp = '\0';
++			if (strncmp(clean, "0x", 2) == 0 || strncmp(clean, "0o", 2) == 0 || strncmp(clean, "0b", 2) == 0) {
++				char *endp = NULL;
++				int base = clean[1] == 'x' ? 16 : clean[1] == 'o' ? 8 : 2;
++				long long iv = strtoll(clean + 2, &endp, base);
++				if (endp && *endp == '\0') {
++					v = tv_new(TV_INT);
++					v->str = xasprintf("%lld", iv);
++					free(clean);
++					free(raw);
++					return v;
++				}
++				is_num = 0;
++			} else if (has_dot || has_exp) {
++				char *endp = NULL;
++				(void)strtod(clean, &endp);
++				if (endp && *endp == '\0') {
++					v = tv_new(TV_FLOAT);
++					v->str = clean;
++					free(raw);
++					return v;
++				}
++				is_num = 0;
++			} else {
++				char *endp = NULL;
++				(void)strtoll(clean, &endp, 10);
++				if (endp && *endp == '\0') {
++					v = tv_new(TV_INT);
++					v->str = clean;
++					free(raw);
++					return v;
++				}
++				is_num = 0;
++			}
++			free(clean);
++			/* ISO date/time literals (e.g. 2026-11-29) kept as string */
++			if (!is_num && isdigit((unsigned char)raw[0]) && strchr(raw, '-')) {
++				v = tv_new(TV_STR);
++				v->str = raw;
++				return v;
++			}
++		}
++		free(raw);
++		tp_err(tp, "invalid bare value");
++		return NULL;
++	}
++}
++
++static struct tval *toml_parse_doc(const char *buf, size_t len, char **err_out)
++{
++	struct tparse tp = { buf, buf + len, 1, NULL };
++	struct tval *root = tv_new(TV_TABLE);
++	struct tval *cur_tbl = root;
++
++	for (;;) {
++		skip_ws_nl(&tp);
++		if (tp.p >= tp.end)
++			break;
++		if (*tp.p == '[') {
++			int is_aot = 0;
++			struct tval *t = root;
++			tp.p++;
++			if (tp.p < tp.end && *tp.p == '[') { is_aot = 1; tp.p++; }
++			for (;;) {
++				char *k = parse_key_part(&tp);
++				if (!k) goto fail;
++				skip_ws(&tp);
++				if (tp.p < tp.end && *tp.p == '.') {
++					tp.p++;
++					t = tv_ensure_table(t, k);
++					free(k);
++					if (!t) { tp_err(&tp, "table path conflict"); goto fail; }
++					continue;
++				}
++				if (is_aot) {
++					struct tval *arr = tv_get(t, k);
++					struct tval *nt = tv_new(TV_TABLE);
++					if (!arr) {
++						arr = tv_new(TV_ARRAY);
++						arr->key = k;
++						tv_append(t, arr);
++					} else if (arr->type != TV_ARRAY) {
++						free(k);
++						tv_free(nt);
++						tp_err(&tp, "expected array of tables");
++						goto fail;
++					} else {
++						free(k);
++					}
++					tv_append(arr, nt);
++					cur_tbl = nt;
++				} else {
++					cur_tbl = tv_ensure_table(t, k);
++					free(k);
++					if (!cur_tbl) { tp_err(&tp, "table conflict"); goto fail; }
++				}
++				break;
++			}
++			skip_ws(&tp);
++			if (tp.p >= tp.end || *tp.p != ']') { tp_err(&tp, "expected ']'"); goto fail; }
++			tp.p++;
++			if (is_aot) {
++				if (tp.p >= tp.end || *tp.p != ']') { tp_err(&tp, "expected ']]'"); goto fail; }
++				tp.p++;
++			}
++			skip_ws(&tp);
++			if (tp.p < tp.end && *tp.p == '#')
++				while (tp.p < tp.end && *tp.p != '\n') tp.p++;
++			if (tp.p < tp.end && *tp.p != '\n') { tp_err(&tp, "trailing characters after table header"); goto fail; }
++			continue;
++		}
++		/* key = value */
++		{
++			struct tval *t = cur_tbl;
++			char *k = parse_key_part(&tp);
++			struct tval *v;
++			if (!k) goto fail;
++			skip_ws(&tp);
++			while (tp.p < tp.end && *tp.p == '.') {
++				tp.p++;
++				t = tv_ensure_table(t, k);
++				free(k);
++				if (!t) { tp_err(&tp, "dotted key conflict"); goto fail; }
++				k = parse_key_part(&tp);
++				if (!k) goto fail;
++				skip_ws(&tp);
++			}
++			if (tp.p >= tp.end || *tp.p != '=') {
++				free(k);
++				tp_err(&tp, "expected '='");
++				goto fail;
++			}
++			tp.p++;
++			if (tv_get(t, k)) {
++				free(k);
++				tp_err(&tp, "duplicate key");
++				goto fail;
++			}
++			v = parse_val(&tp, 0);
++			if (!v) { free(k); goto fail; }
++			v->key = k;
++			tv_append(t, v);
++			skip_ws(&tp);
++			if (tp.p < tp.end && *tp.p == '#')
++				while (tp.p < tp.end && *tp.p != '\n') tp.p++;
++			if (tp.p < tp.end && *tp.p != '\n') { tp_err(&tp, "unexpected trailing tokens"); goto fail; }
++		}
++	}
++	return root;
++ fail:
++	*err_out = tp.err ? tp.err : xstrdup("parse error");
++	tv_free(root);
++	return NULL;
++}
++
++static void tv_emit_json(FILE *fp, const struct tval *v)
++{
++	const struct tval *c;
++	int first = 1;
++
++	if (!v) { fputs("null", fp); return; }
++	switch (v->type) {
++	case TV_STR:
++		bb_json_write_str(fp, v->str ? v->str : "");
++		break;
++	case TV_INT:
++	case TV_FLOAT:
++	case TV_BOOL:
++		fputs(v->str, fp);
++		break;
++	case TV_ARRAY:
++		fputc('[', fp);
++		for (c = v->child; c; c = c->next) {
++			if (!first) fputc(',', fp);
++			first = 0;
++			tv_emit_json(fp, c);
++		}
++		fputc(']', fp);
++		break;
++	case TV_TABLE:
++		fputc('{', fp);
++		for (c = v->child; c; c = c->next) {
++			if (!first) fputc(',', fp);
++			first = 0;
++			bb_json_write_str(fp, c->key ? c->key : "");
++			fputc(':', fp);
++			tv_emit_json(fp, c);
++		}
++		fputc('}', fp);
++		break;
++	}
++}
++
++static void tv_emit_toml_val(FILE *fp, const struct tval *v)
++{
++	const struct tval *c;
++	int first = 1;
++	switch (v->type) {
++	case TV_STR:
++		bb_json_write_str(fp, v->str ? v->str : "");
++		break;
++	case TV_INT:
++	case TV_FLOAT:
++	case TV_BOOL:
++		fputs(v->str, fp);
++		break;
++	case TV_ARRAY:
++		fputc('[', fp);
++		for (c = v->child; c; c = c->next) {
++			if (!first) fputs(", ", fp);
++			first = 0;
++			tv_emit_toml_val(fp, c);
++		}
++		fputc(']', fp);
++		break;
++	case TV_TABLE:
++		fputc('{', fp);
++		for (c = v->child; c; c = c->next) {
++			if (!first) fputs(", ", fp);
++			first = 0;
++			fprintf(fp, "%s = ", c->key ? c->key : "");
++			tv_emit_toml_val(fp, c);
++		}
++		fputc('}', fp);
++		break;
++	}
++}
++
++static void tv_emit_toml(FILE *fp, const struct tval *tbl, const char *prefix)
++{
++	const struct tval *c;
++
++	/* Scalars / arrays first */
++	for (c = tbl->child; c; c = c->next) {
++		if (c->type == TV_TABLE)
++			continue;
++		fprintf(fp, "%s = ", c->key);
++		tv_emit_toml_val(fp, c);
++		fputc('\n', fp);
++	}
++	/* Sub-tables */
++	for (c = tbl->child; c; c = c->next) {
++		char *sec;
++		if (c->type != TV_TABLE)
++			continue;
++		sec = prefix && prefix[0] ? xasprintf("%s.%s", prefix, c->key) : xstrdup(c->key);
++		fprintf(fp, "\n[%s]\n", sec);
++		tv_emit_toml(fp, c, sec);
++		free(sec);
++	}
++}
++
++static const char *tv_type_name(const struct tval *v)
++{
++	switch (v->type) {
++	case TV_STR:   return "string";
++	case TV_INT:   return "integer";
++	case TV_FLOAT: return "float";
++	case TV_BOOL:  return "boolean";
++	case TV_ARRAY: return "array";
++	case TV_TABLE: return "table";
++	}
++	return "unknown";
++}
++
++/* Walk .a.b[0].c (leading dot optional). */
++static struct tval *tv_path(struct tval *root, const char *path)
++{
++	struct tval *cur = root;
++	const char *p = path;
++
++	if (!p || !*p || strcmp(p, ".") == 0)
++		return root;
++	if (*p == '.') p++;
++	while (*p && cur) {
++		if (*p == '[') {
++			char *endp = NULL;
++			unsigned idx = (unsigned)strtoul(p + 1, &endp, 10);
++			if (!endp || *endp != ']')
++				return NULL;
++			cur = tv_at(cur, idx);
++			p = endp + 1;
++			if (*p == '.') p++;
++		} else {
++			const char *s = p;
++			char *k;
++			while (*p && *p != '.' && *p != '[') p++;
++			k = xstrndup(s, (size_t)(p - s));
++			cur = tv_get(cur, k);
++			free(k);
++			if (*p == '.') p++;
++		}
++	}
++	return cur;
++}
++
++int toml_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int toml_main(int argc UNUSED_PARAM, char **argv)
++{
++	char *opt_file = NULL, *opt_get = NULL, *opt_fmt = NULL;
++	char *opt_val = NULL, *opt_raw = NULL;
++	int do_keys = 0, do_type = 0, do_len = 0, do_check = 0;
++	int do_set = 0, do_del = 0, dry_run = 0, json = 0;
++	char *data, *err = NULL;
++	size_t len = 0;
++	int fd;
++	struct tval *doc, *target;
++
++	static const char toml_longopts[] ALIGN1 =
++		"file\0"   Required_argument "f"
++		"get\0"    Required_argument "g"
++		"keys\0"   No_argument       "k"
++		"type\0"   No_argument       "t"
++		"length\0" No_argument       "n"
++		"check\0"  No_argument       "c"
++		"format\0" Required_argument "F"
++		;
++
++	xfunc_error_retval = 2;
++	{
++		int i, j = 1;
++		for (i = 1; argv[i]; i++) {
++			if (strcmp(argv[i], "--set") == 0) { do_set = 1; continue; }
++			if (strcmp(argv[i], "--delete") == 0) { do_del = 1; continue; }
++			if (strcmp(argv[i], "--dry-run") == 0) { dry_run = 1; continue; }
++			if (strcmp(argv[i], "--value") == 0 && argv[i + 1]) { opt_val = argv[++i]; continue; }
++			if (strcmp(argv[i], "--raw") == 0 && argv[i + 1]) { opt_raw = argv[++i]; continue; }
++			argv[j++] = argv[i];
++		}
++		argv[j] = NULL;
++	}
++	{
++		unsigned opts = getopt32long(argv, "f:g:ktncF:", toml_longopts,
++				&opt_file, &opt_get, &opt_fmt);
++		do_keys  = (opts & (1 << 2)) != 0;
++		do_type  = (opts & (1 << 3)) != 0;
++		do_len   = (opts & (1 << 4)) != 0;
++		do_check = (opts & (1 << 5)) != 0;
++	}
++	if (opt_fmt) {
++		if (strcmp(opt_fmt, "json") == 0) json = 1;
++		else if (strcmp(opt_fmt, "text") != 0)
++			bb_error_msg_and_die("unknown format \"%s\"", opt_fmt);
++	}
++	if (!opt_file && argv[optind])
++		opt_file = argv[optind];
++
++	fd = (!opt_file || strcmp(opt_file, "-") == 0) ? STDIN_FILENO : open(opt_file, O_RDONLY);
++	if (fd < 0) {
++		if (json) {
++			fputs("{\"schema\":1,\"status\":\"error\",\"code\":\"NOT_FOUND\",\"message\":", stdout);
++			bb_json_write_str(stdout, strerror(errno));
++			fputs("}\n", stdout);
++			return 1;
++		}
++		bb_perror_msg_and_die("%s", opt_file);
++	}
++	data = bb_read_fd_all(fd, 16 * 1024 * 1024, &len);
++	if (fd != STDIN_FILENO) close(fd);
++	if (!data)
++		bb_perror_msg_and_die("read");
++
++	doc = toml_parse_doc(data, len, &err);
++	free(data);
++	if (!doc) {
++		if (json) {
++			fputs("{\"schema\":1,\"status\":\"error\",\"code\":\"INVALID_ARGUMENT\",\"message\":", stdout);
++			bb_json_write_str(stdout, err);
++			fputs("}\n", stdout);
++		} else {
++			fprintf(stderr, "toml: %s\n", err);
++		}
++		free(err);
++		return 1;
++	}
++
++	if (do_check) {
++		if (json)
++			fputs("{\"schema\":1,\"status\":\"ok\",\"valid\":true}\n", stdout);
++		tv_free(doc);
++		return 0;
++	}
++
++	if (do_set || do_del) {
++		char *pdup, *dot, *leaf;
++		struct tval *parent;
++
++		if (!opt_get || !*opt_get)
++			bb_error_msg_and_die("--set/--delete requires -g PATH");
++		if (do_set && !opt_val && !opt_raw)
++			bb_error_msg_and_die("--set requires --value or --raw");
++		pdup = xstrdup(opt_get[0] == '.' ? opt_get + 1 : opt_get);
++		dot = strrchr(pdup, '.');
++		if (dot) {
++			*dot = '\0';
++			parent = tv_path(doc, pdup);
++			leaf = dot + 1;
++		} else {
++			parent = doc;
++			leaf = pdup;
++		}
++		if (!parent || parent->type != TV_TABLE) {
++			free(pdup);
++			tv_free(doc);
++			if (json)
++				fputs("{\"schema\":1,\"status\":\"error\",\"code\":\"NOT_FOUND\",\"message\":\"parent table not found\"}\n", stdout);
++			else
++				fprintf(stderr, "toml: NOT_FOUND: parent table not found\n");
++			return 1;
++		}
++		if (do_del) {
++			struct tval **pp = &parent->child;
++			int found = 0;
++			while (*pp) {
++				if ((*pp)->key && strcmp((*pp)->key, leaf) == 0) {
++					struct tval *rm = *pp;
++					*pp = rm->next;
++					rm->next = NULL;
++					tv_free(rm);
++					found = 1;
++					break;
++				}
++				pp = &(*pp)->next;
++			}
++			if (!found) {
++				free(pdup);
++				tv_free(doc);
++				if (json)
++					fputs("{\"schema\":1,\"status\":\"error\",\"code\":\"NOT_FOUND\",\"message\":\"key not found\"}\n", stdout);
++				else
++					fprintf(stderr, "toml: NOT_FOUND: key not found\n");
++				return 1;
++			}
++		} else {
++			struct tval *nv, *ex;
++			if (opt_raw) {
++				struct tparse tp = { opt_raw, opt_raw + strlen(opt_raw), 1, NULL };
++				nv = parse_val(&tp, 0);
++				if (!nv) {
++					free(pdup);
++					tv_free(doc);
++					bb_error_msg_and_die("invalid --raw TOML value: %s", tp.err ? tp.err : opt_raw);
++				}
++			} else {
++				nv = tv_new(TV_STR);
++				nv->str = xstrdup(opt_val);
++			}
++			ex = tv_get(parent, leaf);
++			if (ex) {
++				free(ex->str);
++				tv_free(ex->child);
++				ex->type = nv->type;
++				ex->str = nv->str;
++				ex->child = nv->child;
++				free(nv);
++			} else {
++				nv->key = xstrdup(leaf);
++				tv_append(parent, nv);
++			}
++		}
++		free(pdup);
++		if (dry_run || !opt_file || strcmp(opt_file, "-") == 0) {
++			if (json) {
++				fputs("{\"schema\":1,\"status\":\"ok\",\"dry_run\":true,\"document\":", stdout);
++				tv_emit_json(stdout, doc);
++				fputs("}\n", stdout);
++			} else {
++				tv_emit_toml(stdout, doc, "");
++			}
++		} else {
++			char *tmp = xasprintf("%s.toml.XXXXXX", opt_file);
++			int tfd = xmkstemp(tmp);
++			FILE *tfp = fdopen(tfd, "w");
++			tv_emit_toml(tfp, doc, "");
++			fflush(tfp);
++			fchmod(tfd, 0644);
++			if (fsync(tfd) != 0) {}
++#ifdef F_FULLFSYNC
++			fcntl(tfd, F_FULLFSYNC);
++#endif
++			fclose(tfp);
++			if (rename(tmp, opt_file) != 0) {
++				unlink(tmp);
++				free(tmp);
++				tv_free(doc);
++				bb_perror_msg_and_die("rename %s", opt_file);
++			}
++			free(tmp);
++			if (json) {
++				fputs("{\"schema\":1,\"status\":\"ok\",\"dry_run\":false,\"path\":", stdout);
++				bb_json_write_str(stdout, opt_file);
++				fputs("}\n", stdout);
++			} else {
++				printf("%s updated\n", opt_file);
++			}
++		}
++		tv_free(doc);
++		fflush(stdout);
++		return 0;
++	}
++
++	target = opt_get ? tv_path(doc, opt_get) : doc;
++	if (!target) {
++		if (json) {
++			fputs("{\"schema\":1,\"status\":\"error\",\"code\":\"NOT_FOUND\",\"path\":", stdout);
++			bb_json_write_str(stdout, opt_get);
++			fputs("}\n", stdout);
++		} else {
++			fprintf(stderr, "toml: NOT_FOUND: %s\n", opt_get);
++		}
++		tv_free(doc);
++		return 1;
++	}
++
++	if (do_type) {
++		if (json)
++			printf("{\"schema\":1,\"status\":\"ok\",\"type\":\"%s\"}\n", tv_type_name(target));
++		else
++			puts(tv_type_name(target));
++	} else if (do_len) {
++		unsigned l = tv_len(target);
++		if (json)
++			printf("{\"schema\":1,\"status\":\"ok\",\"length\":%u}\n", l);
++		else
++			printf("%u\n", l);
++	} else if (do_keys) {
++		const struct tval *c;
++		int first = 1;
++		if (target->type != TV_TABLE) {
++			tv_free(doc);
++			bb_error_msg_and_die("selected value is not a table");
++		}
++		if (json) fputs("{\"schema\":1,\"status\":\"ok\",\"keys\":[", stdout);
++		for (c = target->child; c; c = c->next) {
++			if (json) {
++				if (!first) putchar(',');
++				first = 0;
++				bb_json_write_str(stdout, c->key ? c->key : "");
++			} else {
++				puts(c->key ? c->key : "");
++			}
++		}
++		if (json) fputs("]}\n", stdout);
++	} else if (json) {
++		fputs("{\"schema\":1,\"status\":\"ok\",\"value\":", stdout);
++		tv_emit_json(stdout, target);
++		fputs("}\n", stdout);
++	} else {
++		if (target->type == TV_STR || target->type == TV_INT
++		 || target->type == TV_FLOAT || target->type == TV_BOOL) {
++			puts(target->str ? target->str : "");
++		} else {
++			tv_emit_json(stdout, target);
++			putchar('\n');
++		}
++	}
++	tv_free(doc);
++	fflush(stdout);
++	return 0;
++}
+diff --git a/miscutils/dotenv.c b/miscutils/dotenv.c
+new file mode 100644
+--- /dev/null
++++ b/miscutils/dotenv.c
+@@ -0,0 +1,444 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * dotenv - safely inspect, validate and edit .env and .ini files without
++ * executing shell code. Supports --keys-only and --redact for secret hygiene.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config DOTENV
++//config:	bool "dotenv (5 kb)"
++//config:	default y
++//config:	help
++//config:	Parse, validate and edit .env and .ini files without shell execution,
++//config:	with --keys-only and --redact to avoid leaking secrets.
++
++//applet:IF_DOTENV(APPLET(dotenv, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_DOTENV) += dotenv.o
++
++//usage:#define dotenv_trivial_usage
++//usage:       "[-f FILE] [-g KEY] [-krc] [--ini] [--set KEY=VAL] [--delete KEY] [-F FMT]"
++//usage:#define dotenv_full_usage "\n\n"
++//usage:       "Safely inspect or edit .env / .ini files (no shell execution)"
++//usage:     "\n	-f, --file FILE		Input file (default .env, or '-' for stdin)"
++//usage:     "\n	-g, --get KEY		Read value for KEY (or section.key with --ini)"
++//usage:     "\n	-k, --keys-only		Print key names only (never print values)"
++//usage:     "\n	-r, --redact		Mask values as *** (with length)"
++//usage:     "\n	-c, --check		Validate syntax only"
++//usage:     "\n	--ini			Parse [section] INI syntax"
++//usage:     "\n	--set KEY=VAL		Set or add KEY=VAL atomically"
++//usage:     "\n	--delete KEY		Remove KEY atomically"
++//usage:     "\n	-F, --format FMT	text (default) or json"
++
++#include "libbb.h"
++#include "json_write.h"
++
++struct kv_ent {
++	char *section;
++	char *key;
++	char *full_key; /* section.key or key */
++	char *val;
++	unsigned line_no;
++};
++
++static char *unquote_env(const char *s, size_t len)
++{
++	char *out;
++	size_t i, w = 0;
++
++	while (len > 0 && (*s == ' ' || *s == '\t')) { s++; len--; }
++	while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r')) len--;
++	if (len >= 2 && s[0] == '\'' && s[len - 1] == '\'')
++		return xstrndup(s + 1, len - 2);
++	if (len >= 2 && s[0] == '"' && s[len - 1] == '"') {
++		out = xmalloc(len);
++		for (i = 1; i + 1 < len; i++) {
++			if (s[i] == '\\' && i + 2 < len) {
++				i++;
++				switch (s[i]) {
++				case 'n': out[w++] = '\n'; break;
++				case 'r': out[w++] = '\r'; break;
++				case 't': out[w++] = '\t'; break;
++				default:  out[w++] = s[i]; break;
++				}
++			} else {
++				out[w++] = s[i];
++			}
++		}
++		out[w] = '\0';
++		return out;
++	}
++	/* Unquoted: strip trailing inline comment preceded by whitespace */
++	for (i = 0; i < len; i++) {
++		if (s[i] == '#' && i > 0 && (s[i - 1] == ' ' || s[i - 1] == '\t')) {
++			len = i;
++			while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) len--;
++			break;
++		}
++	}
++	return xstrndup(s, len);
++}
++
++static char *quote_env_val(const char *val)
++{
++	int need = 0;
++	const char *p;
++
++	for (p = val; *p; p++) {
++		if (*p == ' ' || *p == '\t' || *p == '#' || *p == '"' || *p == '\'' || *p == '\n' || *p == '\r') {
++			need = 1;
++			break;
++		}
++	}
++	if (!need)
++		return xstrdup(val);
++	{
++		char *out = xmalloc(strlen(val) * 2 + 3);
++		char *w = out;
++		*w++ = '"';
++		for (p = val; *p; p++) {
++			if (*p == '"' || *p == '\\') { *w++ = '\\'; *w++ = *p; }
++			else if (*p == '\n') { *w++ = '\\'; *w++ = 'n'; }
++			else if (*p == '\r') { *w++ = '\\'; *w++ = 'r'; }
++			else *w++ = *p;
++		}
++		*w++ = '"';
++		*w = '\0';
++		return out;
++	}
++}
++
++int dotenv_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int dotenv_main(int argc UNUSED_PARAM, char **argv)
++{
++	char *opt_file = NULL, *opt_get = NULL, *opt_fmt = NULL;
++	char *opt_set = NULL, *opt_del = NULL;
++	int keys_only = 0, redact = 0, check_only = 0, ini_mode = 0, json = 0;
++	const char *path;
++	char *data;
++	size_t len = 0;
++	struct kv_ent *ents = NULL;
++	unsigned nents = 0, cap = 0, bad = 0, i;
++	char *cur_sec = NULL;
++	int fd;
++
++	static const char de_longopts[] ALIGN1 =
++		"file\0"      Required_argument "f"
++		"get\0"       Required_argument "g"
++		"keys-only\0" No_argument       "k"
++		"redact\0"    No_argument       "r"
++		"check\0"     No_argument       "c"
++		"format\0"    Required_argument "F"
++		;
++
++	xfunc_error_retval = 2;
++	{
++		int k, j = 1;
++		for (k = 1; argv[k]; k++) {
++			if (strcmp(argv[k], "--ini") == 0) { ini_mode = 1; continue; }
++			if (strcmp(argv[k], "--set") == 0 && argv[k + 1]) { opt_set = argv[++k]; continue; }
++			if (strcmp(argv[k], "--delete") == 0 && argv[k + 1]) { opt_del = argv[++k]; continue; }
++			argv[j++] = argv[k];
++		}
++		argv[j] = NULL;
++	}
++	{
++		unsigned opts = getopt32long(argv, "f:g:krcF:", de_longopts,
++				&opt_file, &opt_get, &opt_fmt);
++		keys_only  = (opts & (1 << 2)) != 0;
++		redact     = (opts & (1 << 3)) != 0;
++		check_only = (opts & (1 << 4)) != 0;
++	}
++	if (opt_fmt) {
++		if (strcmp(opt_fmt, "json") == 0) json = 1;
++		else if (strcmp(opt_fmt, "text") != 0)
++			bb_error_msg_and_die("unknown format \"%s\"", opt_fmt);
++	}
++	if (!opt_file && argv[optind])
++		opt_file = argv[optind];
++	path = opt_file ? opt_file : ".env";
++
++	fd = (strcmp(path, "-") == 0) ? STDIN_FILENO : open(path, O_RDONLY);
++	if (fd < 0) {
++		if (opt_set && strcmp(path, "-") != 0 && errno == ENOENT) {
++			data = xstrdup("");
++			len = 0;
++		} else {
++			if (json) {
++				fputs("{\"schema\":1,\"status\":\"error\",\"code\":\"NOT_FOUND\",\"message\":", stdout);
++				bb_json_write_str(stdout, strerror(errno));
++				fputs("}\n", stdout);
++				return 1;
++			}
++			bb_perror_msg_and_die("%s", path);
++		}
++	} else {
++		data = bb_read_fd_all(fd, 8 * 1024 * 1024, &len);
++		if (fd != STDIN_FILENO) close(fd);
++		if (!data)
++			bb_perror_msg_and_die("%s", path);
++	}
++
++	/* Handle --set or --delete preserving comments and unrelated lines */
++	if (opt_set || opt_del) {
++		char *set_key = NULL, *set_val = NULL;
++		const char *target_key;
++		char *out = xmalloc(len + (opt_set ? strlen(opt_set) * 2 + 16 : 16));
++		size_t ow = 0, ocap = len + (opt_set ? strlen(opt_set) * 2 + 16 : 16);
++		size_t pos = 0;
++		int replaced = 0, removed = 0;
++
++		if (opt_set) {
++			char *eq = strchr(opt_set, '=');
++			if (!eq || eq == opt_set)
++				bb_error_msg_and_die("--set needs KEY=VAL");
++			set_key = xstrndup(opt_set, (size_t)(eq - opt_set));
++			set_val = quote_env_val(eq + 1);
++			target_key = set_key;
++		} else {
++			target_key = opt_del;
++		}
++
++		while (pos < len) {
++			const char *nl = memchr(data + pos, '\n', len - pos);
++			size_t ll = nl ? (size_t)(nl - (data + pos)) : (len - pos);
++			size_t line_end = pos + ll + (nl ? 1 : 0);
++			const char *p = data + pos;
++			size_t rem = ll;
++			int is_match = 0;
++
++			while (rem > 0 && (*p == ' ' || *p == '\t')) { p++; rem--; }
++			if (!ini_mode && rem > 7 && strncmp(p, "export ", 7) == 0) {
++				p += 7; rem -= 7;
++				while (rem > 0 && (*p == ' ' || *p == '\t')) { p++; rem--; }
++			}
++			if (rem > 0 && *p != '#' && *p != ';' && *p != '[') {
++				const char *eq = memchr(p, '=', rem);
++				if (eq) {
++					size_t kl = (size_t)(eq - p);
++					while (kl > 0 && (p[kl - 1] == ' ' || p[kl - 1] == '\t')) kl--;
++					if (kl == strlen(target_key) && memcmp(p, target_key, kl) == 0)
++						is_match = 1;
++				}
++			}
++			if (is_match) {
++				if (opt_set) {
++					char *nl_s = xasprintf("%s=%s\n", set_key, set_val);
++					size_t nll = strlen(nl_s);
++					while (ow + nll + 1 > ocap) { ocap *= 2; out = xrealloc(out, ocap); }
++					memcpy(out + ow, nl_s, nll);
++					ow += nll;
++					free(nl_s);
++					replaced = 1;
++				} else {
++					removed = 1;
++				}
++			} else {
++				size_t cl = line_end - pos;
++				while (ow + cl + 1 > ocap) { ocap *= 2; out = xrealloc(out, ocap); }
++				memcpy(out + ow, data + pos, cl);
++				ow += cl;
++			}
++			pos = line_end;
++		}
++		if (opt_set && !replaced) {
++			char *nl_s = xasprintf("%s%s=%s\n", (ow > 0 && out[ow - 1] != '\n') ? "\n" : "", set_key, set_val);
++			size_t nll = strlen(nl_s);
++			while (ow + nll + 1 > ocap) { ocap *= 2; out = xrealloc(out, ocap); }
++			memcpy(out + ow, nl_s, nll);
++			ow += nll;
++			free(nl_s);
++		}
++		if (opt_del && !removed) {
++			free(out);
++			free(data);
++			if (json)
++				fputs("{\"schema\":1,\"status\":\"error\",\"code\":\"NOT_FOUND\",\"message\":\"key not found\"}\n", stdout);
++			else
++				fprintf(stderr, "dotenv: NOT_FOUND: %s\n", opt_del);
++			return 1;
++		}
++		if (strcmp(path, "-") == 0) {
++			fwrite(out, 1, ow, stdout);
++		} else {
++			char *tmp = xasprintf("%s.env.XXXXXX", path);
++			int tfd = xmkstemp(tmp);
++			if (full_write(tfd, out, ow) != (ssize_t)ow || close(tfd) != 0 || rename(tmp, path) != 0) {
++				unlink(tmp);
++				free(tmp);
++				free(out);
++				free(data);
++				bb_perror_msg_and_die("write %s", path);
++			}
++			free(tmp);
++			if (json) {
++				fputs("{\"schema\":1,\"status\":\"ok\",\"path\":", stdout);
++				bb_json_write_str(stdout, path);
++				fputs(",\"key\":", stdout);
++				bb_json_write_str(stdout, target_key);
++				fputs("}\n", stdout);
++			} else {
++				printf("%s: %s %s\n", path, opt_set ? "set" : "deleted", target_key);
++			}
++		}
++		free(set_key);
++		free(set_val);
++		free(out);
++		free(data);
++		fflush(stdout);
++		return 0;
++	}
++
++	/* Parse entries */
++	{
++		size_t pos = 0;
++		unsigned line_no = 0;
++
++		while (pos < len) {
++			const char *nl = memchr(data + pos, '\n', len - pos);
++			size_t ll = nl ? (size_t)(nl - (data + pos)) : (len - pos);
++			const char *p = data + pos;
++			size_t rem = ll;
++
++			line_no++;
++			while (rem > 0 && (p[rem - 1] == '\r')) rem--;
++			while (rem > 0 && (*p == ' ' || *p == '\t')) { p++; rem--; }
++			if (rem == 0 || *p == '#' || (ini_mode && *p == ';')) {
++				pos += ll + (nl ? 1 : 0);
++				continue;
++			}
++			if (ini_mode && *p == '[') {
++				const char *rb = memchr(p, ']', rem);
++				if (!rb) {
++					bad++;
++				} else {
++					free(cur_sec);
++					cur_sec = xstrndup(p + 1, (size_t)(rb - (p + 1)));
++				}
++				pos += ll + (nl ? 1 : 0);
++				continue;
++			}
++			if (!ini_mode && rem > 7 && strncmp(p, "export ", 7) == 0) {
++				p += 7; rem -= 7;
++				while (rem > 0 && (*p == ' ' || *p == '\t')) { p++; rem--; }
++			}
++			{
++				const char *eq = memchr(p, '=', rem);
++				size_t kl;
++				char *k, *v, *fk;
++
++				if (!eq || eq == p) {
++					bad++;
++					pos += ll + (nl ? 1 : 0);
++					continue;
++				}
++				kl = (size_t)(eq - p);
++				while (kl > 0 && (p[kl - 1] == ' ' || p[kl - 1] == '\t')) kl--;
++				k = xstrndup(p, kl);
++				v = unquote_env(eq + 1, rem - (size_t)(eq - p) - 1);
++				fk = (ini_mode && cur_sec && cur_sec[0]) ? xasprintf("%s.%s", cur_sec, k) : xstrdup(k);
++				if (nents >= cap) {
++					cap = cap ? cap * 2 : 32;
++					ents = xrealloc(ents, cap * sizeof(ents[0]));
++				}
++				ents[nents].section = cur_sec ? xstrdup(cur_sec) : NULL;
++				ents[nents].key = k;
++				ents[nents].full_key = fk;
++				ents[nents].val = v;
++				ents[nents].line_no = line_no;
++				nents++;
++			}
++			pos += ll + (nl ? 1 : 0);
++		}
++	}
++
++	if (check_only) {
++		if (json)
++			printf("{\"schema\":1,\"status\":\"%s\",\"valid\":%s,\"entries\":%u,\"errors\":%u}\n",
++					bad ? "error" : "ok", bad ? "false" : "true", nents, bad);
++		else if (bad)
++			fprintf(stderr, "dotenv: %u syntax error(s) in %s\n", bad, path);
++		goto done;
++	}
++
++	if (opt_get) {
++		const struct kv_ent *hit = NULL;
++		for (i = 0; i < nents; i++) {
++			if (strcmp(ents[i].full_key, opt_get) == 0 || strcmp(ents[i].key, opt_get) == 0)
++				hit = &ents[i]; /* last assignment wins */
++		}
++		if (!hit) {
++			if (json) {
++				fputs("{\"schema\":1,\"status\":\"error\",\"code\":\"NOT_FOUND\",\"key\":", stdout);
++				bb_json_write_str(stdout, opt_get);
++				fputs("}\n", stdout);
++			} else {
++				fprintf(stderr, "dotenv: NOT_FOUND: %s\n", opt_get);
++			}
++			bad = 1;
++			goto done;
++		}
++		if (json) {
++			fputs("{\"schema\":1,\"status\":\"ok\",\"key\":", stdout);
++			bb_json_write_str(stdout, hit->full_key);
++			if (redact) {
++				printf(",\"redacted\":true,\"length\":%zu}\n", strlen(hit->val));
++			} else {
++				fputs(",\"value\":", stdout);
++				bb_json_write_str(stdout, hit->val);
++				fputs("}\n", stdout);
++			}
++		} else {
++			if (redact)
++				printf("*** (len=%zu)\n", strlen(hit->val));
++			else
++				puts(hit->val);
++		}
++		goto done;
++	}
++
++	if (json) {
++		if (keys_only) {
++			fputs("{\"schema\":1,\"status\":\"ok\",\"keys\":[", stdout);
++			for (i = 0; i < nents; i++) {
++				if (i) putchar(',');
++				bb_json_write_str(stdout, ents[i].full_key);
++			}
++			printf("],\"count\":%u}\n", nents);
++		} else {
++			fputs("{\"schema\":1,\"status\":\"ok\",\"entries\":{", stdout);
++			for (i = 0; i < nents; i++) {
++				if (i) putchar(',');
++				bb_json_write_str(stdout, ents[i].full_key);
++				putchar(':');
++				if (redact)
++					printf("{\"redacted\":true,\"length\":%zu}", strlen(ents[i].val));
++				else
++					bb_json_write_str(stdout, ents[i].val);
++			}
++			printf("},\"count\":%u}\n", nents);
++		}
++	} else {
++		for (i = 0; i < nents; i++) {
++			if (keys_only)
++				puts(ents[i].full_key);
++			else if (redact)
++				printf("%s=*** (len=%zu)\n", ents[i].full_key, strlen(ents[i].val));
++			else
++				printf("%s=%s\n", ents[i].full_key, ents[i].val);
++		}
++	}
++
++ done:
++	for (i = 0; i < nents; i++) {
++		free(ents[i].section);
++		free(ents[i].key);
++		free(ents[i].full_key);
++		free(ents[i].val);
++	}
++	free(ents);
++	free(cur_sec);
++	free(data);
++	fflush(stdout);
++	return bad ? 1 : 0;
++}
+diff --git a/miscutils/codec.c b/miscutils/codec.c
+new file mode 100644
+--- /dev/null
++++ b/miscutils/codec.c
+@@ -0,0 +1,430 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * codec - developer encoding/parsing utilities: URL encode/decode/parse,
++ * base64url, JWT inspector, and HMAC-SHA256/SHA512/SHA1.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config CODEC
++//config:	bool "codec (6 kb)"
++//config:	default y
++//config:	help
++//config:	URL encode/decode/parse, base64url, JWT decode/expiry check, and
++//config:	RFC 2104 HMAC (sha256/sha512/sha1) using libbb hashes.
++
++//applet:IF_CODEC(APPLET(codec, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_CODEC) += codec.o
++
++//usage:#define codec_trivial_usage
++//usage:       "url-encode|url-decode|url-parse|b64url-encode|b64url-decode|jwt|hmac [ARGS...]"
++//usage:#define codec_full_usage "\n\n"
++//usage:       "Developer encoding, URL, JWT and HMAC utilities"
++//usage:     "\n	url-encode [STR]		Percent-encode STR or stdin"
++//usage:     "\n	url-decode [STR]		Percent-decode STR or stdin"
++//usage:     "\n	url-parse URL [-F json]		Parse scheme/host/port/path/query/params"
++//usage:     "\n	b64url-encode [STR]		Base64url encode (unpadded)"
++//usage:     "\n	b64url-decode [STR]		Base64url decode"
++//usage:     "\n	jwt [TOKEN] [-F json]		Decode JWT header/payload and check exp"
++//usage:     "\n	hmac -a ALGO -k KEY [STR]	HMAC hex digest (sha256|sha512|sha1)"
++
++#include "libbb.h"
++#include "json_read.h"
++#include "json_write.h"
++
++static char *read_arg_or_stdin(const char *arg, size_t *out_len)
++{
++	if (arg) {
++		*out_len = strlen(arg);
++		return xstrndup(arg, *out_len);
++	}
++	return bb_read_fd_all(STDIN_FILENO, 16 * 1024 * 1024, out_len);
++}
++
++static int hexval(char c)
++{
++	if (c >= '0' && c <= '9') return c - '0';
++	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
++	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
++	return -1;
++}
++
++static char *url_decode_buf(const char *s, size_t len, int plus_space, size_t *out_len)
++{
++	char *out = xmalloc(len + 1);
++	size_t i, w = 0;
++
++	for (i = 0; i < len; i++) {
++		if (s[i] == '%' && i + 2 < len) {
++			int hi = hexval(s[i + 1]), lo = hexval(s[i + 2]);
++			if (hi >= 0 && lo >= 0) {
++				out[w++] = (char)((hi << 4) | lo);
++				i += 2;
++				continue;
++			}
++		}
++		if (plus_space && s[i] == '+')
++			out[w++] = ' ';
++		else
++			out[w++] = s[i];
++	}
++	out[w] = '\0';
++	if (out_len) *out_len = w;
++	return out;
++}
++
++static char *b64url_encode_buf(const uint8_t *in, size_t len, size_t *out_len)
++{
++	static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
++	char *out = xmalloc(((len + 2) / 3) * 4 + 1);
++	size_t i = 0, w = 0;
++
++	while (i < len) {
++		uint32_t a = in[i++];
++		uint32_t b = (i < len) ? in[i++] : 0;
++		uint32_t c = (i < len) ? in[i++] : 0;
++		size_t rem = len - (i - ((i <= len) ? 3 : 0));
++		uint32_t v = (a << 16) | (b << 8) | c;
++		(void)rem;
++		out[w++] = tbl[(v >> 18) & 63];
++		out[w++] = tbl[(v >> 12) & 63];
++		if (i - 1 <= len && (len % 3 == 0 || i <= len || (len % 3) == 2))
++			out[w++] = tbl[(v >> 6) & 63];
++		if (i <= len && (len % 3 == 0 || i < len))
++			out[w++] = tbl[v & 63];
++	}
++	/* Recompute cleanly without edge math ambiguity */
++	w = 0;
++	for (i = 0; i + 3 <= len; i += 3) {
++		uint32_t v = ((uint32_t)in[i] << 16) | ((uint32_t)in[i + 1] << 8) | in[i + 2];
++		out[w++] = tbl[(v >> 18) & 63];
++		out[w++] = tbl[(v >> 12) & 63];
++		out[w++] = tbl[(v >> 6) & 63];
++		out[w++] = tbl[v & 63];
++	}
++	if (len - i == 1) {
++		uint32_t v = (uint32_t)in[i] << 16;
++		out[w++] = tbl[(v >> 18) & 63];
++		out[w++] = tbl[(v >> 12) & 63];
++	} else if (len - i == 2) {
++		uint32_t v = ((uint32_t)in[i] << 16) | ((uint32_t)in[i + 1] << 8);
++		out[w++] = tbl[(v >> 18) & 63];
++		out[w++] = tbl[(v >> 12) & 63];
++		out[w++] = tbl[(v >> 6) & 63];
++	}
++	out[w] = '\0';
++	if (out_len) *out_len = w;
++	return out;
++}
++
++static int b64_val(unsigned char c)
++{
++	if (c >= 'A' && c <= 'Z') return c - 'A';
++	if (c >= 'a' && c <= 'z') return c - 'a' + 26;
++	if (c >= '0' && c <= '9') return c - '0' + 52;
++	if (c == '-' || c == '+') return 62;
++	if (c == '_' || c == '/') return 63;
++	return -1;
++}
++
++static char *b64url_decode_buf(const char *s, size_t len, size_t *out_len)
++{
++	char *out = xmalloc((len * 3) / 4 + 4);
++	size_t i, w = 0;
++	uint32_t acc = 0;
++	int bits = 0;
++
++	for (i = 0; i < len; i++) {
++		int v;
++		if (s[i] == '=' || s[i] == '\n' || s[i] == '\r' || s[i] == ' ' || s[i] == '\t')
++			continue;
++		v = b64_val((unsigned char)s[i]);
++		if (v < 0) {
++			free(out);
++			return NULL;
++		}
++		acc = (acc << 6) | (uint32_t)v;
++		bits += 6;
++		if (bits >= 8) {
++			bits -= 8;
++			out[w++] = (char)((acc >> bits) & 0xff);
++		}
++	}
++	out[w] = '\0';
++	if (out_len) *out_len = w;
++	return out;
++}
++
++static void hmac_compute(const char *algo, const uint8_t *key, size_t klen,
++		const uint8_t *msg, size_t mlen, char *hex_out)
++{
++	uint8_t block[128], ipad[128], opad[128], inner[64], outer[64];
++	size_t bsz, dsz, i;
++	static const char hx[] = "0123456789abcdef";
++
++	if (strcmp(algo, "sha256") == 0) { bsz = 64; dsz = 32; }
++	else if (strcmp(algo, "sha512") == 0) { bsz = 128; dsz = 64; }
++	else if (strcmp(algo, "sha1") == 0) { bsz = 64; dsz = 20; }
++	else bb_error_msg_and_die("unsupported hmac algo \"%s\" (use sha256|sha512|sha1)", algo);
++
++	memset(block, 0, sizeof(block));
++	if (klen > bsz) {
++		if (dsz == 32) {
++			sha256_ctx_t c; sha256_begin(&c); sha256_hash(&c, key, klen); sha256_end(&c, block);
++		} else if (dsz == 64) {
++			sha512_ctx_t c; sha512_begin(&c); sha512_hash(&c, key, klen); sha512_end(&c, block);
++		} else {
++			sha1_ctx_t c; sha1_begin(&c); sha1_hash(&c, key, klen); sha1_end(&c, block);
++		}
++	} else if (klen > 0) {
++		memcpy(block, key, klen);
++	}
++	for (i = 0; i < bsz; i++) {
++		ipad[i] = block[i] ^ 0x36;
++		opad[i] = block[i] ^ 0x5c;
++	}
++	if (dsz == 32) {
++		sha256_ctx_t c;
++		sha256_begin(&c); sha256_hash(&c, ipad, bsz); if (mlen) sha256_hash(&c, msg, mlen); sha256_end(&c, inner);
++		sha256_begin(&c); sha256_hash(&c, opad, bsz); sha256_hash(&c, inner, dsz); sha256_end(&c, outer);
++	} else if (dsz == 64) {
++		sha512_ctx_t c;
++		sha512_begin(&c); sha512_hash(&c, ipad, bsz); if (mlen) sha512_hash(&c, msg, mlen); sha512_end(&c, inner);
++		sha512_begin(&c); sha512_hash(&c, opad, bsz); sha512_hash(&c, inner, dsz); sha512_end(&c, outer);
++	} else {
++		sha1_ctx_t c;
++		sha1_begin(&c); sha1_hash(&c, ipad, bsz); if (mlen) sha1_hash(&c, msg, mlen); sha1_end(&c, inner);
++		sha1_begin(&c); sha1_hash(&c, opad, bsz); sha1_hash(&c, inner, dsz); sha1_end(&c, outer);
++	}
++	for (i = 0; i < dsz; i++) {
++		hex_out[i * 2]     = hx[outer[i] >> 4];
++		hex_out[i * 2 + 1] = hx[outer[i] & 0x0f];
++	}
++	hex_out[dsz * 2] = '\0';
++}
++
++int codec_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int codec_main(int argc UNUSED_PARAM, char **argv)
++{
++	const char *cmd;
++	int json = 0, i;
++
++	xfunc_error_retval = 2;
++	if (!argv[1])
++		bb_show_usage();
++	cmd = argv[1];
++	argv += 2;
++
++	/* Simple format scan for subcommands */
++	for (i = 0; argv[i]; i++) {
++		if ((strcmp(argv[i], "-F") == 0 || strcmp(argv[i], "--format") == 0) && argv[i + 1]) {
++			if (strcmp(argv[i + 1], "json") == 0) json = 1;
++			else if (strcmp(argv[i + 1], "text") != 0)
++				bb_error_msg_and_die("unknown format \"%s\"", argv[i + 1]);
++			{
++				int j;
++				for (j = i; argv[j + 2]; j++) argv[j] = argv[j + 2];
++				argv[j] = NULL;
++			}
++			i--;
++		}
++	}
++
++	if (strcmp(cmd, "url-encode") == 0) {
++		size_t len = 0, k;
++		char *in = read_arg_or_stdin(argv[0], &len);
++		for (k = 0; k < len; k++) {
++			unsigned char c = (unsigned char)in[k];
++			if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~')
++				putchar(c);
++			else
++				printf("%%%02X", c);
++		}
++		if (argv[0]) putchar('\n');
++		free(in);
++		return 0;
++	}
++	if (strcmp(cmd, "url-decode") == 0) {
++		size_t len = 0, olen = 0;
++		char *in = read_arg_or_stdin(argv[0], &len);
++		char *out = url_decode_buf(in, len, 1, &olen);
++		fwrite(out, 1, olen, stdout);
++		if (argv[0]) putchar('\n');
++		free(out);
++		free(in);
++		return 0;
++	}
++	if (strcmp(cmd, "url-parse") == 0) {
++		const char *url = argv[0];
++		const char *p, *scheme_end, *hash, *q, *slash, *colon;
++		char *scheme = NULL, *host = NULL, *path = NULL, *query = NULL, *frag = NULL;
++		int port = 0;
++
++		if (!url) bb_show_usage();
++		p = url;
++		scheme_end = strstr(p, "://");
++		if (scheme_end) {
++			scheme = xstrndup(p, (size_t)(scheme_end - p));
++			p = scheme_end + 3;
++		}
++		hash = strchr(p, '#');
++		if (hash) frag = xstrdup(hash + 1);
++		q = memchr(p, '?', hash ? (size_t)(hash - p) : strlen(p));
++		if (q) query = xstrndup(q + 1, hash ? (size_t)(hash - (q + 1)) : strlen(q + 1));
++		{
++			size_t auth_path_len = q ? (size_t)(q - p) : (hash ? (size_t)(hash - p) : strlen(p));
++			const char *at;
++			slash = memchr(p, '/', auth_path_len);
++			if (slash) {
++				path = xstrndup(slash, auth_path_len - (size_t)(slash - p));
++				auth_path_len = (size_t)(slash - p);
++			} else {
++				path = xstrdup("/");
++			}
++			at = memchr(p, '@', auth_path_len);
++			if (at) {
++				auth_path_len -= (size_t)((at + 1) - p);
++				p = at + 1;
++			}
++			colon = memchr(p, ':', auth_path_len);
++			if (colon) {
++				host = xstrndup(p, (size_t)(colon - p));
++				port = atoi(colon + 1);
++			} else {
++				host = xstrndup(p, auth_path_len);
++			}
++		}
++		if (json) {
++			fputs("{\"schema\":1,\"scheme\":", stdout);
++			bb_json_write_str_or_null(stdout, scheme);
++			fputs(",\"host\":", stdout);
++			bb_json_write_str(stdout, host);
++			if (port > 0) printf(",\"port\":%d", port);
++			else fputs(",\"port\":null", stdout);
++			fputs(",\"path\":", stdout);
++			bb_json_write_str(stdout, path);
++			fputs(",\"query\":", stdout);
++			bb_json_write_str_or_null(stdout, query);
++			fputs(",\"fragment\":", stdout);
++			bb_json_write_str_or_null(stdout, frag);
++			fputs(",\"params\":{", stdout);
++			if (query) {
++				const char *qp = query;
++				int first = 1;
++				while (*qp) {
++					const char *amp = strchr(qp, '&');
++					size_t ql = amp ? (size_t)(amp - qp) : strlen(qp);
++					const char *eq = memchr(qp, '=', ql);
++					char *dk = url_decode_buf(qp, eq ? (size_t)(eq - qp) : ql, 1, NULL);
++					char *dv = eq ? url_decode_buf(eq + 1, ql - (size_t)(eq - qp) - 1, 1, NULL) : xstrdup("");
++					if (!first) putchar(',');
++					first = 0;
++					bb_json_write_str(stdout, dk);
++					putchar(':');
++					bb_json_write_str(stdout, dv);
++					free(dk); free(dv);
++					if (!amp) break;
++					qp = amp + 1;
++				}
++			}
++			fputs("}}\n", stdout);
++		} else {
++			printf("scheme=%s\nhost=%s\nport=%d\npath=%s\nquery=%s\nfragment=%s\n",
++					scheme ? scheme : "", host, port, path,
++					query ? query : "", frag ? frag : "");
++		}
++		free(scheme); free(host); free(path); free(query); free(frag);
++		return 0;
++	}
++	if (strcmp(cmd, "b64url-encode") == 0) {
++		size_t len = 0, olen = 0;
++		char *in = read_arg_or_stdin(argv[0], &len);
++		char *out = b64url_encode_buf((const uint8_t *)in, len, &olen);
++		fwrite(out, 1, olen, stdout);
++		putchar('\n');
++		free(out); free(in);
++		return 0;
++	}
++	if (strcmp(cmd, "b64url-decode") == 0) {
++		size_t len = 0, olen = 0;
++		char *in = read_arg_or_stdin(argv[0], &len);
++		char *out = b64url_decode_buf(in, len, &olen);
++		if (!out) { free(in); bb_error_msg_and_die("invalid base64url"); }
++		fwrite(out, 1, olen, stdout);
++		free(out); free(in);
++		return 0;
++	}
++	if (strcmp(cmd, "jwt") == 0) {
++		size_t len = 0, hlen = 0, plen = 0;
++		char *tok = read_arg_or_stdin(argv[0], &len);
++		char *d1, *d2, *hdr, *pay, *err = NULL;
++		json_value_t *pdoc = NULL;
++		int has_exp = 0, expired = 0;
++		long long exp_val = 0, now_s = (long long)time(NULL);
++
++		while (len > 0 && (tok[len - 1] == '\n' || tok[len - 1] == '\r' || tok[len - 1] == ' '))
++			tok[--len] = '\0';
++		d1 = strchr(tok, '.');
++		d2 = d1 ? strchr(d1 + 1, '.') : NULL;
++		if (!d1 || !d2) {
++			free(tok);
++			bb_error_msg_and_die("not a 3-part JWT");
++		}
++		hdr = b64url_decode_buf(tok, (size_t)(d1 - tok), &hlen);
++		pay = b64url_decode_buf(d1 + 1, (size_t)(d2 - (d1 + 1)), &plen);
++		if (!hdr || !pay) {
++			free(hdr); free(pay); free(tok);
++			bb_error_msg_and_die("invalid JWT base64url segment");
++		}
++		pdoc = json_parse(pay, plen, &err);
++		free(err);
++		if (pdoc) {
++			const json_value_t *ev = json_get(pdoc, "exp");
++			if (ev && ev->type == JSON_NUMBER && ev->str) {
++				has_exp = 1;
++				exp_val = strtoll(ev->str, NULL, 10);
++				expired = (now_s >= exp_val);
++			}
++			json_free(pdoc);
++		}
++		if (json) {
++			printf("{\"schema\":1,\"header\":%s,\"payload\":%s,\"signature_present\":%s",
++					hdr, pay, d2[1] ? "true" : "false");
++			if (has_exp)
++				printf(",\"expired\":%s,\"expires_in_s\":%lld",
++						expired ? "true" : "false", exp_val - now_s);
++			fputs("}\n", stdout);
++		} else {
++			printf("header=%s\npayload=%s\n", hdr, pay);
++			if (has_exp)
++				printf("expired=%s expires_in_s=%lld\n", expired ? "true" : "false", exp_val - now_s);
++		}
++		free(hdr); free(pay); free(tok);
++		return 0;
++	}
++	if (strcmp(cmd, "hmac") == 0) {
++		const char *algo = "sha256", *key = NULL, *msg_arg = NULL;
++		char *msg, hex[129];
++		size_t mlen = 0;
++
++		for (i = 0; argv[i]; i++) {
++			if ((strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--algo") == 0) && argv[i + 1])
++				algo = argv[++i];
++			else if ((strcmp(argv[i], "-k") == 0 || strcmp(argv[i], "--key") == 0) && argv[i + 1])
++				key = argv[++i];
++			else if (!msg_arg)
++				msg_arg = argv[i];
++		}
++		if (!key)
++			bb_error_msg_and_die("hmac requires -k KEY");
++		msg = read_arg_or_stdin(msg_arg, &mlen);
++		hmac_compute(algo, (const uint8_t *)key, strlen(key), (const uint8_t *)msg, mlen, hex);
++		if (json)
++			printf("{\"schema\":1,\"algo\":\"%s\",\"digest\":\"%s\"}\n", algo, hex);
++		else
++			puts(hex);
++		free(msg);
++		return 0;
++	}
++	bb_error_msg_and_die("unknown subcommand \"%s\"", cmd);
++}
+diff --git a/miscutils/semver.c b/miscutils/semver.c
+new file mode 100644
+--- /dev/null
++++ b/miscutils/semver.c
+@@ -0,0 +1,396 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * semver - semantic versioning parser, comparator, sorter, and range checker.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config SEMVER
++//config:	bool "semver (4 kb)"
++//config:	default y
++//config:	help
++//config:	Parse, compare, sort and evaluate SemVer 2.0.0 versions and ranges
++//config:	(^, ~, >=, <=, >, <, =, ||).
++
++//applet:IF_SEMVER(APPLET(semver, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_SEMVER) += semver.o
++
++//usage:#define semver_trivial_usage
++//usage:       "parse VER | compare A B | sort [-r] [VER...] | satisfies VER RANGE [-F FMT]"
++//usage:#define semver_full_usage "\n\n"
++//usage:       "SemVer 2.0.0 parse, compare, sort and range check"
++//usage:     "\n	parse VER [-F json]		Parse major/minor/patch/prerelease/build"
++//usage:     "\n	compare A B [-F json]		Print -1, 0 or 1"
++//usage:     "\n	sort [-r] [VER...]		Sort versions (args or stdin)"
++//usage:     "\n	satisfies VER RANGE [-F json]	Exit 0 if VER satisfies RANGE, 1 otherwise"
++
++#include "libbb.h"
++#include "json_write.h"
++
++struct sv {
++	long major, minor, patch;
++	char *pre;
++	char *build;
++	char *raw;
++};
++
++static void sv_free(struct sv *v)
++{
++	free(v->pre);
++	free(v->build);
++	free(v->raw);
++	memset(v, 0, sizeof(*v));
++}
++
++static int sv_parse(const char *s, struct sv *v, int allow_partial)
++{
++	const char *p = s;
++	char *endp = NULL;
++
++	memset(v, 0, sizeof(*v));
++	if (!p) return -1;
++	while (*p == ' ' || *p == '\t') p++;
++	if (*p == 'v' || *p == 'V') p++;
++	if (!isdigit((unsigned char)*p)) return -1;
++	v->major = strtol(p, &endp, 10);
++	p = endp;
++	if (*p == '.') {
++		p++;
++		if (*p == 'x' || *p == 'X' || *p == '*') {
++			if (!allow_partial) return -1;
++			v->minor = -1;
++			v->patch = -1;
++			return 0;
++		}
++		if (!isdigit((unsigned char)*p)) return -1;
++		v->minor = strtol(p, &endp, 10);
++		p = endp;
++	} else if (allow_partial) {
++		v->minor = -1;
++		v->patch = -1;
++		return 0;
++	} else {
++		return -1;
++	}
++	if (*p == '.') {
++		p++;
++		if (*p == 'x' || *p == 'X' || *p == '*') {
++			if (!allow_partial) return -1;
++			v->patch = -1;
++			return 0;
++		}
++		if (!isdigit((unsigned char)*p)) return -1;
++		v->patch = strtol(p, &endp, 10);
++		p = endp;
++	} else if (allow_partial) {
++		v->patch = -1;
++		return 0;
++	} else {
++		return -1;
++	}
++	if (*p == '-') {
++		const char *pl = strchr(p + 1, '+');
++		v->pre = pl ? xstrndup(p + 1, (size_t)(pl - (p + 1))) : xstrdup(p + 1);
++		p = pl ? pl : p + strlen(p);
++	}
++	if (*p == '+') {
++		v->build = xstrdup(p + 1);
++		p += strlen(p);
++	}
++	if (*p != '\0') {
++		sv_free(v);
++		return -1;
++	}
++	v->raw = xstrdup(s);
++	return 0;
++}
++
++static int is_all_digits(const char *s, size_t n)
++{
++	size_t i;
++	if (n == 0) return 0;
++	for (i = 0; i < n; i++)
++		if (!isdigit((unsigned char)s[i])) return 0;
++	return 1;
++}
++
++static int sv_cmp(const struct sv *a, const struct sv *b)
++{
++	if (a->major != b->major) return a->major < b->major ? -1 : 1;
++	if (a->minor != b->minor) return a->minor < b->minor ? -1 : 1;
++	if (a->patch != b->patch) return a->patch < b->patch ? -1 : 1;
++	if (!a->pre && !b->pre) return 0;
++	if (!a->pre) return 1;  /* release > prerelease */
++	if (!b->pre) return -1;
++	{
++		const char *pa = a->pre, *pb = b->pre;
++		for (;;) {
++			const char *da = strchr(pa, '.');
++			const char *db = strchr(pb, '.');
++			size_t na = da ? (size_t)(da - pa) : strlen(pa);
++			size_t nb = db ? (size_t)(db - pb) : strlen(pb);
++			int num_a = is_all_digits(pa, na);
++			int num_b = is_all_digits(pb, nb);
++
++			if (num_a && num_b) {
++				long va = strtol(pa, NULL, 10), vb = strtol(pb, NULL, 10);
++				if (va != vb) return va < vb ? -1 : 1;
++			} else if (num_a != num_b) {
++				return num_a ? -1 : 1;
++			} else {
++				size_t m = na < nb ? na : nb;
++				int c = memcmp(pa, pb, m);
++				if (c != 0) return c < 0 ? -1 : 1;
++				if (na != nb) return na < nb ? -1 : 1;
++			}
++			if (!da && !db) return 0;
++			if (!da) return -1;
++			if (!db) return 1;
++			pa = da + 1;
++			pb = db + 1;
++		}
++	}
++}
++
++static int match_comparator(const struct sv *v, const char *tok)
++{
++	struct sv t;
++	int c;
++
++	while (*tok == ' ' || *tok == '\t') tok++;
++	if (!*tok || strcmp(tok, "*") == 0 || strcmp(tok, "x") == 0)
++		return 1;
++	if (tok[0] == '^') {
++		if (sv_parse(tok + 1, &t, 1) != 0) return 0;
++		{
++			struct sv lo = { t.major, t.minor < 0 ? 0 : t.minor, t.patch < 0 ? 0 : t.patch, t.pre, NULL, NULL };
++			struct sv hi = { 0, 0, 0, NULL, NULL, NULL };
++			if (t.major > 0 || t.minor < 0)
++				hi.major = t.major + 1;
++			else if (t.minor > 0 || t.patch < 0) {
++				hi.major = 0; hi.minor = t.minor + 1;
++			} else {
++				hi.major = 0; hi.minor = 0; hi.patch = t.patch + 1;
++			}
++			c = (sv_cmp(v, &lo) >= 0 && sv_cmp(v, &hi) < 0);
++			sv_free(&t);
++			return c;
++		}
++	}
++	if (tok[0] == '~') {
++		if (sv_parse(tok + 1, &t, 1) != 0) return 0;
++		{
++			struct sv lo = { t.major, t.minor < 0 ? 0 : t.minor, t.patch < 0 ? 0 : t.patch, t.pre, NULL, NULL };
++			struct sv hi = { t.minor < 0 ? t.major + 1 : t.major,
++					t.minor < 0 ? 0 : t.minor + 1, 0, NULL, NULL, NULL };
++			c = (sv_cmp(v, &lo) >= 0 && sv_cmp(v, &hi) < 0);
++			sv_free(&t);
++			return c;
++		}
++	}
++	if (strncmp(tok, ">=", 2) == 0) {
++		if (sv_parse(tok + 2, &t, 1) != 0) return 0;
++		if (t.minor < 0) t.minor = 0;
++		if (t.patch < 0) t.patch = 0;
++		c = sv_cmp(v, &t) >= 0; sv_free(&t); return c;
++	}
++	if (strncmp(tok, "<=", 2) == 0) {
++		if (sv_parse(tok + 2, &t, 1) != 0) return 0;
++		if (t.minor < 0) { t.major++; t.minor = 0; t.patch = 0; c = sv_cmp(v, &t) < 0; }
++		else if (t.patch < 0) { t.minor++; t.patch = 0; c = sv_cmp(v, &t) < 0; }
++		else c = sv_cmp(v, &t) <= 0;
++		sv_free(&t); return c;
++	}
++	if (tok[0] == '>') {
++		if (sv_parse(tok + 1, &t, 1) != 0) return 0;
++		if (t.minor < 0) { t.major++; t.minor = 0; t.patch = 0; c = sv_cmp(v, &t) >= 0; }
++		else if (t.patch < 0) { t.minor++; t.patch = 0; c = sv_cmp(v, &t) >= 0; }
++		else c = sv_cmp(v, &t) > 0;
++		sv_free(&t); return c;
++	}
++	if (tok[0] == '<') {
++		if (sv_parse(tok + 1, &t, 1) != 0) return 0;
++		if (t.minor < 0) t.minor = 0;
++		if (t.patch < 0) t.patch = 0;
++		c = sv_cmp(v, &t) < 0; sv_free(&t); return c;
++	}
++	if (tok[0] == '=') tok++;
++	if (sv_parse(tok, &t, 1) != 0) return 0;
++	if (t.minor < 0) c = (v->major == t.major);
++	else if (t.patch < 0) c = (v->major == t.major && v->minor == t.minor);
++	else c = (sv_cmp(v, &t) == 0);
++	sv_free(&t);
++	return c;
++}
++
++static int sv_satisfies(const struct sv *v, const char *range)
++{
++	char *copy = xstrdup(range);
++	char *p = copy;
++
++	while (p) {
++		char *or_sep = strstr(p, "||");
++		char *clause = p;
++		int clause_ok = 1;
++		char *tok, *save = NULL;
++
++		if (or_sep) {
++			*or_sep = '\0';
++			p = or_sep + 2;
++		} else {
++			p = NULL;
++		}
++		for (tok = strtok_r(clause, " \t,", &save); tok; tok = strtok_r(NULL, " \t,", &save)) {
++			if (!match_comparator(v, tok)) {
++				clause_ok = 0;
++				break;
++			}
++		}
++		if (clause_ok) {
++			free(copy);
++			return 1;
++		}
++	}
++	free(copy);
++	return 0;
++}
++
++static int sort_rev;
++static int cmp_sv_ptr(const void *a, const void *b)
++{
++	int c = sv_cmp((const struct sv *)a, (const struct sv *)b);
++	return sort_rev ? -c : c;
++}
++
++int semver_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int semver_main(int argc UNUSED_PARAM, char **argv)
++{
++	const char *cmd;
++	int json = 0, i;
++
++	xfunc_error_retval = 2;
++	if (!argv[1])
++		bb_show_usage();
++	cmd = argv[1];
++	argv += 2;
++
++	for (i = 0; argv[i]; i++) {
++		if ((strcmp(argv[i], "-F") == 0 || strcmp(argv[i], "--format") == 0) && argv[i + 1]) {
++			if (strcmp(argv[i + 1], "json") == 0) json = 1;
++			else if (strcmp(argv[i + 1], "text") != 0)
++				bb_error_msg_and_die("unknown format \"%s\"", argv[i + 1]);
++			{
++				int j;
++				for (j = i; argv[j + 2]; j++) argv[j] = argv[j + 2];
++				argv[j] = NULL;
++			}
++			i--;
++		}
++	}
++
++	if (strcmp(cmd, "parse") == 0) {
++		struct sv v;
++		int ok;
++		if (!argv[0]) bb_show_usage();
++		ok = (sv_parse(argv[0], &v, 0) == 0);
++		if (json) {
++			if (!ok) {
++				fputs("{\"schema\":1,\"valid\":false}\n", stdout);
++				return 1;
++			}
++			printf("{\"schema\":1,\"valid\":true,\"major\":%ld,\"minor\":%ld,\"patch\":%ld,\"prerelease\":",
++					v.major, v.minor, v.patch);
++			bb_json_write_str_or_null(stdout, v.pre);
++			fputs(",\"build\":", stdout);
++			bb_json_write_str_or_null(stdout, v.build);
++			fputs("}\n", stdout);
++		} else {
++			if (!ok) { fprintf(stderr, "semver: invalid version \"%s\"\n", argv[0]); return 1; }
++			printf("major=%ld minor=%ld patch=%ld prerelease=%s build=%s\n",
++					v.major, v.minor, v.patch,
++					v.pre ? v.pre : "-", v.build ? v.build : "-");
++		}
++		sv_free(&v);
++		return ok ? 0 : 1;
++	}
++	if (strcmp(cmd, "compare") == 0) {
++		struct sv a, b;
++		int c;
++		if (!argv[0] || !argv[1]) bb_show_usage();
++		if (sv_parse(argv[0], &a, 0) != 0 || sv_parse(argv[1], &b, 0) != 0)
++			bb_error_msg_and_die("invalid semver");
++		c = sv_cmp(&a, &b);
++		if (json)
++			printf("{\"schema\":1,\"result\":%d}\n", c);
++		else
++			printf("%d\n", c);
++		sv_free(&a); sv_free(&b);
++		return 0;
++	}
++	if (strcmp(cmd, "satisfies") == 0) {
++		struct sv v;
++		int ok;
++		if (!argv[0] || !argv[1]) bb_show_usage();
++		if (sv_parse(argv[0], &v, 0) != 0)
++			bb_error_msg_and_die("invalid semver \"%s\"", argv[0]);
++		ok = sv_satisfies(&v, argv[1]);
++		if (json)
++			printf("{\"schema\":1,\"satisfies\":%s}\n", ok ? "true" : "false");
++		else
++			puts(ok ? "true" : "false");
++		sv_free(&v);
++		return ok ? 0 : 1;
++	}
++	if (strcmp(cmd, "sort") == 0) {
++		struct sv *list = NULL;
++		unsigned n = 0, cap = 0;
++
++		if (argv[0] && (strcmp(argv[0], "-r") == 0 || strcmp(argv[0], "--reverse") == 0)) {
++			sort_rev = 1;
++			argv++;
++		}
++		if (argv[0]) {
++			for (i = 0; argv[i]; i++) {
++				struct sv v;
++				if (sv_parse(argv[i], &v, 0) != 0)
++					bb_error_msg_and_die("invalid semver \"%s\"", argv[i]);
++				if (n >= cap) { cap = cap ? cap * 2 : 16; list = xrealloc(list, cap * sizeof(list[0])); }
++				list[n++] = v;
++			}
++		} else {
++			char *line;
++			while ((line = xmalloc_fgetline(stdin)) != NULL) {
++				struct sv v;
++				char *p = line;
++				while (*p == ' ' || *p == '\t') p++;
++				if (*p) {
++					if (sv_parse(p, &v, 0) != 0) {
++						free(line);
++						bb_error_msg_and_die("invalid semver");
++					}
++					if (n >= cap) { cap = cap ? cap * 2 : 16; list = xrealloc(list, cap * sizeof(list[0])); }
++					list[n++] = v;
++				}
++				free(line);
++			}
++		}
++		if (n > 1)
++			qsort(list, n, sizeof(list[0]), cmp_sv_ptr);
++		if (json) {
++			fputs("{\"schema\":1,\"versions\":[", stdout);
++			for (i = 0; i < (int)n; i++) {
++				if (i) putchar(',');
++				bb_json_write_str(stdout, list[i].raw);
++			}
++			fputs("]}\n", stdout);
++		} else {
++			for (i = 0; i < (int)n; i++)
++				puts(list[i].raw);
++		}
++		for (i = 0; i < (int)n; i++)
++			sv_free(&list[i]);
++		free(list);
++		return 0;
++	}
++	bb_error_msg_and_die("unknown subcommand \"%s\"", cmd);
++}

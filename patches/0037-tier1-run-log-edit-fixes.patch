@@ -1,0 +1,2352 @@
+Tier 1 run/log live primitives, replace transactional edits + candidate_lines, patchapply stdin/-p/-R/multi-file JSON, diffstat --hunks, json stdin fix, and writefile applet.
+
+diff --git a/coreutils/run.c b/coreutils/run.c
+--- a/coreutils/run.c
++++ b/coreutils/run.c
+@@ -32,17 +32,22 @@
+ //usage:     "\n	-k, --kill-after SECS	Grace period before SIGKILL (default 2)"
+ //usage:     "\n	-W, --idle-timeout SECS	Kill after SECS with no output and no CPU use"
+ //usage:     "\n	-J, --jsonl		Emit one JSON object per line, as it arrives"
++//usage:     "\n	--jsonl-chunks		With --jsonl, also flush partial lines on idle"
+ //usage:     "\n	-B, --max-bytes N	View budget (default 12000)"
+ //usage:     "\n	-C, --capture-limit N	Captured bytes per stream (default 64 MiB)"
+ //usage:     "\n	-D, --dir PATH		Artifact root (default $TMPDIR/busybox-run)"
++//usage:     "\n	--run-dir PATH		Write artifacts directly into PATH"
++//usage:     "\n	--ready-file FILE	Atomically write run/dir/pgid once started"
+ //usage:     "\n	-d, --cwd DIR		Working directory for the child"
+ //usage:     "\n	-s, --shell		Run the rest through sh -c"
+ //usage:     "\n	-i, --stdin FILE	Feed FILE as the child's stdin"
++//usage:     "\n	--no-stdin		Redirect child stdin to /dev/null (even under --pty)"
+ //usage:     "\n	-P, --pgid		Print the child's process group id"
+ //usage:     "\n	-e, --env NAME=VALUE	Set NAME for the child (repeatable)"
+-//usage:     "\n	-I, --error-ids	Child gets BUSYBOX_ERROR_IDS=1: ids to stdout,\""
++//usage:     "\n	-I, --error-ids	Child gets BUSYBOX_ERROR_IDS=1: ids to stdout,"
+ //usage:     "\n			messages to stderr, and \"codes\" in --format json"
+ //usage:     "\n	-r, --prune N		Keep only the newest N runs"
++//usage:     "\n	--prune-age SECS	Only prune runs older than SECS"
+ //usage:     "\n	-q, --quiet		Print the captured streams only, no summary"
+ //usage:     "\n	-j, --brief-json	Emit brief's JSON (schema 1) as the body"
+ //usage:     "\n	-n, --stamp-ns	Stamp with 9 digits instead of 6 (the clock is ns)"
+@@ -82,6 +87,10 @@
+ //usage:     "\n	-P, --sample N		First N and last N lines of a stream"
+ //usage:     "\n	-Z, --summary		One-line digest: lines, gaps, stderr, exit"
+ //usage:     "\n	-K, --marks		Named events recorded by 'mark' (see mark --help)"
++//usage:     "\n	--follow		Wait for new bytes, --wait-for match, or run exit"
++//usage:     "\n	--from-byte N		Start --follow at byte offset N"
++//usage:     "\n	--wait-for STR		With --follow, return when literal STR appears"
++//usage:     "\n	--timeout SECS		With --follow, max seconds to wait (default 20)"
+ //usage:     "\n	-B, --max-bytes N	Output budget (default 12000)"
+ //usage:     "\n	-D, --dir PATH		Artifact root"
+ //usage:     "\n	-F, --format FMT	text (default) or json"
+@@ -94,6 +103,8 @@
+ # include <mach/mach_time.h>
+ #endif
+ #include "libbb.h"
++#include "json_write.h"
++#include "gitignore.h"
+ 
+ enum {
+ 	DEFAULT_VIEW = 12000,
+@@ -115,12 +126,18 @@
+ static int pty_split;      /* --pty-split: stderr keeps its own pipe */
+ static int pty_req_cols;   /* --pty-size */
+ static int pty_req_rows;
++static int no_stdin_mode;  /* --no-stdin */
++static int jsonl_chunks;   /* --jsonl-chunks */
++static char *opt_ready_file;
++static char *opt_run_dir;
++static long opt_prune_age; /* --prune-age SECS */
+ 
+ struct meta {
+ 	unsigned long long dropped_bytes;
+ 	char *cmd;
+ 	char *cwd;
+ 	long duration_ms;
++	long child_exit_ms;  /* -1 if not observed separately from stream EOF */
+ 	int exit_code;       /* -1 when killed by a signal */
+ 	int term_sig;
+ 	int timed_out;
+@@ -128,6 +145,7 @@
+ 	int idle_cpu_resets; /* times CPU use alone restarted the idle deadline */
+ 	int cancelled;
+ 	int capture_complete;
++	int finished;        /* 0 while running, 1 once final */
+ 	unsigned long long out_bytes;
+ 	unsigned long long err_bytes;
+ 	int pty;
+@@ -214,34 +232,82 @@
+ static char *art_path(const char *dir, const char *name)
+ {
+ 	return xasprintf("%s/%s", dir, name);
++}
++
++static char *escape_meta_val(const char *s)
++{
++	size_t len = s ? strlen(s) : 0;
++	char *out = xmalloc(len * 2 + 1);
++	char *p = out;
++	size_t i;
++
++	for (i = 0; i < len; i++) {
++		if (s[i] == '\n') {
++			*p++ = '\\';
++			*p++ = 'n';
++		} else if (s[i] == '\r') {
++			*p++ = '\\';
++			*p++ = 'r';
++		} else {
++			*p++ = s[i];
++		}
++	}
++	*p = '\0';
++	return out;
+ }
+ 
+ static void write_meta(const char *dir, const struct meta *m)
+ {
+ 	char *path = art_path(dir, "meta");
+-	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
++	char *tmp = art_path(dir, "meta.tmp");
++	char *ecmd = escape_meta_val(m->cmd);
++	char *ecwd = escape_meta_val(m->cwd);
++	char *s = xasprintf(
++			"cmd=%s\ncwd=%s\nstate=%s\nduration_ms=%ld\nchild_exit_ms=%ld\n"
++			"exit_code=%d\nsignal=%d\ntimed_out=%d\nidle=%d\ncancelled=%d\n"
++			"capture_complete=%d\nstdout_bytes=%llu\nstderr_bytes=%llu\npgid=%ld\n"
++			"pty=%d\npty_slave=%s\npty_rows=%d\npty_cols=%d\n"
++			"stderr_merged=%d\n",
++			ecmd, ecwd, m->finished ? "done" : "running",
++			m->duration_ms, m->child_exit_ms, m->exit_code, m->term_sig,
++			m->timed_out, m->idle_out, m->cancelled, m->capture_complete,
++			m->out_bytes, m->err_bytes, m->finished ? child_pgid : 0L,
++			m->pty, m->pty_slave ? m->pty_slave : "",
++			m->pty_rows, m->pty_cols, m->stderr_merged);
++	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+ 
+ 	if (fd >= 0) {
+-		char buf[1024];
+-		int n = snprintf(buf, sizeof(buf),
+-				"cmd=%s\ncwd=%s\nduration_ms=%ld\nexit_code=%d\n"
+-				"signal=%d\ntimed_out=%d\ncancelled=%d\n"
+-				"capture_complete=%d\nstdout_bytes=%llu\nstderr_bytes=%llu\npgid=%ld\n"
+-				"pty=%d\npty_slave=%s\npty_rows=%d\npty_cols=%d\n"
+-				"stderr_merged=%d\n",
+-				m->cmd ? m->cmd : "", m->cwd ? m->cwd : "",
+-				m->duration_ms, m->exit_code, m->term_sig,
+-				m->timed_out, m->cancelled, m->capture_complete,
+-				m->out_bytes, m->err_bytes, child_pgid,
+-				m->pty, m->pty_slave ? m->pty_slave : "",
+-				m->pty_rows, m->pty_cols, m->stderr_merged);
+-		if (n > 0)
+-			full_write(fd, buf, (size_t)n);
++		full_write(fd, s, strlen(s));
+ 		close(fd);
++		rename(tmp, path);
+ 	}
++	free(s);
++	free(ecmd);
++	free(ecwd);
++	free(tmp);
+ 	free(path);
+ }
+ 
++static void write_ready_file(const char *path, unsigned id, const char *dir, long pgid)
++{
++	char *tmp;
++	char *s;
++	int fd;
++
++	if (!path || !*path)
++		return;
++	tmp = xasprintf("%s.tmp.%ld", path, (long)getpid());
++	s = xasprintf("run=R%u\ndir=%s\npgid=%ld\n", id, dir, pgid);
++	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
++	if (fd >= 0) {
++		full_write(fd, s, strlen(s));
++		close(fd);
++		rename(tmp, path);
++	}
++	free(s);
++	free(tmp);
++}
++
+ /* ---------- metadata helpers ---------- */
+ 
+ /* ---------- effects: what the run changed under its cwd ---------- */
+@@ -396,6 +462,62 @@
+ 	putchar(']');
+ }
+ 
++static void run_emit_effects_text(struct efflist *before, struct efflist *after)
++{
++	unsigned i = 0, j = 0, emitted = 0, total = 0;
++	int first = 1;
++
++	while (i < before->n || j < after->n) {
++		int cmp;
++
++		if (i >= before->n)
++			cmp = 1;
++		else if (j >= after->n)
++			cmp = -1;
++		else
++			cmp = strcmp(before->v[i].path, after->v[j].path);
++
++		if (cmp < 0) {
++			total++;
++			if (emitted < 20) {
++				printf("%s-%s", first ? "effects: " : ", ", before->v[i].path);
++				first = 0;
++				emitted++;
++			}
++			i++;
++		} else if (cmp > 0) {
++			total++;
++			if (emitted < 20) {
++				printf("%s+%s", first ? "effects: " : ", ", after->v[j].path);
++				first = 0;
++				emitted++;
++			}
++			j++;
++		} else {
++			if (before->v[i].mtime != after->v[j].mtime
++			 || before->v[i].size != after->v[j].size) {
++				total++;
++				if (emitted < 20) {
++					printf("%s~%s", first ? "effects: " : ", ", after->v[j].path);
++					first = 0;
++					emitted++;
++				}
++			}
++			i++;
++			j++;
++		}
++	}
++	if (total > 0) {
++		if (total > emitted)
++			printf(" ... (+%u more)", total - emitted);
++		if (before->truncated || after->truncated)
++			fputs(" (scan truncated)", stdout);
++		putchar('\n');
++	} else {
++		puts("effects: none");
++	}
++}
++
+ /* Count lines, notice NULs and a missing final newline in one pass. */
+ static void run_scan_stream(const char *path, unsigned long long *lines,
+ 		int *is_binary, int *final_nl)
+@@ -446,16 +568,20 @@
+ 	putchar(']');
+ }
+ 
+-/* Bounded recursive walk: depth 8, 20000 entries. */
+-static void eff_walk(struct efflist *l, const char *root, const char *rel, int depth)
++/* Bounded recursive walk: depth 8, 20000 entries, gitignore-aware. */
++static void eff_walk(struct efflist *l, struct bb_gitignore *gi, const char *root, const char *rel, int depth)
+ {
+ 	char *dirpath;
+ 	DIR *d;
+ 	struct dirent *de;
++	unsigned gmark;
+ 
+ 	dirpath = rel[0] ? xasprintf("%s/%s", root, rel) : xstrdup(root);
++	gmark = bb_gitignore_mark(gi);
++	bb_gitignore_load_dir(gi, dirpath, rel);
+ 	d = opendir(dirpath);
+ 	if (!d) {
++		bb_gitignore_pop(gi, gmark);
+ 		free(dirpath);
+ 		return;
+ 	}
+@@ -472,10 +598,16 @@
+ 		child = rel[0] ? xasprintf("%s/%s", rel, de->d_name) : xstrdup(de->d_name);
+ 		full = xasprintf("%s/%s", root, child);
+ 		if (lstat(full, &st) == 0) {
++			int is_dir = S_ISDIR(st.st_mode);
++			if (bb_gitignore_match(gi, child, is_dir)) {
++				free(full);
++				free(child);
++				continue;
++			}
+ 			l->scanned++;
+-			if (S_ISDIR(st.st_mode)) {
++			if (is_dir) {
+ 				if (depth < 8)
+-					eff_walk(l, root, child, depth + 1);
++					eff_walk(l, gi, root, child, depth + 1);
+ 			} else {
+ 				if (l->n == l->cap) {
+ 					l->cap = l->cap ? l->cap * 2 : 256;
+@@ -491,15 +623,21 @@
+ 		free(child);
+ 	}
+ 	closedir(d);
++	bb_gitignore_pop(gi, gmark);
+ 	free(dirpath);
+ }
+ 
+ static void run_effects_snapshot(const char *root, struct efflist *l)
+ {
++	struct bb_gitignore *gi;
++
+ 	memset(l, 0, sizeof(*l));
+ 	if (!root || !root[0])
+ 		return;
+-	eff_walk(l, root, "", 0);
++	gi = bb_gitignore_new();
++	bb_gitignore_add_vcs_defaults(gi);
++	eff_walk(l, gi, root, "", 0);
++	bb_gitignore_free(gi);
+ 	if (l->n > 1)
+ 		qsort(l->v, l->n, sizeof(l->v[0]), eff_cmp);
+ }
+@@ -559,12 +697,32 @@
+ 	char *part[2];    /* partial line per stream */
+ 	size_t plen[2], pcap[2];
+ 	int on;
++	int fd;           /* live timeline artifact fd (-1 if closed) */
+ } tl;
++
++static void tl_stamp(char *out, unsigned long long ns);
++
++static void tl_append_live(int i, const char *p, size_t n, unsigned long long ns)
++{
++	char hdr[64];
++	char st[40];
++	int hn;
++
++	if (tl.fd < 0)
++		return;
++	tl_stamp(st, ns);
++	hn = sprintf(hdr, "%s%s] ", st, i ? "err" : "out");
++	full_write(tl.fd, hdr, (size_t)hn);
++	if (n)
++		full_write(tl.fd, p, n);
++	full_write(tl.fd, "\n", 1);
++}
+ 
+ static void tl_put(int i, const char *p, size_t n, unsigned long long ns)
+ {
+ 	struct tlrec *r;
+ 
++	tl_append_live(i, p, n, ns);
+ 	if (tl.bytes + n + 1 > tl.budget) {
+ 		tl.truncated = 1;
+ 		return;
+@@ -982,7 +1140,7 @@
+ static char *jsonl_part[2];
+ static size_t jsonl_plen[2];
+ 
+-static void jsonl_emit(unsigned stream, const char *text, size_t len)
++static void jsonl_emit_ex(unsigned stream, const char *text, size_t len, int partial)
+ {
+ 	struct timespec now;
+ 	unsigned long long us;
+@@ -993,10 +1151,21 @@
+ 	if (!jsonl_start_us)
+ 		jsonl_start_us = us;      /* first event defines t=0 */
+ 	us = (us >= jsonl_start_us) ? us - jsonl_start_us : 0;
+-	printf("{\"t\":%llu,\"s\":\"%s\",\"line\":", us, stream ? "err" : "out");
+-	json_write_str(xstrndup(text, len));
+-	printf("}\n");
++	if (partial) {
++		printf("{\"t\":%llu,\"s\":\"%s\",\"chunk\":", us, stream ? "err" : "out");
++		bb_json_write_str_n(stdout, text, len);
++		fputs(",\"partial\":true}\n", stdout);
++	} else {
++		printf("{\"t\":%llu,\"s\":\"%s\",\"line\":", us, stream ? "err" : "out");
++		bb_json_write_str_n(stdout, text, len);
++		fputs("}\n", stdout);
++	}
+ 	fflush(stdout);
++}
++
++static void jsonl_emit(unsigned stream, const char *text, size_t len)
++{
++	jsonl_emit_ex(stream, text, len, 0);
+ }
+ 
+ static void jsonl_feed(unsigned stream, const char *buf, size_t len)
+@@ -1130,7 +1299,9 @@
+ 
+ static void pump(int fds[3], int arts[3], int nr, int feed_to, int feed_from,
+ 		int feed_always, long deadline_ms, int kill_after_ms,
+-		long capture_limit, pid_t pid, struct meta *m)
++		long capture_limit, pid_t pid, unsigned long long started_ms,
++		int *reaped_out, int *status_out, struct rusage *ru_out,
++		struct meta *m)
+ {
+ 	struct pollfd pfd[4];
+ 	unsigned long long captured = 0, term_at = 0, last_data = 0;
+@@ -1280,8 +1451,26 @@
+ 			}
+ 		}
+ 
+-		if (rc == 0)
++		if (rc == 0) {
++			/* Observe child exit separately from pty/pipe EOF. */
++			if (reaped_out && !*reaped_out && pid > 0) {
++				pid_t w = wait4(pid, status_out, WNOHANG, ru_out);
++				if (w == pid) {
++					*reaped_out = 1;
++					m->child_exit_ms = (long)(now_ms() - started_ms);
++				}
++			}
++			/* Under --jsonl-chunks, flush unterminated prompt text on idle. */
++			if (jsonl_on && jsonl_chunks) {
++				for (i = 0; i < 2; i++) {
++					if (jsonl_plen[i]) {
++						jsonl_emit_ex((unsigned)i, jsonl_part[i], jsonl_plen[i], 1);
++						jsonl_plen[i] = 0;
++					}
++				}
++			}
+ 			continue;
++		}
+ 		for (i = 0; i < nr; i++) {
+ 			ssize_t r, w = 0;
+ 
+@@ -1563,11 +1752,12 @@
+ 	_exit(0);
+ }
+ 
+-static unsigned prune_runs(const char *root, unsigned keep)
++static unsigned prune_runs(const char *root, unsigned keep, long min_age_secs)
+ {
+ 	struct dirent *de;
+ 	DIR *d;
+ 	unsigned *ids, n = 0, cap = 64, i, j, removed = 0;
++	time_t now_t = time(NULL);
+ 
+ 	d = opendir(root);
+ 	if (!d)
+@@ -1596,6 +1786,13 @@
+ 	}
+ 	for (i = keep; i < n; i++) {
+ 		char *dir = xasprintf("%s/R%u", root, ids[i]);
++		struct stat st;
++		if (min_age_secs > 0 && lstat(dir, &st) == 0) {
++			if (now_t - st.st_mtime < min_age_secs) {
++				free(dir);
++				continue;
++			}
++		}
+ 		/* Empty the directory first: a timed run also holds `timeline` (and
+ 		 * future artifacts), and an unlink list would rot every time one is
+ 		 * added. rmdir still refuses if anything is left. */
+@@ -1803,6 +2000,34 @@
+ 				pty_split = 1;
+ 				continue;
+ 			}
++			if (strcmp(argv[i], "--no-stdin") == 0) {
++				no_stdin_mode = 1;
++				continue;
++			}
++			if (strcmp(argv[i], "--jsonl-chunks") == 0) {
++				jsonl_chunks = 1;
++				continue;
++			}
++			if (strcmp(argv[i], "--ready-file") == 0) {
++				if (!argv[i + 1])
++					bb_error_msg_and_die("--ready-file needs PATH");
++				opt_ready_file = argv[++i];
++				continue;
++			}
++			if (strcmp(argv[i], "--run-dir") == 0) {
++				if (!argv[i + 1])
++					bb_error_msg_and_die("--run-dir needs PATH");
++				opt_run_dir = argv[++i];
++				continue;
++			}
++			if (strcmp(argv[i], "--prune-age") == 0) {
++				if (!argv[i + 1])
++					bb_error_msg_and_die("--prune-age needs SECS");
++				opt_prune_age = strtol(argv[++i], NULL, 10);
++				if (opt_prune_age < 0)
++					opt_prune_age = 0;
++				continue;
++			}
+ 			if (strcmp(argv[i], "--pty-size") == 0) {
+ 				char *sp;
+ 
+@@ -1839,7 +2064,7 @@
+ 	use_shell = (opts & (1 << 6)) != 0;   /* s */
+ 	quiet = (opts & (1 << 12)) != 0;      /* q: 13th letter of the optstring */
+ 	brief_json = (opts & (1 << 13)) != 0; /* j: 14th */
+-	jsonl_on = (opts & (1 << 18)) != 0;   /* J: 19th letter of the optstring */
++	jsonl_on = ((opts & (1 << 18)) != 0) || jsonl_chunks;   /* J: 19th letter of the optstring */
+ 	if ((opts & (1 << 15)) != 0)          /* Y: 16th letter */
+ 		pty_mode = 1;
+ 	if (opt_brief) {
+@@ -1952,25 +2177,33 @@
+ 		}
+ 	}
+ 	root = artifact_root(opt_dir);
+-	if (mkdir(root, 0700) != 0 && errno != EEXIST)
+-		bb_perror_msg_and_die("mkdir %s", root);
+-	chmod(root, 0700);              /* captured output may hold secrets */
+-	/* Claim the id with mkdir, which is atomic. Tolerating EEXIST here would
+-	 * let two concurrent runs share one directory and truncate each other's
+-	 * artifacts; instead, re-scan and take the next free id. */
+-	id = next_run_id(root);
+-	dir = xasprintf("%s/R%u", root, id);
+-	{
+-		int tries = 0;
++	if (opt_run_dir) {
++		id = 1;
++		dir = xstrdup(opt_run_dir);
++		if (mkdir(dir, 0700) != 0 && errno != EEXIST)
++			bb_perror_msg_and_die("mkdir %s", dir);
++		chmod(dir, 0700);
++	} else {
++		if (mkdir(root, 0700) != 0 && errno != EEXIST)
++			bb_perror_msg_and_die("mkdir %s", root);
++		chmod(root, 0700);              /* captured output may hold secrets */
++		/* Claim the id with mkdir, which is atomic. Tolerating EEXIST here would
++		 * let two concurrent runs share one directory and truncate each other's
++		 * artifacts; instead, re-scan and take the next free id. */
++		id = next_run_id(root);
++		dir = xasprintf("%s/R%u", root, id);
++		{
++			int tries = 0;
+ 
+-		while (mkdir(dir, 0700) != 0) {
+-			if (errno != EEXIST)
+-				bb_perror_msg_and_die("mkdir %s", dir);
+-			if (++tries > 1000)
+-				bb_error_msg_and_die("cannot claim a run id under %s", root);
+-			free(dir);
+-			id = next_run_id(root);
+-			dir = xasprintf("%s/R%u", root, id);
++			while (mkdir(dir, 0700) != 0) {
++				if (errno != EEXIST)
++					bb_perror_msg_and_die("mkdir %s", dir);
++				if (++tries > 1000)
++					bb_error_msg_and_die("cannot claim a run id under %s", root);
++				free(dir);
++				id = next_run_id(root);
++				dir = xasprintf("%s/R%u", root, id);
++			}
+ 		}
+ 	}
+ 
+@@ -1979,8 +2212,16 @@
+ 	if (art_out < 0 || art_err < 0)
+ 		bb_perror_msg_and_die("cannot create artifacts in %s", dir);
+ 
++	tl.fd = -1;
++	if (tl.on) {
++		char *tlp = art_path(dir, "timeline");
++		tl.fd = open(tlp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
++		free(tlp);
++	}
++
+ 	memset(&m, 0, sizeof(m));
+ 	m.capture_complete = 1;
++	m.child_exit_ms = -1;
+ 	m.cwd = xstrdup(opt_cwd ? opt_cwd : getcwd(NULL, 0));
+ 	{
+ 		unsigned i;
+@@ -2084,8 +2325,13 @@
+ 			xmove_fd(errp[1], 2);
+ 		}
+ 		/* Under a pty the parent feeds --stdin through the master, because
+-		 * fd 0 is the terminal and must stay one. */
+-		if (opt_stdin && !pty_mode) {
++		 * fd 0 is the terminal and must stay one. With --no-stdin we wire fd 0
++		 * directly to /dev/null so every read returns EOF immediately. */
++		if (no_stdin_mode) {
++			int fd = open("/dev/null", O_RDONLY);
++			if (fd >= 0)
++				xmove_fd(fd, 0);
++		} else if (opt_stdin && !pty_mode) {
+ 			int fd = open(opt_stdin, O_RDONLY);
+ 			if (fd < 0) {
+ 				bb_perror_msg("open %s", opt_stdin);
+@@ -2141,6 +2387,8 @@
+ 	 * pgid is its pid already; setpgid(pid, pid) here would fail with EPERM
+ 	 * and, worse, could run before setsid and make it fail instead. */
+ 	child_pgid = (long)pid;
++	if (opt_ready_file)
++		write_ready_file(opt_ready_file, id, dir, child_pgid);
+ 	{
+ 		/* Survives this process, so even SIGKILL of busybox releases the guest. */
+ 		pid_t r = fork();
+@@ -2168,7 +2416,9 @@
+ 		}
+ 		/* the master is non-blocking: a full terminal must not wedge us */
+ 		fcntl(pb.master, F_SETFL, fcntl(pb.master, F_GETFL) | O_NONBLOCK);
+-		if (opt_stdin) {
++		if (no_stdin_mode) {
++			feed_from = -1;
++		} else if (opt_stdin) {
+ 			/* Feed the file through the terminal so the guest keeps a tty
+ 			 * on fd 0; a guest that reads a line sees it, and the VEOF
+ 			 * the pump sends at the end is its EOF. */
+@@ -2200,7 +2450,9 @@
+ 	}
+ 	{
+ 		int fds[3] = { -1, -1, -1 }, arts[3] = { -1, -1, -1 }, nr;
++		int child_reaped = 0;
+ 
++		memset(&ru, 0, sizeof(ru));
+ 		if (pty_mode && pty_child_lost) {
+ 			/* Nothing to read: the guest never reached its terminal. */
+ 		} else if (pty_mode) {
+@@ -2217,46 +2469,50 @@
+ 			 * keeps blocking semantics and stays poll-gated. */
+ 			pump(fds, arts, nr, pb.master, feed_from,
+ 					opt_stdin ? 1 : 0,
+-					deadline_ms, kill_after, capture_limit, pid, &m);
++					deadline_ms, kill_after, capture_limit, pid, started,
++					&child_reaped, &status, &ru, &m);
+ 		} else {
+ 			fds[0] = outp[0];
+ 			arts[0] = art_out;
+ 			fds[1] = errp[0];
+ 			arts[1] = art_err;
+ 			pump(fds, arts, 2, -1, -1, 0,
+-					deadline_ms, kill_after, capture_limit, pid, &m);
++					deadline_ms, kill_after, capture_limit, pid, started,
++					&child_reaped, &status, &ru, &m);
+ 		}
+ 		/* Whatever the loop left open. The master especially: a leaked fd
+ 		 * here would keep the terminal alive past the guest. */
+ 		for (nr = 0; nr < 3; nr++)
+ 			if (fds[nr] >= 0)
+ 				close(fds[nr]);
+-	}
+-	if (feed_from > 0)
+-		close(feed_from);
+-	{
+-		int killed = 0;
+-		unsigned long long reap_start = now_ms();
+-		memset(&ru, 0, sizeof(ru));
++		if (feed_from > 0)
++			close(feed_from);
++		if (!child_reaped) {
++			int killed = 0;
++			unsigned long long reap_start = now_ms();
+ 
+-		for (;;) {
+-			pid_t w = wait4(pid, &status, WNOHANG, &ru);
++			for (;;) {
++				pid_t w = wait4(pid, &status, WNOHANG, &ru);
+ 
+-			if (w == pid || w < 0)
+-				break;
+-			if ((m.timed_out || m.cancelled) && !killed) {
+-				kill(-pid, SIGKILL);
+-				kill(pid, SIGKILL);
+-				killed = 1;
+-			}
+-			if (now_ms() - reap_start > 10000) {
+-				kill(pid, SIGKILL);
+-				break;
++				if (w == pid || w < 0)
++					break;
++				if ((m.timed_out || m.cancelled || m.idle_out) && !killed) {
++					kill(-pid, SIGKILL);
++					kill(pid, SIGKILL);
++					killed = 1;
++				}
++				if (now_ms() - reap_start > 10000) {
++					kill(pid, SIGKILL);
++					break;
++				}
++				sleep_ms(10);
+ 			}
+-			sleep_ms(10);
+ 		}
+ 	}
+ 	m.duration_ms = (long)(now_ms() - started);
++	if (m.child_exit_ms < 0)
++		m.child_exit_ms = m.duration_ms;
++	m.finished = 1;
+ 
+ 	if (WIFEXITED(status))
+ 		m.exit_code = WEXITSTATUS(status);
+@@ -2312,8 +2568,12 @@
+ 		if (want_effects)
+ 			run_effects_snapshot(cwd_start, &eff_after);
+ 		dropped_bytes = m.dropped_bytes;
+-		if (tl.on)
++		if (tl.fd >= 0) {
++			close(tl.fd);
++			tl.fd = -1;
++		} else if (tl.on) {
+ 			tl_write_file(dir);
++		}
+ 		write_meta(dir, &m);
+ 
+ 		if (json) {
+@@ -2416,15 +2676,19 @@
+ 						pty_raw ? "true" : "false",
+ 						pty_split ? "false" : "true");
+ 			}
+-			printf(",\"exit_code\":%d,\"timed_out\":%s,\"cancelled\":%s,"
+-					"\"capture_complete\":%s,\"duration_ms\":%ld,"
++			printf(",\"exit_code\":%d,\"timed_out\":%s,\"idle\":%s,\"idle_cpu_resets\":%d,\"cancelled\":%s,"
++					"\"child_exit_ms\":%ld,\"capture_complete\":%s,\"duration_ms\":%ld,"
+ 					"\"stdout_bytes\":%llu,\"stderr_bytes\":%llu,"
+ 					"\"view_truncated\":%s,\"stdout_view\":",
+ 					m.exit_code, m.timed_out ? "true" : "false",
++					m.idle_out ? "true" : "false", m.idle_cpu_resets,
+ 					m.cancelled ? "true" : "false",
++					m.child_exit_ms,
+ 					m.capture_complete ? "true" : "false",
+ 					m.duration_ms, m.out_bytes, m.err_bytes,
+-					(m.out_bytes + m.err_bytes) > (unsigned long long)budget
++					(m.out_bytes > (unsigned long long)((size_t)budget * 3 / 4)
++					 || m.err_bytes > (unsigned long long)((size_t)budget / 4)
++					 || (m.out_bytes + m.err_bytes) > (unsigned long long)budget)
+ 						? "true" : "false");
+ 			{
+ 				char *vo = (brief_out ? brief_reduce(p1, (size_t)budget * 3 / 4, brief_json) : NULL);
+@@ -2478,6 +2742,8 @@
+ 					tl.nanosec ? "ns" : "us", tl.res_ns);
+ 			printf("--- timeline ---\n");
+ 			tl_print_text(id);
++			if (want_effects)
++				run_emit_effects_text(&eff_before, &eff_after);
+ 			if (opt_pgid)
+ 				printf("pgid=%ld\n", child_pgid);
+ 		} else if (quiet) {
+@@ -2548,6 +2814,8 @@
+ 				fputs("(empty)\n", stdout);
+ 			if ((m.out_bytes + m.err_bytes) > (unsigned long long)budget)
+ 				printf("... view truncated; `log R%u --match ...' has the rest\n", id);
++			if (want_effects)
++				run_emit_effects_text(&eff_before, &eff_after);
+ 		}
+ 	}
+ 	if (jsonl_on) {
+@@ -2560,7 +2828,7 @@
+ 	if (opt_prune) {
+ 		unsigned keep = (unsigned)strtoul(opt_prune, NULL, 10);
+ 
+-		unsigned gone = prune_runs(root, keep ? keep : 1);
++		unsigned gone = prune_runs(root, keep ? keep : 1, opt_prune_age);
+ 
+ 		if (!json)
+ 			printf("pruned=%u keep=%u\n", gone, keep);
+@@ -3294,6 +3562,141 @@
+ 	free(b);
+ 	free(spec2);
+ 	return changed ? 1 : 0;
++}
++
++static int meta_is_final(const char *dir)
++{
++	char *mp = art_path(dir, "meta");
++	char *buf = NULL;
++	size_t len = 0;
++	int fin = 0;
++
++	if (read_all(mp, &buf, &len) == 0 && buf) {
++		char *p = buf;
++		while (*p) {
++			char *nl = strchr(p, '\n');
++			size_t ll = nl ? (size_t)(nl - p) : strlen(p);
++			if (ll == 10 && memcmp(p, "state=done", 10) == 0)
++				fin = 1;
++			else if (ll > 5 && memcmp(p, "pgid=", 5) == 0) {
++				long v = strtol(p + 5, NULL, 10);
++				if (v > 0)
++					fin = 1;
++			}
++			if (!nl)
++				break;
++			p = nl + 1;
++		}
++		free(buf);
++	}
++	free(mp);
++	return fin;
++}
++
++static int log_follow(const char *dir, const char *run, const char *which,
++		size_t from_byte, const char *wait_for, double timeout_s,
++		size_t budget, int json)
++{
++	char *spath = art_path(dir, which);
++	unsigned long long start = now_ms();
++	unsigned long long deadline = start + (unsigned long long)(timeout_s * 1000.0);
++	size_t off = from_byte;
++	char *acc = NULL;
++	size_t acc_len = 0, acc_cap = 0;
++	size_t wlen = wait_for ? strlen(wait_for) : 0;
++	int matched = 0, finished = 0, timed_out = 0, truncated = 0;
++	const char *reason = "timeout";
++
++	bb_signals((1 << SIGINT) | (1 << SIGTERM), on_sig);
++	for (;;) {
++		int fd = open(spath, O_RDONLY);
++		if (fd >= 0) {
++			struct stat st;
++			if (fstat(fd, &st) == 0 && (size_t)st.st_size > off) {
++				if (lseek(fd, (off_t)off, SEEK_SET) >= 0) {
++					char tmp[8192];
++					ssize_t r;
++					while ((r = safe_read(fd, tmp, sizeof(tmp))) > 0) {
++						off += (size_t)r;
++						if (acc_len < budget) {
++							size_t take = (size_t)r;
++							if (acc_len + take > budget) {
++								take = budget - acc_len;
++								truncated = 1;
++							}
++							if (acc_len + take + 1 > acc_cap) {
++								acc_cap = (acc_len + take + 1) * 2;
++								if (acc_cap < 1024)
++									acc_cap = 1024;
++								acc = xrealloc(acc, acc_cap);
++							}
++							memcpy(acc + acc_len, tmp, take);
++							acc_len += take;
++							acc[acc_len] = '\0';
++						} else {
++							truncated = 1;
++						}
++						if (wait_for && wlen > 0 && acc && acc_len >= wlen) {
++							if (memmem(acc, acc_len, wait_for, wlen) != NULL)
++								matched = 1;
++						}
++					}
++				}
++			}
++			close(fd);
++		}
++		finished = meta_is_final(dir);
++		if (matched) {
++			reason = "matched";
++			break;
++		}
++		if (!wait_for && acc_len > 0) {
++			reason = "data";
++			break;
++		}
++		if (finished) {
++			reason = "exited";
++			break;
++		}
++		if (bb_got_signal || now_ms() >= deadline) {
++			timed_out = 1;
++			reason = bb_got_signal ? "cancelled" : "timeout";
++			break;
++		}
++		sleep_ms(50);
++	}
++
++	if (json) {
++		fputs("{\"schema\":1,\"run\":", stdout);
++		bb_json_write_str(stdout, run);
++		fputs(",\"stream\":", stdout);
++		bb_json_write_str(stdout, which);
++		printf(",\"status\":\"%s\",\"reason\":\"%s\","
++				"\"from_byte\":%zu,\"next_byte\":%zu,"
++				"\"matched\":%s,\"running\":%s,\"truncated\":%s,\"text\":",
++				timed_out ? "timeout" : "ok", reason,
++				from_byte, off,
++				matched ? "true" : "false",
++				finished ? "false" : "true",
++				truncated ? "true" : "false");
++		bb_json_write_str_n(stdout, acc ? acc : "", acc_len);
++		fputs("}\n", stdout);
++	} else {
++		printf("run=%s stream=%s reason=%s from_byte=%zu next_byte=%zu running=%s matched=%s truncated=%s\n",
++				run, which, reason, from_byte, off,
++				finished ? "false" : "true",
++				matched ? "true" : "false",
++				truncated ? "true" : "false");
++		if (acc && acc_len > 0) {
++			fwrite(acc, 1, acc_len, stdout);
++			if (acc[acc_len - 1] != '\n')
++				putchar('\n');
++		}
++	}
++	free(acc);
++	free(spath);
++	fflush(stdout);
++	return timed_out ? 3 : 0;
+ }
+ 
+ int log_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+@@ -3303,6 +3706,10 @@
+ 	char *opt_stream = NULL, *opt_bytes = NULL, *opt_dir = NULL, *opt_fmt = NULL;
+ 	char *opt_since = NULL, *opt_until = NULL, *opt_gap = NULL;
+ 	char *opt_limit = NULL, *opt_sample = NULL, *opt_difftl = NULL;
++	int opt_follow = 0;
++	size_t opt_from_byte = 0;
++	char *opt_wait_for = NULL;
++	double opt_wait_timeout = 20.0;
+ 	int summary_only = 0;
+ 	char *opt_diff = NULL;
+ 	unsigned opts;
+@@ -3333,28 +3740,39 @@
+ 	xfunc_error_retval = 2;
+ 
+ 	{
+-		int i;
++		int i, j = 1;
+ 
+ 		for (i = 1; argv[i]; i++) {
+ 			if (strcmp(argv[i], "--diff-timeline") == 0 && argv[i + 1]) {
+-				int j;
+-
+-				opt_difftl = argv[i + 1];
+-				for (j = i; argv[j + 2]; j++)
+-					argv[j] = argv[j + 2];
+-				argv[j] = NULL;
+-				break;
++				opt_difftl = argv[++i];
++				continue;
+ 			}
+ 			if (strcmp(argv[i], "--diff") == 0 && argv[i + 1]) {
+-				int j;
+-
+-				opt_diff = argv[i + 1];
+-				for (j = i; argv[j + 2]; j++)
+-					argv[j] = argv[j + 2];
+-				argv[j] = NULL;
+-				break;
++				opt_diff = argv[++i];
++				continue;
+ 			}
++			if (strcmp(argv[i], "--follow") == 0) {
++				opt_follow = 1;
++				continue;
++			}
++			if (strcmp(argv[i], "--from-byte") == 0 && argv[i + 1]) {
++				opt_from_byte = (size_t)strtoull(argv[++i], NULL, 10);
++				continue;
++			}
++			if (strcmp(argv[i], "--wait-for") == 0 && argv[i + 1]) {
++				opt_wait_for = argv[++i];
++				opt_follow = 1;
++				continue;
++			}
++			if (strcmp(argv[i], "--timeout") == 0 && argv[i + 1]) {
++				opt_wait_timeout = strtod(argv[++i], NULL);
++				if (!(opt_wait_timeout >= 0))
++					opt_wait_timeout = 0;
++				continue;
++			}
++			argv[j++] = argv[i];
+ 		}
++		argv[j] = NULL;
+ 	}
+ 	opts = getopt32long(argv, "l:m:c:s:MB:D:F:S:U:G:N:P:ZQ:K", log_longopts,
+ 			&opt_lines, &opt_match, &opt_ctx, &opt_stream,
+@@ -3388,8 +3806,17 @@
+ 	if (!argv[0])
+ 		bb_show_usage();
+ 	run = argv[0];                 /* was lost in the run.c rewrite */
+-	dir = xasprintf("%s/%s", root, run);
++	dir = (run[0] == '/') ? xstrdup(run) : xasprintf("%s/%s", root, run);
+ 
++	if (opt_follow) {
++		const char *which = opt_stream ? opt_stream : "stdout";
++		if (strcmp(which, "stdout") != 0 && strcmp(which, "stderr") != 0
++		 && strcmp(which, "timeline") != 0)
++			bb_error_msg_and_die("--follow supports --stream stdout, stderr or timeline");
++		return log_follow(dir, run, which, opt_from_byte, opt_wait_for,
++				opt_wait_timeout, (size_t)budget, json);
++	}
++
+ 	if (opt_since || opt_until || opt_gap)
+ 		return tl_query(dir,
+ 				opt_since ? (long)(strtod(opt_since, NULL) * 1000000.0) : -1,
+diff --git a/coreutils/json.c b/coreutils/json.c
+--- a/coreutils/json.c
++++ b/coreutils/json.c
+@@ -37,6 +37,7 @@
+ 
+ #include "libbb.h"
+ #include "json_read.h"
++#include "json_write.h"
+ 
+ enum {
+ 	OPT_f = (1 << 0),
+@@ -403,8 +404,12 @@
+ 		return 2;
+ 	}
+ 
+-	len = (size_t)-1;   /* maxsz_p is an upper bound, not an out-param */
+-	buf = xmalloc_open_read_close(opt_file ? opt_file : "/dev/stdin", &len);
++	if (!opt_file || strcmp(opt_file, "-") == 0) {
++		buf = bb_read_fd_all(STDIN_FILENO, 64 * 1024 * 1024, &len);
++	} else {
++		len = (size_t)-1;   /* maxsz_p is an upper bound, not an out-param */
++		buf = xmalloc_open_read_close(opt_file, &len);
++	}
+ 	if (!buf) {
+ 		int e = errno;
+ 
+@@ -419,7 +424,8 @@
+ 		}
+ 		return 1;
+ 	}
+-	len = strlen(buf);
++	if (opt_file && strcmp(opt_file, "-") != 0)
++		len = strlen(buf);
+ 
+ 	doc = json_parse(buf, len, &err);
+ 	free(buf);
+diff --git a/editors/replace.c b/editors/replace.c
+--- a/editors/replace.c
++++ b/editors/replace.c
+@@ -48,6 +48,7 @@
+ #include <sys/file.h>
+ #include "libbb.h"
+ #include "json_read.h"
++#include "json_write.h"
+ 
+ enum {
+ 	DEFAULT_MAX_DIFF = 4096,
+@@ -87,6 +88,7 @@
+ 	char *msg;
+ 	unsigned changes;
+ 	unsigned cand[8];
++	char *cand_text[8];
+ 	unsigned ncand;
+ 	char old_ver[65];
+ 	char new_ver[65];
+@@ -94,6 +96,34 @@
+ 	int changed;
+ 	struct sb diff;
+ };
++
++static void outcome_free(struct outcome *o)
++{
++	unsigned i;
++
++	free(o->msg);
++	free(o->diff.p);
++	for (i = 0; i < o->ncand && i < 8; i++) {
++		free(o->cand_text[i]);
++		o->cand_text[i] = NULL;
++	}
++	o->msg = NULL;
++	o->diff.p = NULL;
++	o->ncand = 0;
++}
++
++static char *extract_line_at(const char *data, size_t len, size_t off)
++{
++	size_t s = off, e = off;
++
++	while (s > 0 && data[s - 1] != '\n')
++		s--;
++	while (e < len && data[e] != '\n' && data[e] != '\r')
++		e++;
++	if (e - s > 160)
++		e = s + 160;
++	return xstrndup(data + s, e - s);
++}
+ 
+ /* ---------- small helpers ---------- */
+ 
+@@ -478,6 +508,7 @@
+ 			for (ci = 0; ci < nm && ci < 8; ci++) {
+ 				char one[16];
+ 				o->cand[ci] = line_of_off(data, m[ci].start);
++				o->cand_text[ci] = extract_line_at(data, len, m[ci].start);
+ 				snprintf(one, sizeof(one), "%s%u", ci ? "," : "",
+ 						o->cand[ci]);
+ 				strncat(cand, one, sizeof(cand) - strlen(cand) - 1);
+@@ -620,8 +651,16 @@
+ static void report_text(const struct edit *e, const struct outcome *o, int failed)
+ {
+ 	if (failed) {
+-		fprintf(stderr, "%s: %s: %s\nNo files changed.\n",
++		fprintf(stderr, "%s: %s: %s\n",
+ 				e->path, o->code, o->msg ? o->msg : "failed");
++		if (o->ncand) {
++			unsigned ci;
++			for (ci = 0; ci < o->ncand; ci++) {
++				if (o->cand_text[ci])
++					fprintf(stderr, "  %u | %s\n", o->cand[ci], o->cand_text[ci]);
++			}
++		}
++		fputs("No files changed.\n", stderr);
+ 		return;
+ 	}
+ 	printf("%s changes=%u old_version=sha256:%s new_version=sha256:%s dry_run=%s changed=%s\n",
+@@ -652,6 +691,13 @@
+ 			fputs(",\"candidates\":[", stdout);
+ 			for (i = 0; i < o->ncand; i++)
+ 				printf("%s%u", i ? "," : "", o->cand[i]);
++			putchar(']');
++			fputs(",\"candidate_lines\":[", stdout);
++			for (i = 0; i < o->ncand; i++) {
++				printf("%s{\"n\":%u,\"text\":", i ? "," : "", o->cand[i]);
++				bb_json_write_str(stdout, o->cand_text[i] ? o->cand_text[i] : "");
++				putchar('}');
++			}
+ 			putchar(']');
+ 		}
+ 		if (open_brace)
+@@ -732,6 +778,236 @@
+ 	buf[*lenp] = '\0';
+ 	close(fd);
+ 	return buf;
++}
++
++struct tx_span {
++	size_t start;
++	size_t end;
++	const char *repl;
++	size_t rlen;
++};
++
++static int cmp_tx_span(const void *a, const void *b)
++{
++	const struct tx_span *x = a, *y = b;
++	if (x->start < y->start) return -1;
++	if (x->start > y->start) return 1;
++	if (x->end < y->end) return -1;
++	if (x->end > y->end) return 1;
++	return 0;
++}
++
++/* Single-lock, single-buffer transactional multi-edit on one file. */
++static int do_edit_tx(const struct edit *base, const json_value_t *edits,
++		struct outcome *o)
++{
++	struct stat st;
++	char *data = NULL, *out = NULL, *resolved = NULL;
++	const char *target = base->path;
++	size_t len = 0, outlen = 0;
++	int fd = -1;
++	unsigned ne = json_len(edits), ei;
++	struct tx_span *spans = NULL;
++	unsigned nspans = 0, cap_spans = 0;
++
++	if (lstat(base->path, &st) != 0) {
++		o->code = (char *)"NOT_FOUND";
++		o->msg = xstrdup(strerror(errno));
++		return 1;
++	}
++	if (S_ISLNK(st.st_mode)) {
++		if (!base->follow) {
++			o->code = (char *)"INVALID_ARGUMENT";
++			o->msg = xstrdup("refusing to edit symlink without --follow");
++			return 1;
++		}
++		resolved = realpath(base->path, NULL);
++		if (!resolved) {
++			o->code = (char *)"NOT_FOUND";
++			o->msg = xstrdup(strerror(errno));
++			return 1;
++		}
++		target = resolved;
++	}
++	fd = read_locked(target, &data, &len, &st);
++	if (fd < 0) {
++		o->code = (char *)"NOT_FOUND";
++		o->msg = xstrdup(strerror(errno));
++		goto fail;
++	}
++	sha256_hex(data, len, o->old_ver);
++	if (base->has_sha) {
++		size_t slen = strlen(base->sha256);
++		if (slen < 4 || slen > 64 || strncasecmp(o->old_ver, base->sha256, slen) != 0) {
++			o->code = (char *)"STALE_INPUT";
++			o->msg = xasprintf("content version is sha256:%s", o->old_ver);
++			goto fail;
++		}
++	}
++	if (ne == 0) {
++		o->code = (char *)"INVALID_ARGUMENT";
++		o->msg = xstrdup("edits array is empty");
++		goto fail;
++	}
++	for (ei = 0; ei < ne; ei++) {
++		const json_value_t *r = json_at(edits, ei);
++		const char *old_s = json_str(json_get(r, "old"), NULL);
++		const char *new_s = json_str(json_get(r, "new"), "");
++		long exp = json_int(json_get(r, "expect"), base->expect);
++		int is_re = json_bool(json_get(r, "regex"), base->regex);
++		struct edit sub_e = *base;
++		struct match *m = NULL;
++		unsigned nm = 0, mi;
++
++		if (!old_s || !*old_s) {
++			o->code = (char *)"INVALID_ARGUMENT";
++			o->msg = xasprintf("edit %u needs non-empty \"old\"", ei);
++			goto fail;
++		}
++		sub_e.old = old_s;
++		sub_e.new = new_s;
++		sub_e.expect = exp;
++		sub_e.regex = is_re;
++		m = collect_matches(&sub_e, data, len, &nm, o);
++		if (!m && o->code)
++			goto fail;
++		if (!m)
++			nm = 0;
++		if (exp >= 0 && (long)nm != exp) {
++			if (nm == 0) {
++				o->code = (char *)"NOT_FOUND";
++				o->msg = xasprintf("edit %u: expected %ld occurrence(s), found none", ei, exp);
++			} else {
++				char cand[128];
++				unsigned ci;
++				cand[0] = '\0';
++				for (ci = 0; ci < nm && ci < 8; ci++) {
++					char one[16];
++					o->cand[ci] = line_of_off(data, m[ci].start);
++					o->cand_text[ci] = extract_line_at(data, len, m[ci].start);
++					snprintf(one, sizeof(one), "%s%u", ci ? "," : "", o->cand[ci]);
++					strncat(cand, one, sizeof(cand) - strlen(cand) - 1);
++				}
++				o->ncand = ci;
++				o->code = (char *)"AMBIGUOUS_MATCH";
++				o->msg = xasprintf("edit %u: expected %ld occurrence(s), found %u; candidate lines: %s",
++						ei, exp, nm, cand);
++			}
++			free(m);
++			goto fail;
++		}
++		for (mi = 0; mi < nm; mi++) {
++			if (nspans >= cap_spans) {
++				cap_spans = cap_spans ? cap_spans * 2 : 16;
++				spans = xrealloc(spans, cap_spans * sizeof(spans[0]));
++			}
++			spans[nspans].start = m[mi].start;
++			spans[nspans].end = m[mi].end;
++			spans[nspans].repl = new_s;
++			spans[nspans].rlen = strlen(new_s);
++			nspans++;
++		}
++		free(m);
++	}
++	if (nspans > 1)
++		qsort(spans, nspans, sizeof(spans[0]), cmp_tx_span);
++	{
++		size_t need = len + 1, pos = 0, w = 0;
++		unsigned si;
++
++		for (si = 0; si < nspans; si++) {
++			if (spans[si].start < pos) {
++				o->code = (char *)"INVALID_ARGUMENT";
++				o->msg = xstrdup("overlapping edits");
++				goto fail;
++			}
++			need += spans[si].rlen + 1;
++			pos = spans[si].end;
++		}
++		out = xmalloc(need);
++		pos = 0;
++		for (si = 0; si < nspans; si++) {
++			memcpy(out + w, data + pos, spans[si].start - pos);
++			w += spans[si].start - pos;
++			if (spans[si].rlen) {
++				memcpy(out + w, spans[si].repl, spans[si].rlen);
++				w += spans[si].rlen;
++			}
++			pos = spans[si].end;
++		}
++		memcpy(out + w, data + pos, len - pos);
++		w += len - pos;
++		out[w] = '\0';
++		outlen = w;
++	}
++	o->changes = nspans;
++	sha256_hex(out, outlen, o->new_ver);
++	/* Bounded per-span diff */
++	{
++		unsigned si;
++		for (si = 0; si < nspans; si++) {
++			struct match one = { spans[si].start, spans[si].end };
++			emit_diff(&o->diff, data, len, &one, 1, spans[si].repl);
++		}
++	}
++	if (base->dry_run) {
++		o->changed = 0;
++		goto ok_done;
++	}
++	{
++		char *tmp = xasprintf("%sXXXXXX", target);
++		int tfd = xmkstemp(tmp);
++		size_t off = 0;
++		if (tfd < 0) {
++			free(tmp);
++			o->code = (char *)"INVALID_ARGUMENT";
++			o->msg = xasprintf("cannot create temp file: %s", strerror(errno));
++			goto fail;
++		}
++		while (off < outlen) {
++			ssize_t w = safe_write(tfd, out + off, outlen - off);
++			if (w < 0) {
++				if (errno == EINTR) continue;
++				close(tfd);
++				unlink(tmp);
++				free(tmp);
++				o->code = (char *)"INVALID_ARGUMENT";
++				o->msg = xasprintf("write failed: %s", strerror(errno));
++				goto fail;
++			}
++			off += (size_t)w;
++		}
++		fchmod(tfd, st.st_mode);
++		fchown(tfd, st.st_uid, st.st_gid);
++		if (fsync(tfd) != 0) {}
++#ifdef F_FULLFSYNC
++		fcntl(tfd, F_FULLFSYNC);
++#endif
++		if (close(tfd) != 0 || rename(tmp, target) != 0) {
++			int err = errno;
++			unlink(tmp);
++			free(tmp);
++			o->code = (char *)"INVALID_ARGUMENT";
++			o->msg = xasprintf("rename failed: %s", strerror(err));
++			goto fail;
++		}
++		free(tmp);
++	}
++	o->changed = (memcmp(o->old_ver, o->new_ver, 64) != 0);
++ ok_done:
++	close(fd);
++	free(spans);
++	free(data);
++	free(out);
++	free(resolved);
++	return 0;
++ fail:
++	free(resolved);
++	if (fd >= 0) close(fd);
++	free(spans);
++	free(data);
++	free(out);
++	return 1;
+ }
+ 
+ int replace_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+@@ -815,18 +1091,32 @@
+ 		const json_value_t *edits;
+ 		unsigned n, i, nitems __attribute__((unused)) = 0, skipped = 0;
+ 
+-		fd = read_locked(opt_req, &data, &len, &st);
+-		if (fd < 0) {
+-			if (e.json) {
+-				printf("{\"schema\":1,\"error\":{\"code\":\"NOT_FOUND\","
+-						"\"message\":");
+-				json_write_str(strerror(errno), strlen(strerror(errno)));
+-				fputs("}}\n", stdout);
+-				return 1;
++		if (strcmp(opt_req, "-") == 0) {
++			data = bb_read_fd_all(STDIN_FILENO, 16 * 1024 * 1024, &len);
++			if (!data) {
++				if (e.json) {
++					printf("{\"schema\":1,\"error\":{\"code\":\"NOT_FOUND\","
++							"\"message\":");
++					json_write_str(strerror(errno), strlen(strerror(errno)));
++					fputs("}}\n", stdout);
++					return 1;
++				}
++				bb_perror_msg_and_die("stdin");
+ 			}
+-			bb_perror_msg_and_die("%s", opt_req);
++		} else {
++			fd = read_locked(opt_req, &data, &len, &st);
++			if (fd < 0) {
++				if (e.json) {
++					printf("{\"schema\":1,\"error\":{\"code\":\"NOT_FOUND\","
++							"\"message\":");
++					json_write_str(strerror(errno), strlen(strerror(errno)));
++					fputs("}}\n", stdout);
++					return 1;
++				}
++				bb_perror_msg_and_die("%s", opt_req);
++			}
++			close(fd);
+ 		}
+-		close(fd);
+ 		doc = json_parse(data, len, &err);
+ 		if (!doc) {
+ 			if (e.json) {
+@@ -845,6 +1135,53 @@
+ 		edits = json_get(doc, "edits");
+ 		n = json_len(edits);
+ 		nitems = n;
++		/* Transactional single-file form: top-level "path" (or "atomic":true on one file) */
++		{
++			const char *top_path = json_str(json_get(doc, "path"), NULL);
++			int want_atomic = json_bool(json_get(doc, "atomic"), 0);
++			if (!top_path && want_atomic && n > 0) {
++				const char *p0 = json_str(json_get(json_at(edits, 0), "path"), NULL);
++				int same = (p0 != NULL);
++				for (i = 1; i < n && same; i++) {
++					const char *pi = json_str(json_get(json_at(edits, i), "path"), NULL);
++					if (!pi || strcmp(pi, p0) != 0)
++						same = 0;
++				}
++				if (same)
++					top_path = p0;
++			}
++			if (top_path) {
++				struct edit tx = e;
++				struct outcome o;
++				const char *sh = json_str(json_get(doc, "sha256"), NULL);
++				int failed;
++
++				memset(&o, 0, sizeof(o));
++				o.diff.limit = e.max_diff;
++				tx.path = top_path;
++				tx.follow = json_bool(json_get(doc, "follow"), e.follow);
++				tx.dry_run = json_bool(json_get(doc, "dry_run"), e.dry_run);
++				if (sh) {
++					if (is_prefixed_with(sh, "sha256:"))
++						sh += 7;
++					tx.sha256 = sh;
++					tx.has_sha = 1;
++				}
++				failed = do_edit_tx(&tx, edits, &o);
++				if (e.json) {
++					fputs("{\"schema\":1,", stdout);
++					report_json(&tx, &o, failed, 0);
++					fputs("}\n", stdout);
++				} else {
++					report_text(&tx, &o, failed);
++				}
++				outcome_free(&o);
++				json_free(doc);
++				free(data);
++				fflush(stdout);
++				return failed ? 1 : 0;
++			}
++		}
+ 		if (e.json)
+ 			fputs("{\"schema\":1,\"results\":[", stdout);
+ 		for (i = 0; i < n; i++) {
+@@ -890,14 +1227,12 @@
+ 				/* INVALID_ARGUMENT rejects only this entry: report the rest.
+ 				 * A stale or missing file invalidates every later edit to it. */
+ 				if (o.code && strcmp(o.code, "INVALID_ARGUMENT") != 0) {
+-					free(o.msg);
+-					free(o.diff.p);
++					outcome_free(&o);
+ 					skipped = nitems - (i + 1);
+ 					break;
+ 				}
+ 			}
+-			free(o.msg);
+-			free(o.diff.p);
++			outcome_free(&o);
+ 		}
+ 		if (e.json)
+ 			fputs("]}\n", stdout);
+@@ -967,8 +1302,7 @@
+ 		}
+ 		fflush(stdout);
+ 		exitcode = failed ? 1 : 0;
+-		free(o.msg);
+-		free(o.diff.p);
++		outcome_free(&o);
+ 		free(verb_old);
+ 		free(verb_new);
+ 	}
+diff --git a/editors/patchapply.c b/editors/patchapply.c
+--- a/editors/patchapply.c
++++ b/editors/patchapply.c
+@@ -19,11 +19,13 @@
+ //kbuild:lib-$(CONFIG_PATCHAPPLY) += patchapply.o
+ 
+ //usage:#define patchapply_trivial_usage
+-//usage:       "[-n] [-c PATH=HASH]... [FILE.patch]"
++//usage:       "[-nR] [-p N] [-c PATH=HASH]... [FILE.patch]"
+ //usage:#define patchapply_full_usage "\n\n"
+ //usage:       "Apply a unified diff, verifying every hunk first"
+ //usage:     "\n"
+ //usage:     "\n	-n, --dry-run		Report what would change, write nothing"
++//usage:     "\n	-p, --strip N		Strip N leading path components (default 1)"
++//usage:     "\n	-R, --reverse		Reverse-apply the patch"
+ //usage:     "\n	-c, --sha256 PATH=HASH	Refuse unless PATH still hashes to HASH"
+ //usage:     "\n	-F, --format FMT	text (default) or json"
+ //usage:     "\n"
+@@ -33,7 +35,9 @@
+ //usage:     "\n"
+ //usage:     "\nExit: 0 applied, 1 refused or failed, 2 usage error"
+ 
++#include <sys/file.h>
+ #include "libbb.h"
++#include "json_write.h"
+ 
+ 
+ /* libbb has the primitives; the hex form is what both callers want. */
+@@ -69,8 +73,7 @@
+ 
+ static char *read_text(const char *path, size_t *len)
+ {
+-	char *data = NULL;
+-	size_t n = 0;
++	char *data;
+ 	int fd;
+ 
+ 	if (strcmp(path, "-") == 0)
+@@ -79,35 +82,42 @@
+ 		fd = open(path, O_RDONLY);
+ 	if (fd < 0)
+ 		return NULL;
+-	{
+-		struct stat st;
+-
+-		if (fstat(fd, &st) != 0 || st.st_size > 16 * 1024 * 1024) {
+-			if (fd != STDIN_FILENO)
+-				close(fd);
+-			return NULL;
+-		}
+-		data = xzalloc((size_t)st.st_size + 1);
+-		n = (size_t)full_read(fd, data, (size_t)st.st_size);
+-	}
++	data = bb_read_fd_all(fd, 16 * 1024 * 1024, len);
+ 	if (fd != STDIN_FILENO)
+ 		close(fd);
+-	*len = n;
+ 	return data;
+ }
+ 
+-/* "--- a/x" / "+++ b/x" -> x, with the a/ and b/ prefixes removed. */
+-static char *strip_prefix(const char *line, size_t len)
++/* Strip strip_n leading path components (and trailing timestamp after tab). */
++static char *strip_prefix(const char *line, size_t len, int strip_n)
+ {
+-	char *s;
++	char *s, *p;
+ 	size_t n = len;
++	int k;
+ 
+ 	if (n && line[n - 1] == '\r')
+ 		n--;
+ 	s = xstrndup(line, n);
+-	if (is_prefixed_with(s, "a/") || is_prefixed_with(s, "b/")) {
+-		char *t = xstrdup(s + 2);
+-
++	p = strchr(s, '\t');
++	if (p)
++		*p = '\0';
++	if (strcmp(s, "/dev/null") == 0)
++		return s;
++	p = s;
++	if (strip_n < 0) {
++		/* Default behavior: strip leading a/ or b/ */
++		if (is_prefixed_with(p, "a/") || is_prefixed_with(p, "b/"))
++			p += 2;
++	} else {
++		for (k = 0; k < strip_n; k++) {
++			char *sl = strchr(p, '/');
++			if (!sl)
++				break;
++			p = sl + 1;
++		}
++	}
++	if (p != s) {
++		char *t = xstrdup(p);
+ 		free(s);
+ 		return t;
+ 	}
+@@ -115,7 +125,8 @@
+ }
+ 
+ /* Split the patch into files and hunks. Returns 0 on success. */
+-static int parse_patch(char *data, size_t len, struct pfile *files, unsigned *nfiles)
++static int parse_patch(char *data, size_t len, struct pfile *files, unsigned *nfiles,
++		int strip_n, int reverse)
+ {
+ 	size_t i = 0;
+ 	struct pfile *cur = NULL;
+@@ -135,7 +146,7 @@
+ 
+ 		if (l >= 4 && memcmp(data + start, "--- ", 4) == 0) {
+ 			free(old_side);
+-			old_side = strip_prefix(data + start + 4, l - 4);
++			old_side = strip_prefix(data + start + 4, l - 4, strip_n);
+ 			continue;
+ 		}
+ 		if (l >= 4 && memcmp(data + start, "+++ ", 4) == 0) {
+@@ -145,7 +156,7 @@
+ 				return -1;
+ 			cur = &files[(*nfiles)++];
+ 			memset(cur, 0, sizeof(*cur));
+-			p = strip_prefix(data + start + 4, l - 4);
++			p = strip_prefix(data + start + 4, l - 4, strip_n);
+ 			if (old_side && strcmp(old_side, "/dev/null") == 0)
+ 				cur->is_new = 1;   /* creation: the old side is /dev/null */
+ 			if (strcmp(p, "/dev/null") == 0) {
+@@ -154,6 +165,11 @@
+ 				free(p);
+ 				p = old_side ? xstrdup(old_side) : NULL;
+ 			}
++			if (reverse) {
++				int tmp = cur->is_new;
++				cur->is_new = cur->is_delete;
++				cur->is_delete = tmp;
++			}
+ 			cur->path = p;
+ 			cur->h = xzalloc(sizeof(struct hunk) * MAX_HUNKS);
+ 			in_hunk = 0;
+@@ -182,10 +198,17 @@
+ 				return -1;
+ 			h = &cur->h[cur->nh++];
+ 			memset(h, 0, sizeof(*h));
+-			h->old_start = a;
+-			h->old_count = b;
+-			h->new_start = c;
+-			h->new_count = d;
++			if (reverse) {
++				h->old_start = c;
++				h->old_count = d;
++				h->new_start = a;
++				h->new_count = b;
++			} else {
++				h->old_start = a;
++				h->old_count = b;
++				h->new_start = c;
++				h->new_count = d;
++			}
+ 			in_hunk = 1;
+ 			continue;
+ 		}
+@@ -193,8 +216,15 @@
+ 			if (l && (data[start] == ' ' || data[start] == '+' || data[start] == '-'
+ 			     || (data[start] == '\\')))
+ 			{
++				char ch = data[start];
++				if (reverse && ch == '+')
++					ch = '-';
++				else if (reverse && ch == '-')
++					ch = '+';
+ 				h->body = xrealloc(h->body, h->body_len + l + 2);
+-				memcpy(h->body + h->body_len, data + start, l);
++				h->body[h->body_len] = ch;
++				if (l > 1)
++					memcpy(h->body + h->body_len + 1, data + start + 1, l - 1);
+ 				h->body_len += l;
+ 				h->body[h->body_len++] = '\n';
+ 			} else {
+@@ -202,6 +232,7 @@
+ 			}
+ 		}
+ 	}
++	free(old_side);
+ 	return 0;
+ }
+ 
+@@ -210,14 +241,16 @@
+ {
+ 	static const char patch_longopts[] ALIGN1 =
+ 		"dry-run\0"  No_argument       "n"
++		"reverse\0"  No_argument       "R"
++		"strip\0"    Required_argument "p"
+ 		"sha256\0"   Required_argument "c"
+ 		"format\0"   Required_argument "F"
+ 		;
+-	char *opt_sha = NULL, *opt_fmt = NULL;
++	char *opt_sha = NULL, *opt_fmt = NULL, *opt_strip = NULL;
+ 	char **shas;
+ 	unsigned nshas = 0;
+ 	unsigned opts;
+-	int dry_run, json = 0, i, rc = 0;
++	int dry_run, reverse, strip_n = -1, json = 0, i, rc = 0;
+ 	struct pfile files[MAX_FILES];
+ 	char **outs, **oldvers, **newvers;
+ 	size_t *outlens;
+@@ -244,8 +277,14 @@
+ 		argv[j] = NULL;
+ 		(void)opt_sha;
+ 	}
+-	opts = getopt32long(argv, "nc:F:", patch_longopts, &opt_sha, &opt_fmt);
++	opts = getopt32long(argv, "nRp:c:F:", patch_longopts, &opt_strip, &opt_sha, &opt_fmt);
+ 	dry_run = (opts & 1) != 0;
++	reverse = (opts & 2) != 0;
++	if (opt_strip) {
++		strip_n = atoi(opt_strip);
++		if (strip_n < 0)
++			bb_error_msg_and_die("bad strip count \"%s\"", opt_strip);
++	}
+ 	argv += optind;
+ 	if (opt_fmt) {
+ 		if (strcmp(opt_fmt, "json") == 0)
+@@ -263,7 +302,7 @@
+ 		return 1;
+ 	}
+ 	memset(files, 0, sizeof(files));
+-	if (parse_patch(patch, plen, files, &nfiles) != 0 || nfiles == 0) {
++	if (parse_patch(patch, plen, files, &nfiles, strip_n, reverse) != 0 || nfiles == 0) {
+ 		if (json)
+ 			fputs("{\"schema\":1,\"status\":\"error\",\"code\":\"INVALID_ARGUMENT\","
+ 					"\"message\":\"not a unified diff\"}\n", stdout);
+@@ -461,9 +500,9 @@
+ 	}
+ 	/* phase 3: act only when every file verified */
+ 	if (rc == 0) {
++		int first = 1;
+ 		for (i = 0; i < (int)nfiles; i++) {
+ 			struct pfile *f = &files[i];
+-			int first = 1;
+ 
+ 			if (f->is_delete) {
+ 				if (!dry_run && unlink(f->path) != 0) {
+@@ -472,34 +511,66 @@
+ 					continue;
+ 				}
+ 				if (json) {
+-					printf("%s{\"path\":\"%s\",\"status\":\"ok\",\"deleted\":true",
+-							first ? "" : ",", f->path);
+-					printf(",\"dry_run\":%s}", dry_run ? "true" : "false");
++					if (!first) putchar(',');
++					fputs("{\"path\":", stdout);
++					bb_json_write_str(stdout, f->path);
++					printf(",\"status\":\"ok\",\"deleted\":true,\"dry_run\":%s}",
++							dry_run ? "true" : "false");
++					first = 0;
+ 				} else
+ 					printf("%s: %s\n", f->path, dry_run ? "would delete" : "deleted");
+ 				continue;
+ 			}
+ 			if (!dry_run) {
++				int lockfd = open(f->path, O_RDONLY);
++				struct stat orig_st;
++				int have_st = (lockfd >= 0 && fstat(lockfd, &orig_st) == 0);
+ 				char *tmp = xasprintf("%s.patchapply.%u", f->path, (unsigned)getpid());
+-				int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
++				int fd;
+ 
+-				if (fd < 0 || full_write(fd, outs[i], outlens[i]) != (ssize_t)outlens[i]
+-				 || (fd >= 0 && close(fd) != 0) || rename(tmp, f->path) != 0
+-				) {
++				if (lockfd >= 0)
++					flock(lockfd, LOCK_EX);
++				fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
++				if (fd < 0 || full_write(fd, outs[i], outlens[i]) != (ssize_t)outlens[i]) {
+ 					bb_perror_msg("%s", f->path);
++					if (fd >= 0) close(fd);
+ 					unlink(tmp);
++					if (lockfd >= 0) close(lockfd);
+ 					rc = 1;
+ 					free(tmp);
+ 					continue;
+ 				}
++				if (have_st)
++					fchmod(fd, orig_st.st_mode);
++				else
++					fchmod(fd, 0644);
++				if (fsync(fd) != 0) {}
++#ifdef F_FULLFSYNC
++				fcntl(fd, F_FULLFSYNC);
++#endif
++				if (close(fd) != 0 || rename(tmp, f->path) != 0) {
++					bb_perror_msg("%s", f->path);
++					unlink(tmp);
++					if (lockfd >= 0) close(lockfd);
++					rc = 1;
++					free(tmp);
++					continue;
++				}
++				if (lockfd >= 0)
++					close(lockfd);
+ 				free(tmp);
+ 			}
+ 			free(outs[i]);
+ 			if (json) {
+-				printf("%s{\"path\":\"%s\",\"status\":\"ok\",\"hunks\":%u,"
+-						"\"old_version\":%s,\"new_version\":%s,\"dry_run\":%s}",
+-						first ? "" : ",", f->path, f->nh, oldvers[i], newvers[i],
+-						dry_run ? "true" : "false");
++				if (!first) putchar(',');
++				fputs("{\"path\":", stdout);
++				bb_json_write_str(stdout, f->path);
++				printf(",\"status\":\"ok\",\"hunks\":%u,\"old_version\":", f->nh);
++				bb_json_write_str(stdout, oldvers[i]);
++				fputs(",\"new_version\":", stdout);
++				bb_json_write_str(stdout, newvers[i]);
++				printf(",\"dry_run\":%s}", dry_run ? "true" : "false");
++				first = 0;
+ 			} else {
+ 				printf("%s: %s hunks=%u\n", f->path,
+ 						dry_run ? "ok" : "applied", f->nh);
+diff --git a/editors/writefile.c b/editors/writefile.c
+new file mode 100644
+--- /dev/null
++++ b/editors/writefile.c
+@@ -0,0 +1,306 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * writefile - guarded atomic file creation and replacement.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config WRITEFILE
++//config:	bool "writefile (5 kb)"
++//config:	default y
++//config:	help
++//config:	Atomically write a file from --content, --from FILE or stdin, with
++//config:	optional --must-not-exist or --sha256 preconditions, --mkdir, --mode,
++//config:	flock and temp+fsync+rename.
++
++//applet:IF_WRITEFILE(APPLET(writefile, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_WRITEFILE) += writefile.o
++
++//usage:#define writefile_trivial_usage
++//usage:       "PATH [-c STR | -i FILE] [-x] [-S HASH] [-p] [-m MODE] [-n] [-L] [-F FMT]"
++//usage:#define writefile_full_usage "\n\n"
++//usage:       "Atomically write PATH from --content, --from FILE, or stdin"
++//usage:     "\n	-c, --content STR	Literal content to write"
++//usage:     "\n	-i, --from FILE		Read content from FILE ('-' for stdin)"
++//usage:     "\n	-x, --must-not-exist	Refuse if PATH already exists (ALREADY_EXISTS)"
++//usage:     "\n	-S, --sha256 HASH	Refuse unless current file matches HASH (STALE_INPUT)"
++//usage:     "\n	-p, --mkdir		Create parent directories if needed"
++//usage:     "\n	-m, --mode OCTAL	File mode (default: preserve or 0644)"
++//usage:     "\n	-n, --dry-run		Validate preconditions and hash, write nothing"
++//usage:     "\n	-L, --follow		Allow writing through a symlink"
++//usage:     "\n	-F, --format FMT	text (default) or json"
++//usage:     "\n"
++//usage:     "\nExit: 0 ok, 1 refused or error, 2 usage"
++
++#include <sys/file.h>
++#include "libbb.h"
++#include "json_write.h"
++
++static const char *detect_eol(const char *data, size_t len, int *final_nl)
++{
++	size_t i;
++	int crlf = 0, lf = 0, bin = 0;
++
++	*final_nl = (len > 0 && data[len - 1] == '\n') ? 1 : 0;
++	for (i = 0; i < len && i < 8192; i++) {
++		if (data[i] == '\0') {
++			bin = 1;
++			break;
++		}
++	}
++	if (bin)
++		return "binary";
++	for (i = 0; i < len; i++) {
++		if (data[i] == '\n') {
++			if (i > 0 && data[i - 1] == '\r')
++				crlf = 1;
++			else
++				lf = 1;
++		}
++	}
++	if (crlf && lf) return "mixed";
++	if (crlf) return "crlf";
++	if (lf) return "lf";
++	return "none";
++}
++
++static int emit_err(const char *path, const char *code, const char *msg, int json)
++{
++	if (json) {
++		fputs("{\"schema\":1,\"path\":", stdout);
++		bb_json_write_str(stdout, path);
++		printf(",\"status\":\"error\",\"code\":\"%s\",\"message\":", code);
++		bb_json_write_str(stdout, msg);
++		fputs("}\n", stdout);
++	} else {
++		fprintf(stderr, "%s: %s: %s\n", path, code, msg);
++	}
++	fflush(stdout);
++	return 1;
++}
++
++static int mkdir_parents(const char *path)
++{
++	char *copy = xstrdup(path);
++	char *slash = strrchr(copy, '/');
++	int rc = 0;
++
++	if (slash && slash != copy) {
++		*slash = '\0';
++		rc = bb_make_directory(copy, 0755, FILEUTILS_RECUR);
++	}
++	free(copy);
++	return rc;
++}
++
++int writefile_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int writefile_main(int argc UNUSED_PARAM, char **argv)
++{
++	static const char wf_longopts[] ALIGN1 =
++		"content\0"        Required_argument "c"
++		"from\0"           Required_argument "i"
++		"must-not-exist\0" No_argument       "x"
++		"sha256\0"         Required_argument "S"
++		"mkdir\0"          No_argument       "p"
++		"mode\0"           Required_argument "m"
++		"dry-run\0"        No_argument       "n"
++		"follow\0"         No_argument       "L"
++		"format\0"         Required_argument "F"
++		;
++	char *opt_content = NULL, *opt_from = NULL, *opt_sha = NULL;
++	char *opt_mode = NULL, *opt_fmt = NULL;
++	unsigned opts;
++	int must_new, do_mkdir, dry_run, follow, json = 0;
++	const char *path, *target;
++	char *resolved = NULL;
++	char *data = NULL;
++	size_t len = 0;
++	struct stat st;
++	int existed = 0, lockfd = -1;
++	char old_ver[65] = "", new_ver[65];
++	mode_t mode = 0644;
++	int has_mode = 0;
++	int final_nl = 0;
++	const char *eol;
++
++	xfunc_error_retval = 2;
++	opts = getopt32long(argv, "c:i:xS:pm:nLF:", wf_longopts,
++			&opt_content, &opt_from, &opt_sha, &opt_mode, &opt_fmt);
++	must_new = (opts & (1 << 2)) != 0;
++	do_mkdir = (opts & (1 << 4)) != 0;
++	dry_run  = (opts & (1 << 6)) != 0;
++	follow   = (opts & (1 << 7)) != 0;
++	argv += optind;
++
++	if (opt_fmt) {
++		if (strcmp(opt_fmt, "json") == 0)
++			json = 1;
++		else if (strcmp(opt_fmt, "text") != 0)
++			bb_error_msg_and_die("unknown format \"%s\"", opt_fmt);
++	}
++	if (!argv[0] || argv[1])
++		bb_show_usage();
++	if (opt_content && opt_from)
++		bb_error_msg_and_die("give --content or --from, not both");
++	if (must_new && opt_sha)
++		bb_error_msg_and_die("--must-not-exist and --sha256 are mutually exclusive");
++	if (opt_mode) {
++		char *end = NULL;
++		long v = strtol(opt_mode, &end, 8);
++		if (!*opt_mode || (end && *end) || v < 0 || v > 07777)
++			bb_error_msg_and_die("bad octal mode \"%s\"", opt_mode);
++		mode = (mode_t)v;
++		has_mode = 1;
++	}
++	path = argv[0];
++	target = path;
++
++	/* Read input content */
++	if (opt_content) {
++		len = strlen(opt_content);
++		data = xstrndup(opt_content, len);
++	} else {
++		int infd = STDIN_FILENO;
++		if (opt_from && strcmp(opt_from, "-") != 0) {
++			infd = open(opt_from, O_RDONLY);
++			if (infd < 0)
++				return emit_err(path, "NOT_FOUND", strerror(errno), json);
++		}
++		data = bb_read_fd_all(infd, 64 * 1024 * 1024, &len);
++		if (infd != STDIN_FILENO)
++			close(infd);
++		if (!data)
++			return emit_err(path, "INVALID_ARGUMENT", strerror(errno), json);
++	}
++	bb_sha256_hex(data, len, new_ver);
++	eol = detect_eol(data, len, &final_nl);
++
++	/* Check target existence & symlink policy */
++	if (lstat(path, &st) == 0) {
++		existed = 1;
++		if (S_ISLNK(st.st_mode)) {
++			if (!follow) {
++				free(data);
++				return emit_err(path, "INVALID_ARGUMENT",
++						"refusing to overwrite symlink without --follow", json);
++			}
++			resolved = realpath(path, NULL);
++			if (resolved)
++				target = resolved;
++		}
++		if (must_new) {
++			free(resolved);
++			free(data);
++			return emit_err(path, "ALREADY_EXISTS", "file already exists", json);
++		}
++		if (S_ISDIR(st.st_mode)) {
++			free(resolved);
++			free(data);
++			return emit_err(path, "INVALID_ARGUMENT", "target is a directory", json);
++		}
++		lockfd = open(target, O_RDONLY);
++		if (lockfd >= 0) {
++			struct stat lst;
++			flock(lockfd, LOCK_EX);
++			if (fstat(lockfd, &lst) == 0) {
++				if (!has_mode)
++					mode = lst.st_mode & 07777;
++				{
++					size_t olen = 0;
++					char *old = bb_read_fd_all(lockfd, 64 * 1024 * 1024, &olen);
++					if (old) {
++						bb_sha256_hex(old, olen, old_ver);
++						free(old);
++					}
++				}
++			}
++		}
++	} else if (opt_sha) {
++		free(data);
++		return emit_err(path, "STALE_INPUT", "file does not exist", json);
++	}
++
++	if (opt_sha) {
++		const char *want = is_prefixed_with(opt_sha, "sha256:") ? opt_sha + 7 : opt_sha;
++		size_t wlen = strlen(want);
++		if (wlen < 4 || wlen > 64 || !old_ver[0] || strncasecmp(old_ver, want, wlen) != 0) {
++			char *msg = xasprintf("content version is sha256:%s", old_ver);
++			int rc = emit_err(path, "STALE_INPUT", msg, json);
++			free(msg);
++			if (lockfd >= 0) close(lockfd);
++			free(resolved);
++			free(data);
++			return rc;
++		}
++	}
++
++	if (!dry_run) {
++		char *tmp;
++		int tfd;
++		if (do_mkdir && mkdir_parents(target) != 0) {
++			int err = errno;
++			if (lockfd >= 0) close(lockfd);
++			free(resolved);
++			free(data);
++			return emit_err(path, "INVALID_ARGUMENT", strerror(err), json);
++		}
++		tmp = xasprintf("%s.wf.XXXXXX", target);
++		tfd = mkstemp(tmp);
++		if (tfd < 0) {
++			int err = errno;
++			free(tmp);
++			if (lockfd >= 0) close(lockfd);
++			free(resolved);
++			free(data);
++			return emit_err(path, "INVALID_ARGUMENT", strerror(err), json);
++		}
++		if (len > 0 && full_write(tfd, data, len) != (ssize_t)len) {
++			int err = errno;
++			close(tfd);
++			unlink(tmp);
++			free(tmp);
++			if (lockfd >= 0) close(lockfd);
++			free(resolved);
++			free(data);
++			return emit_err(path, "INVALID_ARGUMENT", strerror(err), json);
++		}
++		fchmod(tfd, mode);
++		if (fsync(tfd) != 0) {}
++#ifdef F_FULLFSYNC
++		fcntl(tfd, F_FULLFSYNC);
++#endif
++		if (close(tfd) != 0 || rename(tmp, target) != 0) {
++			int err = errno;
++			unlink(tmp);
++			free(tmp);
++			if (lockfd >= 0) close(lockfd);
++			free(resolved);
++			free(data);
++			return emit_err(path, "INVALID_ARGUMENT", strerror(err), json);
++		}
++		free(tmp);
++	}
++	if (lockfd >= 0)
++		close(lockfd);
++
++	if (json) {
++		fputs("{\"schema\":1,\"path\":", stdout);
++		bb_json_write_str(stdout, path);
++		printf(",\"status\":\"ok\",\"created\":%s,\"dry_run\":%s,\"bytes\":%zu,"
++				"\"eol\":\"%s\",\"final_newline\":%s,\"version\":\"sha256:%s\"",
++				existed ? "false" : "true",
++				dry_run ? "true" : "false",
++				len, eol, final_nl ? "true" : "false", new_ver);
++		if (old_ver[0])
++			printf(",\"old_version\":\"sha256:%s\"", old_ver);
++		fputs("}\n", stdout);
++	} else {
++		printf("%s created=%s dry_run=%s bytes=%zu eol=%s version=sha256:%s\n",
++				path, existed ? "false" : "true", dry_run ? "true" : "false",
++				len, eol, new_ver);
++	}
++	free(resolved);
++	free(data);
++	fflush(stdout);
++	return 0;
++}
+diff --git a/miscutils/diffstat.c b/miscutils/diffstat.c
+--- a/miscutils/diffstat.c
++++ b/miscutils/diffstat.c
+@@ -1,6 +1,6 @@
+ /* vi: set sw=4 ts=4: */
+ /*
+- * diffstat - per-file +/- counts from a unified diff.
++ * diffstat - per-file +/- counts and optional per-hunk index from a unified diff.
+  *
+  * Licensed under GPLv2, see file LICENSE in this source tree.
+  */
+@@ -9,45 +9,40 @@
+ //config:	default y
+ //config:	help
+ //config:	Read a unified diff (from FILE or stdin) and report lines added and
+-//config:	removed per file, as text or schema-1 JSON.
++//config:	removed per file (or per hunk with --hunks), as text or schema-1 JSON.
+ 
+ //applet:IF_DIFFSTAT(APPLET(diffstat, BB_DIR_USR_BIN, BB_SUID_DROP))
+ 
+ //kbuild:lib-$(CONFIG_DIFFSTAT) += diffstat.o
+ 
+ //usage:#define diffstat_trivial_usage
+-//usage:       "[-f FMT] [FILE]"
++//usage:       "[-H] [-f FMT] [FILE]"
+ //usage:#define diffstat_full_usage "\n\n"
+-//usage:       "Count added/removed lines per file in a unified diff"
+-//usage:     "\n	-f, --format FMT	text (default) or json"
++//usage:       "Count added/removed lines per file (or per hunk) in a unified diff"
++//usage:     "\n	-H, --hunks		Emit per-hunk ranges, counts and headers"
++//usage:     "\n	-f, --format FMT	text (default), json or ndjson"
+ 
+ #include "libbb.h"
++#include "json_write.h"
+ 
++struct hunkinfo {
++	unsigned old_start, old_count, new_start, new_count;
++	unsigned added, removed;
++	char *header;
++};
++
+ struct filecount {
+ 	char *path;
+ 	unsigned added, removed;
+ 	int binary;
++	struct hunkinfo *hunks;
++	unsigned nhunks, ahunks;
+ };
+ 
+ static struct filecount *files;
+ static unsigned nfiles, afiles;
+-static unsigned total_added, total_removed;
++static unsigned total_added, total_removed, total_hunks;
+ 
+-static void json_str(const char *s)
+-{
+-	putchar('"');
+-	for (; *s; s++) {
+-		unsigned char c = (unsigned char)*s;
+-		if (c == '"' || c == '\\') {
+-			putchar('\\');
+-			putchar(c);
+-		} else if (c >= 0x20) {
+-			putchar(c);
+-		}
+-	}
+-	putchar('"');
+-}
+-
+ static struct filecount *cur(void)
+ {
+ 	if (!nfiles)
+@@ -55,16 +50,58 @@
+ 	return &files[nfiles - 1];
+ }
+ 
++static struct hunkinfo *cur_hunk(void)
++{
++	struct filecount *f = cur();
++	if (!f || !f->nhunks)
++		return NULL;
++	return &f->hunks[f->nhunks - 1];
++}
++
+ static void start_file(const char *path)
+ {
+ 	files = xrealloc_vector(files, 4, nfiles);
++	memset(&files[nfiles], 0, sizeof(files[nfiles]));
+ 	files[nfiles].path = xstrdup(path);
+-	files[nfiles].added = 0;
+-	files[nfiles].removed = 0;
+-	files[nfiles].binary = 0;
+ 	nfiles++;
+ }
+ 
++static void add_hunk(const char *line)
++{
++	struct filecount *f = cur();
++	struct hunkinfo *h;
++	unsigned a = 0, b = 1, c = 0, d = 1;
++	const char *end_at;
++
++	if (!f)
++		return;
++	if (sscanf(line, "@@ -%u,%u +%u,%u @@", &a, &b, &c, &d) != 4
++	 && (sscanf(line, "@@ -%u +%u,%u @@", &a, &c, &d) != 3 || (b = 1, 0))
++	 && (sscanf(line, "@@ -%u,%u +%u @@", &a, &b, &c) != 3 || (d = 1, 0))
++	 && (sscanf(line, "@@ -%u +%u @@", &a, &c) != 2 || (b = 1, d = 1, 0)))
++		return;
++
++	if (f->nhunks >= f->ahunks) {
++		f->ahunks = f->ahunks ? f->ahunks * 2 : 8;
++		f->hunks = xrealloc(f->hunks, f->ahunks * sizeof(f->hunks[0]));
++	}
++	h = &f->hunks[f->nhunks++];
++	memset(h, 0, sizeof(*h));
++	h->old_start = a;
++	h->old_count = b;
++	h->new_start = c;
++	h->new_count = d;
++	end_at = strstr(line + 2, "@@");
++	if (end_at) {
++		end_at += 2;
++		while (*end_at == ' ')
++			end_at++;
++		if (*end_at)
++			h->header = xstrdup(end_at);
++	}
++	total_hunks++;
++}
++
+ /* Strip a leading a/ or b/ and any trailing timestamp. */
+ static char *clean_path(const char *s)
+ {
+@@ -85,18 +122,23 @@
+ 	FILE *fp = stdin;
+ 	char *line;
+ 	char *minus_path = NULL;
+-	unsigned i;
+-	int json = 0;
++	unsigned i, j, opts;
++	int fmt = 0; /* 0 text, 1 json, 2 ndjson */
++	int want_hunks = 0;
+ 	static const char ds_longopts[] ALIGN1 =
++		"hunks\0"  No_argument       "H"
+ 		"format\0" Required_argument "f"
+ 		;
+ 
+ 	xfunc_error_retval = 2;
+-	getopt32long(argv, "f:", ds_longopts, &opt_f);
++	opts = getopt32long(argv, "Hf:", ds_longopts, &opt_f);
++	want_hunks = (opts & 1) != 0;
+ 	argv += optind;
+ 	if (opt_f) {
+ 		if (strcmp(opt_f, "json") == 0)
+-			json = 1;
++			fmt = 1;
++		else if (strcmp(opt_f, "ndjson") == 0)
++			fmt = 2;
+ 		else if (strcmp(opt_f, "text") != 0)
+ 			bb_error_msg_and_die("unknown format \"%s\"", opt_f);
+ 	}
+@@ -140,6 +182,7 @@
+ 			continue;
+ 		}
+ 		if (strncmp(line, "@@", 2) == 0) {
++			add_hunk(line);
+ 			free(line);
+ 			continue;
+ 		}
+@@ -149,9 +192,13 @@
+ 		}
+ 		if (line[0] == '+' && line[1] != '+') {
+ 			cur()->added++;
++			if (cur_hunk())
++				cur_hunk()->added++;
+ 			total_added++;
+ 		} else if (line[0] == '-' && line[1] != '-') {
+ 			cur()->removed++;
++			if (cur_hunk())
++				cur_hunk()->removed++;
+ 			total_removed++;
+ 		}
+ 		free(line);
+@@ -160,19 +207,59 @@
+ 		fclose(fp);
+ 	free(minus_path);
+ 
+-	if (json) {
++	if (fmt == 2) {
++		if (want_hunks) {
++			for (i = 0; i < nfiles; i++) {
++				for (j = 0; j < files[i].nhunks; j++) {
++					struct hunkinfo *h = &files[i].hunks[j];
++					fputs("{\"path\":", stdout);
++					bb_json_write_str(stdout, files[i].path);
++					printf(",\"index\":%u,\"old_start\":%u,\"old_count\":%u,"
++							"\"new_start\":%u,\"new_count\":%u,\"added\":%u,\"removed\":%u,\"header\":",
++							j + 1, h->old_start, h->old_count, h->new_start, h->new_count,
++							h->added, h->removed);
++					bb_json_write_str_or_null(stdout, h->header);
++					fputs("}\n", stdout);
++				}
++			}
++		} else {
++			for (i = 0; i < nfiles; i++) {
++				fputs("{\"path\":", stdout);
++				bb_json_write_str(stdout, files[i].path);
++				printf(",\"added\":%u,\"removed\":%u,\"hunks\":%u,\"binary\":%s}\n",
++						files[i].added, files[i].removed, files[i].nhunks,
++						files[i].binary ? "true" : "false");
++			}
++		}
++	} else if (fmt == 1) {
+ 		fputs("{\"schema\":1,\"files\":[", stdout);
+ 		for (i = 0; i < nfiles; i++) {
+ 			if (i)
+ 				putchar(',');
+ 			fputs("{\"path\":", stdout);
+-			json_str(files[i].path);
+-			printf(",\"added\":%u,\"removed\":%u,\"binary\":%s}",
++			bb_json_write_str(stdout, files[i].path);
++			printf(",\"added\":%u,\"removed\":%u,\"binary\":%s",
+ 					files[i].added, files[i].removed,
+ 					files[i].binary ? "true" : "false");
++			if (want_hunks) {
++				fputs(",\"hunks\":[", stdout);
++				for (j = 0; j < files[i].nhunks; j++) {
++					struct hunkinfo *h = &files[i].hunks[j];
++					if (j)
++						putchar(',');
++					printf("{\"index\":%u,\"old_start\":%u,\"old_count\":%u,"
++							"\"new_start\":%u,\"new_count\":%u,\"added\":%u,\"removed\":%u,\"header\":",
++							j + 1, h->old_start, h->old_count, h->new_start, h->new_count,
++							h->added, h->removed);
++					bb_json_write_str_or_null(stdout, h->header);
++					putchar('}');
++				}
++				putchar(']');
++			}
++			putchar('}');
+ 		}
+-		printf("],\"added\":%u,\"removed\":%u,\"count\":%u}\n",
+-				total_added, total_removed, nfiles);
++		printf("],\"added\":%u,\"removed\":%u,\"hunks\":%u,\"count\":%u}\n",
++				total_added, total_removed, total_hunks, nfiles);
+ 	} else {
+ 		for (i = 0; i < nfiles; i++) {
+ 			if (files[i].binary)
+@@ -180,8 +267,20 @@
+ 			else
+ 				printf("%s +%u -%u\n", files[i].path,
+ 						files[i].added, files[i].removed);
++			if (want_hunks) {
++				for (j = 0; j < files[i].nhunks; j++) {
++					struct hunkinfo *h = &files[i].hunks[j];
++					printf("  #%u -%u,%u +%u,%u (+%u -%u)%s%s\n",
++							j + 1, h->old_start, h->old_count, h->new_start, h->new_count,
++							h->added, h->removed,
++							h->header ? " " : "", h->header ? h->header : "");
++				}
++			}
+ 		}
+-		printf("total +%u -%u files=%u\n", total_added, total_removed, nfiles);
++		if (want_hunks)
++			printf("total +%u -%u hunks=%u files=%u\n", total_added, total_removed, total_hunks, nfiles);
++		else
++			printf("total +%u -%u files=%u\n", total_added, total_removed, nfiles);
+ 	}
+ 	fflush_stdout_and_exit(EXIT_SUCCESS);
+ }

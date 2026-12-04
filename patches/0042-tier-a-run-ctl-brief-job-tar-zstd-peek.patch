@@ -1,0 +1,1170 @@
+Tier A: seamless tar --zstd/.tar.zst, run -t --brief, run --jsonl-chunks idle_ms, run --ctl control FIFO, job supervisor applet, and peek --around/--from-byte + JSON fixes.
+
+diff --git a/include/bb_archive.h b/include/bb_archive.h
+--- a/include/bb_archive.h
++++ b/include/bb_archive.h
+@@ -17,6 +17,8 @@
+ 	/* (unsigned) cast suppresses "integer overflow in expression" warning */
+ 	XZ_MAGIC1a  = 256 * (unsigned)(256 * (256 * 0xfd + '7') + 'z') + 'X',
+ 	XZ_MAGIC2a  = 256 * 'Z' + 0,
++	ZSTD_MAGIC1 = 256 * 0x28 + 0xb5,
++	ZSTD_MAGIC2 = 256 * 0x2f + 0xfd,
+ #else
+ 	COMPRESS_MAGIC = 0x9d1f,
+ 	GZIP_MAGIC  = 0x8b1f,
+@@ -25,6 +27,8 @@
+ 	XZ_MAGIC2   = 'z' + ('X' + ('Z' + 0 * 256) * 256) * 256,
+ 	XZ_MAGIC1a  = 0xfd + ('7' + ('z' + 'X' * 256) * 256) * 256,
+ 	XZ_MAGIC2a  = 'Z' + 0 * 256,
++	ZSTD_MAGIC1 = 0x28 + 0xb5 * 256,
++	ZSTD_MAGIC2 = 0x2f + 0xfd * 256,
+ #endif
+ };
+ 
+@@ -255,6 +259,8 @@
+ IF_DESKTOP(long long) int unpack_bz2_stream(transformer_state_t *xstate) FAST_FUNC;
+ IF_DESKTOP(long long) int unpack_lzma_stream(transformer_state_t *xstate) FAST_FUNC;
+ IF_DESKTOP(long long) int unpack_xz_stream(transformer_state_t *xstate) FAST_FUNC;
++IF_DESKTOP(long long) int unpack_zstd_stream(transformer_state_t *xstate) FAST_FUNC;
++int bb_zstd_compress_fd(int in_fd, int out_fd, int level) FAST_FUNC;
+ 
+ char* append_ext(char *filename, const char *expected_ext) FAST_FUNC;
+ int bbunpack(char **argv,
+diff --git a/archival/zstd_applet.c b/archival/zstd_applet.c
+--- a/archival/zstd_applet.c
++++ b/archival/zstd_applet.c
+@@ -54,6 +54,7 @@
+ //usage:       "Decompress Zstandard (.zst) files to standard output"
+ 
+ #include "libbb.h"
++#include "bb_archive.h"
+ 
+ #ifdef BB_VENDOR_ZSTD
+ #include "zstd.h"
+@@ -179,6 +180,75 @@
+ 	free(in_buf);
+ 	free(out_buf);
+ 	return rc;
++}
++
++int FAST_FUNC bb_zstd_compress_fd(int in_fd, int out_fd, int level)
++{
++	return compress_fd(in_fd, out_fd, level);
++}
++
++IF_DESKTOP(long long) int FAST_FUNC unpack_zstd_stream(transformer_state_t *xstate)
++{
++	size_t in_cap = ZSTD_DStreamInSize();
++	size_t out_cap = ZSTD_DStreamOutSize();
++	void *in_buf = xmalloc(in_cap);
++	void *out_buf = xmalloc(out_cap);
++	ZSTD_DCtx *dctx = ZSTD_createDCtx();
++	IF_DESKTOP(long long total = 0;)
++	size_t last_ret = 0;
++	int err = 0;
++
++	if (!dctx) {
++		free(in_buf);
++		free(out_buf);
++		return -1;
++	}
++	if (xstate->signature_skipped > 0) {
++		static const unsigned char zstd_magic[4] = { 0x28, 0xb5, 0x2f, 0xfd };
++		ZSTD_inBuffer input = { zstd_magic, 4, 0 };
++		while (input.pos < input.size) {
++			ZSTD_outBuffer output = { out_buf, out_cap, 0 };
++			size_t ret = ZSTD_decompressStream(dctx, &output, &input);
++			if (ZSTD_isError(ret)) { err = 1; goto out; }
++			if (output.pos > 0) {
++				if (transformer_write(xstate, out_buf, output.pos) != (ssize_t)output.pos) {
++					err = 1;
++					goto out;
++				}
++				IF_DESKTOP(total += (long long)output.pos;)
++			}
++			last_ret = ret;
++		}
++	}
++	for (;;) {
++		ssize_t n = safe_read(xstate->src_fd, in_buf, in_cap);
++		ZSTD_inBuffer input;
++		if (n < 0) { err = 1; break; }
++		if (n == 0) break;
++		input.src = in_buf;
++		input.size = (size_t)n;
++		input.pos = 0;
++		while (input.pos < input.size) {
++			ZSTD_outBuffer output = { out_buf, out_cap, 0 };
++			size_t ret = ZSTD_decompressStream(dctx, &output, &input);
++			if (ZSTD_isError(ret)) { err = 1; goto out; }
++			if (output.pos > 0) {
++				if (transformer_write(xstate, out_buf, output.pos) != (ssize_t)output.pos) {
++					err = 1;
++					goto out;
++				}
++				IF_DESKTOP(total += (long long)output.pos;)
++			}
++			last_ret = ret;
++		}
++	}
++	if (last_ret != 0)
++		err = 1;
++out:
++	ZSTD_freeDCtx(dctx);
++	free(in_buf);
++	free(out_buf);
++	return err ? -1 : IF_DESKTOP(total) + 0;
+ }
+ 
+ int zstd_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+@@ -228,6 +298,10 @@
+ 			level = atoi(a + 1);
+ 			if (level < 1) level = 1;
+ 			if (level > 19) level = 19;
++		} else if (a[1] == '-') {
++			bb_error_msg("unknown option '%s'", a);
++			free(files);
++			return 2;
+ 		} else {
+ 			/* Handle bundled short flags like -dc, -df, -ck */
+ 			const char *p = a + 1;
+@@ -334,6 +408,14 @@
+ }
+ 
+ #else /* !BB_VENDOR_ZSTD */
++int FAST_FUNC bb_zstd_compress_fd(int in_fd UNUSED_PARAM, int out_fd UNUSED_PARAM, int level UNUSED_PARAM)
++{
++	bb_error_msg_and_die("built without embedded zstd support");
++}
++IF_DESKTOP(long long) int FAST_FUNC unpack_zstd_stream(transformer_state_t *xstate UNUSED_PARAM)
++{
++	return -1;
++}
+ int zstd_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int zstd_main(int argc UNUSED_PARAM, char **argv UNUSED_PARAM)
+ {
+diff --git a/archival/libarchive/open_transformer.c b/archival/libarchive/open_transformer.c
+--- a/archival/libarchive/open_transformer.c
++++ b/archival/libarchive/open_transformer.c
+@@ -202,6 +202,17 @@
+ 			goto found_magic;
+ 		}
+ 	}
++#if ENABLE_ZSTD
++	if (xstate->magic.b16[0] == ZSTD_MAGIC1) {
++		xstate->signature_skipped = 4;
++		xread(fd, &xstate->magic.b16[1], 2);
++		if (xstate->magic.b16[1] == ZSTD_MAGIC2) {
++			xstate->xformer = unpack_zstd_stream;
++			USE_FOR_NOMMU(xstate->xformer_prog = "unzstd";)
++			goto found_magic;
++		}
++	}
++#endif
+ 
+ 	/* No known magic seen */
+ 	if (die_if_not_compressed)
+diff --git a/archival/tar.c b/archival/tar.c
+--- a/archival/tar.c
++++ b/archival/tar.c
+@@ -585,6 +585,22 @@
+ 	xpiped_pair(data);
+ 
+ 	signal(SIGPIPE, SIG_IGN); /* we only want EPIPE on errors */
++
++	if (ENABLE_ZSTD && strcmp(gzip, "zstd") == 0) {
++		pid_t pid = xfork();
++		if (pid == 0) {
++			int tfd = tar_fd;
++			close(data.wr);
++			if (tfd == 0)
++				tfd = dup(tfd);
++			xmove_fd(data.rd, 0);
++			xmove_fd(tfd, 1);
++			_exit(bb_zstd_compress_fd(0, 1, 3) ? EXIT_FAILURE : EXIT_SUCCESS);
++		}
++		xmove_fd(data.wr, tar_fd);
++		close(data.rd);
++		return;
++	}
+ 
+ 	if (xvfork() == 0) {
+ 		/* child */
+@@ -936,6 +952,7 @@
+ 	char *base_dir = NULL;
+ 	const char *tar_filename = "-";
+ 	unsigned opt;
++	int use_zstd = 0;
+ 	int verboseFlag = 0;
+ #if ENABLE_FEATURE_TAR_LONG_OPTIONS && ENABLE_FEATURE_TAR_FROM
+ 	llist_t *excludes = NULL;
+@@ -963,6 +980,23 @@
+ 		return 0;
+ 	}
+ #endif
++	/* Pre-scan --zstd before getopt32 so we don't perturb tar's packed option bits */
++	{
++		int k, j = 1;
++		for (k = 1; argv[k]; k++) {
++			if (strcmp(argv[k], "--") == 0) {
++				while (argv[k])
++					argv[j++] = argv[k++];
++				break;
++			}
++			if (strcmp(argv[k], "--zstd") == 0) {
++				use_zstd = 1;
++				continue;
++			}
++			argv[j++] = argv[k];
++		}
++		argv[j] = NULL;
++	}
+ 	if (argv[1] && argv[1][0] != '-' && argv[1][0] != '\0') {
+ 		/* Compat:
+ 		 * 1st argument without dash handles options with parameters
+@@ -1186,6 +1220,8 @@
+ 					opt |= OPT_XZ;
+ 				if (OPT_LZMA != 0 && is_suffixed_with(tar_filename, "lzma"))
+ 					opt |= OPT_LZMA;
++				if (ENABLE_ZSTD && (is_suffixed_with(tar_filename, ".zst") || is_suffixed_with(tar_filename, ".tzst")))
++					use_zstd = 1;
+ 			}
+ #endif
+ 		}
+@@ -1210,6 +1246,8 @@
+ 			zipMode = "lzma";
+ 		if (opt & OPT_XZ)
+ 			zipMode = "xz";
++		if (ENABLE_ZSTD && use_zstd)
++			zipMode = "zstd";
+ # endif
+ 		tbInfo = xzalloc(sizeof(*tbInfo));
+ 		tbInfo->tarFd = tar_handle->src_fd;
+@@ -1226,10 +1264,15 @@
+ 	}
+ #endif
+ 
+-	if (opt & OPT_ANY_COMPRESS) {
++	if ((opt & OPT_ANY_COMPRESS) || (ENABLE_ZSTD && use_zstd)) {
+ 		USE_FOR_MMU(IF_DESKTOP(long long) int FAST_FUNC (*xformer)(transformer_state_t *xstate);)
+ 		USE_FOR_NOMMU(const char *xformer_prog;)
+ 
++		if (ENABLE_ZSTD && use_zstd) {
++			USE_FOR_MMU(xformer = unpack_zstd_stream;)
++			USE_FOR_NOMMU(xformer_prog = "unzstd";)
++		}
++
+ 		if (opt & OPT_COMPRESS) {
+ 			USE_FOR_MMU(IF_FEATURE_SEAMLESS_Z(xformer = unpack_Z_stream;))
+ 			USE_FOR_NOMMU(xformer_prog = "uncompress";)
+diff --git a/coreutils/peek.c b/coreutils/peek.c
+--- a/coreutils/peek.c
++++ b/coreutils/peek.c
+@@ -714,7 +714,7 @@
+ 	fd = open(path, O_RDONLY);
+ 	if (fd < 0) {
+ 		if (json) {
+-			fputs("{\"schema\":1,\"status\":\"error\",\"code\":\"NOT_FOUND\",\"message\":", stdout);
++			fputs("{\"schema\":1,\"status\":\"error\",\"code\":\"NOT_FOUND\",", stdout);
+ 			json_member_str("message", strerror(errno));
+ 			fputs("}\n", stdout);
+ 		} else {
+@@ -762,7 +762,7 @@
+ 	fd = open(path, O_RDONLY);
+ 	if (fd < 0) {
+ 		if (json) {
+-			fputs("{\"schema\":1,\"status\":\"error\",\"code\":\"NOT_FOUND\",\"message\":", stdout);
++			fputs("{\"schema\":1,\"status\":\"error\",\"code\":\"NOT_FOUND\",", stdout);
+ 			json_member_str("message", strerror(errno));
+ 			fputs("}\n", stdout);
+ 		} else {
+@@ -1009,6 +1009,8 @@
+ 		bb_error_msg_and_die("--lines and --around are mutually exclusive");
+ 	if (opt_lines && opt_from)
+ 		bb_error_msg_and_die("--lines and --from-byte are mutually exclusive");
++	if (opt_around && opt_from)
++		bb_error_msg_and_die("--around and --from-byte are mutually exclusive");
+ 
+ 	if (json)
+ 		fputs("{\"schema\":1,\"results\":[", stdout);
+diff --git a/coreutils/run.c b/coreutils/run.c
+--- a/coreutils/run.c
++++ b/coreutils/run.c
+@@ -38,6 +38,7 @@
+ //usage:     "\n	-D, --dir PATH		Artifact root (default $TMPDIR/busybox-run)"
+ //usage:     "\n	--run-dir PATH		Write artifacts directly into PATH"
+ //usage:     "\n	--ready-file FILE	Atomically write run/dir/pgid once started"
++//usage:     "\n	--ctl PATH		0600 control FIFO (stdin/stdin_raw/eof/sig/resize)"
+ //usage:     "\n	-d, --cwd DIR		Working directory for the child"
+ //usage:     "\n	-s, --shell		Run the rest through sh -c"
+ //usage:     "\n	-i, --stdin FILE	Feed FILE as the child's stdin"
+@@ -97,6 +98,8 @@
+ 
+ #include <termios.h>
+ #include <sys/ioctl.h>
++#include <sys/socket.h>
++#include <sys/un.h>
+ #if defined(__APPLE__)
+ # include <mach-o/dyld.h>
+ # include <libproc.h>
+@@ -130,6 +133,9 @@
+ static int jsonl_chunks;   /* --jsonl-chunks */
+ static char *opt_ready_file;
+ static char *opt_run_dir;
++static char *opt_ctl_sock;
++static int ctl_srv_fd = -1;
++static int ctl_stdin_fd = -1;
+ static long opt_prune_age; /* --prune-age SECS */
+ 
+ struct meta {
+@@ -916,6 +922,47 @@
+ 				head + tail, tl.n, tl.n - head - tail, id);
+ 	for (i = tl.n - tail; tail && i < tl.n; i++)
+ 		tl_print_one(i);
++}
++
++/* Deduplicated timeline view for `-t --brief`: collapses consecutive identical
++ * (stream, text) records while keeping first and last timestamps. */
++static void tl_print_brief_text(unsigned id)
++{
++	unsigned i = 0, emitted = 0, collapsed = 0;
++	size_t used = 0;
++
++	while (i < tl.n) {
++		unsigned j = i + 1;
++		char st1[40], st2[40];
++		size_t need;
++
++		while (j < tl.n && tl.v[j].stream == tl.v[i].stream
++		    && strcmp(tl.v[j].text, tl.v[i].text) == 0)
++			j++;
++		need = strlen(tl.v[i].text) + 48;
++		if (used > 0 && used + need > tl.out_budget) {
++			printf("... [timeline brief truncated at %u/%u lines; `log R%u --stream timeline' has them] ...\n",
++					i, tl.n, id);
++			break;
++		}
++		tl_stamp(st1, tl.v[i].ns);
++		if (j - i > 1) {
++			tl_stamp(st2, tl.v[j - 1].ns);
++			fputs(st1, stdout);
++			printf("%s] (%ux ..%s) %s\n",
++					tl.v[i].stream == 'e' ? "err" : "out",
++					j - i, st2[0] == '[' ? st2 + 1 : st2, tl.v[i].text);
++			collapsed += (j - i - 1);
++		} else {
++			fputs(st1, stdout);
++			printf("%s] %s\n", tl.v[i].stream == 'e' ? "err" : "out", tl.v[i].text);
++		}
++		used += need;
++		emitted++;
++		i = j;
++	}
++	if (collapsed)
++		printf("[timeline-brief] lines_in=%u shown=%u collapsed=%u\n", tl.n, emitted, collapsed);
+ }
+ 
+ /* the same records, written once, unbounded, as evidence */
+@@ -1140,7 +1187,7 @@
+ static char *jsonl_part[2];
+ static size_t jsonl_plen[2];
+ 
+-static void jsonl_emit_ex(unsigned stream, const char *text, size_t len, int partial)
++static void jsonl_emit_ex(unsigned stream, const char *text, size_t len, int partial, unsigned long long idle_dur_ms)
+ {
+ 	struct timespec now;
+ 	unsigned long long us;
+@@ -1154,7 +1201,7 @@
+ 	if (partial) {
+ 		printf("{\"t\":%llu,\"s\":\"%s\",\"chunk\":", us, stream ? "err" : "out");
+ 		bb_json_write_str_n(stdout, text, len);
+-		fputs(",\"partial\":true}\n", stdout);
++		printf(",\"partial\":true,\"idle_ms\":%llu}\n", idle_dur_ms);
+ 	} else {
+ 		printf("{\"t\":%llu,\"s\":\"%s\",\"line\":", us, stream ? "err" : "out");
+ 		bb_json_write_str_n(stdout, text, len);
+@@ -1165,7 +1212,7 @@
+ 
+ static void jsonl_emit(unsigned stream, const char *text, size_t len)
+ {
+-	jsonl_emit_ex(stream, text, len, 0);
++	jsonl_emit_ex(stream, text, len, 0, 0);
+ }
+ 
+ static void jsonl_feed(unsigned stream, const char *buf, size_t len)
+@@ -1295,15 +1342,125 @@
+ 	(void)pgid;
+ 	return -1;
+ #endif
++}
++
++static int ctl_bind_socket(const char *path)
++{
++	int fd;
++
++	if (!path || !*path)
++		return -1;
++	unlink(path);
++	if (mkfifo(path, 0600) != 0)
++		return -1;
++	chmod(path, 0600);
++	fd = open(path, O_RDWR | O_NONBLOCK);
++	if (fd < 0) {
++		unlink(path);
++		return -1;
++	}
++	return fd;
++}
++
++static int parse_sig_name(const char *s)
++{
++	if (strcmp(s, "TERM") == 0 || strcmp(s, "SIGTERM") == 0) return SIGTERM;
++	if (strcmp(s, "INT") == 0 || strcmp(s, "SIGINT") == 0) return SIGINT;
++	if (strcmp(s, "KILL") == 0 || strcmp(s, "SIGKILL") == 0) return SIGKILL;
++	if (strcmp(s, "HUP") == 0 || strcmp(s, "SIGHUP") == 0) return SIGHUP;
++	if (strcmp(s, "STOP") == 0 || strcmp(s, "SIGSTOP") == 0) return SIGSTOP;
++	if (strcmp(s, "CONT") == 0 || strcmp(s, "SIGCONT") == 0) return SIGCONT;
++	return atoi(s);
++}
++
++static void ctl_exec_line(const char *buf, size_t len, pid_t pid)
++{
++	while (len > 0 && (buf[len - 1] == '\r' || buf[len - 1] == '\n'))
++		len--;
++	if (len == 0)
++		return;
++	if (len >= 6 && strncmp(buf, "stdin ", 6) == 0) {
++		if (ctl_stdin_fd >= 0) {
++			full_write(ctl_stdin_fd, buf + 6, len - 6);
++			full_write(ctl_stdin_fd, "\n", 1);
++		}
++	} else if (len >= 10 && strncmp(buf, "stdin_raw ", 10) == 0) {
++		const char *hx = buf + 10;
++		size_t hl = len - 10, k;
++		if (ctl_stdin_fd >= 0 && (hl % 2) == 0) {
++			unsigned char *raw = xmalloc(hl / 2 + 1);
++			for (k = 0; k < hl / 2; k++) {
++				unsigned v = 0;
++				sscanf(hx + k * 2, "%2x", &v);
++				raw[k] = (unsigned char)v;
++			}
++			full_write(ctl_stdin_fd, raw, hl / 2);
++			free(raw);
++		}
++	} else if (len == 3 && strncmp(buf, "eof", 3) == 0) {
++		if (ctl_stdin_fd >= 0) {
++			if (pty_mode) {
++				full_write(ctl_stdin_fd, "\004", 1);
++			} else {
++				close(ctl_stdin_fd);
++				ctl_stdin_fd = -1;
++			}
++		}
++	} else if (len >= 4 && strncmp(buf, "sig ", 4) == 0) {
++		char tmp[32];
++		size_t sl = len - 4;
++		int sig;
++		if (sl >= sizeof(tmp)) sl = sizeof(tmp) - 1;
++		memcpy(tmp, buf + 4, sl);
++		tmp[sl] = '\0';
++		sig = parse_sig_name(tmp);
++		if (sig > 0) {
++			kill(-pid, sig);
++			kill(pid, sig);
++		}
++	} else if (len >= 7 && strncmp(buf, "resize ", 7) == 0) {
++		char tmp[32];
++		size_t sl = len - 7;
++		int c = 0, r = 0;
++		if (sl >= sizeof(tmp)) sl = sizeof(tmp) - 1;
++		memcpy(tmp, buf + 7, sl);
++		tmp[sl] = '\0';
++		if (pty_mode && ctl_stdin_fd >= 0 && sscanf(tmp, "%dx%d", &c, &r) == 2 && c > 0 && r > 0) {
++			struct winsize ws;
++			memset(&ws, 0, sizeof(ws));
++			ws.ws_col = (unsigned short)c;
++			ws.ws_row = (unsigned short)r;
++			ioctl(ctl_stdin_fd, TIOCSWINSZ, &ws);
++			kill(-pid, SIGWINCH);
++		}
++	}
+ }
+ 
++static void ctl_handle_one(int srv_fd, pid_t pid, unsigned long long started_ms UNUSED_PARAM,
++		const struct meta *m UNUSED_PARAM)
++{
++	char buf[8192];
++	ssize_t n = read(srv_fd, buf, sizeof(buf) - 1);
++	size_t pos = 0;
++
++	if (n <= 0)
++		return;
++	buf[n] = '\0';
++	while (pos < (size_t)n) {
++		size_t ls = pos;
++		while (pos < (size_t)n && buf[pos] != '\n') pos++;
++		ctl_exec_line(buf + ls, pos - ls, pid);
++		if (pos < (size_t)n) pos++;
++	}
++}
++
+ static void pump(int fds[3], int arts[3], int nr, int feed_to, int feed_from,
+ 		int feed_always, long deadline_ms, int kill_after_ms,
+ 		long capture_limit, pid_t pid, unsigned long long started_ms,
+ 		int *reaped_out, int *status_out, struct rusage *ru_out,
+ 		struct meta *m)
+ {
+-	struct pollfd pfd[4];
++	struct pollfd pfd[5];
+ 	unsigned long long captured = 0, term_at = 0, last_data = 0;
+ 	unsigned long long cpu_seen_at = 0;   /* when the group's CPU was last sampled */
+ 	long long cpu_mark = -1;              /* what it read then; -1 = not yet, or unreadable */
+@@ -1399,12 +1556,18 @@
+ 		pfd[nr].events = POLLIN;
+ 		pfd[nr].revents = 0;
+ 
+-		rc = poll(pfd, nr + 1, 100);
++		pfd[nr + 1].fd = ctl_srv_fd;
++		pfd[nr + 1].events = POLLIN;
++		pfd[nr + 1].revents = 0;
++
++		rc = poll(pfd, nr + 2, 100);
+ 		if (rc < 0) {
+ 			if (errno == EINTR)
+ 				continue;
+ 			break;
+ 		}
++		if (ctl_srv_fd >= 0 && (pfd[nr + 1].revents & POLLIN))
++			ctl_handle_one(ctl_srv_fd, pid, started_ms, m);
+ 		/* rc == 0 is only "no stream is ready": the feed still gets its turn. */
+ 
+ 		/* stdin first: a guest that prompts has the answer waiting.
+@@ -1462,9 +1625,10 @@
+ 			}
+ 			/* Under --jsonl-chunks, flush unterminated prompt text on idle. */
+ 			if (jsonl_on && jsonl_chunks) {
++				unsigned long long idle_dur = last_data ? (now_ms() - last_data) : (now_ms() - started_ms);
+ 				for (i = 0; i < 2; i++) {
+ 					if (jsonl_plen[i]) {
+-						jsonl_emit_ex((unsigned)i, jsonl_part[i], jsonl_plen[i], 1);
++						jsonl_emit_ex((unsigned)i, jsonl_part[i], jsonl_plen[i], 1, idle_dur);
+ 						jsonl_plen[i] = 0;
+ 					}
+ 				}
+@@ -2020,6 +2184,12 @@
+ 				opt_run_dir = argv[++i];
+ 				continue;
+ 			}
++			if (strcmp(argv[i], "--ctl") == 0) {
++				if (!argv[i + 1])
++					bb_error_msg_and_die("--ctl needs SOCK");
++				opt_ctl_sock = argv[++i];
++				continue;
++			}
+ 			if (strcmp(argv[i], "--prune-age") == 0) {
+ 				if (!argv[i + 1])
+ 					bb_error_msg_and_die("--prune-age needs SECS");
+@@ -2293,6 +2463,16 @@
+ 	}
+ 	if (want_effects)
+ 		run_effects_snapshot(cwd_start, &eff_before);
++	if (opt_ctl_sock) {
++		ctl_srv_fd = ctl_bind_socket(opt_ctl_sock);
++		if (ctl_srv_fd < 0)
++			bb_perror_msg_and_die("cannot bind control socket %s", opt_ctl_sock);
++	}
++	int ctl_in_pipe[2] = { -1, -1 };
++	if (opt_ctl_sock && !pty_mode && !no_stdin_mode && !opt_stdin) {
++		if (pipe(ctl_in_pipe) != 0)
++			bb_perror_msg_and_die("pipe");
++	}
+ 	started = now_ms();
+ 	pid = fork();
+ 	if (pid < 0)
+@@ -2301,6 +2481,14 @@
+ 		char **shv;
+ 		int i;
+ 
++		if (ctl_srv_fd >= 0) {
++			close(ctl_srv_fd);
++			ctl_srv_fd = -1;
++		}
++		if (ctl_in_pipe[1] >= 0) {
++			close(ctl_in_pipe[1]);
++			xmove_fd(ctl_in_pipe[0], 0);
++		}
+ 		if (pty_mode) {
+ 			/* stderr first: pty_child_setup owns 0 and 1 (and 2 unless
+ 			 * split), and errp[1] must survive the dup2s. */
+@@ -2399,6 +2587,12 @@
+ 		atexit(stop_reaper);
+ 	}
+ 	if (pty_mode) {
++		ctl_stdin_fd = pb.master;
++	} else if (ctl_in_pipe[0] >= 0) {
++		close(ctl_in_pipe[0]);
++		ctl_stdin_fd = ctl_in_pipe[1];
++	}
++	if (pty_mode) {
+ 		/* Wait for the child's terminal before feeding or reading anything. A
+ 		 * 0-length read means the child died before it got there, in which
+ 		 * case the master will never report EOF on its own. */
+@@ -2431,7 +2625,7 @@
+ 				waitpid(pid, NULL, 0);
+ 				return 126;
+ 			}
+-		} else if (!isatty(0)) {
++		} else if (!isatty(0) && !opt_ctl_sock) {
+ 			/* A pipe or a file as our stdin is what the guest should read.
+ 			 * A real terminal is NOT forwarded: an agent harness has no
+ 			 * keystrokes to deliver, and pumping the caller's tty would
+@@ -2485,6 +2679,17 @@
+ 		for (nr = 0; nr < 3; nr++)
+ 			if (fds[nr] >= 0)
+ 				close(fds[nr]);
++		if (ctl_stdin_fd >= 0 && !pty_mode) {
++			close(ctl_stdin_fd);
++			ctl_stdin_fd = -1;
++		}
++		ctl_stdin_fd = -1;
++		if (ctl_srv_fd >= 0) {
++			close(ctl_srv_fd);
++			ctl_srv_fd = -1;
++		}
++		if (opt_ctl_sock)
++			unlink(opt_ctl_sock);
+ 		if (feed_from > 0)
+ 			close(feed_from);
+ 		if (!child_reaped) {
+@@ -2741,7 +2946,10 @@
+ 					(tl.truncated || tl.n > tl_shown_count()) ? "true" : "false",
+ 					tl.nanosec ? "ns" : "us", tl.res_ns);
+ 			printf("--- timeline ---\n");
+-			tl_print_text(id);
++			if (brief_out || brief_err)
++				tl_print_brief_text(id);
++			else
++				tl_print_text(id);
+ 			if (want_effects)
+ 				run_emit_effects_text(&eff_before, &eff_after);
+ 			if (opt_pgid)
+diff --git a/miscutils/job.c b/miscutils/job.c
+new file mode 100644
+--- /dev/null
++++ b/miscutils/job.c
+@@ -0,0 +1,515 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * job - in-binary background job supervisor built on run --ctl and log --follow.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config JOB
++//config:	bool "job (background job supervisor)"
++//config:	default n
++//config:	help
++//config:	  Start, monitor, send input to, and stop detached background jobs
++//config:	  managed via busybox run (--run-dir, --ready-file, --ctl) and log.
++
++//applet:IF_JOB(APPLET(job, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_JOB) += job.o
++
++//usage:#define job_trivial_usage
++//usage:       "[-D ROOT] start|status|send|stop|list [ARGS...]"
++//usage:#define job_full_usage "\n\n"
++//usage:       "Manage detached background jobs with captured streams and control sockets\n"
++//usage:     "\nSubcommands:"
++//usage:     "\n	start [--wait-for STR] [--wait-s N] [--cwd DIR] [--timeout SECS] [--pty] [-F FMT] -- CMD..."
++//usage:     "\n	status ID [--wait-for STR] [--wait-s N] [--from-byte N] [-B N] [-F FMT]"
++//usage:     "\n	send ID [--eof] [TEXT]"
++//usage:     "\n	stop ID [--signal SIG] [-F FMT]"
++//usage:     "\n	list [-F FMT]"
++//usage:     "\n"
++//usage:     "\n	-D, --dir ROOT	Job state root (default $TMPDIR/busybox-jobs)"
++//usage:     "\nExit: 0 ok, 1 error, 2 usage, 3 wait timeout"
++
++#include "libbb.h"
++#include "json_write.h"
++#include <sys/socket.h>
++#include <sys/un.h>
++
++static char *job_default_root(void)
++{
++	const char *t = getenv("TMPDIR");
++	if (!t || !*t) t = "/tmp";
++	return xasprintf("%s/busybox-jobs", t);
++}
++
++static char *job_self_exe(void)
++{
++	char *p = xmalloc_readlink("/proc/self/exe");
++	if (p) return p;
++#ifdef __APPLE__
++	{
++		extern int _NSGetExecutablePath(char *buf, uint32_t *bufsize);
++		char buf[PATH_MAX];
++		uint32_t sz = sizeof(buf);
++		if (_NSGetExecutablePath(buf, &sz) == 0) {
++			char *rp = realpath(buf, NULL);
++			return rp ? rp : xstrdup(buf);
++		}
++	}
++#endif
++	return xstrdup("busybox");
++}
++
++static int ctl_send_cmd(const char *fifo_path, const char *cmd, char *reply UNUSED_PARAM, size_t rcap UNUSED_PARAM)
++{
++	int fd = open(fifo_path, O_WRONLY | O_NONBLOCK);
++	ssize_t n;
++
++	if (fd < 0)
++		return -1;
++	if (cmd && *cmd) {
++		n = full_write(fd, cmd, strlen(cmd));
++		close(fd);
++		return (n == (ssize_t)strlen(cmd)) ? 0 : -1;
++	}
++	close(fd);
++	return 0;
++}
++
++static int ctl_is_alive(const char *fifo_path)
++{
++	int fd = open(fifo_path, O_WRONLY | O_NONBLOCK);
++	if (fd < 0) return 0;
++	close(fd);
++	return 1;
++}
++
++static int read_meta_field(const char *dir, const char *key, char *out, size_t cap)
++{
++	char *mp = xasprintf("%s/meta", dir);
++	int fd = open(mp, O_RDONLY);
++	char *buf;
++	size_t len = 0, kl = strlen(key);
++	int found = 0;
++
++	free(mp);
++	if (fd < 0)
++		return 0;
++	buf = bb_read_fd_all(fd, 256 * 1024, &len);
++	close(fd);
++	if (!buf)
++		return 0;
++	{
++		char *p = buf;
++		while (*p) {
++			char *nl = strchr(p, '\n');
++			size_t ll = nl ? (size_t)(nl - p) : strlen(p);
++			if (ll > kl && strncmp(p, key, kl) == 0 && p[kl] == '=') {
++				size_t vl = ll - kl - 1;
++				if (vl >= cap) vl = cap - 1;
++				memcpy(out, p + kl + 1, vl);
++				out[vl] = '\0';
++				found = 1;
++			}
++			if (!nl) break;
++			p = nl + 1;
++		}
++	}
++	free(buf);
++	return found;
++}
++
++static char *read_stream_tail(const char *path, size_t from_byte, size_t budget,
++		size_t *total_out, int *trunc_out)
++{
++	int fd = open(path, O_RDONLY);
++	struct stat st;
++	size_t avail, take;
++	char *buf;
++	ssize_t r;
++
++	*total_out = 0;
++	*trunc_out = 0;
++	if (fd < 0 || fstat(fd, &st) != 0) {
++		if (fd >= 0) close(fd);
++		return xstrdup("");
++	}
++	*total_out = (size_t)st.st_size;
++	if (from_byte >= (size_t)st.st_size) {
++		close(fd);
++		return xstrdup("");
++	}
++	avail = (size_t)st.st_size - from_byte;
++	if (budget > 0 && avail > budget) {
++		*trunc_out = 1;
++		from_byte = (size_t)st.st_size - budget;
++		take = budget;
++	} else {
++		take = avail;
++	}
++	lseek(fd, (off_t)from_byte, SEEK_SET);
++	buf = xmalloc(take + 1);
++	r = full_read(fd, buf, take);
++	if (r < 0) r = 0;
++	buf[r] = '\0';
++	close(fd);
++	return buf;
++}
++
++static int file_contains(const char *path, const char *needle)
++{
++	int fd = open(path, O_RDONLY);
++	size_t len = 0, nlen = strlen(needle);
++	char *buf;
++	int hit = 0;
++
++	if (fd < 0) return 0;
++	buf = bb_read_fd_all(fd, 8 * 1024 * 1024, &len);
++	close(fd);
++	if (buf && nlen > 0 && memmem(buf, len, needle, nlen))
++		hit = 1;
++	free(buf);
++	return hit;
++}
++
++static unsigned next_job_id(const char *root)
++{
++	DIR *d = opendir(root);
++	struct dirent *de;
++	unsigned best = 0;
++
++	if (!d) return 1;
++	while ((de = readdir(d)) != NULL) {
++		unsigned n = 0;
++		if (de->d_name[0] == 'J' && sscanf(de->d_name + 1, "%u", &n) == 1 && n > best)
++			best = n;
++	}
++	closedir(d);
++	return best + 1;
++}
++
++static int wait_for_job(const char *jdir, const char *wait_for, double wait_s)
++{
++	unsigned long long deadline = monotonic_ms() + (unsigned long long)(wait_s * 1000.0);
++	char *outp = xasprintf("%s/stdout", jdir);
++	char *errp = xasprintf("%s/stderr", jdir);
++	int matched = 0;
++
++	for (;;) {
++		char state[32] = "";
++		if (wait_for && *wait_for) {
++			if (file_contains(outp, wait_for) || file_contains(errp, wait_for)) {
++				matched = 1;
++				break;
++			}
++		}
++		if (read_meta_field(jdir, "state", state, sizeof(state)) && strcmp(state, "done") == 0)
++			break;
++		if (monotonic_ms() >= deadline)
++			break;
++		usleep(25 * 1000);
++	}
++	free(outp);
++	free(errp);
++	return matched;
++}
++
++static int emit_job_status(const char *id, const char *jdir, size_t from_byte,
++		size_t budget, int json, int matched_wait)
++{
++	char state[32] = "running", exit_s[32] = "0", dur_s[32] = "0", pgid_s[32] = "0";
++	char *ctl = xasprintf("%s/ctl.sock", jdir);
++	char *outp = xasprintf("%s/stdout", jdir);
++	char *errp = xasprintf("%s/stderr", jdir);
++	char reply[512] = "";
++	int alive = 0, trunc_out = 0, trunc_err = 0;
++	size_t out_total = 0, err_total = 0;
++	char *out_view, *err_view;
++
++	read_meta_field(jdir, "state", state, sizeof(state));
++	read_meta_field(jdir, "exit_code", exit_s, sizeof(exit_s));
++	read_meta_field(jdir, "duration_ms", dur_s, sizeof(dur_s));
++	read_meta_field(jdir, "pgid", pgid_s, sizeof(pgid_s));
++	if (strcmp(state, "done") != 0 && ctl_is_alive(ctl))
++		alive = 1;
++	out_view = read_stream_tail(outp, from_byte, budget, &out_total, &trunc_out);
++	err_view = read_stream_tail(errp, 0, budget / 4 ? budget / 4 : 512, &err_total, &trunc_err);
++
++	if (json) {
++		fputs("{\"schema\":1,\"job\":", stdout);
++		bb_json_write_str(stdout, id);
++		fputs(",\"dir\":", stdout);
++		bb_json_write_str(stdout, jdir);
++		printf(",\"running\":%s,\"state\":", alive ? "true" : "false");
++		bb_json_write_str(stdout, alive ? "running" : state);
++		printf(",\"exit_code\":%d,\"pgid\":%ld,\"duration_ms\":%ld,\"matched\":%s,"
++				"\"stdout_bytes\":%lu,\"stderr_bytes\":%lu,\"truncated\":%s,\"stdout\":",
++				atoi(exit_s), atol(pgid_s), atol(dur_s),
++				matched_wait ? "true" : "false",
++				(unsigned long)out_total, (unsigned long)err_total,
++				(trunc_out || trunc_err) ? "true" : "false");
++		bb_json_write_str(stdout, out_view);
++		fputs(",\"stderr\":", stdout);
++		bb_json_write_str(stdout, err_view);
++		fputs("}\n", stdout);
++	} else {
++		printf("job=%s state=%s running=%s exit_code=%s stdout_bytes=%lu stderr_bytes=%lu\n",
++				id, alive ? "running" : state, alive ? "true" : "false",
++				exit_s, (unsigned long)out_total, (unsigned long)err_total);
++		if (out_view[0])
++			printf("--- stdout ---\n%s%s", out_view,
++					out_view[strlen(out_view) - 1] == '\n' ? "" : "\n");
++		if (err_view[0])
++			printf("--- stderr ---\n%s%s", err_view,
++					err_view[strlen(err_view) - 1] == '\n' ? "" : "\n");
++	}
++	free(out_view);
++	free(err_view);
++	free(ctl);
++	free(outp);
++	free(errp);
++	return 0;
++}
++
++int job_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int job_main(int argc UNUSED_PARAM, char **argv)
++{
++	char *root = NULL;
++	const char *sub;
++	int k = 1, json = 0;
++
++	xfunc_error_retval = 2;
++	while (argv[k] && argv[k][0] == '-') {
++		if ((strcmp(argv[k], "-D") == 0 || strcmp(argv[k], "--dir") == 0) && argv[k + 1]) {
++			root = xstrdup(argv[++k]);
++			k++;
++		} else if (strcmp(argv[k], "-h") == 0 || strcmp(argv[k], "--help") == 0) {
++			bb_show_usage();
++		} else {
++			break;
++		}
++	}
++	if (!argv[k])
++		bb_show_usage();
++	sub = argv[k++];
++	if (!root)
++		root = job_default_root();
++	mkdir(root, 0700);
++
++	if (strcmp(sub, "start") == 0) {
++		const char *wait_for = NULL, *cwd = NULL, *timeout_s = "3600";
++		double wait_s = 0.5;
++		int use_pty = 0;
++		unsigned jid;
++		char idbuf[32], *jdir, *readyf, *ctlp, *exe;
++		pid_t pid;
++
++		for (; argv[k]; k++) {
++			if (strcmp(argv[k], "--") == 0) { k++; break; }
++			if (strcmp(argv[k], "--wait-for") == 0 && argv[k + 1]) wait_for = argv[++k];
++			else if (strcmp(argv[k], "--wait-s") == 0 && argv[k + 1]) wait_s = strtod(argv[++k], NULL);
++			else if ((strcmp(argv[k], "--cwd") == 0 || strcmp(argv[k], "-d") == 0) && argv[k + 1]) cwd = argv[++k];
++			else if ((strcmp(argv[k], "--timeout") == 0 || strcmp(argv[k], "-T") == 0) && argv[k + 1]) timeout_s = argv[++k];
++			else if (strcmp(argv[k], "--pty") == 0 || strcmp(argv[k], "-Y") == 0) use_pty = 1;
++			else if ((strcmp(argv[k], "-F") == 0 || strcmp(argv[k], "--format") == 0) && argv[k + 1]) {
++				json = (strcmp(argv[++k], "json") == 0);
++			} else if (argv[k][0] != '-') break;
++			else bb_error_msg_and_die("unknown option '%s'", argv[k]);
++		}
++		if (!argv[k])
++			bb_show_usage();
++
++		jid = next_job_id(root);
++		snprintf(idbuf, sizeof(idbuf), "J%u", jid);
++		jdir = xasprintf("%s/%s", root, idbuf);
++		mkdir(jdir, 0700);
++		readyf = xasprintf("%s/ready", jdir);
++		ctlp = xasprintf("%s/ctl.sock", jdir);
++		exe = job_self_exe();
++
++		pid = fork();
++		if (pid < 0)
++			bb_perror_msg_and_die("fork");
++		if (pid == 0) {
++			/* Detached supervisor process running `busybox run` */
++			const char **av = NULL;
++			unsigned na = 0;
++			int nul;
++			setsid();
++			nul = open("/dev/null", O_RDWR);
++			if (nul >= 0) {
++				dup2(nul, 0);
++				dup2(nul, 1);
++				dup2(nul, 2);
++				if (nul > 2) close(nul);
++			}
++			av = xrealloc_vector(av, 4, na); av[na++] = exe;
++			av = xrealloc_vector(av, 4, na); av[na++] = "run";
++			av = xrealloc_vector(av, 4, na); av[na++] = "--run-dir";
++			av = xrealloc_vector(av, 4, na); av[na++] = jdir;
++			av = xrealloc_vector(av, 4, na); av[na++] = "--ready-file";
++			av = xrealloc_vector(av, 4, na); av[na++] = readyf;
++			av = xrealloc_vector(av, 4, na); av[na++] = "--ctl";
++			av = xrealloc_vector(av, 4, na); av[na++] = ctlp;
++			av = xrealloc_vector(av, 4, na); av[na++] = "-T";
++			av = xrealloc_vector(av, 4, na); av[na++] = timeout_s;
++			if (cwd) {
++				av = xrealloc_vector(av, 4, na); av[na++] = "-d";
++				av = xrealloc_vector(av, 4, na); av[na++] = cwd;
++			}
++			if (use_pty) {
++				av = xrealloc_vector(av, 4, na); av[na++] = "--pty-split";
++			}
++			av = xrealloc_vector(av, 4, na); av[na++] = "--";
++			for (; argv[k]; k++) {
++				av = xrealloc_vector(av, 4, na); av[na++] = argv[k];
++			}
++			av = xrealloc_vector(av, 4, na); av[na] = NULL;
++			execvp(exe, (char *const *)av);
++			_exit(127);
++		}
++		/* Wait up to 3s for ready file */
++		{
++			unsigned long long dl = monotonic_ms() + 3000ULL;
++			struct stat st;
++			while (stat(readyf, &st) != 0 && monotonic_ms() < dl)
++				usleep(10 * 1000);
++		}
++		{
++			int matched = 0;
++			if (wait_for || wait_s > 0.0)
++				matched = wait_for_job(jdir, wait_for, wait_s);
++			emit_job_status(idbuf, jdir, 0, 6000, json, matched);
++			free(jdir); free(readyf); free(ctlp); free(exe); free(root);
++			if (wait_for && !matched)
++				return 3;
++			return 0;
++		}
++	}
++
++	if (strcmp(sub, "status") == 0) {
++		const char *id = NULL, *wait_for = NULL;
++		double wait_s = 0.0;
++		size_t from_byte = 0, budget = 6000;
++		char *jdir;
++		struct stat st;
++		int matched = 0;
++
++		for (; argv[k]; k++) {
++			if (strcmp(argv[k], "--wait-for") == 0 && argv[k + 1]) wait_for = argv[++k];
++			else if (strcmp(argv[k], "--wait-s") == 0 && argv[k + 1]) wait_s = strtod(argv[++k], NULL);
++			else if (strcmp(argv[k], "--from-byte") == 0 && argv[k + 1]) from_byte = (size_t)strtoull(argv[++k], NULL, 10);
++			else if ((strcmp(argv[k], "-B") == 0 || strcmp(argv[k], "--max-bytes") == 0) && argv[k + 1]) budget = (size_t)strtoull(argv[++k], NULL, 10);
++			else if ((strcmp(argv[k], "-F") == 0 || strcmp(argv[k], "--format") == 0) && argv[k + 1]) json = (strcmp(argv[++k], "json") == 0);
++			else if (!id && argv[k][0] != '-') id = argv[k];
++			else bb_error_msg_and_die("unknown option '%s'", argv[k]);
++		}
++		if (!id) bb_show_usage();
++		jdir = xasprintf("%s/%s", root, id);
++		if (stat(jdir, &st) != 0) {
++			free(jdir); free(root);
++			bb_error_msg_and_die("job '%s' not found", id);
++		}
++		if (wait_for || wait_s > 0.0)
++			matched = wait_for_job(jdir, wait_for, wait_s > 0.0 ? wait_s : 5.0);
++		emit_job_status(id, jdir, from_byte, budget, json, matched);
++		free(jdir); free(root);
++		return (wait_for && !matched) ? 3 : 0;
++	}
++
++	if (strcmp(sub, "send") == 0) {
++		const char *id = NULL, *text = NULL;
++		int send_eof = 0;
++		char *ctl, *cmd, reply[256] = "";
++		int rc;
++
++		for (; argv[k]; k++) {
++			if (strcmp(argv[k], "--eof") == 0) send_eof = 1;
++			else if (!id && argv[k][0] != '-') id = argv[k];
++			else if (!text) text = argv[k];
++		}
++		if (!id) bb_show_usage();
++		ctl = xasprintf("%s/%s/ctl.sock", root, id);
++		cmd = send_eof ? xstrdup("eof\n") : xasprintf("stdin %s\n", text ? text : "");
++		rc = ctl_send_cmd(ctl, cmd, reply, sizeof(reply));
++		free(ctl); free(cmd); free(root);
++		if (rc != 0) {
++			bb_error_msg("job '%s' is not accepting control input", id);
++			return 1;
++		}
++		return 0;
++	}
++
++	if (strcmp(sub, "stop") == 0) {
++		const char *id = NULL, *sig = "TERM";
++		char *jdir, *ctl, *cmd, reply[256] = "";
++		int ok = 0;
++
++		for (; argv[k]; k++) {
++			if (strcmp(argv[k], "--signal") == 0 && argv[k + 1]) sig = argv[++k];
++			else if ((strcmp(argv[k], "-F") == 0 || strcmp(argv[k], "--format") == 0) && argv[k + 1]) json = (strcmp(argv[++k], "json") == 0);
++			else if (!id && argv[k][0] != '-') id = argv[k];
++		}
++		if (!id) bb_show_usage();
++		jdir = xasprintf("%s/%s", root, id);
++		ctl = xasprintf("%s/ctl.sock", jdir);
++		cmd = xasprintf("sig %s\n", sig);
++		if (ctl_send_cmd(ctl, cmd, reply, sizeof(reply)) == 0) {
++			ok = 1;
++			wait_for_job(jdir, NULL, 3.0);
++		}
++		if (json) {
++			fputs("{\"schema\":1,\"job\":", stdout);
++			bb_json_write_str(stdout, id);
++			printf(",\"signalled\":%s}\n", ok ? "true" : "false");
++		} else {
++			printf("job=%s signalled=%s\n", id, ok ? "true" : "false");
++		}
++		free(cmd); free(ctl); free(jdir); free(root);
++		return 0;
++	}
++
++	if (strcmp(sub, "list") == 0) {
++		DIR *d;
++		struct dirent *de;
++		int first = 1;
++
++		for (; argv[k]; k++) {
++			if ((strcmp(argv[k], "-F") == 0 || strcmp(argv[k], "--format") == 0) && argv[k + 1])
++				json = (strcmp(argv[++k], "json") == 0);
++		}
++		d = opendir(root);
++		if (json) fputs("{\"schema\":1,\"jobs\":[", stdout);
++		if (d) {
++			while ((de = readdir(d)) != NULL) {
++				char *jdir, *ctl, state[32] = "running", exit_s[32] = "0", reply[256] = "";
++				int alive = 0;
++				if (de->d_name[0] != 'J' || !isdigit((unsigned char)de->d_name[1]))
++					continue;
++				jdir = xasprintf("%s/%s", root, de->d_name);
++				ctl = xasprintf("%s/ctl.sock", jdir);
++				read_meta_field(jdir, "state", state, sizeof(state));
++				read_meta_field(jdir, "exit_code", exit_s, sizeof(exit_s));
++				if (strcmp(state, "done") != 0 && ctl_send_cmd(ctl, "status\n", reply, sizeof(reply)) == 0)
++					alive = 1;
++				if (json) {
++					printf("%s{\"job\":", first ? "" : ",");
++					bb_json_write_str(stdout, de->d_name);
++					printf(",\"running\":%s,\"state\":", alive ? "true" : "false");
++					bb_json_write_str(stdout, alive ? "running" : state);
++					printf(",\"exit_code\":%d}", atoi(exit_s));
++					first = 0;
++				} else {
++					printf("%s\t%s\texit=%s\n", de->d_name, alive ? "running" : state, exit_s);
++				}
++				free(ctl); free(jdir);
++			}
++			closedir(d);
++		}
++		if (json) fputs("]}\n", stdout);
++		free(root);
++		return 0;
++	}
++
++	free(root);
++	bb_error_msg_and_die("unknown subcommand '%s'", sub);
++}
