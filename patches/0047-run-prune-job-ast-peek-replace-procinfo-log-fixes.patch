@@ -1,0 +1,2897 @@
+--- a/coreutils/run.c
++++ b/coreutils/run.c
+@@ -54,6 +54,8 @@
+ //usage:     "\n	-q, --quiet		Print the captured streams only, no summary"
+ //usage:     "\n	-j, --brief-json	Emit brief's JSON (schema 1) as the body"
+ //usage:     "\n	-n, --stamp-ns	Stamp with 9 digits instead of 6 (the clock is ns)"
++//usage:     "\n	--stamp MODE		Timestamp format: us (default), ns, ms, or compact"
++//usage:     "\n	--compact-header	Emit a single-line summary header"
+ //usage:     "\n	-x, --effects		Report files created, changed or removed"
+ //usage:     "\n			under the run's cwd (bounded)"
+ //usage:     "\n	-t, --timestamps	Prefix every line with its time and stream,"
+@@ -102,9 +104,12 @@
+ #include <sys/ioctl.h>
+ #include <sys/socket.h>
+ #include <sys/un.h>
++#include <netinet/in.h>
++#include <arpa/inet.h>
+ #if defined(__APPLE__)
+ # include <mach-o/dyld.h>
+ # include <libproc.h>
++# include <sys/proc_info.h>
+ # include <mach/mach_time.h>
+ #endif
+ #include "libbb.h"
+@@ -139,6 +144,7 @@
+ static int ctl_srv_fd = -1;
+ static int ctl_stdin_fd = -1;
+ static long opt_prune_age; /* --prune-age SECS */
++static int compact_header; /* --compact-header */
+ 
+ struct meta {
+ 	unsigned long long dropped_bytes;
+@@ -151,6 +157,8 @@
+ 	int timed_out;
+ 	int idle_out;        /* the idle deadline fired, not the wall one */
+ 	int idle_cpu_resets; /* times CPU use alone restarted the idle deadline */
++	char idle_wait[160]; /* active socket endpoint(s) observed on IDLE/TIMEOUT */
++	int idle_children;   /* live process count in PGID observed on IDLE/TIMEOUT */
+ 	int cancelled;
+ 	int capture_complete;
+ 	int finished;        /* 0 while running, 1 once final */
+@@ -270,19 +278,27 @@
+ 	char *tmp = art_path(dir, "meta.tmp");
+ 	char *ecmd = escape_meta_val(m->cmd);
+ 	char *ecwd = escape_meta_val(m->cwd);
++	char *ewait = escape_meta_val(m->idle_wait);
+ 	char *s = xasprintf(
+ 			"cmd=%s\ncwd=%s\nstate=%s\nduration_ms=%ld\nchild_exit_ms=%ld\n"
+ 			"exit_code=%d\nsignal=%d\ntimed_out=%d\nidle=%d\nidle_cpu_resets=%d\n"
+ 			"cancelled=%d\ncapture_complete=%d\nstdout_bytes=%llu\nstderr_bytes=%llu\npgid=%ld\n"
+ 			"pty=%d\npty_slave=%s\npty_rows=%d\npty_cols=%d\n"
+-			"stderr_merged=%d\n",
++			"stderr_merged=%d\n%s%s%s",
+ 			ecmd, ecwd, m->finished ? "done" : "running",
+ 			m->duration_ms, m->child_exit_ms, m->exit_code, m->term_sig,
+ 			m->timed_out, m->idle_out, m->idle_cpu_resets,
+ 			m->cancelled, m->capture_complete,
+ 			m->out_bytes, m->err_bytes, m->finished ? child_pgid : 0L,
+ 			m->pty, m->pty_slave ? m->pty_slave : "",
+-			m->pty_rows, m->pty_cols, m->stderr_merged);
++			m->pty_rows, m->pty_cols, m->stderr_merged,
++			ewait[0] ? "idle_wait=" : "", ewait[0] ? ewait : "",
++			ewait[0] ? "\n" : "");
++	if ((m->idle_out || m->timed_out) && m->idle_children > 0) {
++		char *prev = s;
++		s = xasprintf("%schildren=%d\n", prev, m->idle_children);
++		free(prev);
++	}
+ 	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+ 
+ 	if (fd >= 0) {
+@@ -291,6 +307,7 @@
+ 		rename(tmp, path);
+ 	}
+ 	free(s);
++	free(ewait);
+ 	free(ecmd);
+ 	free(ecwd);
+ 	free(tmp);
+@@ -692,6 +709,13 @@
+ 	char *text;
+ };
+ 
++enum {
++	TL_STAMP_US = 0,
++	TL_STAMP_NS = 1,
++	TL_STAMP_MS = 2,
++	TL_STAMP_COMPACT = 3,
++};
++
+ static struct {
+ 	struct tlrec *v;
+ 	unsigned n, cap;
+@@ -700,6 +724,7 @@
+ 	unsigned long long start_ns;
+ 	unsigned long long start_unix_us;
+ 	int nanosec;                 /* --stamp-ns: 9 digits instead of 6 */
++	int stamp_mode;              /* TL_STAMP_* */
+ 	unsigned res_ns;
+ 	unsigned out_truncated;
+ 	size_t out_budget;
+@@ -804,27 +829,31 @@
+  * consecutive records at the same magnitude keep the same width; the JSON
+  * timeline carries full microseconds when exact values matter.
+  */
+-static void tl_stamp(char *out, unsigned long long ns)
++static void tl_stamp_fmt(char *out, unsigned long long ns, int mode)
+ {
+ 	unsigned long long s = ns / 1000000000ULL;
+ 	unsigned long long frac = ns % 1000000000ULL;
+-	int n = 0, k, digits = tl.nanosec ? 9 : 6;
++	int n = 0, k, digits;
+ 	char t[24];
+ 
+-	if (!tl.nanosec)
++	if (mode == TL_STAMP_NS) {
++		digits = 9;
++	} else if (mode == TL_STAMP_MS || mode == TL_STAMP_COMPACT) {
++		frac /= 1000000ULL;          /* milliseconds */
++		digits = (s >= 10) ? 2 : 3;
++		if (digits == 2)
++			frac /= 10ULL;
++	} else {
++		digits = 6;
+ 		frac /= 1000ULL;             /* microseconds */
+-	if (s >= 10 && !tl.nanosec)
+-		digits = 2;                  /* 13.67 rather than 13.675780 */
+-	else if (s >= 1 && !tl.nanosec)
+-		digits = 3;                  /* 1.234 */
+-	if (digits == 2)
+-		frac /= 10000ULL;
+-	else if (digits == 3)
+-		frac /= 1000ULL;
+-	else if (digits == 6)
+-		frac /= 1ULL;
+-	else if (digits == 9)
+-		frac /= 1ULL;
++		if (s >= 10) {
++			digits = 2;
++			frac /= 10000ULL;
++		} else if (s >= 1) {
++			digits = 3;
++			frac /= 1000ULL;
++		}
++	}
+ 
+ 	out[n++] = '[';
+ 	k = 0;
+@@ -835,10 +864,17 @@
+ 	while (k) { t[k - 1] = (char)('0' + (int)(frac % 10)); frac /= 10; k--; }
+ 	memcpy(out + n, t, (size_t)digits);
+ 	n += digits;
++	if (mode == TL_STAMP_COMPACT)
++		out[n++] = 's';
+ 	out[n++] = ' ';
+ 	out[n] = '\0';
+ }
+ 
++static void tl_stamp(char *out, unsigned long long ns)
++{
++	tl_stamp_fmt(out, ns, tl.nanosec ? TL_STAMP_NS : TL_STAMP_US);
++}
++
+ static unsigned tl_head_count(size_t budget)
+ {
+ 	size_t used = 0;
+@@ -897,13 +933,25 @@
+ 	return head + tl_tail_count(tl.out_budget - tl.out_budget * 3 / 4);
+ }
+ 
+-static void tl_print_one(unsigned i)
++static void tl_print_one_ex(unsigned i, int *has_prev, unsigned long long *prev_ns, char *prev_stream)
+ {
+ 	char st[40];
++	const char *sn = (tl.v[i].stream == 'e') ? "err" : "out";
+ 
+-	tl_stamp(st, tl.v[i].ns);
+-	fputs(st, stdout);
+-	printf("%s] %s\n", tl.v[i].stream == 'e' ? "err" : "out", tl.v[i].text);
++	if (tl.stamp_mode == TL_STAMP_COMPACT && *has_prev
++	 && *prev_stream == tl.v[i].stream
++	 && tl.v[i].ns >= *prev_ns
++	 && (tl.v[i].ns - *prev_ns) < 1000000ULL
++	) {
++		printf("[= %s] %s\n", sn, tl.v[i].text);
++	} else {
++		tl_stamp_fmt(st, tl.v[i].ns, tl.stamp_mode);
++		fputs(st, stdout);
++		printf("%s] %s\n", sn, tl.v[i].text);
++		*has_prev = 1;
++		*prev_ns = tl.v[i].ns;
++		*prev_stream = tl.v[i].stream;
++	}
+ }
+ 
+ static void tl_print_text(unsigned id)
+@@ -911,6 +959,9 @@
+ 	unsigned head = tl_text_head();
+ 	unsigned tail = 0;
+ 	unsigned i;
++	int has_prev = 0;
++	unsigned long long prev_ns = 0;
++	char prev_stream = 0;
+ 
+ 	if (head < tl.n)
+ 		tail = tl_tail_count(tl.out_budget - tl.out_budget * 3 / 4);
+@@ -918,13 +969,15 @@
+ 		tail = tl.n - head;
+ 
+ 	for (i = 0; i < head; i++)
+-		tl_print_one(i);
+-	if (head + tail < tl.n)
++		tl_print_one_ex(i, &has_prev, &prev_ns, &prev_stream);
++	if (head + tail < tl.n) {
+ 		printf("... [timeline truncated: %u of %u lines shown"
+ 				" (%u omitted); `log R%u --stream timeline' has them] ...\n",
+ 				head + tail, tl.n, tl.n - head - tail, id);
++		has_prev = 0;
++	}
+ 	for (i = tl.n - tail; tail && i < tl.n; i++)
+-		tl_print_one(i);
++		tl_print_one_ex(i, &has_prev, &prev_ns, &prev_stream);
+ }
+ 
+ /* Deduplicated timeline view for `-t --brief`: collapses consecutive identical
+@@ -948,9 +1001,13 @@
+ 					i, tl.n, id);
+ 			break;
+ 		}
+-		tl_stamp(st1, tl.v[i].ns);
++		tl_stamp_fmt(st1, tl.v[i].ns, tl.stamp_mode);
+ 		if (j - i > 1) {
+-			tl_stamp(st2, tl.v[j - 1].ns);
++			size_t sl2;
++			tl_stamp_fmt(st2, tl.v[j - 1].ns, tl.stamp_mode);
++			sl2 = strlen(st2);
++			while (sl2 > 0 && st2[sl2 - 1] == ' ')
++				st2[--sl2] = '\0';
+ 			fputs(st1, stdout);
+ 			printf("%s] (%ux ..%s) %s\n",
+ 					tl.v[i].stream == 'e' ? "err" : "out",
+@@ -1345,8 +1402,245 @@
+ 	(void)pgid;
+ 	return -1;
+ #endif
++}
++
++static void append_wait_ep(char *buf, size_t cap, const char *ep, int *count)
++{
++	size_t cur;
++
++	if (!ep || !ep[0] || *count >= 2)
++		return;
++	if (strstr(buf, ep) != NULL)
++		return;
++	cur = strlen(buf);
++	if (cur + (cur ? 1 : 0) + strlen(ep) + 1 > cap)
++		return;
++	if (cur)
++		buf[cur++] = ',';
++	strcpy(buf + cur, ep);
++	(*count)++;
++}
++
++#if defined(__linux__)
++static int linux_resolve_sock_inode(unsigned long ino, char *out, size_t cap)
++{
++	FILE *fp;
++	char line[512];
++
++	/* 1. /proc/net/unix */
++	fp = fopen("/proc/net/unix", "r");
++	if (fp) {
++		while (fgets(line, sizeof(line), fp)) {
++			unsigned long uino = 0;
++			char path[256] = "";
++			int n = sscanf(line, "%*x: %*x %*x %*x %*x %*x %lu %255s", &uino, path);
++			if (n >= 1 && uino == ino) {
++				fclose(fp);
++				if (n == 2 && path[0]) {
++					snprintf(out, cap, "unix:%s", path);
++					return 1;
++				}
++				return 0;
++			}
++		}
++		fclose(fp);
++	}
++	/* 2. /proc/net/tcp */
++	fp = fopen("/proc/net/tcp", "r");
++	if (fp) {
++		while (fgets(line, sizeof(line), fp)) {
++			unsigned lip = 0, lport = 0, rip = 0, rport = 0;
++			unsigned long tino = 0;
++			if (sscanf(line, "%*d: %8x:%4x %8x:%4x %*x %*x:%*x %*x:%*x %*x %*u %*u %lu",
++					&lip, &lport, &rip, &rport, &tino) == 5 && tino == ino) {
++				struct in_addr a;
++				char ip[INET_ADDRSTRLEN];
++				fclose(fp);
++				a.s_addr = rport ? rip : lip;
++				if (inet_ntop(AF_INET, &a, ip, sizeof(ip))) {
++					snprintf(out, cap, "tcp:%s:%u", ip, rport ? rport : lport);
++					return 1;
++				}
++				return 0;
++			}
++		}
++		fclose(fp);
++	}
++	/* 3. /proc/net/tcp6 */
++	fp = fopen("/proc/net/tcp6", "r");
++	if (fp) {
++		while (fgets(line, sizeof(line), fp)) {
++			uint32_t l6[4], r6[4];
++			unsigned lport = 0, rport = 0;
++			unsigned long tino = 0;
++			if (sscanf(line, "%*d: %8x%8x%8x%8x:%4x %8x%8x%8x%8x:%4x %*x %*x:%*x %*x:%*x %*x %*u %*u %lu",
++					&l6[0], &l6[1], &l6[2], &l6[3], &lport,
++					&r6[0], &r6[1], &r6[2], &r6[3], &rport, &tino) == 11 && tino == ino) {
++				char ip[INET6_ADDRSTRLEN];
++				struct in6_addr a6;
++				fclose(fp);
++				memcpy(&a6, rport ? r6 : l6, 16);
++				if (inet_ntop(AF_INET6, &a6, ip, sizeof(ip))) {
++					snprintf(out, cap, "tcp:[%s]:%u", ip, rport ? rport : lport);
++					return 1;
++				}
++				return 0;
++			}
++		}
++		fclose(fp);
++	}
++	return 0;
+ }
++#endif
+ 
++static void snapshot_pgid_wait(pid_t pgid, char *wait_buf, size_t wcap, int *children_out)
++{
++	int ep_count = 0;
++
++	if (!wait_buf || wcap == 0)
++		return;
++	wait_buf[0] = '\0';
++	if (children_out)
++		*children_out = 0;
++#if defined(__APPLE__)
++	{
++		pid_t pids[256];
++		int bytes = proc_listpids(PROC_PGRP_ONLY, (uint32_t)pgid, pids, (int)sizeof(pids));
++		int cnt, i;
++
++		if (bytes <= 0)
++			return;
++		cnt = bytes / (int)sizeof(pids[0]);
++		if (children_out)
++			*children_out = cnt;
++		for (i = 0; i < cnt && i < 32 && ep_count < 2; i++) {
++			int nbuf;
++			if (pids[i] <= 0)
++				continue;
++			nbuf = proc_pidinfo(pids[i], PROC_PIDLISTFDS, 0, NULL, 0);
++			if (nbuf <= 0)
++				continue;
++			{
++				struct proc_fdinfo *fds = xmalloc((size_t)nbuf);
++				int got = proc_pidinfo(pids[i], PROC_PIDLISTFDS, 0, fds, nbuf);
++				int fi, fcnt = got / (int)sizeof(struct proc_fdinfo);
++
++				for (fi = 0; fi < fcnt && ep_count < 2; fi++) {
++					struct socket_fdinfo si;
++					char ep[160];
++
++					if (fds[fi].proc_fdtype != PROX_FDTYPE_SOCKET)
++						continue;
++					if (proc_pidfdinfo(pids[i], fds[fi].proc_fd, PROC_PIDFDSOCKETINFO, &si, sizeof(si)) <= 0)
++						continue;
++					if (si.psi.soi_family == AF_UNIX) {
++						const char *p = si.psi.soi_proto.pri_un.unsi_caddr.ua_sun.sun_path;
++						if (!p[0])
++							p = si.psi.soi_proto.pri_un.unsi_addr.ua_sun.sun_path;
++						if (p[0]) {
++							snprintf(ep, sizeof(ep), "unix:%s", p);
++							append_wait_ep(wait_buf, wcap, ep, &ep_count);
++						}
++					} else if (si.psi.soi_family == AF_INET || si.psi.soi_family == AF_INET6) {
++						const struct in_sockinfo *ini = (si.psi.soi_kind == SOCKINFO_TCP)
++							? &si.psi.soi_proto.pri_tcp.tcpsi_ini
++							: &si.psi.soi_proto.pri_in;
++						unsigned fport = (unsigned)ntohs((uint16_t)ini->insi_fport);
++						unsigned lport = (unsigned)ntohs((uint16_t)ini->insi_lport);
++						const char *proto = (si.psi.soi_kind == SOCKINFO_TCP) ? "tcp"
++							: (si.psi.soi_protocol == IPPROTO_UDP) ? "udp" : "ip";
++						char ip[INET6_ADDRSTRLEN] = "";
++
++						if (fport > 0) {
++							if (si.psi.soi_family == AF_INET)
++								inet_ntop(AF_INET, &ini->insi_faddr.ina_46.i46a_addr4, ip, sizeof(ip));
++							else
++								inet_ntop(AF_INET6, &ini->insi_faddr.ina_6, ip, sizeof(ip));
++							if (ip[0]) {
++								snprintf(ep, sizeof(ep), "%s:%s:%u", proto, ip, fport);
++								append_wait_ep(wait_buf, wcap, ep, &ep_count);
++							}
++						} else if (lport > 0) {
++							if (si.psi.soi_family == AF_INET)
++								inet_ntop(AF_INET, &ini->insi_laddr.ina_46.i46a_addr4, ip, sizeof(ip));
++							else
++								inet_ntop(AF_INET6, &ini->insi_laddr.ina_6, ip, sizeof(ip));
++							if (ip[0]) {
++								snprintf(ep, sizeof(ep), "%s:%s:%u", proto, ip, lport);
++								append_wait_ep(wait_buf, wcap, ep, &ep_count);
++							}
++						}
++					}
++				}
++				free(fds);
++			}
++		}
++	}
++#elif defined(__linux__)
++	{
++		DIR *dir = opendir("/proc");
++		struct dirent *de;
++		int cnt = 0;
++
++		if (!dir)
++			return;
++		while ((de = readdir(dir)) != NULL) {
++			char spath[64], line[512], *p;
++			int fd, n, pgrp = 0;
++
++			if (!isdigit((unsigned char)de->d_name[0]))
++				continue;
++			snprintf(spath, sizeof(spath), "/proc/%s/stat", de->d_name);
++			fd = open(spath, O_RDONLY);
++			if (fd < 0)
++				continue;
++			n = (int)read(fd, line, sizeof(line) - 1);
++			close(fd);
++			if (n <= 0)
++				continue;
++			line[n] = '\0';
++			p = strrchr(line, ')');
++			if (!p || sscanf(p + 1, " %*c %*d %d", &pgrp) != 1 || pgrp != (int)pgid)
++				continue;
++			cnt++;
++			if (ep_count < 2) {
++				char fdir[64];
++				DIR *fd_d;
++				struct dirent *fde;
++
++				snprintf(fdir, sizeof(fdir), "/proc/%s/fd", de->d_name);
++				fd_d = opendir(fdir);
++				if (fd_d) {
++					while ((fde = readdir(fd_d)) != NULL && ep_count < 2) {
++						char fp[96], lnk[128], ep[160];
++						ssize_t r;
++						unsigned long ino = 0;
++
++						if (!isdigit((unsigned char)fde->d_name[0]))
++							continue;
++						snprintf(fp, sizeof(fp), "/proc/%s/fd/%s", de->d_name, fde->d_name);
++						r = readlink(fp, lnk, sizeof(lnk) - 1);
++						if (r > 0) {
++							lnk[r] = '\0';
++							if (sscanf(lnk, "socket:[%lu]", &ino) == 1
++							 && linux_resolve_sock_inode(ino, ep, sizeof(ep)))
++								append_wait_ep(wait_buf, wcap, ep, &ep_count);
++						}
++					}
++					closedir(fd_d);
++				}
++			}
++		}
++		closedir(dir);
++		if (children_out)
++			*children_out = cnt;
++	}
++#else
++	(void)pgid;
++	(void)ep_count;
++#endif
++}
++
+ static int ctl_bind_socket(const char *path)
+ {
+ 	int fd;
+@@ -1487,6 +1781,7 @@
+ 
+ 		if (phase == 0 && deadline_ms > 0 && (long)now >= deadline_ms) {
+ 			m->timed_out = 1;
++			snapshot_pgid_wait(pid, m->idle_wait, sizeof(m->idle_wait), &m->idle_children);
+ 			kill(-pid, SIGTERM);
+ 			kill(pid, SIGTERM);
+ 			term_at = now;
+@@ -1525,6 +1820,7 @@
+ 			/* The guest is not producing anything: that is the hang, not the
+ 			 * total runtime, which may be legitimately long. */
+ 			m->idle_out = 1;
++			snapshot_pgid_wait(pid, m->idle_wait, sizeof(m->idle_wait), &m->idle_children);
+ 			kill(-pid, SIGTERM);
+ 			kill(pid, SIGTERM);
+ 			term_at = now;
+@@ -2141,9 +2437,48 @@
+ 
+ 	{
+ 		int i, j = 1;
++		int seen_ddash = 0;
+ 
+ 		child_env = xzalloc(sizeof(char *) * (argc + 1));
+ 		for (i = 1; argv[i]; i++) {
++			if (seen_ddash) {
++				argv[j++] = argv[i];
++				continue;
++			}
++			if (strcmp(argv[i], "--") == 0) {
++				seen_ddash = 1;
++				argv[j++] = argv[i];
++				continue;
++			}
++			if (strcmp(argv[i], "--compact-header") == 0) {
++				compact_header = 1;
++				continue;
++			}
++			if (strcmp(argv[i], "--compact-stamps") == 0) {
++				tl.on = 1;
++				tl.stamp_mode = TL_STAMP_COMPACT;
++				continue;
++			}
++			if (strcmp(argv[i], "--stamp") == 0) {
++				const char *sm;
++				if (!argv[i + 1])
++					bb_error_msg_and_die("--stamp needs us, ns, ms or compact");
++				sm = argv[++i];
++				tl.on = 1;
++				if (strcmp(sm, "compact") == 0) {
++					tl.stamp_mode = TL_STAMP_COMPACT;
++				} else if (strcmp(sm, "ms") == 0) {
++					tl.stamp_mode = TL_STAMP_MS;
++				} else if (strcmp(sm, "ns") == 0) {
++					tl.stamp_mode = TL_STAMP_NS;
++					tl.nanosec = 1;
++				} else if (strcmp(sm, "us") == 0) {
++					tl.stamp_mode = TL_STAMP_US;
++				} else {
++					bb_error_msg_and_die("--stamp is us, ns, ms or compact");
++				}
++				continue;
++			}
+ 			/* -I/--error-ids is BUSYBOX_ERROR_IDS=1 for the child: the
+ 			 * applet writes ids to its own stdout and the messages, id
+ 			 * first, to its stderr. Off by default. */
+@@ -2256,8 +2591,13 @@
+ 	{
+ 		int want_tl = (opts & (1 << 14)) != 0;   /* t: 15th letter */
+ 
+-		tl.on = want_tl;
+-		tl.nanosec = (opts & (1 << 16)) != 0;   /* n: 17th letter */
++		if (want_tl)
++			tl.on = 1;
++		if ((opts & (1 << 16)) != 0) {           /* n: 17th letter */
++			tl.nanosec = 1;
++			if (tl.stamp_mode == TL_STAMP_US)
++				tl.stamp_mode = TL_STAMP_NS;
++		}
+ 		if (want_tl) {
+ 			struct timeval tv;
+ 
+@@ -2890,7 +3230,7 @@
+ 			printf(",\"exit_code\":%d,\"timed_out\":%s,\"idle\":%s,\"idle_cpu_resets\":%d,\"cancelled\":%s,"
+ 					"\"child_exit_ms\":%ld,\"capture_complete\":%s,\"duration_ms\":%ld,"
+ 					"\"stdout_bytes\":%llu,\"stderr_bytes\":%llu,"
+-					"\"view_truncated\":%s,\"stdout_view\":",
++					"\"view_truncated\":%s",
+ 					m.exit_code, m.timed_out ? "true" : "false",
+ 					m.idle_out ? "true" : "false", m.idle_cpu_resets,
+ 					m.cancelled ? "true" : "false",
+@@ -2901,6 +3241,13 @@
+ 					 || m.err_bytes > (unsigned long long)((size_t)budget / 4)
+ 					 || (m.out_bytes + m.err_bytes) > (unsigned long long)budget)
+ 						? "true" : "false");
++			if (m.idle_wait[0]) {
++				fputs(",\"idle_wait\":", stdout);
++				json_write_str(m.idle_wait);
++			}
++			if ((m.idle_out || m.timed_out) && m.idle_children > 0)
++				printf(",\"children\":%d", m.idle_children);
++			fputs(",\"stdout_view\":", stdout);
+ 			{
+ 				char *vo = (brief_out ? brief_reduce(p1, (size_t)budget * 3 / 4, brief_json) : NULL);
+ 				char *ve = (brief_err ? brief_reduce(p2, (size_t)budget / 4, brief_json) : NULL);
+@@ -2943,21 +3290,52 @@
+ 		} else if (jsonl_on) {
+ 			/* nothing: a NDJSON consumer reads the events and the exit event */
+ 		} else if (tl.on) {
+-			printf("run=R%u exit_code=%d timed_out=%s cancelled=%s idle=%s",
+-					id, m.exit_code, m.timed_out ? "true" : "false",
+-					m.cancelled ? "true" : "false",
+-					m.idle_out ? "true" : "false");
+-			if (m.idle_out || m.idle_cpu_resets > 0)
+-				printf(" idle_cpu_resets=%d", m.idle_cpu_resets);
+-			printf(" duration_ms=%ld", m.duration_ms);
+-			if (m.child_exit_ms >= 0 && m.child_exit_ms != m.duration_ms)
+-				printf(" child_exit_ms=%ld", m.child_exit_ms);
+-			putchar('\n');
+-			printf("timeline_lines=%u shown=%u truncated=%s stamp=%s res_ns=%u\n",
+-					tl.n, tl_text_shown(),
+-					(tl.truncated || tl.n > tl_shown_count()) ? "true" : "false",
+-					tl.nanosec ? "ns" : "us", tl.res_ns);
+-			printf("--- timeline ---\n");
++			int tl_trunc = (tl.truncated || tl.n > tl_shown_count());
++			const char *sname = (tl.stamp_mode == TL_STAMP_COMPACT) ? "compact"
++				: (tl.stamp_mode == TL_STAMP_MS) ? "ms"
++				: (tl.stamp_mode == TL_STAMP_NS || tl.nanosec) ? "ns" : "us";
++
++			if (compact_header) {
++				printf("run=R%u exit=%d %ldms lines=%u",
++						id, m.exit_code, m.duration_ms, tl.n);
++				if (m.timed_out)
++					fputs(" timed_out=true", stdout);
++				if (m.cancelled)
++					fputs(" cancelled=true", stdout);
++				if (m.idle_out)
++					fputs(" idle=true", stdout);
++				if (m.idle_out || m.idle_cpu_resets > 0)
++					printf(" idle_cpu_resets=%d", m.idle_cpu_resets);
++				if (m.child_exit_ms >= 0 && m.child_exit_ms != m.duration_ms)
++					printf(" child_exit_ms=%ld", m.child_exit_ms);
++				if (tl_trunc)
++					fputs(" truncated=true", stdout);
++				if (m.idle_wait[0])
++					printf(" idle_wait=%s", m.idle_wait);
++				if ((m.idle_out || m.timed_out) && m.idle_children > 0)
++					printf(" children=%d", m.idle_children);
++				putchar('\n');
++			} else {
++				printf("run=R%u exit_code=%d timed_out=%s cancelled=%s idle=%s",
++						id, m.exit_code, m.timed_out ? "true" : "false",
++						m.cancelled ? "true" : "false",
++						m.idle_out ? "true" : "false");
++				if (m.idle_out || m.idle_cpu_resets > 0)
++					printf(" idle_cpu_resets=%d", m.idle_cpu_resets);
++				printf(" duration_ms=%ld", m.duration_ms);
++				if (m.child_exit_ms >= 0 && m.child_exit_ms != m.duration_ms)
++					printf(" child_exit_ms=%ld", m.child_exit_ms);
++				if (m.idle_wait[0])
++					printf(" idle_wait=%s", m.idle_wait);
++				if ((m.idle_out || m.timed_out) && m.idle_children > 0)
++					printf(" children=%d", m.idle_children);
++				putchar('\n');
++				printf("timeline_lines=%u shown=%u truncated=%s stamp=%s res_ns=%u\n",
++						tl.n, tl_text_shown(),
++						tl_trunc ? "true" : "false",
++						sname, tl.res_ns);
++				printf("--- timeline ---\n");
++			}
+ 			if (brief_out || brief_err)
+ 				tl_print_brief_text(id);
+ 			else
+@@ -2986,23 +3364,49 @@
+ 			} else
+ 				dump_bounded(p2, (size_t)budget / 4, 0, "stderr");
+ 		} else {
+-			printf("run=R%u exit_code=%d timed_out=%s cancelled=%s idle=%s",
+-					id, m.exit_code, m.timed_out ? "true" : "false",
+-					m.cancelled ? "true" : "false",
+-					m.idle_out ? "true" : "false");
+-			if (m.idle_out || m.idle_cpu_resets > 0)
+-				printf(" idle_cpu_resets=%d", m.idle_cpu_resets);
+-			printf(" duration_ms=%ld", m.duration_ms);
+-			if (m.child_exit_ms >= 0 && m.child_exit_ms != m.duration_ms)
+-				printf(" child_exit_ms=%ld", m.child_exit_ms);
+-			putchar('\n');
+-			printf("captured_bytes=%llu stdout=%llu stderr=%llu capture_complete=%s "
+-					"view_truncated=%s\n",
+-					m.out_bytes + m.err_bytes, m.out_bytes, m.err_bytes,
+-					m.capture_complete ? "true" : "false",
+-					(m.out_bytes + m.err_bytes) > (unsigned long long)budget
+-						? "true" : "false");
+-			printf("stdout_artifact=%s\nstderr_artifact=%s\n", p1, p2);
++			int view_trunc = (m.out_bytes + m.err_bytes) > (unsigned long long)budget;
++
++			if (compact_header) {
++				printf("run=R%u exit=%d %ldms", id, m.exit_code, m.duration_ms);
++				if (m.timed_out)
++					fputs(" timed_out=true", stdout);
++				if (m.cancelled)
++					fputs(" cancelled=true", stdout);
++				if (m.idle_out)
++					fputs(" idle=true", stdout);
++				if (m.idle_out || m.idle_cpu_resets > 0)
++					printf(" idle_cpu_resets=%d", m.idle_cpu_resets);
++				if (m.child_exit_ms >= 0 && m.child_exit_ms != m.duration_ms)
++					printf(" child_exit_ms=%ld", m.child_exit_ms);
++				if (view_trunc)
++					fputs(" truncated=true", stdout);
++				if (m.idle_wait[0])
++					printf(" idle_wait=%s", m.idle_wait);
++				if ((m.idle_out || m.timed_out) && m.idle_children > 0)
++					printf(" children=%d", m.idle_children);
++				putchar('\n');
++			} else {
++				printf("run=R%u exit_code=%d timed_out=%s cancelled=%s idle=%s",
++						id, m.exit_code, m.timed_out ? "true" : "false",
++						m.cancelled ? "true" : "false",
++						m.idle_out ? "true" : "false");
++				if (m.idle_out || m.idle_cpu_resets > 0)
++					printf(" idle_cpu_resets=%d", m.idle_cpu_resets);
++				printf(" duration_ms=%ld", m.duration_ms);
++				if (m.child_exit_ms >= 0 && m.child_exit_ms != m.duration_ms)
++					printf(" child_exit_ms=%ld", m.child_exit_ms);
++				if (m.idle_wait[0])
++					printf(" idle_wait=%s", m.idle_wait);
++				if ((m.idle_out || m.timed_out) && m.idle_children > 0)
++					printf(" children=%d", m.idle_children);
++				putchar('\n');
++				printf("captured_bytes=%llu stdout=%llu stderr=%llu capture_complete=%s "
++						"view_truncated=%s\n",
++						m.out_bytes + m.err_bytes, m.out_bytes, m.err_bytes,
++						m.capture_complete ? "true" : "false",
++						view_trunc ? "true" : "false");
++				printf("stdout_artifact=%s\nstderr_artifact=%s\n", p1, p2);
++			}
+ 			if (opt_pgid)
+ 				printf("pgid=%ld\n", child_pgid);
+ 			if (pty_mode)
+@@ -3047,19 +3451,30 @@
+ 	if (jsonl_on) {
+ 		printf("{\"event\":\"exit\",\"run\":\"R%u\",\"exit_code\":%d,"
+ 				"\"timed_out\":%s,\"cancelled\":%s,\"idle\":%s,"
+-				"\"idle_cpu_resets\":%d,\"child_exit_ms\":%ld,\"duration_ms\":%ld}\n",
++				"\"idle_cpu_resets\":%d,\"child_exit_ms\":%ld,\"duration_ms\":%ld",
+ 				id, m.exit_code, m.timed_out ? "true" : "false",
+ 				m.cancelled ? "true" : "false",
+ 				m.idle_out ? "true" : "false",
+ 				m.idle_cpu_resets, m.child_exit_ms, m.duration_ms);
++		if (m.idle_wait[0]) {
++			fputs(",\"idle_wait\":", stdout);
++			json_write_str(m.idle_wait);
++		}
++		if ((m.idle_out || m.timed_out) && m.idle_children > 0)
++			printf(",\"children\":%d", m.idle_children);
++		fputs("}\n", stdout);
+ 	}
+ 	if (opt_prune) {
+ 		unsigned keep = (unsigned)strtoul(opt_prune, NULL, 10);
+ 
+ 		unsigned gone = prune_runs(root, keep ? keep : 1, opt_prune_age);
+ 
+-		if (!json)
+-			printf("pruned=%u keep=%u\n", gone, keep);
++		if (gone > 0) {
++			if (!json && !jsonl_on && !quiet)
++				printf("pruned=%u keep=%u\n", gone, keep);
++			else if (jsonl_on)
++				printf("{\"event\":\"prune\",\"pruned\":%u,\"keep\":%u}\n", gone, keep);
++		}
+ 	}
+ 	fflush(stdout);
+ 	if (m.timed_out || m.cancelled || m.idle_out)
+@@ -3819,59 +4234,103 @@
+ 	}
+ 	free(mp);
+ 	return fin;
++}
++
++struct follow_src {
++	char *path;
++	size_t off;
++	char *ovl;
++	size_t ovl_len;
++};
++
++static void follow_read_src(struct follow_src *src, const char *wait_for, size_t wlen,
++		size_t budget, char **acc, size_t *acc_len, size_t *acc_cap,
++		int *matched, int *truncated)
++{
++	int fd = open(src->path, O_RDONLY);
++	struct stat st;
++
++	if (fd < 0)
++		return;
++	if (fstat(fd, &st) == 0 && (size_t)st.st_size > src->off) {
++		if (lseek(fd, (off_t)src->off, SEEK_SET) >= 0) {
++			char tmp[8192];
++			ssize_t r;
++			while ((r = safe_read(fd, tmp, sizeof(tmp))) > 0) {
++				size_t ur = (size_t)r;
++				src->off += ur;
++				if (*acc_len < budget) {
++					size_t take = ur;
++					if (*acc_len + take > budget) {
++						take = budget - *acc_len;
++						*truncated = 1;
++					}
++					if (*acc_len + take + 1 > *acc_cap) {
++						*acc_cap = (*acc_len + take + 1) * 2;
++						if (*acc_cap < 1024)
++							*acc_cap = 1024;
++						*acc = xrealloc(*acc, *acc_cap);
++					}
++					memcpy(*acc + *acc_len, tmp, take);
++					*acc_len += take;
++					(*acc)[*acc_len] = '\0';
++				} else {
++					*truncated = 1;
++				}
++				if (wait_for && wlen > 0 && !*matched) {
++					size_t comb_len = src->ovl_len + ur;
++					char *comb = xmalloc(comb_len);
++					if (src->ovl_len)
++						memcpy(comb, src->ovl, src->ovl_len);
++					memcpy(comb + src->ovl_len, tmp, ur);
++					if (comb_len >= wlen && memmem(comb, comb_len, wait_for, wlen) != NULL)
++						*matched = 1;
++					if (wlen > 1) {
++						size_t keep = (comb_len >= wlen - 1) ? (wlen - 1) : comb_len;
++						src->ovl = xrealloc(src->ovl, keep);
++						memcpy(src->ovl, comb + comb_len - keep, keep);
++						src->ovl_len = keep;
++					}
++					free(comb);
++				}
++			}
++		}
++	}
++	close(fd);
+ }
+ 
+ static int log_follow(const char *dir, const char *run, const char *which,
+ 		size_t from_byte, const char *wait_for, double timeout_s,
+ 		size_t budget, int json)
+ {
+-	char *spath = art_path(dir, which);
++	struct follow_src srcs[2];
++	unsigned nsrcs = 0, si;
+ 	unsigned long long start = now_ms();
+ 	unsigned long long deadline = start + (unsigned long long)(timeout_s * 1000.0);
+-	size_t off = from_byte;
+ 	char *acc = NULL;
+ 	size_t acc_len = 0, acc_cap = 0;
+ 	size_t wlen = wait_for ? strlen(wait_for) : 0;
+ 	int matched = 0, finished = 0, timed_out = 0, truncated = 0;
+ 	const char *reason = "timeout";
+ 
++	memset(srcs, 0, sizeof(srcs));
++	if (strcmp(which, "both") == 0) {
++		srcs[0].path = art_path(dir, "stdout");
++		srcs[0].off = from_byte;
++		srcs[1].path = art_path(dir, "stderr");
++		srcs[1].off = 0;
++		nsrcs = 2;
++	} else {
++		srcs[0].path = art_path(dir, which);
++		srcs[0].off = from_byte;
++		nsrcs = 1;
++	}
++
+ 	bb_signals((1 << SIGINT) | (1 << SIGTERM), on_sig);
+ 	for (;;) {
+-		int fd = open(spath, O_RDONLY);
+-		if (fd >= 0) {
+-			struct stat st;
+-			if (fstat(fd, &st) == 0 && (size_t)st.st_size > off) {
+-				if (lseek(fd, (off_t)off, SEEK_SET) >= 0) {
+-					char tmp[8192];
+-					ssize_t r;
+-					while ((r = safe_read(fd, tmp, sizeof(tmp))) > 0) {
+-						off += (size_t)r;
+-						if (acc_len < budget) {
+-							size_t take = (size_t)r;
+-							if (acc_len + take > budget) {
+-								take = budget - acc_len;
+-								truncated = 1;
+-							}
+-							if (acc_len + take + 1 > acc_cap) {
+-								acc_cap = (acc_len + take + 1) * 2;
+-								if (acc_cap < 1024)
+-									acc_cap = 1024;
+-								acc = xrealloc(acc, acc_cap);
+-							}
+-							memcpy(acc + acc_len, tmp, take);
+-							acc_len += take;
+-							acc[acc_len] = '\0';
+-						} else {
+-							truncated = 1;
+-						}
+-						if (wait_for && wlen > 0 && acc && acc_len >= wlen) {
+-							if (memmem(acc, acc_len, wait_for, wlen) != NULL)
+-								matched = 1;
+-						}
+-					}
+-				}
+-			}
+-			close(fd);
++		for (si = 0; si < nsrcs; si++) {
++			follow_read_src(&srcs[si], wait_for, wlen, budget,
++					&acc, &acc_len, &acc_cap, &matched, &truncated);
+ 		}
+ 		finished = meta_is_final(dir);
+ 		if (matched) {
+@@ -3883,7 +4342,12 @@
+ 			break;
+ 		}
+ 		if (finished) {
+-			reason = "exited";
++			/* Final drain after process finished */
++			for (si = 0; si < nsrcs; si++) {
++				follow_read_src(&srcs[si], wait_for, wlen, budget,
++						&acc, &acc_len, &acc_cap, &matched, &truncated);
++			}
++			reason = matched ? "matched" : "exited";
+ 			break;
+ 		}
+ 		if (bb_got_signal || now_ms() >= deadline) {
+@@ -3903,7 +4367,7 @@
+ 				"\"from_byte\":%zu,\"next_byte\":%zu,"
+ 				"\"matched\":%s,\"running\":%s,\"truncated\":%s,\"text\":",
+ 				timed_out ? "timeout" : "ok", reason,
+-				from_byte, off,
++				from_byte, srcs[0].off,
+ 				matched ? "true" : "false",
+ 				finished ? "false" : "true",
+ 				truncated ? "true" : "false");
+@@ -3911,7 +4375,7 @@
+ 		fputs("}\n", stdout);
+ 	} else {
+ 		printf("run=%s stream=%s reason=%s from_byte=%zu next_byte=%zu running=%s matched=%s truncated=%s\n",
+-				run, which, reason, from_byte, off,
++				run, which, reason, from_byte, srcs[0].off,
+ 				finished ? "false" : "true",
+ 				matched ? "true" : "false",
+ 				truncated ? "true" : "false");
+@@ -3922,7 +4386,10 @@
+ 		}
+ 	}
+ 	free(acc);
+-	free(spath);
++	for (si = 0; si < nsrcs; si++) {
++		free(srcs[si].path);
++		free(srcs[si].ovl);
++	}
+ 	fflush(stdout);
+ 	return timed_out ? 3 : 0;
+ }
+@@ -4037,10 +4504,10 @@
+ 	dir = (run[0] == '/') ? xstrdup(run) : xasprintf("%s/%s", root, run);
+ 
+ 	if (opt_follow) {
+-		const char *which = opt_stream ? opt_stream : "stdout";
++		const char *which = opt_stream ? opt_stream : (opt_wait_for ? "both" : "stdout");
+ 		if (strcmp(which, "stdout") != 0 && strcmp(which, "stderr") != 0
+-		 && strcmp(which, "timeline") != 0)
+-			bb_error_msg_and_die("--follow supports --stream stdout, stderr or timeline");
++		 && strcmp(which, "timeline") != 0 && strcmp(which, "both") != 0)
++			bb_error_msg_and_die("--follow supports --stream stdout, stderr, timeline or both");
+ 		return log_follow(dir, run, which, opt_from_byte, opt_wait_for,
+ 				opt_wait_timeout, (size_t)budget, json);
+ 	}
+--- a/coreutils/peek.c
++++ b/coreutils/peek.c
+@@ -21,16 +21,18 @@
+ //usage:#define peek_full_usage "\n\n"
+ //usage:       "Print numbered lines of FILE with an explicit byte budget"
+ //usage:     "\n"
+-//usage:     "\n	-l RANGE	Lines to print, 1-based inclusive: A:B, A, or :B"
+-//usage:     "\n	-a STRING	Print windows around each literal STRING match"
+-//usage:     "\n	-c N		Context lines for -a (default 10)"
+-//usage:     "\n	-r		Treat -a as a POSIX extended regex"
+-//usage:     "\n	-F N		Start at byte offset N (continuation)"
+-//usage:     "\n	-B N		Byte budget for content (default 16384)"
+-//usage:     "\n	-M N		Refuse files larger than N bytes (default 33554432)"
+-//usage:     "\n	-R FILE		Batch request (JSON)"
+-//usage:     "\n	-p		Hex preview of binary files"
+-//usage:     "\n	-e, --eol	Report line endings (lf, crlf, mixed, none)"
++//usage:     "\n	-l, --lines RANGE	Lines (1-based): A:B, A:+N, A, :B (repeatable)"
++//usage:     "\n	-a, --around STRING	Print windows around each literal STRING match"
++//usage:     "\n	-c, --context N|B:A	Context lines for -a (default 10; or BEFORE:AFTER)"
++//usage:     "\n	-b, --before N		Lines before each -a match (overrides -c)"
++//usage:     "\n	-A, --after N		Lines after each -a match (overrides -c)"
++//usage:     "\n	-r, --regex		Treat -a as a POSIX extended regex"
++//usage:     "\n	-F, --from-byte N	Start at byte offset N (continuation)"
++//usage:     "\n	-B, --max-bytes N	Byte budget for content (default 16384)"
++//usage:     "\n	-M, --max-file-bytes N	Refuse files larger than N bytes (default 33554432)"
++//usage:     "\n	-R, --request FILE	Batch request (JSON)"
++//usage:     "\n	-p, --preview		Hex preview of binary files"
++//usage:     "\n	-e, --eol		Report line endings (lf, crlf, mixed, none)"
+ //usage:     "\n	-f, --format FMT	Output format: text (default) or json"
+ //usage:     "\n"
+ //usage:     "\nExit: 0 ok, 1 operation failed, 2 usage error"
+@@ -54,6 +56,8 @@
+ 	char *lines;
+ 	char *around;
+ 	int context;
++	int ctx_before;      /* -1 when unset (uses context) */
++	int ctx_after;       /* -1 when unset (uses context) */
+ 	long from_byte;      /* -1 when unset */
+ 	int has_from;
+ 	char *diff_hash;     /* --diff: expected sha256 hex, or NULL */
+@@ -496,7 +500,14 @@
+ 				*colon = '\0';
+ 				if (part[0])
+ 					a = strtol(part, NULL, 10);
+-				b = colon[1] ? strtol(colon + 1, NULL, 10) : (long)nlines;
++				if (colon[1] == '+') {
++					long delta = strtol(colon + 2, NULL, 10);
++					if (delta < 0)
++						delta = 0;
++					b = a + delta;
++				} else {
++					b = colon[1] ? strtol(colon + 1, NULL, 10) : (long)nlines;
++				}
+ 			} else {
+ 				a = strtol(part, NULL, 10);
+ 				b = a;
+@@ -529,6 +540,8 @@
+ 		int have_re = 0;
+ 		size_t off = 0;
+ 		unsigned ctx = rq->context < 0 ? 0 : (unsigned)rq->context;
++		unsigned ctx_b = rq->ctx_before >= 0 ? (unsigned)rq->ctx_before : ctx;
++		unsigned ctx_a = rq->ctx_after >= 0 ? (unsigned)rq->ctx_after : ctx;
+ 
+ 		if (regex_mode) {
+ 			if (regcomp(&re, rq->around, REG_EXTENDED) != 0) {
+@@ -560,8 +573,8 @@
+ 			}
+ 			line = line_of(starts, nlines, mstart);
+ 			{
+-				unsigned lo = line > ctx ? line - ctx : 0;
+-				unsigned hi = line + ctx;
++				unsigned lo = line > ctx_b ? line - ctx_b : 0;
++				unsigned hi = line + ctx_a;
+ 				if (hi >= nlines)
+ 					hi = nlines - 1;
+ 				if (nranges && lo <= ranges[nranges - 1].last + 1) {
+@@ -825,9 +838,12 @@
+ int peek_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int peek_main(int argc UNUSED_PARAM, char **argv)
+ {
++	llist_t *opt_lines_list = NULL;
+ 	char *opt_lines = NULL;
+ 	char *opt_around = NULL;
+ 	char *opt_ctx = NULL;
++	char *opt_before = NULL;
++	char *opt_after = NULL;
+ 	char *opt_budget = NULL;
+ 	char *opt_maxfile = NULL;
+ 	char *opt_from = NULL;
+@@ -848,6 +864,8 @@
+ 		"lines\0"      Required_argument "l"
+ 		"around\0"     Required_argument "a"
+ 		"context\0"    Required_argument "c"
++		"before\0"     Required_argument "b"
++		"after\0"      Required_argument "A"
+ 		"regex\0"      No_argument       "r"
+ 		"from-byte\0"  Required_argument "F"
+ 		"max-bytes\0"  Required_argument "B"
+@@ -862,13 +880,28 @@
+ 
+ 	xfunc_error_retval = 2;   /* usage errors exit 2 */
+ 
+-	opts = getopt32long(argv, "l:a:c:rF:B:M:R:pf:d:w:e",
+-			peek_longopts, &opt_lines, &opt_around, &opt_ctx,
++	opts = getopt32long(argv, "l:*a:c:rF:B:M:R:pf:d:w:eb:A:",
++			peek_longopts, &opt_lines_list, &opt_around, &opt_ctx,
+ 			&opt_from, &opt_budget, &opt_maxfile, &opt_req,
+-			&opt_fmt, &opt_diff, &opt_follow);
++			&opt_fmt, &opt_diff, &opt_follow, &opt_before, &opt_after);
+ 	(void)opts;
+ 	argv += optind;
+ 
++	if (opt_lines_list) {
++		llist_t *cur;
++		size_t total_len = 0;
++		for (cur = opt_lines_list; cur; cur = cur->link)
++			total_len += strlen(cur->data) + 1;
++		opt_lines = xmalloc(total_len + 1);
++		opt_lines[0] = '\0';
++		for (cur = opt_lines_list; cur; cur = cur->link) {
++			if (opt_lines[0])
++				strcat(opt_lines, ",");
++			strcat(opt_lines, cur->data);
++		}
++		llist_free(opt_lines_list, NULL);
++	}
++
+ 	regex_mode = (opts & (1 << 3)) != 0;    /* r is the 4th letter */
+ 	preview = (opts & (1 << 8)) != 0;       /* p is the 9th letter */
+ 
+@@ -957,6 +990,8 @@
+ 			rq.lines = (char *)json_str(json_get(rj, "lines"), NULL);
+ 			rq.around = (char *)json_str(json_get(rj, "around"), NULL);
+ 			rq.context = (int)ctxv;
++			rq.ctx_before = (int)json_int(json_get(rj, "before"), -1);
++			rq.ctx_after = (int)json_int(json_get(rj, "after"), -1);
+ 			if (fromb >= 0) {
+ 				rq.from_byte = fromb;
+ 				rq.has_from = 1;
+@@ -1030,7 +1065,22 @@
+ 			rq.diff_hash = opt_diff;
+ 			rq.lines = opt_lines;
+ 			rq.around = opt_around;
+-			rq.context = opt_ctx ? (int)strtol(opt_ctx, NULL, 10) : DEFAULT_CONTEXT;
++			rq.context = DEFAULT_CONTEXT;
++			rq.ctx_before = -1;
++			rq.ctx_after = -1;
++			if (opt_ctx) {
++				char *colon = strchr(opt_ctx, ':');
++				if (colon) {
++					rq.ctx_before = (int)strtol(opt_ctx, NULL, 10);
++					rq.ctx_after = (int)strtol(colon + 1, NULL, 10);
++				} else {
++					rq.context = (int)strtol(opt_ctx, NULL, 10);
++				}
++			}
++			if (opt_before)
++				rq.ctx_before = (int)strtol(opt_before, NULL, 10);
++			if (opt_after)
++				rq.ctx_after = (int)strtol(opt_after, NULL, 10);
+ 			if (opt_from) {
+ 				rq.from_byte = strtol(opt_from, NULL, 10);
+ 				rq.has_from = 1;
+@@ -1064,5 +1114,6 @@
+ 		if (json)
+ 			printf("],\"shown_bytes\":%u}\n", (unsigned)total_shown);
+ 	}
++	free(opt_lines);
+ 	return exitcode;
+ }
+--- a/editors/replace.c
++++ b/editors/replace.c
+@@ -21,8 +21,11 @@
+ //usage:#define replace_full_usage "\n\n"
+ //usage:       "Replace exact occurrences and write atomically, or change nothing"
+ //usage:     "\n	-o, --old STR		Text to replace (literal unless -r)"
+-//usage:     "\n	-n, --new STR		Replacement text"
+-//usage:     "\n	-x, --expect N		Required match count (default 1)"
++//usage:     "\n	-n, --new STR		Replacement text (\\1..$9 groups under -r)"
++//usage:     "\n	--old-file FILE		Read --old text verbatim from FILE"
++//usage:     "\n	--new-file FILE		Read --new text verbatim from FILE"
++//usage:     "\n	-x, --expect N|all	Required match count (default 1; -1 or all = all)"
++//usage:     "\n	--all			Replace all occurrences (requires >= 1 match)"
+ //usage:     "\n	-S, --sha256 HEX	Require this content version first"
+ //usage:     "\n	-r, --regex		Treat --old as a POSIX extended regex"
+ //usage:     "\n	-L, --follow		Allow editing through a symlink"
+@@ -73,6 +76,9 @@
+ struct match {
+ 	size_t start;
+ 	size_t end;
++	size_t cap_s[10];
++	size_t cap_e[10];
++	unsigned ncaps;
+ };
+ 
+ struct sb {                 /* bounded string buffer for the diff */
+@@ -94,6 +100,9 @@
+ 	char *near_text[8];
+ 	unsigned nnear;
+ 	const char *near_hint;   /* "crlf_vs_lf", "whitespace", "near_match", or NULL */
++	unsigned first_diff_line;
++	char *expected_line;
++	char *actual_line;
+ 	char old_ver[65];
+ 	char new_ver[65];
+ 	size_t sha_prefix_len;   /* >0 when --sha256 was given as a prefix */
+@@ -107,6 +116,8 @@
+ 
+ 	free(o->msg);
+ 	free(o->diff.p);
++	free(o->expected_line);
++	free(o->actual_line);
+ 	for (i = 0; i < o->ncand && i < 8; i++) {
+ 		free(o->cand_text[i]);
+ 		o->cand_text[i] = NULL;
+@@ -117,6 +128,9 @@
+ 	}
+ 	o->msg = NULL;
+ 	o->diff.p = NULL;
++	o->expected_line = NULL;
++	o->actual_line = NULL;
++	o->first_diff_line = 0;
+ 	o->ncand = 0;
+ 	o->nnear = 0;
+ 	o->near_hint = NULL;
+@@ -266,6 +280,122 @@
+ 		lines_checked++;
+ 	}
+ 	return lines_checked > 0;
++}
++
++static void find_first_diff_line(const char *data, size_t len,
++		size_t start_off, unsigned start_lineno,
++		const char *old_sub, size_t olen, struct outcome *o)
++{
++	size_t dp = start_off, op = 0;
++	unsigned cur_ln = start_lineno;
++
++	if (o->first_diff_line > 0)
++		return;
++	while (op < olen) {
++		size_t ols = op, ole, dls = dp, dle;
++		size_t oseg, dseg;
++
++		while (op < olen && old_sub[op] != '\n')
++			op++;
++		ole = op;
++		if (ole > ols && old_sub[ole - 1] == '\r')
++			ole--;
++		if (op < olen && old_sub[op] == '\n')
++			op++;
++		if (ols == ole && op == olen && cur_ln > start_lineno)
++			break;
++
++		if (dp < len) {
++			while (dp < len && data[dp] != '\n')
++				dp++;
++			dle = dp;
++			if (dle > dls && data[dle - 1] == '\r')
++				dle--;
++			if (dp < len && data[dp] == '\n')
++				dp++;
++		} else {
++			dle = dls;
++		}
++		oseg = ole - ols;
++		dseg = dle - dls;
++		if (oseg != dseg || memcmp(old_sub + ols, data + dls, oseg) != 0) {
++			if (oseg > 120) oseg = 120;
++			if (dseg > 120) dseg = 120;
++			o->first_diff_line = cur_ln;
++			o->expected_line = xstrndup(old_sub + ols, oseg);
++			o->actual_line = xstrndup(data + dls, dseg);
++			return;
++		}
++		cur_ln++;
++	}
++}
++
++static void record_candidates(const char *data, size_t len,
++		const struct match *m, unsigned nm, struct outcome *o,
++		char *cand_buf, size_t cand_cap)
++{
++	unsigned mi, ci;
++
++	cand_buf[0] = '\0';
++	for (mi = 0; mi < nm && o->ncand < 8; mi++) {
++		unsigned ln = line_of_off(data, m[mi].start);
++		int dup = 0;
++		for (ci = 0; ci < o->ncand; ci++) {
++			if (o->cand[ci] == ln) {
++				dup = 1;
++				break;
++			}
++		}
++		if (dup)
++			continue;
++		o->cand[o->ncand] = ln;
++		o->cand_text[o->ncand] = extract_line_at(data, len, m[mi].start);
++		{
++			char one[16];
++			snprintf(one, sizeof(one), "%s%u", o->ncand ? "," : "", ln);
++			strncat(cand_buf, one, cand_cap - strlen(cand_buf) - 1);
++		}
++		o->ncand++;
++	}
++}
++
++static char *expand_regex_repl(const char *tmpl, const char *data,
++		const struct match *m, size_t *out_len)
++{
++	size_t tlen = strlen(tmpl), cap = tlen + 32, w = 0, i;
++	char *buf = xmalloc(cap);
++
++	for (i = 0; i < tlen; i++) {
++		if ((tmpl[i] == '\\' || tmpl[i] == '$') && i + 1 < tlen) {
++			char nx = tmpl[i + 1];
++			if ((tmpl[i] == '\\' && nx == '\\') || (tmpl[i] == '$' && nx == '$')) {
++				if (w + 2 > cap) { cap *= 2; buf = xrealloc(buf, cap); }
++				buf[w++] = nx;
++				i++;
++				continue;
++			}
++			if (nx >= '0' && nx <= '9') {
++				unsigned g = (unsigned)(nx - '0');
++				i++;
++				if (g < m->ncaps && m->cap_s[g] != (size_t)-1 && m->cap_e[g] >= m->cap_s[g]) {
++					size_t gl = m->cap_e[g] - m->cap_s[g];
++					if (w + gl + 1 > cap) {
++						cap = (w + gl + 1) * 2;
++						buf = xrealloc(buf, cap);
++					}
++					memcpy(buf + w, data + m->cap_s[g], gl);
++					w += gl;
++				}
++				continue;
++			}
++		}
++		if (w + 2 > cap) { cap *= 2; buf = xrealloc(buf, cap); }
++		buf[w++] = tmpl[i];
++	}
++	buf[w] = '\0';
++	if (out_len)
++		*out_len = w;
++	return buf;
+ }
+ 
+ static unsigned find_near_matches(const char *data, size_t len,
+@@ -374,6 +504,8 @@
+ 				 && block_matches_ws_norm(data, len, dls, old + raw_s, olen - raw_s)) {
+ 					saw_ws_diff = 1;
+ 				}
++				if (has_nl && o->first_diff_line == 0)
++					find_first_diff_line(data, len, dls, lineno, old + raw_s, olen - raw_s, o);
+ 			}
+ 			if (dp < len && data[dp] == '\n') {
+ 				dp++;
+@@ -588,20 +720,32 @@
+ 			return NULL;
+ 		}
+ 		while (off <= len) {
+-			regmatch_t rm;
++			regmatch_t rm[10];
++			unsigned g;
+ 
+-			if (regexec(&re, data + off, 1, &rm, 0) != 0)
++			if (regexec(&re, data + off, 10, rm, 0) != 0)
+ 				break;
+-			if (rm.rm_eo <= rm.rm_so) {
+-				off += (size_t)rm.rm_so + 1;
++			if (rm[0].rm_eo <= rm[0].rm_so) {
++				off += (size_t)rm[0].rm_so + 1;
+ 				continue;
+ 			}
+ 			if (n == cap) {
+ 				cap = cap ? cap * 2 : 8;
+ 				m = xrealloc(m, cap * sizeof(*m));
+ 			}
+-			m[n].start = off + (size_t)rm.rm_so;
+-			m[n].end = off + (size_t)rm.rm_eo;
++			memset(&m[n], 0, sizeof(m[n]));
++			m[n].start = off + (size_t)rm[0].rm_so;
++			m[n].end = off + (size_t)rm[0].rm_eo;
++			m[n].ncaps = 10;
++			for (g = 0; g < 10; g++) {
++				if (rm[g].rm_so >= 0 && rm[g].rm_eo >= rm[g].rm_so) {
++					m[n].cap_s[g] = off + (size_t)rm[g].rm_so;
++					m[n].cap_e[g] = off + (size_t)rm[g].rm_eo;
++				} else {
++					m[n].cap_s[g] = (size_t)-1;
++					m[n].cap_e[g] = (size_t)-1;
++				}
++			}
+ 			n++;
+ 			off = m[n - 1].end;
+ 		}
+@@ -623,6 +767,7 @@
+ 				cap = cap ? cap * 2 : 8;
+ 				m = xrealloc(m, cap * sizeof(*m));
+ 			}
++			memset(&m[n], 0, sizeof(m[n]));
+ 			m[n].start = (size_t)(hit - data);
+ 			m[n].end = m[n].start + nlen;
+ 			n++;
+@@ -790,32 +935,28 @@
+ 		nm = 0;                   /* zero matches: fall through to the count check */
+ 
+ 	o->changes = nm;
+-	if ((long)nm != e->expect) {
++	if ((e->expect < 0 && nm == 0) || (e->expect >= 0 && (long)nm != e->expect)) {
+ 		if (nm == 0) {
+ 			o->code = (char *)"NOT_FOUND";
+ 			if (find_near_matches(data, len, e->old, e->regex, o) > 0) {
+ 				char near_s[128];
+ 				format_near_lines(o, near_s, sizeof(near_s));
+-				o->msg = xasprintf("expected %ld occurrence(s), found none; nearest lines: %s (%s)",
+-						e->expect, near_s, near_hint_desc(o->near_hint));
++				if (e->expect < 0)
++					o->msg = xasprintf("expected at least 1 occurrence, found none; nearest lines: %s (%s)",
++							near_s, near_hint_desc(o->near_hint));
++				else
++					o->msg = xasprintf("expected %ld occurrence(s), found none; nearest lines: %s (%s)",
++							e->expect, near_s, near_hint_desc(o->near_hint));
+ 			} else {
+-				o->msg = xasprintf("expected %ld occurrence(s), found none",
+-						e->expect);
++				if (e->expect < 0)
++					o->msg = xstrdup("expected at least 1 occurrence, found none");
++				else
++					o->msg = xasprintf("expected %ld occurrence(s), found none",
++							e->expect);
+ 			}
+ 		} else {
+ 			char cand[128];
+-			unsigned ci;
+-
+-			cand[0] = '\0';
+-			for (ci = 0; ci < nm && ci < 8; ci++) {
+-				char one[16];
+-				o->cand[ci] = line_of_off(data, m[ci].start);
+-				o->cand_text[ci] = extract_line_at(data, len, m[ci].start);
+-				snprintf(one, sizeof(one), "%s%u", ci ? "," : "",
+-						o->cand[ci]);
+-				strncat(cand, one, sizeof(cand) - strlen(cand) - 1);
+-			}
+-			o->ncand = ci;
++			record_candidates(data, len, m, nm, o, cand, sizeof(cand));
+ 			o->code = (char *)"AMBIGUOUS_MATCH";
+ 			o->msg = xasprintf("expected %ld occurrence(s), found %u; candidate lines: %s",
+ 					e->expect, nm, cand);
+@@ -825,26 +966,57 @@
+ 
+ 	{
+ 		size_t nlen = strlen(e->new);
+-		size_t need = len + nm * (nlen ? nlen : 1) + 1;
++		char **repls = NULL;
++		size_t *rlens = NULL;
++		size_t need = len + 1;
+ 		size_t pos = 0, w = 0;
+ 
++		if (e->regex && nm > 0) {
++			repls = xzalloc(nm * sizeof(char *));
++			rlens = xzalloc(nm * sizeof(size_t));
++			for (i = 0; i < nm; i++) {
++				repls[i] = expand_regex_repl(e->new, data, &m[i], &rlens[i]);
++				need += rlens[i];
++			}
++		} else {
++			need += nm * (nlen ? nlen : 1);
++		}
+ 		out = xmalloc(need);
+ 		for (i = 0; i < nm; i++) {
++			const char *rp = repls ? repls[i] : e->new;
++			size_t rl = repls ? rlens[i] : nlen;
+ 			if (m[i].start < pos) {
++				if (repls) {
++					unsigned j;
++					for (j = 0; j < nm; j++) free(repls[j]);
++					free(repls); free(rlens);
++				}
+ 				o->code = (char *)"INVALID_ARGUMENT";
+ 				o->msg = xstrdup("overlapping edits");
+ 				goto fail;
+ 			}
+ 			memcpy(out + w, data + pos, m[i].start - pos);
+ 			w += m[i].start - pos;
+-			memcpy(out + w, e->new, nlen);
+-			w += nlen;
++			if (rl) {
++				memcpy(out + w, rp, rl);
++				w += rl;
++			}
+ 			pos = m[i].end;
+ 		}
+ 		memcpy(out + w, data + pos, len - pos);
+ 		w += len - pos;
+ 		out[w] = '\0';
+ 		outlen = w;
++		if (repls) {
++			for (i = 0; i < nm; i++) {
++				emit_diff(&o->diff, data, len, &m[i], 1, repls[i]);
++				free(repls[i]);
++			}
++			free(repls);
++			free(rlens);
++		} else {
++			emit_diff(&o->diff, data, len, m, nm, e->new);
++		}
+ 	}
+ 	sha256_hex(out, outlen, o->new_ver);
+ 
+@@ -868,8 +1040,6 @@
+ 		close(bfd);
+ 		free(bak);
+ 	}
+-
+-	emit_diff(&o->diff, data, len, m, nm, e->new);
+ 
+ 	if (e->dry_run) {
+ 		o->changed = 0;
+@@ -969,6 +1139,12 @@
+ 					fprintf(stderr, "  %u | %s\n", o->near[ni], o->near_text[ni]);
+ 			}
+ 		}
++		if (o->first_diff_line > 0) {
++			fprintf(stderr, "  first diff at line %u:\n    expected: %s\n    actual:   %s\n",
++					o->first_diff_line,
++					o->expected_line ? o->expected_line : "",
++					o->actual_line ? o->actual_line : "");
++		}
+ 		fputs("No files changed.\n", stderr);
+ 		return;
+ 	}
+@@ -1026,6 +1202,12 @@
+ 				fputs(",\"mismatch_hint\":", stdout);
+ 				bb_json_write_str(stdout, o->near_hint);
+ 			}
++			if (o->first_diff_line > 0) {
++				printf(",\"first_diff_line\":%u,\"expected_line\":", o->first_diff_line);
++				bb_json_write_str(stdout, o->expected_line ? o->expected_line : "");
++				fputs(",\"actual_line\":", stdout);
++				bb_json_write_str(stdout, o->actual_line ? o->actual_line : "");
++			}
+ 		}
+ 		if (open_brace)
+ 			putchar('}');
+@@ -1111,6 +1293,7 @@
+ 	size_t start;
+ 	size_t end;
+ 	const char *repl;
++	char *owned_repl;
+ 	size_t rlen;
+ };
+ 
+@@ -1180,7 +1363,8 @@
+ 		const json_value_t *r = json_at(edits, ei);
+ 		const char *old_s = json_str(json_get(r, "old"), NULL);
+ 		const char *new_s = json_str(json_get(r, "new"), "");
+-		long exp = json_int(json_get(r, "expect"), base->expect);
++		int want_all = json_bool(json_get(r, "all"), 0);
++		long exp = want_all ? -1 : json_int(json_get(r, "expect"), base->expect);
+ 		int is_re = json_bool(json_get(r, "regex"), base->regex);
+ 		struct edit sub_e = *base;
+ 		struct match *m = NULL;
+@@ -1200,29 +1384,27 @@
+ 			goto fail;
+ 		if (!m)
+ 			nm = 0;
+-		if (exp >= 0 && (long)nm != exp) {
++		if ((exp < 0 && nm == 0) || (exp >= 0 && (long)nm != exp)) {
+ 			if (nm == 0) {
+ 				o->code = (char *)"NOT_FOUND";
+ 				if (find_near_matches(data, len, old_s, is_re, o) > 0) {
+ 					char near_s[128];
+ 					format_near_lines(o, near_s, sizeof(near_s));
+-					o->msg = xasprintf("edit %u: expected %ld occurrence(s), found none; nearest lines: %s (%s)",
+-							ei, exp, near_s, near_hint_desc(o->near_hint));
++					if (exp < 0)
++						o->msg = xasprintf("edit %u: expected at least 1 occurrence, found none; nearest lines: %s (%s)",
++								ei, near_s, near_hint_desc(o->near_hint));
++					else
++						o->msg = xasprintf("edit %u: expected %ld occurrence(s), found none; nearest lines: %s (%s)",
++								ei, exp, near_s, near_hint_desc(o->near_hint));
+ 				} else {
+-					o->msg = xasprintf("edit %u: expected %ld occurrence(s), found none", ei, exp);
++					if (exp < 0)
++						o->msg = xasprintf("edit %u: expected at least 1 occurrence, found none", ei);
++					else
++						o->msg = xasprintf("edit %u: expected %ld occurrence(s), found none", ei, exp);
+ 				}
+ 			} else {
+ 				char cand[128];
+-				unsigned ci;
+-				cand[0] = '\0';
+-				for (ci = 0; ci < nm && ci < 8; ci++) {
+-					char one[16];
+-					o->cand[ci] = line_of_off(data, m[ci].start);
+-					o->cand_text[ci] = extract_line_at(data, len, m[ci].start);
+-					snprintf(one, sizeof(one), "%s%u", ci ? "," : "", o->cand[ci]);
+-					strncat(cand, one, sizeof(cand) - strlen(cand) - 1);
+-				}
+-				o->ncand = ci;
++				record_candidates(data, len, m, nm, o, cand, sizeof(cand));
+ 				o->code = (char *)"AMBIGUOUS_MATCH";
+ 				o->msg = xasprintf("edit %u: expected %ld occurrence(s), found %u; candidate lines: %s",
+ 						ei, exp, nm, cand);
+@@ -1237,8 +1419,14 @@
+ 			}
+ 			spans[nspans].start = m[mi].start;
+ 			spans[nspans].end = m[mi].end;
+-			spans[nspans].repl = new_s;
+-			spans[nspans].rlen = strlen(new_s);
++			if (is_re) {
++				spans[nspans].owned_repl = expand_regex_repl(new_s, data, &m[mi], &spans[nspans].rlen);
++				spans[nspans].repl = spans[nspans].owned_repl;
++			} else {
++				spans[nspans].owned_repl = NULL;
++				spans[nspans].repl = new_s;
++				spans[nspans].rlen = strlen(new_s);
++			}
+ 			nspans++;
+ 		}
+ 		free(m);
+@@ -1330,6 +1518,11 @@
+ 	o->changed = (memcmp(o->old_ver, o->new_ver, 64) != 0);
+  ok_done:
+ 	close(fd);
++	{
++		unsigned si;
++		for (si = 0; si < nspans; si++)
++			free(spans[si].owned_repl);
++	}
+ 	free(spans);
+ 	free(data);
+ 	free(out);
+@@ -1338,6 +1531,11 @@
+  fail:
+ 	free(resolved);
+ 	if (fd >= 0) close(fd);
++	{
++		unsigned si;
++		for (si = 0; si < nspans; si++)
++			free(spans[si].owned_repl);
++	}
+ 	free(spans);
+ 	free(data);
+ 	free(out);
+@@ -1348,6 +1546,8 @@
+ int replace_main(int argc UNUSED_PARAM, char **argv)
+ {
+ 	char *opt_old = NULL, *opt_new = NULL, *opt_expect = NULL;
++	char *opt_oldfile = NULL, *opt_newfile = NULL;
++	int opt_all = 0;
+ 	char *opt_sha = NULL, *opt_diff_bytes = NULL, *opt_req = NULL, *opt_fmt = NULL;
+ 	char *opt_backup = NULL;
+ 	char *opt_lines = NULL, *opt_with = NULL, *opt_withfile = NULL;
+@@ -1380,6 +1580,28 @@
+ 
+ 	xfunc_error_retval = 2;
+ 
++	/* Peel extra long options before getopt32long */
++	{
++		int i, j = 1, dd = 0;
++		for (i = 1; argv[i]; i++) {
++			if (dd) { argv[j++] = argv[i]; continue; }
++			if (strcmp(argv[i], "--") == 0) { dd = 1; argv[j++] = argv[i]; continue; }
++			if (strcmp(argv[i], "--all") == 0) { opt_all = 1; continue; }
++			if (strcmp(argv[i], "--old-file") == 0) {
++				if (!argv[i + 1]) bb_error_msg_and_die("--old-file needs FILE");
++				opt_oldfile = argv[++i];
++				continue;
++			}
++			if (strcmp(argv[i], "--new-file") == 0) {
++				if (!argv[i + 1]) bb_error_msg_and_die("--new-file needs FILE");
++				opt_newfile = argv[++i];
++				continue;
++			}
++			argv[j++] = argv[i];
++		}
++		argv[j] = NULL;
++	}
++
+ 	opts = getopt32long(argv, "o:n:x:S:rLNB:R:F:K:l:w:W:i:a:D:t:", replace_longopts,
+ 			&opt_old, &opt_new, &opt_expect, &opt_sha,
+ 			&opt_diff_bytes, &opt_req, &opt_fmt, &opt_backup,
+@@ -1402,8 +1624,14 @@
+ 		else if (strcmp(opt_fmt, "text") != 0)
+ 			bb_error_msg_and_die("unknown format \"%s\"", opt_fmt);
+ 	}
+-	if (opt_expect)
+-		e.expect = strtol(opt_expect, NULL, 10);
++	if (opt_expect) {
++		if (strcmp(opt_expect, "all") == 0)
++			e.expect = -1;
++		else
++			e.expect = strtol(opt_expect, NULL, 10);
++	}
++	if (opt_all)
++		e.expect = -1;
+ 	if (opt_diff_bytes) {
+ 		long v = strtol(opt_diff_bytes, NULL, 10);
+ 		if (v > 0)
+@@ -1466,8 +1694,88 @@
+ 			bb_error_msg_and_die("%s: %s", opt_req, err ? err : "bad json");
+ 		}
+ 		free(err);
++		{
++			const json_value_t *files = json_get(doc, "files");
++			if (files && json_len(files) > 0) {
++				unsigned nf = json_len(files), fi;
++				struct edit *f_edits = xzalloc(nf * sizeof(struct edit));
++				struct outcome *f_outs = xzalloc(nf * sizeof(struct outcome));
++				int *f_fail = xzalloc(nf * sizeof(int));
++				int any_fail = 0;
++
++				/* Pass 1: preflight every file in dry_run mode before modifying anything */
++				for (fi = 0; fi < nf; fi++) {
++					const json_value_t *fe = json_at(files, fi);
++					const json_value_t *sub_edits = json_get(fe, "edits");
++					const char *fp = json_str(json_get(fe, "path"), NULL);
++					const char *sh = json_str(json_get(fe, "sha256"), NULL);
++
++					f_edits[fi] = e;
++					f_edits[fi].path = fp;
++					f_edits[fi].follow = json_bool(json_get(fe, "follow"), e.follow);
++					f_edits[fi].dry_run = 1;
++					if (sh) {
++						if (is_prefixed_with(sh, "sha256:")) sh += 7;
++						f_edits[fi].sha256 = sh;
++						f_edits[fi].has_sha = 1;
++					}
++					f_outs[fi].diff.limit = e.max_diff;
++					if (!fp || !sub_edits || json_len(sub_edits) == 0) {
++						f_outs[fi].code = (char *)"INVALID_ARGUMENT";
++						f_outs[fi].msg = xstrdup("file entry requires \"path\" and non-empty \"edits\"");
++						f_fail[fi] = 1;
++						any_fail = 1;
++					} else {
++						f_fail[fi] = do_edit_tx(&f_edits[fi], sub_edits, &f_outs[fi]);
++						if (f_fail[fi]) any_fail = 1;
++					}
++				}
++				/* Pass 2: if all preflights succeeded and not dry-run, commit each file */
++				if (!any_fail && !e.dry_run) {
++					for (fi = 0; fi < nf; fi++) {
++						const json_value_t *fe = json_at(files, fi);
++						const json_value_t *sub_edits = json_get(fe, "edits");
++						outcome_free(&f_outs[fi]);
++						memset(&f_outs[fi], 0, sizeof(f_outs[fi]));
++						f_outs[fi].diff.limit = e.max_diff;
++						f_edits[fi].dry_run = json_bool(json_get(fe, "dry_run"), e.dry_run);
++						f_fail[fi] = do_edit_tx(&f_edits[fi], sub_edits, &f_outs[fi]);
++						if (f_fail[fi]) any_fail = 1;
++					}
++				} else {
++					for (fi = 0; fi < nf; fi++)
++						f_edits[fi].dry_run = e.dry_run;
++				}
++				if (e.json) fputs("{\"schema\":1,\"results\":[", stdout);
++				for (fi = 0; fi < nf; fi++) {
++					if (fi > 0 && e.json) putchar(',');
++					if (e.json) report_json(&f_edits[fi], &f_outs[fi], f_fail[fi], 1);
++					else report_text(&f_edits[fi], &f_outs[fi], f_fail[fi]);
++					outcome_free(&f_outs[fi]);
++				}
++				if (e.json) fputs("]}\n", stdout);
++				free(f_edits); free(f_outs); free(f_fail);
++				json_free(doc); free(data);
++				fflush(stdout);
++				return any_fail ? 1 : 0;
++			}
++		}
+ 		edits = json_get(doc, "edits");
+ 		n = json_len(edits);
++		if (!edits || n == 0) {
++			const char *emsg = "request requires a non-empty \"edits\" or \"files\" array";
++			if (e.json) {
++				fputs("{\"schema\":1,\"error\":{\"code\":\"INVALID_ARGUMENT\",\"message\":", stdout);
++				json_write_str(emsg, strlen(emsg));
++				fputs("}}\n", stdout);
++			} else {
++				bb_error_msg("%s", emsg);
++			}
++			json_free(doc);
++			free(data);
++			fflush(stdout);
++			return 2;
++		}
+ 		nitems = n;
+ 		/* Transactional single-file form: top-level "path" (or "atomic":true on one file) */
+ 		{
+@@ -1531,7 +1839,8 @@
+ 			sub.path = json_str(json_get(r, "path"), NULL);
+ 			sub.old = json_str(json_get(r, "old"), NULL);
+ 			sub.new = json_str(json_get(r, "new"), "");
+-			sub.expect = json_int(json_get(r, "expect"), e.expect);
++			sub.expect = json_bool(json_get(r, "all"), 0) ? -1
++				: json_int(json_get(r, "expect"), e.expect);
+ 			sub.regex = json_bool(json_get(r, "regex"), e.regex);
+ 			sub.follow = json_bool(json_get(r, "follow"), e.follow);
+ 			sub.dry_run = json_bool(json_get(r, "dry_run"), e.dry_run);
+@@ -1580,15 +1889,25 @@
+ 
+ 	if (!argv[0])
+ 		bb_show_usage();
+-	if (!opt_old && !opt_lines && !opt_del && !opt_ib && !opt_ia)
++	if (!opt_old && !opt_oldfile && !opt_lines && !opt_del && !opt_ib && !opt_ia)
+ 		bb_show_usage();
+ 	if (argv[1])
+ 		bb_error_msg_and_die("one file at a time; use --request for a batch");
+ 
+ 	e.path = argv[0];
+-	if (opt_old) {
+-		e.old = opt_old;
+-		e.new = opt_new ? opt_new : (char *)"";
++	if (opt_old || opt_oldfile) {
++		if (opt_oldfile) {
++			size_t ol = 0;
++			e.old = verb_old = read_whole(opt_oldfile, &ol);
++		} else {
++			e.old = opt_old;
++		}
++		if (opt_newfile) {
++			size_t nl = 0;
++			e.new = verb_new = read_whole(opt_newfile, &nl);
++		} else {
++			e.new = opt_new ? opt_new : (char *)"";
++		}
+ 	} else if (opt_ib || opt_ia) {
+ 		const char *pat = opt_ib ? opt_ib : opt_ia;
+ 		const char *txt = opt_text ? opt_text : "";
+--- a/miscutils/ast.c
++++ b/miscutils/ast.c
+@@ -106,6 +106,7 @@
+ 
+ struct sym_rec {
+ 	char *name;
++	char *scope;
+ 	char *kind;
+ 	unsigned line, end_line;
+ 	uint32_t byte, end_byte;
+@@ -122,6 +123,7 @@
+ 	unsigned i;
+ 	for (i = 0; i < sv->n; i++) {
+ 		free(sv->v[i].name);
++		free(sv->v[i].scope);
+ 		free(sv->v[i].kind);
+ 	}
+ 	free(sv->v);
+@@ -161,7 +163,59 @@
+ 	return n;
+ }
+ 
+-static void collect_syms_walk(const char *data, size_t len, TSNode node, struct sym_vec *sv, int depth)
++static void expand_sym_span(const char *data, size_t len, TSNode node,
++		uint32_t *sb_out, uint32_t *eb_out, unsigned *line_out, unsigned *end_line_out)
++{
++	TSNode span = node;
++	uint32_t sb, eb;
++	unsigned sline, eline;
++	int guard = 4;
++
++	/* Walk up enclosing decorators / export / single-declarator const/let/var */
++	while (guard-- > 0) {
++		TSNode par = ts_node_parent(span);
++		const char *pt;
++		if (ts_node_is_null(par))
++			break;
++		pt = ts_node_type(par);
++		if (strcmp(pt, "decorated_definition") == 0
++		 || strcmp(pt, "export_statement") == 0
++		 || strcmp(pt, "lexical_declaration") == 0
++		 || strcmp(pt, "variable_declaration") == 0) {
++			span = par;
++			continue;
++		}
++		break;
++	}
++
++	sb = ts_node_start_byte(span);
++	eb = ts_node_end_byte(span);
++	sline = (unsigned)(ts_node_start_point(span).row + 1);
++	eline = (unsigned)(ts_node_end_point(span).row + 1);
++
++	/* Include preceding Rust #[attr] sibling items */
++	{
++		TSNode prev = ts_node_prev_named_sibling(span);
++		while (!ts_node_is_null(prev) && strcmp(ts_node_type(prev), "attribute_item") == 0) {
++			sb = ts_node_start_byte(prev);
++			sline = (unsigned)(ts_node_start_point(prev).row + 1);
++			prev = ts_node_prev_named_sibling(prev);
++		}
++	}
++
++	/* Expand start byte to start-of-line so indentation & leading modifiers stay verbatim */
++	if (sb <= len) {
++		while (sb > 0 && data[sb - 1] != '\n')
++			sb--;
++	}
++	*sb_out = sb;
++	*eb_out = eb;
++	*line_out = sline;
++	*end_line_out = eline;
++}
++
++static void collect_syms_walk(const char *data, size_t len, TSNode node,
++		const char *scope, struct sym_vec *sv, int depth)
+ {
+ 	const char *t;
+ 	uint32_t i, nc;
+@@ -208,10 +262,12 @@
+ 			if ((strcmp(t, "struct_specifier") != 0 && strcmp(t, "enum_specifier") != 0) || !ts_node_is_null(body)) {
+ 				kind = (t[0] == 'e') ? "enum" : "struct";
+ 				name_node = ts_node_child_by_field_name(node, "name", 4);
++				recurse_body = (strcmp(t, "struct_specifier") == 0);
+ 			}
+ 		} else if (strcmp(t, "interface_declaration") == 0 || strcmp(t, "trait_item") == 0) {
+ 			kind = "interface";
+ 			name_node = ts_node_child_by_field_name(node, "name", 4);
++			recurse_body = 1;
+ 		} else if (strcmp(t, "type_alias_declaration") == 0
+ 		        || strcmp(t, "type_item") == 0
+ 		        || strcmp(t, "type_spec") == 0
+@@ -225,8 +281,19 @@
+ 			}
+ 		} else if (strcmp(t, "impl_item") == 0 || strcmp(t, "namespace_definition") == 0) {
+ 			TSNode body = ts_node_child_by_field_name(node, "body", 4);
++			TSNode snode = (strcmp(t, "impl_item") == 0)
++				? ts_node_child_by_field_name(node, "type", 4)
++				: ts_node_child_by_field_name(node, "name", 4);
++			char *cscope = NULL;
++			if (!ts_node_is_null(snode)) {
++				uint32_t nb = ts_node_start_byte(snode), ne = ts_node_end_byte(snode);
++				if (nb < ne && ne <= len)
++					cscope = scope ? xasprintf("%s.%.*s", scope, (int)(ne - nb), data + nb)
++					               : xstrndup(data + nb, ne - nb);
++			}
+ 			if (!ts_node_is_null(body))
+-				collect_syms_walk(data, len, body, sv, depth + 1);
++				collect_syms_walk(data, len, body, cscope ? cscope : scope, sv, depth + 1);
++			free(cscope);
+ 			return;
+ 		} else if (strcmp(t, "variable_declarator") == 0 && depth <= 3) {
+ 			TSNode val = ts_node_child_by_field_name(node, "value", 5);
+@@ -235,29 +302,59 @@
+ 				if (strcmp(vt, "arrow_function") == 0 || strcmp(vt, "function_expression") == 0 || strcmp(vt, "function") == 0) {
+ 					kind = "function";
+ 					name_node = ts_node_child_by_field_name(node, "name", 4);
++				} else if (strcmp(vt, "object") == 0) {
++					TSNode vname = ts_node_child_by_field_name(node, "name", 4);
++					char *cscope = NULL;
++					if (!ts_node_is_null(vname)) {
++						uint32_t nb = ts_node_start_byte(vname), ne = ts_node_end_byte(vname);
++						if (nb < ne && ne <= len)
++							cscope = scope ? xasprintf("%s.%.*s", scope, (int)(ne - nb), data + nb)
++							               : xstrndup(data + nb, ne - nb);
++					}
++					collect_syms_walk(data, len, val, cscope ? cscope : scope, sv, depth + 1);
++					free(cscope);
++					return;
+ 				}
+ 			}
++		} else if (strcmp(t, "pair") == 0 && depth <= 6) {
++			TSNode val = ts_node_child_by_field_name(node, "value", 5);
++			if (!ts_node_is_null(val)) {
++				const char *vt = ts_node_type(val);
++				if (strcmp(vt, "arrow_function") == 0 || strcmp(vt, "function_expression") == 0 || strcmp(vt, "function") == 0) {
++					kind = "function";
++					name_node = ts_node_child_by_field_name(node, "key", 3);
++				}
++			}
+ 		}
+ 
+ 		if (kind && !ts_node_is_null(name_node)) {
+ 			uint32_t nb = ts_node_start_byte(name_node), ne = ts_node_end_byte(name_node);
+-			uint32_t sb = ts_node_start_byte(node), eb = ts_node_end_byte(node);
++			uint32_t sb = 0, eb = 0;
++			unsigned sline = 0, eline = 0;
++			char *child_scope = NULL;
++
++			expand_sym_span(data, len, node, &sb, &eb, &sline, &eline);
+ 			if (nb < ne && ne <= len && sb <= eb && eb <= len) {
+ 				struct sym_rec r;
+ 				r.name = xstrndup(data + nb, ne - nb);
++				r.scope = scope ? xstrdup(scope) : NULL;
+ 				r.kind = xstrdup(kind);
+-				r.line = (unsigned)(ts_node_start_point(node).row + 1);
+-				r.end_line = (unsigned)(ts_node_end_point(node).row + 1);
++				r.line = sline;
++				r.end_line = eline;
+ 				r.byte = sb;
+ 				r.end_byte = eb;
+ 				bb_sha256_hex(data + sb, eb - sb, r.hash);
+ 				sv->v = xrealloc_vector(sv->v, 4, sv->n);
+ 				sv->v[sv->n++] = r;
++				if (recurse_body) {
++					child_scope = scope ? xasprintf("%s.%s", scope, r.name) : xstrdup(r.name);
++				}
+ 			}
+ 			if (recurse_body) {
+ 				TSNode body = ts_node_child_by_field_name(node, "body", 4);
+ 				if (!ts_node_is_null(body))
+-					collect_syms_walk(data, len, body, sv, depth + 1);
++					collect_syms_walk(data, len, body, child_scope ? child_scope : scope, sv, depth + 1);
++				free(child_scope);
+ 			}
+ 			return;
+ 		}
+@@ -265,7 +362,7 @@
+ 
+ 	nc = ts_node_named_child_count(node);
+ 	for (i = 0; i < nc && sv->n < 4000; i++)
+-		collect_syms_walk(data, len, ts_node_named_child(node, i), sv, depth + 1);
++		collect_syms_walk(data, len, ts_node_named_child(node, i), scope, sv, depth + 1);
+ }
+ 
+ static int parse_file_syms(const char *path, const TSLanguage *forced_lang,
+@@ -289,7 +386,7 @@
+ 	ts_parser_set_language(p, lang);
+ 	tree = ts_parser_parse_string(p, NULL, data, (uint32_t)len);
+ 	if (tree) {
+-		collect_syms_walk(data, len, ts_tree_root_node(tree), sv, 0);
++		collect_syms_walk(data, len, ts_tree_root_node(tree), NULL, sv, 0);
+ 		ts_tree_delete(tree);
+ 	}
+ 	ts_parser_delete(p);
+@@ -508,6 +605,10 @@
+ 		struct sym_vec sv = {0};
+ 		unsigned i, found = 0;
+ 		int r;
++		const char *sep_cc = NULL, *sep_dot = NULL;
++		char *want_scope = NULL;
++		const char *want_name = NULL;
++		int pass;
+ 
+ 		for (; argv[k]; k++) {
+ 			if ((strcmp(argv[k], "-F") == 0 || strcmp(argv[k], "--format") == 0) && argv[k + 1])
+@@ -522,33 +623,122 @@
+ 		if (r == -2) bb_error_msg_and_die("unsupported language for '%s'", path);
+ 		if (r < 0) bb_perror_msg_and_die("%s", path);
+ 		bb_sha256_hex(data, len, ver);
++
++		/* Parse qualified query A.val or A::val */
++		for (const char *p = sym; *p; p++) {
++			if (p[0] == ':' && p[1] == ':') sep_cc = p;
++			else if (p[0] == '.') sep_dot = p;
++		}
++		if (sep_cc && (!sep_dot || sep_cc > sep_dot)) {
++			want_scope = xstrndup(sym, (size_t)(sep_cc - sym));
++			want_name = sep_cc + 2;
++		} else if (sep_dot) {
++			want_scope = xstrndup(sym, (size_t)(sep_dot - sym));
++			want_name = sep_dot + 1;
++		}
+ 
+ 		if (json) {
+ 			fputs("{\"schema\":1,\"path\":", stdout);
+ 			bb_json_write_str(stdout, path);
+ 			printf(",\"version\":\"sha256:%s\",\"matches\":[", ver);
+ 		}
+-		for (i = 0; i < sv.n; i++) {
+-			if (strcmp(sv.v[i].name, sym) != 0)
+-				continue;
++		/* Pass 0: exact / scope-qualified match. Pass 1 (if 0 hits): C++/Rust ::sym suffix fallback */
++		for (pass = 0; pass < 2 && found == 0; pass++) {
++			for (i = 0; i < sv.n; i++) {
++				int match = 0;
++				if (pass == 0) {
++					if (strcmp(sv.v[i].name, sym) == 0) {
++						match = 1;
++					} else if (want_scope && want_name && sv.v[i].scope
++					        && strcmp(sv.v[i].name, want_name) == 0) {
++						size_t sl = strlen(sv.v[i].scope), wl = strlen(want_scope);
++						if (strcmp(sv.v[i].scope, want_scope) == 0
++						 || (sl > wl && strcmp(sv.v[i].scope + sl - wl, want_scope) == 0
++						     && (sv.v[i].scope[sl - wl - 1] == '.' || sv.v[i].scope[sl - wl - 1] == ':')))
++							match = 1;
++					}
++				} else if (!want_scope) {
++					size_t nl = strlen(sv.v[i].name), sl = strlen(sym);
++					if (nl > sl + 2 && strcmp(sv.v[i].name + nl - sl, sym) == 0
++					 && sv.v[i].name[nl - sl - 1] == ':' && sv.v[i].name[nl - sl - 2] == ':')
++						match = 1;
++					else if (nl > sl + 1 && strcmp(sv.v[i].name + nl - sl, sym) == 0
++					 && sv.v[i].name[nl - sl - 1] == '.')
++						match = 1;
++				}
++				if (!match)
++					continue;
++				if (json) {
++					printf("%s{\"kind\":\"%s\",\"name\":", found ? "," : "", sv.v[i].kind);
++					bb_json_write_str(stdout, sv.v[i].name);
++					if (sv.v[i].scope) {
++						fputs(",\"scope\":", stdout);
++						bb_json_write_str(stdout, sv.v[i].scope);
++					}
++					printf(",\"line\":%u,\"end_line\":%u,\"byte\":%u,\"end_byte\":%u,\"text\":",
++							sv.v[i].line, sv.v[i].end_line,
++							(unsigned)sv.v[i].byte, (unsigned)sv.v[i].end_byte);
++					bb_json_write_str_n(stdout, data + sv.v[i].byte, sv.v[i].end_byte - sv.v[i].byte);
++					putchar('}');
++				} else {
++					if (sv.v[i].scope)
++						printf("%s:%u-%u %s %s.%s version=sha256:%s\n", path,
++								sv.v[i].line, sv.v[i].end_line, sv.v[i].kind,
++								sv.v[i].scope, sv.v[i].name, ver);
++					else
++						printf("%s:%u-%u %s %s version=sha256:%s\n", path,
++								sv.v[i].line, sv.v[i].end_line, sv.v[i].kind,
++								sv.v[i].name, ver);
++					fwrite(data + sv.v[i].byte, 1, sv.v[i].end_byte - sv.v[i].byte, stdout);
++					putchar('\n');
++				}
++				found++;
++			}
++		}
++		if (found == 0) {
++			/* Collect up to 5 closest symbol names as suggestions */
++			char *sugg[5];
++			unsigned nsugg = 0, si;
++			const char *needle = want_name ? want_name : sym;
++
++			for (pass = 0; pass < 2 && nsugg < 5; pass++) {
++				for (i = 0; i < sv.n && nsugg < 5; i++) {
++					char *qname = sv.v[i].scope
++						? xasprintf("%s.%s", sv.v[i].scope, sv.v[i].name)
++						: xstrdup(sv.v[i].name);
++					int take = (pass == 1) || (strcasestr(qname, needle) != NULL);
++					int dup = 0;
++					for (si = 0; si < nsugg; si++)
++						if (strcmp(sugg[si], qname) == 0) { dup = 1; break; }
++					if (take && !dup)
++						sugg[nsugg++] = qname;
++					else
++						free(qname);
++				}
++			}
+ 			if (json) {
+-				printf("%s{\"kind\":\"%s\",\"name\":", found ? "," : "", sv.v[i].kind);
+-				bb_json_write_str(stdout, sv.v[i].name);
+-				printf(",\"line\":%u,\"end_line\":%u,\"byte\":%u,\"end_byte\":%u,\"text\":",
+-						sv.v[i].line, sv.v[i].end_line,
+-						(unsigned)sv.v[i].byte, (unsigned)sv.v[i].end_byte);
+-				bb_json_write_str_n(stdout, data + sv.v[i].byte, sv.v[i].end_byte - sv.v[i].byte);
+-				putchar('}');
++				printf("],\"count\":0,\"suggestions\":[");
++				for (si = 0; si < nsugg; si++) {
++					if (si) putchar(',');
++					bb_json_write_str(stdout, sugg[si]);
++				}
++				fputs("]}\n", stdout);
+ 			} else {
+-				printf("%s:%u-%u %s %s version=sha256:%s\n", path,
+-						sv.v[i].line, sv.v[i].end_line, sv.v[i].kind, sv.v[i].name, ver);
+-				fwrite(data + sv.v[i].byte, 1, sv.v[i].end_byte - sv.v[i].byte, stdout);
+-				putchar('\n');
++				if (nsugg > 0) {
++					fprintf(stderr, "ast: def: symbol '%s' not found in %s; closest symbols:", sym, path);
++					for (si = 0; si < nsugg; si++)
++						fprintf(stderr, "%s %s", si ? "," : "", sugg[si]);
++					fputc('\n', stderr);
++				} else {
++					fprintf(stderr, "ast: def: symbol '%s' not found in %s (no symbols parsed)\n", sym, path);
++				}
+ 			}
+-			found++;
+-		}
+-		if (json)
++			for (si = 0; si < nsugg; si++)
++				free(sugg[si]);
++		} else if (json) {
+ 			printf("],\"count\":%u}\n", found);
++		}
++		free(want_scope);
+ 		sym_vec_free(&sv);
+ 		free(data);
+ 		return found ? 0 : 1;
+--- a/miscutils/job.c
++++ b/miscutils/job.c
+@@ -20,19 +20,24 @@
+ //usage:#define job_full_usage "\n\n"
+ //usage:       "Manage detached background jobs with captured streams and control sockets\n"
+ //usage:     "\nSubcommands:"
+-//usage:     "\n	start [--wait-for STR] [--wait-s N] [--cwd DIR] [--timeout SECS] [--pty] [-F FMT] -- CMD..."
+-//usage:     "\n	status ID [--wait-for STR] [--wait-s N] [--from-byte N] [-B N] [-F FMT]"
++//usage:     "\n	start [-s|--shell] [--wait-for STR]... [--wait-regex ERE] [--wait-s N] [--cwd DIR] [--timeout SECS] [--pty] [-F FMT] -- CMD..."
++//usage:     "\n	status ID [--wait-for STR]... [--wait-regex ERE] [--wait-s N] [--from-byte N] [--from-stderr-byte N] [-B N] [-F FMT]"
+ //usage:     "\n	send ID [--eof] [TEXT]"
+ //usage:     "\n	stop ID [--signal SIG] [-F FMT]"
+ //usage:     "\n	list [-F FMT]"
+ //usage:     "\n"
+ //usage:     "\n	-D, --dir ROOT	Job state root (default $TMPDIR/busybox-jobs)"
+-//usage:     "\nExit: 0 ok, 1 error, 2 usage, 3 wait timeout"
++//usage:     "\nExit: 0 ok, 1 error/exited without match, 2 usage, 3 wait timeout"
+ 
+ #include "libbb.h"
+ #include "json_write.h"
++#include <regex.h>
+ #include <sys/socket.h>
+ #include <sys/un.h>
++#if defined(__APPLE__)
++# include <libproc.h>
++# include <mach/mach_time.h>
++#endif
+ 
+ static char *job_default_root(void)
+ {
+@@ -83,15 +88,13 @@
+ 	return 1;
+ }
+ 
+-static int read_meta_field(const char *dir, const char *key, char *out, size_t cap)
++static int read_kv_file_field(const char *path, const char *key, char *out, size_t cap)
+ {
+-	char *mp = xasprintf("%s/meta", dir);
+-	int fd = open(mp, O_RDONLY);
++	int fd = open(path, O_RDONLY);
+ 	char *buf;
+ 	size_t len = 0, kl = strlen(key);
+ 	int found = 0;
+ 
+-	free(mp);
+ 	if (fd < 0)
+ 		return 0;
+ 	buf = bb_read_fd_all(fd, 256 * 1024, &len);
+@@ -118,6 +121,90 @@
+ 	return found;
+ }
+ 
++static int read_meta_field(const char *dir, const char *key, char *out, size_t cap)
++{
++	char *mp = xasprintf("%s/meta", dir);
++	int found = read_kv_file_field(mp, key, out, cap);
++	free(mp);
++	return found;
++}
++
++static long long job_group_cpu_ms(pid_t pgid)
++{
++	if (pgid <= 0)
++		return -1;
++#if defined(__APPLE__)
++	{
++		static mach_timebase_info_data_t tb;
++		pid_t pids[2048];
++		int bytes, i, count;
++		unsigned long long total = 0;
++
++		if (tb.denom == 0 && mach_timebase_info(&tb) != KERN_SUCCESS)
++			return -1;
++		bytes = proc_listpids(PROC_PGRP_ONLY, (uint32_t)pgid, pids, (int)sizeof(pids));
++		if (bytes <= 0)
++			return -1;
++		count = bytes / (int)sizeof(pids[0]);
++		for (i = 0; i < count; i++) {
++			struct rusage_info_v2 ri;
++			if (pids[i] <= 0)
++				continue;
++			if (proc_pid_rusage(pids[i], RUSAGE_INFO_V2, (rusage_info_t *)&ri) != 0)
++				continue;
++			total += ri.ri_user_time + ri.ri_system_time;
++		}
++		return (long long)(total * tb.numer / tb.denom / 1000000ULL);
++	}
++#elif defined(__linux__)
++	{
++		DIR *dir = opendir("/proc");
++		struct dirent *de;
++		unsigned long long ticks = 0;
++		long hz = sysconf(_SC_CLK_TCK);
++		int seen = 0;
++
++		if (!dir || hz <= 0) {
++			if (dir) closedir(dir);
++			return -1;
++		}
++		while ((de = readdir(dir)) != NULL) {
++			char path[64], line[1024], *p;
++			int fd, n, pgrp = 0;
++			unsigned long long ut = 0, st = 0;
++
++			if (!isdigit((unsigned char)de->d_name[0]))
++				continue;
++			snprintf(path, sizeof(path), "/proc/%s/stat", de->d_name);
++			fd = open(path, O_RDONLY);
++			if (fd < 0)
++				continue;
++			n = (int)read(fd, line, sizeof(line) - 1);
++			close(fd);
++			if (n <= 0)
++				continue;
++			line[n] = '\0';
++			p = strrchr(line, ')');
++			if (!p)
++				continue;
++			if (sscanf(p + 1, " %*c %*d %d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu",
++					&pgrp, &ut, &st) != 3)
++				continue;
++			if (pgrp != (int)pgid)
++				continue;
++			ticks += ut + st;
++			seen = 1;
++		}
++		closedir(dir);
++		if (!seen)
++			return -1;
++		return (long long)(ticks * 1000ULL / (unsigned long long)hz);
++	}
++#else
++	return -1;
++#endif
++}
++
+ static char *read_stream_tail(const char *path, size_t from_byte, size_t budget,
+ 		size_t *total_out, int *trunc_out)
+ {
+@@ -155,19 +242,94 @@
+ 	return buf;
+ }
+ 
+-static int file_contains(const char *path, const char *needle)
++enum {
++	WAIT_NONE = 0,
++	WAIT_MATCHED = 1,
++	WAIT_EXITED = 2,
++	WAIT_TIMEOUT = 3,
++};
++
++struct job_watch_stream {
++	char *path;
++	size_t off;
++	char *ovl;
++	size_t ovl_len;
++	char *linebuf;
++	size_t line_len;
++};
++
++static int scan_stream_incremental(struct job_watch_stream *ws,
++		const char *const *needles, unsigned n_needles, size_t max_nlen,
++		const regex_t *re, int have_re)
+ {
+-	int fd = open(path, O_RDONLY);
+-	size_t len = 0, nlen = strlen(needle);
+-	char *buf;
++	int fd = open(ws->path, O_RDONLY);
++	struct stat st;
+ 	int hit = 0;
+ 
+-	if (fd < 0) return 0;
+-	buf = bb_read_fd_all(fd, 8 * 1024 * 1024, &len);
++	if (fd < 0)
++		return 0;
++	if (fstat(fd, &st) == 0 && (size_t)st.st_size > ws->off) {
++		if (lseek(fd, (off_t)ws->off, SEEK_SET) >= 0) {
++			char tmp[8192];
++			ssize_t r;
++			while ((r = safe_read(fd, tmp, sizeof(tmp))) > 0) {
++				size_t ur = (size_t)r;
++				ws->off += ur;
++
++				if (!hit && n_needles > 0) {
++					size_t comb_len = ws->ovl_len + ur;
++					char *comb = xmalloc(comb_len);
++					unsigned ni;
++
++					if (ws->ovl_len)
++						memcpy(comb, ws->ovl, ws->ovl_len);
++					memcpy(comb + ws->ovl_len, tmp, ur);
++					for (ni = 0; ni < n_needles; ni++) {
++						size_t nl = strlen(needles[ni]);
++						if (nl > 0 && comb_len >= nl
++						 && memmem(comb, comb_len, needles[ni], nl) != NULL) {
++							hit = 1;
++							break;
++						}
++					}
++					if (!hit && max_nlen > 1) {
++						size_t keep = (comb_len >= max_nlen - 1) ? (max_nlen - 1) : comb_len;
++						ws->ovl = xrealloc(ws->ovl, keep);
++						memcpy(ws->ovl, comb + comb_len - keep, keep);
++						ws->ovl_len = keep;
++					}
++					free(comb);
++				}
++				if (!hit && have_re) {
++					size_t p = 0;
++					while (p < ur && !hit) {
++						const char *nl = memchr(tmp + p, '\n', ur - p);
++						size_t seg = nl ? (size_t)(nl - (tmp + p)) : (ur - p);
++						size_t cap = ws->line_len + seg;
++						if (cap > 65536) {
++							ws->line_len = 0;
++							cap = seg > 65536 ? 65536 : seg;
++						}
++						ws->linebuf = xrealloc(ws->linebuf, cap + 1);
++						memcpy(ws->linebuf + ws->line_len, tmp + p, seg > cap - ws->line_len ? cap - ws->line_len : seg);
++						ws->line_len = cap;
++						ws->linebuf[ws->line_len] = '\0';
++						if (regexec(re, ws->linebuf, 0, NULL, 0) == 0) {
++							hit = 1;
++							break;
++						}
++						if (nl) {
++							ws->line_len = 0;
++							p = (size_t)(nl - tmp) + 1;
++						} else {
++							break;
++						}
++					}
++				}
++			}
++		}
++	}
+ 	close(fd);
+-	if (buf && nlen > 0 && memmem(buf, len, needle, nlen))
+-		hit = 1;
+-	free(buf);
+ 	return hit;
+ }
+ 
+@@ -187,52 +349,110 @@
+ 	return best + 1;
+ }
+ 
+-static int wait_for_job(const char *jdir, const char *wait_for, double wait_s)
++static int wait_for_job(const char *jdir,
++		const char *const *needles, unsigned n_needles,
++		const char *wait_regex, size_t from_out, size_t from_err,
++		double wait_s)
+ {
+ 	unsigned long long deadline = monotonic_ms() + (unsigned long long)(wait_s * 1000.0);
+-	char *outp = xasprintf("%s/stdout", jdir);
+-	char *errp = xasprintf("%s/stderr", jdir);
+-	int matched = 0;
++	struct job_watch_stream ws[2];
++	regex_t re;
++	int have_re = 0;
++	int have_pat = (n_needles > 0 || (wait_regex && *wait_regex));
++	size_t max_nlen = 0;
++	unsigned i;
++	int reason = WAIT_TIMEOUT;
+ 
++	if (wait_regex && *wait_regex) {
++		if (regcomp(&re, wait_regex, REG_EXTENDED | REG_NOSUB) != 0)
++			bb_error_msg_and_die("invalid --wait-regex '%s'", wait_regex);
++		have_re = 1;
++	}
++	for (i = 0; i < n_needles; i++) {
++		size_t nl = strlen(needles[i]);
++		if (nl > max_nlen) max_nlen = nl;
++	}
++	memset(ws, 0, sizeof(ws));
++	ws[0].path = xasprintf("%s/stdout", jdir);
++	ws[0].off = from_out;
++	ws[1].path = xasprintf("%s/stderr", jdir);
++	ws[1].off = from_err;
++
+ 	for (;;) {
+ 		char state[32] = "";
+-		if (wait_for && *wait_for) {
+-			if (file_contains(outp, wait_for) || file_contains(errp, wait_for)) {
+-				matched = 1;
++		if (have_pat) {
++			if (scan_stream_incremental(&ws[0], needles, n_needles, max_nlen, &re, have_re)
++			 || scan_stream_incremental(&ws[1], needles, n_needles, max_nlen, &re, have_re)) {
++				reason = WAIT_MATCHED;
+ 				break;
+ 			}
+ 		}
+-		if (read_meta_field(jdir, "state", state, sizeof(state)) && strcmp(state, "done") == 0)
++		if (read_meta_field(jdir, "state", state, sizeof(state)) && strcmp(state, "done") == 0) {
++			/* Final drain after process finished */
++			if (have_pat
++			 && (scan_stream_incremental(&ws[0], needles, n_needles, max_nlen, &re, have_re)
++			  || scan_stream_incremental(&ws[1], needles, n_needles, max_nlen, &re, have_re))) {
++				reason = WAIT_MATCHED;
++			} else {
++				reason = WAIT_EXITED;
++			}
+ 			break;
+-		if (monotonic_ms() >= deadline)
++		}
++		if (monotonic_ms() >= deadline) {
++			reason = WAIT_TIMEOUT;
+ 			break;
++		}
+ 		usleep(25 * 1000);
+ 	}
+-	free(outp);
+-	free(errp);
+-	return matched;
++	if (have_re)
++		regfree(&re);
++	for (i = 0; i < 2; i++) {
++		free(ws[i].path);
++		free(ws[i].ovl);
++		free(ws[i].linebuf);
++	}
++	return reason;
+ }
+ 
++static const char *wait_reason_str(int r)
++{
++	if (r == WAIT_MATCHED) return "matched";
++	if (r == WAIT_EXITED) return "exited";
++	if (r == WAIT_TIMEOUT) return "timeout";
++	return NULL;
++}
++
+ static int emit_job_status(const char *id, const char *jdir, size_t from_byte,
+-		size_t budget, int json, int matched_wait)
++		size_t from_err_byte, size_t budget, int json, int wait_reason)
+ {
+ 	char state[32] = "running", exit_s[32] = "0", dur_s[32] = "0", pgid_s[32] = "0";
+ 	char *ctl = xasprintf("%s/ctl.sock", jdir);
+ 	char *outp = xasprintf("%s/stdout", jdir);
+ 	char *errp = xasprintf("%s/stderr", jdir);
+-	char reply[512] = "";
+ 	int alive = 0, trunc_out = 0, trunc_err = 0;
+ 	size_t out_total = 0, err_total = 0;
+ 	char *out_view, *err_view;
++	long pgid = 0;
++	long long cpu_ms = -1;
++	const char *wr = wait_reason_str(wait_reason);
+ 
+ 	read_meta_field(jdir, "state", state, sizeof(state));
+ 	read_meta_field(jdir, "exit_code", exit_s, sizeof(exit_s));
+ 	read_meta_field(jdir, "duration_ms", dur_s, sizeof(dur_s));
+ 	read_meta_field(jdir, "pgid", pgid_s, sizeof(pgid_s));
++	pgid = atol(pgid_s);
++	if (pgid <= 0) {
++		char *readyf = xasprintf("%s/ready", jdir);
++		if (read_kv_file_field(readyf, "pgid", pgid_s, sizeof(pgid_s)))
++			pgid = atol(pgid_s);
++		free(readyf);
++	}
+ 	if (strcmp(state, "done") != 0 && ctl_is_alive(ctl))
+ 		alive = 1;
++	if (alive && pgid > 0)
++		cpu_ms = job_group_cpu_ms((pid_t)pgid);
+ 	out_view = read_stream_tail(outp, from_byte, budget, &out_total, &trunc_out);
+-	err_view = read_stream_tail(errp, 0, budget / 4 ? budget / 4 : 512, &err_total, &trunc_err);
++	err_view = read_stream_tail(errp, from_err_byte, budget / 4 ? budget / 4 : 512, &err_total, &trunc_err);
+ 
+ 	if (json) {
+ 		fputs("{\"schema\":1,\"job\":", stdout);
+@@ -241,10 +461,19 @@
+ 		bb_json_write_str(stdout, jdir);
+ 		printf(",\"running\":%s,\"state\":", alive ? "true" : "false");
+ 		bb_json_write_str(stdout, alive ? "running" : state);
+-		printf(",\"exit_code\":%d,\"pgid\":%ld,\"duration_ms\":%ld,\"matched\":%s,"
+-				"\"stdout_bytes\":%lu,\"stderr_bytes\":%lu,\"truncated\":%s,\"stdout\":",
+-				atoi(exit_s), atol(pgid_s), atol(dur_s),
+-				matched_wait ? "true" : "false",
++		if (alive)
++			fputs(",\"exit_code\":null", stdout);
++		else
++			printf(",\"exit_code\":%d", atoi(exit_s));
++		printf(",\"pgid\":%ld,\"duration_ms\":%ld", pgid, atol(dur_s));
++		if (cpu_ms >= 0)
++			printf(",\"cpu_ms\":%lld", cpu_ms);
++		printf(",\"matched\":%s", (wait_reason == WAIT_MATCHED) ? "true" : "false");
++		if (wr) {
++			fputs(",\"wait_reason\":", stdout);
++			bb_json_write_str(stdout, wr);
++		}
++		printf(",\"stdout_bytes\":%lu,\"stderr_bytes\":%lu,\"truncated\":%s,\"stdout\":",
+ 				(unsigned long)out_total, (unsigned long)err_total,
+ 				(trunc_out || trunc_err) ? "true" : "false");
+ 		bb_json_write_str(stdout, out_view);
+@@ -252,9 +481,15 @@
+ 		bb_json_write_str(stdout, err_view);
+ 		fputs("}\n", stdout);
+ 	} else {
+-		printf("job=%s state=%s running=%s exit_code=%s stdout_bytes=%lu stderr_bytes=%lu\n",
++		printf("job=%s state=%s running=%s exit_code=%s",
+ 				id, alive ? "running" : state, alive ? "true" : "false",
+-				exit_s, (unsigned long)out_total, (unsigned long)err_total);
++				alive ? "-" : exit_s);
++		if (cpu_ms >= 0)
++			printf(" cpu_ms=%lld", cpu_ms);
++		if (wr)
++			printf(" wait_reason=%s", wr);
++		printf(" stdout_bytes=%lu stderr_bytes=%lu\n",
++				(unsigned long)out_total, (unsigned long)err_total);
+ 		if (out_view[0])
+ 			printf("--- stdout ---\n%s%s", out_view,
+ 					out_view[strlen(out_view) - 1] == '\n' ? "" : "\n");
+@@ -296,20 +531,26 @@
+ 	mkdir(root, 0700);
+ 
+ 	if (strcmp(sub, "start") == 0) {
+-		const char *wait_for = NULL, *cwd = NULL, *timeout_s = "3600";
++		const char **wait_fors = NULL;
++		unsigned n_wait_fors = 0;
++		const char *wait_regex = NULL, *cwd = NULL, *timeout_s = "3600";
+ 		double wait_s = 0.5;
+-		int use_pty = 0;
++		int use_pty = 0, use_shell = 0;
+ 		unsigned jid;
+-		char idbuf[32], *jdir, *readyf, *ctlp, *exe;
++		char idbuf[32], *jdir = NULL, *readyf, *ctlp, *exe;
+ 		pid_t pid;
+ 
+ 		for (; argv[k]; k++) {
+ 			if (strcmp(argv[k], "--") == 0) { k++; break; }
+-			if (strcmp(argv[k], "--wait-for") == 0 && argv[k + 1]) wait_for = argv[++k];
++			if (strcmp(argv[k], "--wait-for") == 0 && argv[k + 1]) {
++				wait_fors = xrealloc_vector(wait_fors, 2, n_wait_fors);
++				wait_fors[n_wait_fors++] = argv[++k];
++			} else if (strcmp(argv[k], "--wait-regex") == 0 && argv[k + 1]) wait_regex = argv[++k];
+ 			else if (strcmp(argv[k], "--wait-s") == 0 && argv[k + 1]) wait_s = strtod(argv[++k], NULL);
+ 			else if ((strcmp(argv[k], "--cwd") == 0 || strcmp(argv[k], "-d") == 0) && argv[k + 1]) cwd = argv[++k];
+ 			else if ((strcmp(argv[k], "--timeout") == 0 || strcmp(argv[k], "-T") == 0) && argv[k + 1]) timeout_s = argv[++k];
+ 			else if (strcmp(argv[k], "--pty") == 0 || strcmp(argv[k], "-Y") == 0) use_pty = 1;
++			else if (strcmp(argv[k], "--shell") == 0 || strcmp(argv[k], "-s") == 0) use_shell = 1;
+ 			else if ((strcmp(argv[k], "-F") == 0 || strcmp(argv[k], "--format") == 0) && argv[k + 1]) {
+ 				json = (strcmp(argv[++k], "json") == 0);
+ 			} else if (argv[k][0] != '-') break;
+@@ -317,11 +558,25 @@
+ 		}
+ 		if (!argv[k])
+ 			bb_show_usage();
++		if (wait_regex && *wait_regex) {
++			regex_t test_re;
++			if (regcomp(&test_re, wait_regex, REG_EXTENDED | REG_NOSUB) != 0)
++				bb_error_msg_and_die("invalid --wait-regex '%s'", wait_regex);
++			regfree(&test_re);
++		}
+ 
++		/* Claim unique J<N> directory atomically with EEXIST retry */
+ 		jid = next_job_id(root);
+-		snprintf(idbuf, sizeof(idbuf), "J%u", jid);
+-		jdir = xasprintf("%s/%s", root, idbuf);
+-		mkdir(jdir, 0700);
++		for (;;) {
++			snprintf(idbuf, sizeof(idbuf), "J%u", jid);
++			jdir = xasprintf("%s/%s", root, idbuf);
++			if (mkdir(jdir, 0700) == 0)
++				break;
++			if (errno != EEXIST)
++				bb_perror_msg_and_die("mkdir %s", jdir);
++			free(jdir);
++			jid++;
++		}
+ 		readyf = xasprintf("%s/ready", jdir);
+ 		ctlp = xasprintf("%s/ctl.sock", jdir);
+ 		exe = job_self_exe();
+@@ -359,6 +614,9 @@
+ 			if (use_pty) {
+ 				av = xrealloc_vector(av, 4, na); av[na++] = "--pty-split";
+ 			}
++			if (use_shell) {
++				av = xrealloc_vector(av, 4, na); av[na++] = "-s";
++			}
+ 			av = xrealloc_vector(av, 4, na); av[na++] = "--";
+ 			for (; argv[k]; k++) {
+ 				av = xrealloc_vector(av, 4, na); av[na++] = argv[k];
+@@ -375,29 +633,37 @@
+ 				usleep(10 * 1000);
+ 		}
+ 		{
+-			int matched = 0;
+-			if (wait_for || wait_s > 0.0)
+-				matched = wait_for_job(jdir, wait_for, wait_s);
+-			emit_job_status(idbuf, jdir, 0, 6000, json, matched);
+-			free(jdir); free(readyf); free(ctlp); free(exe); free(root);
+-			if (wait_for && !matched)
+-				return 3;
++			int have_pat = (n_wait_fors > 0 || (wait_regex && *wait_regex));
++			int wr = WAIT_NONE;
++			if (have_pat || wait_s > 0.0)
++				wr = wait_for_job(jdir, wait_fors, n_wait_fors, wait_regex, 0, 0, wait_s);
++			emit_job_status(idbuf, jdir, 0, 0, 6000, json, have_pat ? wr : WAIT_NONE);
++			free(wait_fors); free(jdir); free(readyf); free(ctlp); free(exe); free(root);
++			if (have_pat && wr != WAIT_MATCHED)
++				return (wr == WAIT_TIMEOUT) ? 3 : 1;
+ 			return 0;
+ 		}
+ 	}
+ 
+ 	if (strcmp(sub, "status") == 0) {
+-		const char *id = NULL, *wait_for = NULL;
++		const char *id = NULL, *wait_regex = NULL;
++		const char **wait_fors = NULL;
++		unsigned n_wait_fors = 0;
+ 		double wait_s = 0.0;
+-		size_t from_byte = 0, budget = 6000;
++		size_t from_byte = 0, from_err_byte = 0, budget = 6000;
+ 		char *jdir;
+ 		struct stat st;
+-		int matched = 0;
++		int wr = WAIT_NONE;
++		int have_pat;
+ 
+ 		for (; argv[k]; k++) {
+-			if (strcmp(argv[k], "--wait-for") == 0 && argv[k + 1]) wait_for = argv[++k];
++			if (strcmp(argv[k], "--wait-for") == 0 && argv[k + 1]) {
++				wait_fors = xrealloc_vector(wait_fors, 2, n_wait_fors);
++				wait_fors[n_wait_fors++] = argv[++k];
++			} else if (strcmp(argv[k], "--wait-regex") == 0 && argv[k + 1]) wait_regex = argv[++k];
+ 			else if (strcmp(argv[k], "--wait-s") == 0 && argv[k + 1]) wait_s = strtod(argv[++k], NULL);
+ 			else if (strcmp(argv[k], "--from-byte") == 0 && argv[k + 1]) from_byte = (size_t)strtoull(argv[++k], NULL, 10);
++			else if (strcmp(argv[k], "--from-stderr-byte") == 0 && argv[k + 1]) from_err_byte = (size_t)strtoull(argv[++k], NULL, 10);
+ 			else if ((strcmp(argv[k], "-B") == 0 || strcmp(argv[k], "--max-bytes") == 0) && argv[k + 1]) budget = (size_t)strtoull(argv[++k], NULL, 10);
+ 			else if ((strcmp(argv[k], "-F") == 0 || strcmp(argv[k], "--format") == 0) && argv[k + 1]) json = (strcmp(argv[++k], "json") == 0);
+ 			else if (!id && argv[k][0] != '-') id = argv[k];
+@@ -406,14 +672,18 @@
+ 		if (!id) bb_show_usage();
+ 		jdir = xasprintf("%s/%s", root, id);
+ 		if (stat(jdir, &st) != 0) {
+-			free(jdir); free(root);
++			free(wait_fors); free(jdir); free(root);
+ 			bb_error_msg_and_die("job '%s' not found", id);
+ 		}
+-		if (wait_for || wait_s > 0.0)
+-			matched = wait_for_job(jdir, wait_for, wait_s > 0.0 ? wait_s : 5.0);
+-		emit_job_status(id, jdir, from_byte, budget, json, matched);
+-		free(jdir); free(root);
+-		return (wait_for && !matched) ? 3 : 0;
++		have_pat = (n_wait_fors > 0 || (wait_regex && *wait_regex));
++		if (have_pat || wait_s > 0.0)
++			wr = wait_for_job(jdir, wait_fors, n_wait_fors, wait_regex,
++					from_byte, from_err_byte, wait_s > 0.0 ? wait_s : 5.0);
++		emit_job_status(id, jdir, from_byte, from_err_byte, budget, json, have_pat ? wr : WAIT_NONE);
++		free(wait_fors); free(jdir); free(root);
++		if (have_pat && wr != WAIT_MATCHED)
++			return (wr == WAIT_TIMEOUT) ? 3 : 1;
++		return 0;
+ 	}
+ 
+ 	if (strcmp(sub, "send") == 0) {
+@@ -455,7 +725,7 @@
+ 		cmd = xasprintf("sig %s\n", sig);
+ 		if (ctl_send_cmd(ctl, cmd, reply, sizeof(reply)) == 0) {
+ 			ok = 1;
+-			wait_for_job(jdir, NULL, 3.0);
++			wait_for_job(jdir, NULL, 0, NULL, 0, 0, 3.0);
+ 		}
+ 		if (json) {
+ 			fputs("{\"schema\":1,\"job\":", stdout);
+@@ -489,17 +759,20 @@
+ 				ctl = xasprintf("%s/ctl.sock", jdir);
+ 				read_meta_field(jdir, "state", state, sizeof(state));
+ 				read_meta_field(jdir, "exit_code", exit_s, sizeof(exit_s));
+-				if (strcmp(state, "done") != 0 && ctl_send_cmd(ctl, "status\n", reply, sizeof(reply)) == 0)
++				if (strcmp(state, "done") != 0 && ctl_is_alive(ctl))
+ 					alive = 1;
+ 				if (json) {
+ 					printf("%s{\"job\":", first ? "" : ",");
+ 					bb_json_write_str(stdout, de->d_name);
+ 					printf(",\"running\":%s,\"state\":", alive ? "true" : "false");
+ 					bb_json_write_str(stdout, alive ? "running" : state);
+-					printf(",\"exit_code\":%d}", atoi(exit_s));
++					if (alive)
++						fputs(",\"exit_code\":null}", stdout);
++					else
++						printf(",\"exit_code\":%d}", atoi(exit_s));
+ 					first = 0;
+ 				} else {
+-					printf("%s\t%s\texit=%s\n", de->d_name, alive ? "running" : state, exit_s);
++					printf("%s\t%s\texit=%s\n", de->d_name, alive ? "running" : state, alive ? "-" : exit_s);
+ 				}
+ 				free(ctl); free(jdir);
+ 			}
+--- a/procps/procinfo.c
++++ b/procps/procinfo.c
+@@ -25,12 +25,103 @@
+ 
+ #include "libbb.h"
+ #include "json_write.h"
++#include <netinet/in.h>
++#include <arpa/inet.h>
+ 
+ #ifdef __APPLE__
+ # include <libproc.h>
+ # include <sys/proc_info.h>
+ #endif
+ 
++#ifdef __linux__
++static int procinfo_resolve_linux_sock(unsigned long ino, char *out, size_t cap)
++{
++	FILE *fp;
++	char line[512];
++
++	fp = fopen("/proc/net/unix", "r");
++	if (fp) {
++		while (fgets(line, sizeof(line), fp)) {
++			unsigned long uino = 0;
++			char path[256] = "";
++			int n = sscanf(line, "%*x: %*x %*x %*x %*x %*x %lu %255s", &uino, path);
++			if (n >= 1 && uino == ino) {
++				fclose(fp);
++				if (n == 2 && path[0])
++					snprintf(out, cap, "unix:%s", path);
++				else
++					snprintf(out, cap, "unix");
++				return 1;
++			}
++		}
++		fclose(fp);
++	}
++	fp = fopen("/proc/net/tcp", "r");
++	if (fp) {
++		while (fgets(line, sizeof(line), fp)) {
++			unsigned lip = 0, lport = 0, rip = 0, rport = 0;
++			unsigned long tino = 0;
++			if (sscanf(line, "%*d: %8x:%4x %8x:%4x %*x %*x:%*x %*x:%*x %*x %*u %*u %lu",
++					&lip, &lport, &rip, &rport, &tino) == 5 && tino == ino) {
++				struct in_addr a;
++				char ip[INET_ADDRSTRLEN];
++				fclose(fp);
++				a.s_addr = rport ? rip : lip;
++				if (inet_ntop(AF_INET, &a, ip, sizeof(ip))) {
++					snprintf(out, cap, "tcp:%s:%u", ip, rport ? rport : lport);
++					return 1;
++				}
++				return 0;
++			}
++		}
++		fclose(fp);
++	}
++	fp = fopen("/proc/net/tcp6", "r");
++	if (fp) {
++		while (fgets(line, sizeof(line), fp)) {
++			uint32_t l6[4], r6[4];
++			unsigned lport = 0, rport = 0;
++			unsigned long tino = 0;
++			if (sscanf(line, "%*d: %8x%8x%8x%8x:%4x %8x%8x%8x%8x:%4x %*x %*x:%*x %*x:%*x %*x %*u %*u %lu",
++					&l6[0], &l6[1], &l6[2], &l6[3], &lport,
++					&r6[0], &r6[1], &r6[2], &r6[3], &rport, &tino) == 11 && tino == ino) {
++				char ip[INET6_ADDRSTRLEN];
++				struct in6_addr a6;
++				fclose(fp);
++				memcpy(&a6, rport ? r6 : l6, 16);
++				if (inet_ntop(AF_INET6, &a6, ip, sizeof(ip))) {
++					snprintf(out, cap, "tcp:[%s]:%u", ip, rport ? rport : lport);
++					return 1;
++				}
++				return 0;
++			}
++		}
++		fclose(fp);
++	}
++	fp = fopen("/proc/net/udp", "r");
++	if (fp) {
++		while (fgets(line, sizeof(line), fp)) {
++			unsigned lip = 0, lport = 0, rip = 0, rport = 0;
++			unsigned long uino = 0;
++			if (sscanf(line, "%*d: %8x:%4x %8x:%4x %*x %*x:%*x %*x:%*x %*x %*u %*u %lu",
++					&lip, &lport, &rip, &rport, &uino) == 5 && uino == ino) {
++				struct in_addr a;
++				char ip[INET_ADDRSTRLEN];
++				fclose(fp);
++				a.s_addr = rport ? rip : lip;
++				if (inet_ntop(AF_INET, &a, ip, sizeof(ip))) {
++					snprintf(out, cap, "udp:%s:%u", ip, rport ? rport : lport);
++					return 1;
++				}
++				return 0;
++			}
++		}
++		fclose(fp);
++	}
++	return 0;
++}
++#endif
++
+ struct pinfo {
+ 	pid_t pid, ppid, pgid;
+ 	char comm[256];
+@@ -87,7 +178,49 @@
+ 						else
+ 							snprintf(desc, sizeof(desc), "%d:vnode", fds[i].proc_fd);
+ 					} else if (fds[i].proc_fdtype == PROX_FDTYPE_SOCKET) {
+-						snprintf(desc, sizeof(desc), "%d:socket", fds[i].proc_fd);
++						struct socket_fdinfo si;
++						if (proc_pidfdinfo(pid, fds[i].proc_fd, PROC_PIDFDSOCKETINFO, &si, sizeof(si)) > 0) {
++							int fam = si.psi.soi_family;
++							if (fam == AF_UNIX) {
++								const char *p = si.psi.soi_proto.pri_un.unsi_caddr.ua_sun.sun_path;
++								if (!p[0])
++									p = si.psi.soi_proto.pri_un.unsi_addr.ua_sun.sun_path;
++								if (p[0])
++									snprintf(desc, sizeof(desc), "%d:unix:%s", fds[i].proc_fd, p);
++								else
++									snprintf(desc, sizeof(desc), "%d:unix", fds[i].proc_fd);
++							} else if (fam == AF_INET || fam == AF_INET6) {
++								const struct in_sockinfo *ini = (si.psi.soi_kind == SOCKINFO_TCP)
++									? &si.psi.soi_proto.pri_tcp.tcpsi_ini
++									: &si.psi.soi_proto.pri_in;
++								unsigned fport = (unsigned)ntohs((uint16_t)ini->insi_fport);
++								unsigned lport = (unsigned)ntohs((uint16_t)ini->insi_lport);
++								const char *proto = (si.psi.soi_kind == SOCKINFO_TCP) ? "tcp"
++									: (si.psi.soi_protocol == IPPROTO_UDP) ? "udp" : "ip";
++								char ip[INET6_ADDRSTRLEN] = "";
++								unsigned port = fport ? fport : lport;
++
++								if (fport) {
++									if (fam == AF_INET)
++										inet_ntop(AF_INET, &ini->insi_faddr.ina_46.i46a_addr4, ip, sizeof(ip));
++									else
++										inet_ntop(AF_INET6, &ini->insi_faddr.ina_6, ip, sizeof(ip));
++								} else if (lport) {
++									if (fam == AF_INET)
++										inet_ntop(AF_INET, &ini->insi_laddr.ina_46.i46a_addr4, ip, sizeof(ip));
++									else
++										inet_ntop(AF_INET6, &ini->insi_laddr.ina_6, ip, sizeof(ip));
++								}
++								if (ip[0] && port)
++									snprintf(desc, sizeof(desc), "%d:%s:%s:%u", fds[i].proc_fd, proto, ip, port);
++								else
++									snprintf(desc, sizeof(desc), "%d:%s", fds[i].proc_fd, proto);
++							} else {
++								snprintf(desc, sizeof(desc), "%d:socket", fds[i].proc_fd);
++							}
++						} else {
++							snprintf(desc, sizeof(desc), "%d:socket", fds[i].proc_fd);
++						}
+ 					} else if (fds[i].proc_fdtype == PROX_FDTYPE_PIPE) {
+ 						snprintf(desc, sizeof(desc), "%d:pipe", fds[i].proc_fd);
+ 					} else {
+@@ -163,8 +296,14 @@
+ 					snprintf(fp, sizeof(fp), "/proc/%d/fd/%s", (int)pid, de->d_name);
+ 					r = readlink(fp, link, sizeof(link) - 1);
+ 					if (r > 0) {
++						unsigned long ino = 0;
++						char ep[320];
+ 						link[r] = '\0';
+-						snprintf(desc, sizeof(desc), "%s:%s", de->d_name, link);
++						if (sscanf(link, "socket:[%lu]", &ino) == 1
++						 && procinfo_resolve_linux_sock(ino, ep, sizeof(ep)))
++							snprintf(desc, sizeof(desc), "%s:%s", de->d_name, ep);
++						else
++							snprintf(desc, sizeof(desc), "%s:%s", de->d_name, link);
+ 						out->fds = xrealloc_vector(out->fds, 4, out->nfds);
+ 						out->fds[out->nfds++] = xstrdup(desc);
+ 					}

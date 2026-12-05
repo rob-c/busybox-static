@@ -4,6 +4,31 @@ Project releases of `busybox-static` on top of upstream busybox
 (`1.39.0.git`). The upstream applet set is unchanged except where noted; the
 `patches/` series is the record of every local change.
 
+## 0.8.2 — 2026-12-05
+
+- **`run -r/--prune` protocol hygiene (P0, patch `0047`).**
+  - Text-mode `pruned=N keep=K` is now printed only when `!json && !jsonl_on && !quiet && gone > 0`, stopping unconditional `pruned=0 keep=N` noise and fixing NDJSON (`-J`) and `--quiet` (`-q`) stdout corruption. Under `-J`, a structured `{"event":"prune","pruned":N,"keep":K}` event is emitted only when `N > 0`.
+- **`job` incremental wait scanning, stderr offset, liveness & ergonomics (patch `0047`).**
+  - Replaced full-file `file_contains()` re-reads with incremental offset-tracked scanning (`--from-byte` and new `--from-stderr-byte`) with overlap windows, applied to both `wait_for_job()` and `emit_job_status()`.
+  - Reports `"exit_code":null` (JSON) / `exit_code=-` (text) while running (`status` and `list`), adds `"wait_reason":"matched"|"exited"|"timeout"`, and distinguishes early crash (`rc=1`) from wait timeout (`rc=3`).
+  - Added repeatable `--wait-for STR` (OR semantics), `--wait-regex ERE`, `-s`/`--shell` on `job start`, live PGID `cpu_ms` (resolving `pgid` from `ready` while running), and `EEXIST`-safe `mkdir` claiming for concurrent starts.
+- **`ast def` indentation, decorators, scope qualification & miss hints (patch `0047`).**
+  - Expands start byte to start-of-line so extracted snippets keep original indentation and leading modifiers (`const`, `export`) and round-trip verbatim into `replace --old`; includes enclosing Python `decorated_definition`, JS/TS `export_statement`/`lexical_declaration`, and Rust `attribute_item`s.
+  - Tracks enclosing scope for `Class.method` / `Class::method` queries, falls back to C++/Rust `::sym` suffix matching, and emits up to 5 closest symbol suggestions on stderr (and `"suggestions"` in JSON) when a symbol is not found.
+- **`peek` relative spans, repeated `-l`, asymmetric context & `--help` (patch `0047`).**
+  - Added `-l A:+N` relative spans (clamped to EOF), accumulated repeatable `-l`/`--lines` flags, added `-b`/`--before`, `-A`/`--after`, and `-c BEFORE:AFTER` (plus JSON batch `before`/`after`), and documented all long flags in `peek --help`.
+- **`replace` schema validation, `--all`, regex backreferences & multiline diff (patch `0047`).**
+  - Rejects missing/empty `-R` schemas with `rc=2` (`INVALID_ARGUMENT`), and supports multi-file `"files": [...]` with preflight-all-then-commit semantics.
+  - Added `--all` / `-x all` / `-x -1` (requiring `>= 1` match), deduplicated `candidates`/`candidate_lines` by line number, added `\1`–`\9` / `$1`–`$9` capture-group expansion in `-r` mode, pinpointed multiline `NOT_FOUND` divergence (`first_diff_line`, `expected_line`, `actual_line`), and added `--old-file`/`--new-file`.
+- **`run -t` framing and `-t -b` formatting (patch `0047`).**
+  - Fixed stray trailing space in `run -t -b` (`(5x ..0.009247)`).
+  - Added `--stamp us|ns|ms|compact` / `--compact-stamps` (collapsing `<1ms` same-stream bursts to `[= out]` / `[= err]` in stdout while preserving full timestamps on disk) and `--compact-header`.
+- **`procinfo --fds` socket endpoints & `run` `idle_wait`/`children` diagnostics (patch `0047`).**
+  - Resolves `AF_UNIX`, `AF_INET`, and `AF_INET6` socket endpoints via `PROC_PIDFDSOCKETINFO` (Darwin) and `/proc/net/{unix,tcp,tcp6,udp}` (Linux).
+  - Snapshots live PGID children and socket endpoints before `SIGTERM` on `IDLE`/`TIMEOUT`, emitting `idle_wait=` and `children=` in text headers, `meta`, JSON, and JSONL exit events.
+- **`log --follow -s both` parity (patch `0047`).**
+  - Supported `--stream both` in `log --follow` and defaulted `--follow --wait-for` (without explicit `-s`) to watch both `stdout` and `stderr`.
+
 ## 0.8.1 — 2026-12-04
 
 - **`sh` (`ash`) quoted heredocs no longer inject `0x81` (`CTLESC`) before `{`, `,`, `}` (P0, patch `0046`).**

@@ -44,7 +44,8 @@ for mode in "" "-t"; do
 	ck "prune.${mode:-pipe}.keeps3" "3" "$(ls "$root" | "$BB" wc -l | tr -d ' ')"
 done
 "$BB" run -t -q -D "$T/prune2" --prune 2 -- true >/dev/null 2>&1
-ck "prune.reports_count" "1" "$("$BB" run -t -D "$T/prune2" --prune 2 -- true 2>/dev/null | "$BB" grep -c '^pruned=')"
+ck "prune.omits_zero" "0" "$("$BB" run -t -D "$T/prune2" --prune 2 -- true 2>/dev/null | "$BB" grep -c '^pruned=' || true)"
+ck "prune.reports_count" "1" "$("$BB" run -t -D "$T/prune2" --prune 2 -- true 2>/dev/null | "$BB" grep -c '^pruned=1 keep=2$')"
 
 # ------------------------------------------------------- R2: unzip -d DIR
 sec "R2. unzip -d DIR extracts, wherever the option sits"
