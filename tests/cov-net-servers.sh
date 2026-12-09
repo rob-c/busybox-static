@@ -119,21 +119,11 @@ PY
 	}
 
 	# ssl_server is an inetd-style service (a socket on its stdin), so it is wired
-	# behind `nc -l -e`, which is how inetd would start it.  Two consequences:
-	# nc -l accepts exactly one connection, so the listener loops; and readiness
-	# cannot be probed with `nc -z`, because the probe would be that one
-	# connection - the client retries instead.
-	# NB: the listener's own stdout is redirected too.  A background job started
-	# inside a `$( )` inherits the substitution's pipe, and the substitution then
-	# waits for it forever - which is a hang, not a slow test.
+	# behind `tcpsvd` (nc -e is disabled via CONFIG_NC_EXEC=n).
 	start_ssl() { # start_ssl <pemfile>; sets SSL_PORT
 		local pem="$1"
 		SSL_PORT="$(pick_port)" || return 1
-		(
-			while :; do
-				"$BB" nc -l -p "$SSL_PORT" -e "$BB" ssl_server -f "$pem" /bin/cat
-			done
-		) >/dev/null 2>&1 &
+		"$BB" tcpsvd 127.0.0.1 "$SSL_PORT" "$BB" ssl_server -f "$pem" /bin/cat >/dev/null 2>&1 &
 		PIDS="$PIDS $!"
 	}
 

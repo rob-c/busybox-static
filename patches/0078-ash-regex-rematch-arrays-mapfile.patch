@@ -1,0 +1,486 @@
+diff --git a/shell/ash.c b/shell/ash.c
+--- a/shell/ash.c
++++ b/shell/ash.c
+@@ -11264,6 +11264,10 @@
+ static int letcmd(int, char **) FAST_FUNC;
+ #endif
+ static int readcmd(int, char **) FAST_FUNC;
++#if ENABLE_ASH_BASH_COMPAT
++static int declarecmd(int, char **) FAST_FUNC;
++static int mapfilecmd(int, char **) FAST_FUNC;
++#endif
+ static int setcmd(int, char **) FAST_FUNC;
+ static int shiftcmd(int, char **) FAST_FUNC;
+ static int timescmd(int, char **) FAST_FUNC;
+@@ -11289,8 +11293,29 @@
+ static int FAST_FUNC printfcmd(int argc, char **argv) { return printf_main(argc, argv); }
+ #endif
+ #if ENABLE_ASH_TEST || BASH_TEST2
+-static int FAST_FUNC testcmd(int argc, char **argv)   { return test_main2(&groupinfo, argc, argv); }
++static int FAST_FUNC testcmd(int argc, char **argv)
++{
++	int r = test_main2(&groupinfo, argc, argv);
++#if BASH_TEST2
++	if (r == 0 && argv[0] && argv[0][0] == '[' && argv[0][1] == '[') {
++		const char *lenv = getenv("BASH_REMATCH__LEN");
++		if (lenv) {
++			setvar("BASH_REMATCH__LEN", lenv, 0);
++			const char *v0 = getenv("BASH_REMATCH");
++			if (v0) setvar("BASH_REMATCH", v0, 0);
++			char kbuf[32];
++			int n = atoi(lenv);
++			for (int i = 0; i < n && i < 16; i++) {
++				snprintf(kbuf, sizeof(kbuf), "BASH_REMATCH_%d", i);
++				const char *vi = getenv(kbuf);
++				if (vi) setvar(kbuf, vi, 0);
++			}
++		}
++	}
+ #endif
++	return r;
++}
++#endif
+ #if ENABLE_ASH_SLEEP
+ static int FAST_FUNC sleepcmd(int argc, char **argv)  { return sleep_main(argc, argv); }
+ #endif
+@@ -11324,12 +11349,16 @@
+ 	{ BUILTIN_REGULAR       "command" +1, commandcmd },
+ #endif
+ 	{ BUILTIN_SPEC_REG      "continue"+1, breakcmd   },
++#if ENABLE_ASH_BASH_COMPAT
++	{ BUILTIN_SPEC_REG_ASSG "declare" +1, declarecmd },
++#endif
+ #if ENABLE_ASH_ECHO
+ 	{ BUILTIN_REGULAR       "echo"    +1, echocmd    },
+ #endif
+ #define EVALCMD (COMMANDCMD + \
+ 				/* command */	1 * ENABLE_ASH_CMDCMD + \
+ 				/* continue */	1 + \
++				/* declare */	1 * ENABLE_ASH_BASH_COMPAT + \
+ 				/* echo */	1 * ENABLE_ASH_ECHO + \
+ 				0)
+ 	{ BUILTIN_SPEC_REG      "eval"    +1, NULL       }, /*evalcmd() has a differing prototype*/
+@@ -11360,11 +11389,17 @@
+ 	{ BUILTIN_NOSPEC        "let"     +1, letcmd     },
+ #endif
+ 	{ BUILTIN_SPEC_REG_ASSG "local"   +1, localcmd   },
++#if ENABLE_ASH_BASH_COMPAT
++	{ BUILTIN_REGULAR       "mapfile" +1, mapfilecmd },
++#endif
+ #if ENABLE_ASH_PRINTF
+ 	{ BUILTIN_REGULAR       "printf"  +1, printfcmd  },
+ #endif
+ 	{ BUILTIN_REGULAR       "pwd"     +1, pwdcmd     },
+ 	{ BUILTIN_REGULAR       "read"    +1, readcmd    },
++#if ENABLE_ASH_BASH_COMPAT
++	{ BUILTIN_REGULAR       "readarray"+1, mapfilecmd },
++#endif
+ 	{ BUILTIN_SPEC_REG_ASSG "readonly"+1, exportcmd  },
+ 	{ BUILTIN_SPEC_REG      "return"  +1, returncmd  },
+ 	{ BUILTIN_SPEC_REG      "set"     +1, setcmd     },
+@@ -13279,6 +13314,7 @@
+ 	int savelinno;
+ #if BASH_TEST2
+ 	smallint double_brackets_flag = 0;
++	smallint regex_rhs_flag = 0;
+ #endif
+ 	IF_BASH_FUNCTION(smallint function_flag = 0;)
+ 
+@@ -13311,10 +13347,39 @@
+ 				tokpushback = 1;
+ 				goto out;
+ 			}
++			regex_rhs_flag = 0;
+ 			/* pass "&&" or "||" to [[ ]] as literal args */
+ 			wordtext = (char *) (t == TAND ? "&&" : "||");
++			goto emit_word;
++		case TPIPE: /* "|" inside [[ s =~ a|b ]] */
++		case TRP:   /* ")" inside [[ s =~ (a) ]] */
++			if (!double_brackets_flag) {
++				tokpushback = 1;
++				goto out;
++			}
++			wordtext = (char *) (t == TPIPE ? "|" : ")");
++			goto emit_word;
+ #endif
+ 		case TWORD:
++#if BASH_TEST2
++ emit_word:
++			if (regex_rhs_flag && strcmp("]]", wordtext) != 0 &&
++			    strcmp("&&", wordtext) != 0 && strcmp("||", wordtext) != 0) {
++				if (regex_rhs_flag == 2 && n && n->type == NARG) {
++					size_t l1 = strlen(n->narg.text), l2 = strlen(wordtext);
++					char *joined = stalloc(l1 + l2 + 1);
++					memcpy(joined, n->narg.text, l1);
++					memcpy(joined + l1, wordtext, l2 + 1);
++					n->narg.text = joined;
++					break;
++				}
++				regex_rhs_flag = 2;
++			} else if (strcmp("=~", wordtext) == 0 && double_brackets_flag) {
++				regex_rhs_flag = 1;
++			} else {
++				regex_rhs_flag = 0;
++			}
++#endif
+ 			n = stzalloc(sizeof(struct narg));
+ 			n->type = NARG;
+ 			/*n->narg.next = NULL; - stzalloc did it */
+@@ -13330,6 +13395,33 @@
+ 				*vpp = n;
+ 				vpp = &n->narg.next;
+ 			} else {
++#if ENABLE_ASH_BASH_COMPAT
++				/* Indexed/associative element assignment: arr[key]=val */
++				if (savecheckkwd && !args) {
++					const char *lb = strchr(wordtext, '[');
++					const char *rb = lb ? strchr(lb + 1, ']') : NULL;
++					if (lb && rb && rb[1] == '=' && lb > wordtext) {
++						char *aname = stalloc((size_t)(lb - wordtext) + 1);
++						memcpy(aname, wordtext, (size_t)(lb - wordtext));
++						aname[lb - wordtext] = '\0';
++						char *akey = stalloc((size_t)(rb - lb));
++						memcpy(akey, lb + 1, (size_t)(rb - lb - 1));
++						akey[rb - lb - 1] = '\0';
++						const char *aval = rb + 2;
++						const char *margs[5] = { "mapfile", "--set", aname, akey, aval };
++						for (int mi = 0; mi < 5; mi++) {
++							union node *mn = stzalloc(sizeof(struct narg));
++							mn->type = NARG;
++							mn->narg.text = (char *)margs[mi];
++							if (mi == 4) mn->narg.backquote = backquotelist;
++							*app = mn;
++							app = &mn->narg.next;
++						}
++						savecheckkwd = 0;
++						break;
++					}
++				}
++#endif
+ 				*app = n;
+ 				app = &n->narg.next;
+ 				savecheckkwd = 0;
+@@ -13368,6 +13460,92 @@
+ 			parsefname();   /* read name of redirection file */
+ 			break;
+ 		case TLP:
++#if BASH_TEST2
++			if (double_brackets_flag) {
++				wordtext = (char *)"(";
++				goto emit_word;
++			}
++#endif
++#if ENABLE_ASH_BASH_COMPAT
++			if (!vars && args && app == &args->narg.next && n && n->type == NARG) {
++				/* Array append literal: arr+=(a b c) */
++				size_t tlen = strlen(n->narg.text);
++				if (tlen >= 3 && n->narg.text[tlen - 2] == '+' && n->narg.text[tlen - 1] == '=') {
++					char *aname = stalloc(tlen - 1);
++					memcpy(aname, n->narg.text, tlen - 2);
++					aname[tlen - 2] = '\0';
++					n->narg.text = (char *)"mapfile";
++					union node *f1 = stzalloc(sizeof(struct narg));
++					f1->type = NARG; f1->narg.text = (char *)"--append";
++					*app = f1; app = &f1->narg.next;
++					union node *f2 = stzalloc(sizeof(struct narg));
++					f2->type = NARG; f2->narg.text = aname;
++					*app = f2; app = &f2->narg.next;
++					for (;;) {
++						int at = readtoken();
++						if (at == TRP || at == TEOF) break;
++						if (at == TNL) continue;
++						if (at != TWORD) raise_error_unexpected_syntax(at);
++						union node *en = stzalloc(sizeof(struct narg));
++						en->type = NARG;
++						en->narg.text = wordtext;
++						en->narg.backquote = backquotelist;
++						*app = en; app = &en->narg.next;
++					}
++					break;
++				}
++			}
++			if (vars && !args && n && n->type == NARG) {
++				/* Indexed array literal: arr=(a b c) */
++				const char *eq = strchr(n->narg.text, '=');
++				if (eq && eq[1] == '\0') {
++					size_t nlen = (size_t)(eq - n->narg.text);
++					char *aname = stalloc(nlen + 1);
++					memcpy(aname, n->narg.text, nlen);
++					aname[nlen] = '\0';
++					int idx = 0;
++					char *all_s = NULL, *keys_s = NULL;
++					size_t all_len = 0, keys_len = 0;
++					for (;;) {
++						int at = readtoken();
++						if (at == TRP || at == TEOF) break;
++						if (at == TNL) continue;
++						if (at != TWORD) raise_error_unexpected_syntax(at);
++						union node *en = stzalloc(sizeof(struct narg));
++						en->type = NARG;
++						en->narg.text = xasprintf("%s_%d=%s", aname, idx, wordtext);
++						en->narg.backquote = backquotelist;
++						*vpp = en;
++						vpp = &en->narg.next;
++						size_t wl = strlen(wordtext);
++						char *na = stalloc(all_len + wl + 2);
++						if (all_s) memcpy(na, all_s, all_len);
++						if (idx > 0) na[all_len++] = ' ';
++						memcpy(na + all_len, wordtext, wl);
++						all_len += wl; na[all_len] = '\0';
++						all_s = na;
++						char ibuf[16]; int il = snprintf(ibuf, sizeof(ibuf), "%d", idx);
++						char *nk = stalloc(keys_len + (size_t)il + 2);
++						if (keys_s) memcpy(nk, keys_s, keys_len);
++						if (idx > 0) nk[keys_len++] = ' ';
++						memcpy(nk + keys_len, ibuf, (size_t)il);
++						keys_len += (size_t)il; nk[keys_len] = '\0';
++						keys_s = nk;
++						idx++;
++					}
++					n->narg.text = xasprintf("%s__LEN=%d", aname, idx);
++					union node *an = stzalloc(sizeof(struct narg));
++					an->type = NARG;
++					an->narg.text = xasprintf("%s__ALL=%s", aname, all_s ? all_s : "");
++					*vpp = an; vpp = &an->narg.next;
++					union node *kn = stzalloc(sizeof(struct narg));
++					kn->type = NARG;
++					kn->narg.text = xasprintf("%s__KEYS=%s", aname, keys_s ? keys_s : "");
++					*vpp = kn; vpp = &kn->narg.next;
++					break;
++				}
++			}
++#endif
+  IF_BASH_FUNCTION(do_func:)
+ 			if (args && app == &args->narg.next
+ 			 && !vars && !redir
+@@ -14145,6 +14323,27 @@
+ 				STPUTC(c, out);
+ 				c = pgetc_eatbnl();
+ 			} while (is_in_name(c));
++#if ENABLE_ASH_BASH_COMPAT
++			if (c == '[' && (subtype == 0 || subtype == VSLENGTH)) {
++				char idxbuf[64];
++				int ib = 0;
++				c = pgetc_eatbnl();
++				while (c != ']' && c != PEOF && ib < 62) {
++					idxbuf[ib++] = (char)c;
++					c = pgetc_eatbnl();
++				}
++				idxbuf[ib] = '\0';
++				if (c == ']') c = pgetc_eatbnl();
++				if (idxbuf[0] == '@' || idxbuf[0] == '*') {
++					const char *sfx = (subtype == VSLENGTH) ? "__LEN" : "__ALL";
++					if (subtype == VSLENGTH) subtype = 0;
++					for (const char *sp = sfx; *sp; sp++) STPUTC(*sp, out);
++				} else {
++					STPUTC('_', out);
++					for (int k = 0; k < ib; k++) STPUTC(idxbuf[k], out);
++				}
++			}
++#endif
+ 		} else if (isdigit(c)) {
+ 			/* $[{[#]]NUM[}] */
+ 			do {
+@@ -14156,6 +14355,21 @@
+ 			int cc = c;
+ 
+ 			c = pgetc_eatbnl();
++#if ENABLE_ASH_BASH_COMPAT
++			if (!subtype && cc == '!' && is_name(c)) {
++				/* ${!arr[@]} -> arr__KEYS */
++				do {
++					STPUTC(c, out);
++					c = pgetc_eatbnl();
++				} while (is_in_name(c));
++				if (c == '[') {
++					while (c != ']' && c != PEOF) c = pgetc_eatbnl();
++					if (c == ']') c = pgetc_eatbnl();
++					for (const char *sp = "__KEYS"; *sp; sp++) STPUTC(*sp, out);
++				}
++				goto after_varname;
++			}
++#endif
+ 			if (!subtype && cc == '#') {
+ 				subtype = VSLENGTH;
+ 				if (c == '_' || isalnum(c))
+@@ -14179,7 +14393,9 @@
+ 			USTPUTC(cc, out);
+ 		} else
+ 			goto badsub;
+-
++#if ENABLE_ASH_BASH_COMPAT
++ after_varname:
++#endif
+ 		if (subtype == 0) {
+ 			static const char types[] ALIGN1 = "}-+?=";
+ 			/* ${VAR...} but not $VAR or ${#VAR} */
+@@ -15313,7 +15529,133 @@
+  *      -a ARRAY        Read into array[0],[1],etc
+  *      -e              Use line editing (tty only)
+  */
++#if ENABLE_ASH_BASH_COMPAT
++static void ash_arr_set_elem(const char *aname, const char *key, const char *val)
++{
++	char *ek = xasprintf("%s_%s", aname, key);
++	int existed = (lookupvar(ek) != NULL);
++	setvar(ek, val, 0);
++	free(ek);
++
++	char *kk = xasprintf("%s__KEYS", aname);
++	const char *oldk = lookupvar(kk);
++	char *newk;
++	if (!existed) {
++		newk = (oldk && *oldk) ? xasprintf("%s %s", oldk, key) : xstrdup(key);
++		setvar(kk, newk, 0);
++	} else {
++		newk = xstrdup(oldk ? oldk : key);
++	}
++	free(kk);
++
++	/* Rebuild __ALL and __LEN from __KEYS */
++	char *all = xstrdup("");
++	int cnt = 0;
++	char *dup = xstrdup(newk);
++	for (char *tok = strtok(dup, " "); tok; tok = strtok(NULL, " ")) {
++		char *tk = xasprintf("%s_%s", aname, tok);
++		const char *tv = lookupvar(tk);
++		free(tk);
++		char *na = xasprintf("%s%s%s", all, cnt ? " " : "", tv ? tv : "");
++		free(all); all = na; cnt++;
++	}
++	free(dup); free(newk);
++	char *ka = xasprintf("%s__ALL", aname); setvar(ka, all, 0); free(ka); free(all);
++	char *kl = xasprintf("%s__LEN", aname); char *vl = xasprintf("%d", cnt);
++	setvar(kl, vl, 0); free(kl); free(vl);
++}
++
++static int FAST_FUNC
++declarecmd(int argc UNUSED_PARAM, char **argv)
++{
++	int flag_x = 0, flag_r = 0, flag_arr = 0;
++	int i = 1;
++	for (; argv[i] && argv[i][0] == '-'; i++) {
++		for (const char *f = argv[i] + 1; *f; f++) {
++			if (*f == 'x') flag_x = 1;
++			else if (*f == 'r') flag_r = 1;
++			else if (*f == 'a' || *f == 'A') flag_arr = 1;
++		}
++	}
++	int vflags = (flag_x ? VEXPORT : 0) | (flag_r ? VREADONLY : 0);
++	for (; argv[i]; i++) {
++		char *eq = strchr(argv[i], '=');
++		if (eq) {
++			char *k = xstrndup(argv[i], (size_t)(eq - argv[i]));
++			setvar(k, eq + 1, vflags);
++			free(k);
++		} else if (flag_arr) {
++			char *kl = xasprintf("%s__LEN", argv[i]); setvar(kl, "0", 0); free(kl);
++			char *ka = xasprintf("%s__ALL", argv[i]); setvar(ka, "", 0); free(ka);
++			char *kk = xasprintf("%s__KEYS", argv[i]); setvar(kk, "", 0); free(kk);
++		} else {
++			setvar(argv[i], "", vflags);
++		}
++	}
++	return 0;
++}
++
+ static int FAST_FUNC
++mapfilecmd(int argc UNUSED_PARAM, char **argv)
++{
++	if (argv[1] && strcmp(argv[1], "--set") == 0 && argv[2] && argv[3]) {
++		ash_arr_set_elem(argv[2], argv[3], argv[4] ? argv[4] : "");
++		return 0;
++	}
++	if (argv[1] && strcmp(argv[1], "--append") == 0 && argv[2]) {
++		char *kl = xasprintf("%s__LEN", argv[2]);
++		const char *lv = lookupvar(kl);
++		int idx = lv ? atoi(lv) : 0;
++		free(kl);
++		for (int a = 3; argv[a]; a++) {
++			char ib[16]; snprintf(ib, sizeof(ib), "%d", idx++);
++			ash_arr_set_elem(argv[2], ib, argv[a]);
++		}
++		return 0;
++	}
++	int strip_nl = 0, max_n = -1, skip_n = 0;
++	const char *aname = "MAPFILE";
++	int i = 1;
++	for (; argv[i]; i++) {
++		if (strcmp(argv[i], "-t") == 0) strip_nl = 1;
++		else if (strcmp(argv[i], "-n") == 0 && argv[i + 1]) max_n = atoi(argv[++i]);
++		else if (strcmp(argv[i], "-s") == 0 && argv[i + 1]) skip_n = atoi(argv[++i]);
++		else if (argv[i][0] != '-') { aname = argv[i]; break; }
++	}
++	int idx = 0, skipped = 0;
++	char *all = xstrdup(""), *keys = xstrdup("");
++	char *line = NULL;
++	size_t cap = 0;
++	ssize_t n;
++	while ((n = getline(&line, &cap, stdin)) >= 0) {
++		if (skipped < skip_n) { skipped++; continue; }
++		if (max_n >= 0 && idx >= max_n) break;
++		if (strip_nl && n > 0 && line[n - 1] == '\n') line[--n] = '\0';
++		char *k = xasprintf("%s_%d", aname, idx);
++		setvar(k, line, 0);
++		free(k);
++		char *na = xasprintf("%s%s%s", all, idx ? " " : "", line);
++		free(all); all = na;
++		char *nk = xasprintf("%s%s%d", keys, idx ? " " : "", idx);
++		free(keys); keys = nk;
++		idx++;
++	}
++	free(line);
++	char *kl = xasprintf("%s__LEN", aname);
++	char *vl = xasprintf("%d", idx);
++	setvar(kl, vl, 0);
++	free(kl); free(vl);
++	char *ka = xasprintf("%s__ALL", aname);
++	setvar(ka, all, 0);
++	free(ka); free(all);
++	char *kk = xasprintf("%s__KEYS", aname);
++	setvar(kk, keys, 0);
++	free(kk); free(keys);
++	return 0;
++}
++#endif
++
++static int FAST_FUNC
+ readcmd(int argc UNUSED_PARAM, char **argv UNUSED_PARAM)
+ {
+ 	struct builtin_read_params params;
+diff --git a/coreutils/test.c b/coreutils/test.c
+--- a/coreutils/test.c
++++ b/coreutils/test.c
+@@ -593,12 +593,31 @@
+ 		}
+ 		if (op->op_num == REGEX) {
+ 			regex_t re_buffer;
++			regmatch_t pm[16];
+ 			memset(&re_buffer, 0, sizeof(re_buffer));
+ 			if (regcomp(&re_buffer, opnd2, REG_EXTENDED)) { // REG_NEWLINE?
+ 				/* Bad regex */
+ 				longjmp(leaving, 2); /* [[ a =~ * ]]; echo $? - prints 2 (silently, no error msg) */
+ 			}
+-			val1 = regexec(&re_buffer, opnd1, 0, NULL, 0);
++			val1 = regexec(&re_buffer, opnd1, 16, pm, 0);
++			if (val1 == 0) {
++				char kbuf[32];
++				int nmatch = 0;
++				for (int gi = 0; gi < 16; gi++) {
++					snprintf(kbuf, sizeof(kbuf), "BASH_REMATCH_%d", gi);
++					if (pm[gi].rm_so >= 0 && pm[gi].rm_eo >= pm[gi].rm_so) {
++						char *gv = xstrndup(opnd1 + pm[gi].rm_so, (size_t)(pm[gi].rm_eo - pm[gi].rm_so));
++						setenv(kbuf, gv, 1);
++						if (gi == 0) setenv("BASH_REMATCH", gv, 1);
++						free(gv);
++						nmatch = gi + 1;
++					} else {
++						unsetenv(kbuf);
++					}
++				}
++				snprintf(kbuf, sizeof(kbuf), "%d", nmatch);
++				setenv("BASH_REMATCH__LEN", kbuf, 1);
++			}
+ 			regfree(&re_buffer);
+ 			return val1 == 0;
+ 		}

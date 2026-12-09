@@ -186,7 +186,12 @@ ck "hush case" "two" "$(hush -c 'for x in 1 2; do case $x in 2) echo two;; esac;
 ck "hush while read" "2" "$(printf 'a\nb\n' | hush -c 'n=0; while read -r l; do n=$((n+1)); done; echo $n')"
 ck "hush trap" "caught" "$(hush -c 'trap "echo caught; exit 0" USR1; kill -USR1 $$; exit 1')"
 ck "hush local" "in out" "$(hush -c 'v=out; f() { local v=in; echo -n "$v "; }; f; echo $v')"
-ck "hush getopts" "a:" "$(hush -c 'while getopts "ab:" o; do printf "%s:" "$o"; done; echo' -a | "$BB" tr -d '\n')"
+# -c string [command_name [args...]]: a bare -a only sets $0, so getopts has no
+# positional parameters and the loop must not run (bash, ash and hush agree).
+# 0.9.0 fixed hush dropping the arguments after command_name; before that this
+# check passed for the wrong reason, by parsing $0 as the first option.
+ck "hush getopts" "a:" "$(hush -c 'while getopts "ab:" o; do printf "%s:" "$o"; done; echo' sh -a | "$BB" tr -d '\n')"
+ck "hush getopts sees no args after bare -a" "" "$(hush -c 'while getopts "ab:" o; do printf "%s:" "$o"; done; echo' -a | "$BB" tr -d '\n')"
 ck "hush heredoc" "body" "$(hush -c 'cat <<EOF
 body
 EOF')"

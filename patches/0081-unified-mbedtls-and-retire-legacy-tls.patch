@@ -1,0 +1,1590 @@
+diff --git a/include/bb_tls.h b/include/bb_tls.h
+new file mode 100644
+--- /dev/null
++++ b/include/bb_tls.h
+@@ -0,0 +1,54 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * bb_tls.h - Unified Mbed TLS 3.6.3 LTS engine (TLS 1.2 + TLS 1.3, X.509/SAN
++ * verification, mTLS, embedded zstd root CA fallback) for busybox-static.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++#ifndef BB_TLS_H
++#define BB_TLS_H 1
++
++#include "libbb.h"
++
++#ifdef BB_VENDOR_MBEDTLS
++#include "mbedtls/ssl.h"
++#include "mbedtls/x509_crt.h"
++#include "mbedtls/pk.h"
++#include "mbedtls/entropy.h"
++#include "mbedtls/ctr_drbg.h"
++#include "mbedtls/error.h"
++#include "psa/crypto.h"
++
++typedef struct bb_tls_opts {
++	const char *host;        /* SNI + hostname verification target (client) */
++	const char *ca_file;     /* explicit CA PEM bundle (--cacert / --ca-certificate) */
++	const char *ca_dir;      /* optional CA directory (--capath) */
++	const char *cert_file;   /* client cert (mTLS) or server cert chain PEM/DER */
++	const char *key_file;    /* client/server private key PEM/DER (NULL => same as cert_file) */
++	const char *alpn;        /* optional single ALPN protocol e.g. "http/1.1" */
++	int insecure;            /* 1 = skip peer verification */
++	int verify_client;       /* server: 0=none, 1=optional, 2=required (mTLS) */
++	int min_version;         /* 0=default(12), 12=TLS1.2, 13=TLS1.3 */
++	int max_version;         /* 0=default(13), 12=TLS1.2, 13=TLS1.3 */
++	int timeout_ms;          /* poll timeout for proxy/IO (0 = default 1000ms) */
++} bb_tls_opts;
++
++typedef struct bb_tls_conn bb_tls_conn;
++
++int  bb_tls_global_init(void) FAST_FUNC;
++int  bb_tls_embedded_ca_pem(char **out_pem, size_t *out_len) FAST_FUNC;
++int  bb_tls_load_ca_chain(mbedtls_x509_crt *ca, const char *ca_file, const char *ca_dir,
++	char *errbuf, size_t errsz) FAST_FUNC;
++
++bb_tls_conn *bb_tls_client_handshake(int fd, const bb_tls_opts *opts, char *errbuf, size_t errsz) FAST_FUNC;
++bb_tls_conn *bb_tls_server_handshake(int fd, const bb_tls_opts *opts, char *errbuf, size_t errsz) FAST_FUNC;
++ssize_t      bb_tls_read(bb_tls_conn *c, void *buf, size_t len) FAST_FUNC;
++ssize_t      bb_tls_write(bb_tls_conn *c, const void *buf, size_t len) FAST_FUNC;
++int          bb_tls_proxy_loop(bb_tls_conn *c, int local_in_fd, int local_out_fd, int exit_on_local_eof) FAST_FUNC;
++const mbedtls_x509_crt *bb_tls_peer_cert(bb_tls_conn *c) FAST_FUNC;
++const char  *bb_tls_version_str(bb_tls_conn *c) FAST_FUNC;
++const char  *bb_tls_ciphersuite(bb_tls_conn *c) FAST_FUNC;
++void         bb_tls_close(bb_tls_conn *c) FAST_FUNC;
++
++#endif /* BB_VENDOR_MBEDTLS */
++#endif /* BB_TLS_H */
+diff --git a/libbb/bb_tls.c b/libbb/bb_tls.c
+new file mode 100644
+--- /dev/null
++++ b/libbb/bb_tls.c
+@@ -0,0 +1,433 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * bb_tls.c - Unified Mbed TLS 3.6.3 LTS engine (TLS 1.2 + TLS 1.3, X.509/SAN
++ * verification, mTLS, embedded zstd root CA fallback) for busybox-static.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++#include "bb_tls.h"
++
++#ifdef BB_VENDOR_MBEDTLS
++#ifdef BB_VENDOR_ZSTD
++#include "zstd.h"
++#endif
++#ifdef BB_VENDOR_EMBEDDED_CA
++#include "cacert_zstd.h"
++#endif
++
++struct bb_tls_conn {
++	int fd;
++	mbedtls_ssl_context ssl;
++	mbedtls_ssl_config conf;
++	mbedtls_x509_crt ca;
++	mbedtls_x509_crt own_cert;
++	mbedtls_pk_context own_key;
++	mbedtls_entropy_context entropy;
++	mbedtls_ctr_drbg_context drbg;
++	const char *alpn_list[2];
++};
++
++static void set_err(char *errbuf, size_t errsz, const char *msg, int mbed_rc)
++{
++	if (!errbuf || errsz == 0) return;
++	if (mbed_rc != 0) {
++		char mb[128];
++		mbedtls_strerror(mbed_rc, mb, sizeof(mb));
++		snprintf(errbuf, errsz, "%s: %s (-0x%04x)", msg, mb, (unsigned)(-mbed_rc));
++	} else {
++		snprintf(errbuf, errsz, "%s", msg);
++	}
++}
++
++int FAST_FUNC bb_tls_global_init(void)
++{
++	static int inited = 0;
++	if (!inited) {
++		if (psa_crypto_init() != PSA_SUCCESS)
++			return -1;
++		inited = 1;
++	}
++	return 0;
++}
++
++int FAST_FUNC bb_tls_embedded_ca_pem(char **out_pem, size_t *out_len)
++{
++#if defined(BB_VENDOR_EMBEDDED_CA) && defined(BB_VENDOR_ZSTD)
++	char *buf = xmalloc(BB_CACERT_RAW_LEN + 1);
++	size_t n = ZSTD_decompress(buf, BB_CACERT_RAW_LEN, bb_cacert_zstd, BB_CACERT_ZSTD_LEN);
++	if (ZSTD_isError(n)) {
++		free(buf);
++		return -1;
++	}
++	buf[n] = '\0';
++	*out_pem = buf;
++	if (out_len) *out_len = n;
++	return 0;
++#else
++	(void)out_pem; (void)out_len;
++	return -1;
++#endif
++}
++
++int FAST_FUNC bb_tls_load_ca_chain(mbedtls_x509_crt *ca, const char *ca_file, const char *ca_dir,
++	char *errbuf, size_t errsz)
++{
++	static const char *const os_paths[] = {
++		"/etc/ssl/cert.pem",
++		"/etc/ssl/certs/ca-certificates.crt",
++		"/etc/pki/tls/certs/ca-bundle.crt",
++		"/etc/ssl/ca-bundle.pem",
++	};
++	const char *env_file, *env_dir;
++	unsigned i;
++	int r;
++
++	/* 1. Explicit CLI flags: must succeed (no silent fallback) */
++	if (ca_file && ca_file[0]) {
++		r = mbedtls_x509_crt_parse_file(ca, ca_file);
++		if (r < 0) {
++			set_err(errbuf, errsz, "cannot load CA bundle", r);
++			return -1;
++		}
++		return 0;
++	}
++	if (ca_dir && ca_dir[0]) {
++		r = mbedtls_x509_crt_parse_path(ca, ca_dir);
++		if (r < 0) {
++			set_err(errbuf, errsz, "cannot load CA directory", r);
++			return -1;
++		}
++		return 0;
++	}
++
++	/* 2. Environment variables */
++	env_file = getenv("SSL_CERT_FILE");
++	if (!env_file || !env_file[0]) env_file = getenv("CURL_CA_BUNDLE");
++	if (!env_file || !env_file[0]) env_file = getenv("GIT_SSL_CAINFO");
++	if (env_file && env_file[0] && access(env_file, R_OK) == 0) {
++		if (mbedtls_x509_crt_parse_file(ca, env_file) >= 0)
++			return 0;
++	}
++	env_dir = getenv("SSL_CERT_DIR");
++	if (env_dir && env_dir[0] && access(env_dir, R_OK) == 0) {
++		if (mbedtls_x509_crt_parse_path(ca, env_dir) >= 0)
++			return 0;
++	}
++
++	/* 3. Standard OS CA bundles */
++	for (i = 0; i < ARRAY_SIZE(os_paths); i++) {
++		if (access(os_paths[i], R_OK) == 0 && mbedtls_x509_crt_parse_file(ca, os_paths[i]) >= 0)
++			return 0;
++	}
++
++	/* 4. Embedded zstd-compressed Mozilla CA bundle (FROM scratch containers) */
++	{
++		char *pem = NULL;
++		size_t plen = 0;
++		if (bb_tls_embedded_ca_pem(&pem, &plen) == 0) {
++			r = mbedtls_x509_crt_parse(ca, (const unsigned char *)pem, plen + 1);
++			free(pem);
++			if (r >= 0) return 0;
++		}
++	}
++
++	set_err(errbuf, errsz, "no CA trust bundle available", 0);
++	return -1;
++}
++
++static int bio_send(void *ctx, const unsigned char *buf, size_t len)
++{
++	int fd = *(int *)ctx;
++	ssize_t n = write(fd, buf, len);
++	if (n < 0) {
++		if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
++			return MBEDTLS_ERR_SSL_WANT_WRITE;
++		return -1;
++	}
++	return (int)n;
++}
++
++static int bio_recv(void *ctx, unsigned char *buf, size_t len)
++{
++	int fd = *(int *)ctx;
++	ssize_t n = read(fd, buf, len);
++	if (n < 0) {
++		if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
++			return MBEDTLS_ERR_SSL_WANT_READ;
++		return -1;
++	}
++	return (int)n;
++}
++
++static bb_tls_conn *alloc_conn(int fd)
++{
++	bb_tls_conn *c = xzalloc(sizeof(*c));
++	c->fd = fd;
++	mbedtls_ssl_init(&c->ssl);
++	mbedtls_ssl_config_init(&c->conf);
++	mbedtls_x509_crt_init(&c->ca);
++	mbedtls_x509_crt_init(&c->own_cert);
++	mbedtls_pk_init(&c->own_key);
++	mbedtls_entropy_init(&c->entropy);
++	mbedtls_ctr_drbg_init(&c->drbg);
++	return c;
++}
++
++static void apply_versions(mbedtls_ssl_config *conf, const bb_tls_opts *opts)
++{
++	if (!opts) return;
++	if (opts->min_version == 13)
++		mbedtls_ssl_conf_min_tls_version(conf, MBEDTLS_SSL_VERSION_TLS1_3);
++	else if (opts->min_version == 12)
++		mbedtls_ssl_conf_min_tls_version(conf, MBEDTLS_SSL_VERSION_TLS1_2);
++
++	if (opts->max_version == 12)
++		mbedtls_ssl_conf_max_tls_version(conf, MBEDTLS_SSL_VERSION_TLS1_2);
++	else if (opts->max_version == 13)
++		mbedtls_ssl_conf_max_tls_version(conf, MBEDTLS_SSL_VERSION_TLS1_3);
++}
++
++static int run_handshake(bb_tls_conn *c, int timeout_ms, char *errbuf, size_t errsz)
++{
++	int r;
++	while ((r = mbedtls_ssl_handshake(&c->ssl)) == MBEDTLS_ERR_SSL_WANT_READ ||
++	       r == MBEDTLS_ERR_SSL_WANT_WRITE) {
++		struct pollfd pf;
++		pf.fd = c->fd;
++		pf.events = (r == MBEDTLS_ERR_SSL_WANT_WRITE) ? POLLOUT : POLLIN;
++		pf.revents = 0;
++		if (poll(&pf, 1, timeout_ms > 0 ? timeout_ms : 10000) <= 0) {
++			if (errno == EINTR) continue;
++			set_err(errbuf, errsz, "TLS handshake timeout", 0);
++			return -1;
++		}
++	}
++	if (r != 0) {
++		set_err(errbuf, errsz, "TLS handshake failed", r);
++		return -1;
++	}
++	return 0;
++}
++
++bb_tls_conn * FAST_FUNC bb_tls_client_handshake(int fd, const bb_tls_opts *opts, char *errbuf, size_t errsz)
++{
++	bb_tls_conn *c;
++	int r;
++
++	if (bb_tls_global_init() != 0) {
++		set_err(errbuf, errsz, "psa_crypto_init failed", 0);
++		return NULL;
++	}
++	c = alloc_conn(fd);
++	r = mbedtls_ctr_drbg_seed(&c->drbg, mbedtls_entropy_func, &c->entropy,
++		(const unsigned char *)"bbtls-cli", 9);
++	if (r != 0) { set_err(errbuf, errsz, "rng seed failed", r); goto fail; }
++
++	r = mbedtls_ssl_config_defaults(&c->conf, MBEDTLS_SSL_IS_CLIENT,
++		MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
++	if (r != 0) { set_err(errbuf, errsz, "ssl config defaults failed", r); goto fail; }
++
++	apply_versions(&c->conf, opts);
++	mbedtls_ssl_conf_rng(&c->conf, mbedtls_ctr_drbg_random, &c->drbg);
++
++	if (opts && opts->insecure) {
++		mbedtls_ssl_conf_authmode(&c->conf, MBEDTLS_SSL_VERIFY_NONE);
++	} else {
++		if (bb_tls_load_ca_chain(&c->ca, opts ? opts->ca_file : NULL,
++		    opts ? opts->ca_dir : NULL, errbuf, errsz) != 0)
++			goto fail;
++		mbedtls_ssl_conf_ca_chain(&c->conf, &c->ca, NULL);
++		mbedtls_ssl_conf_authmode(&c->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
++	}
++
++	/* Optional client certificate (mTLS) */
++	if (opts && opts->cert_file && opts->cert_file[0]) {
++		const char *kf = (opts->key_file && opts->key_file[0]) ? opts->key_file : opts->cert_file;
++		r = mbedtls_x509_crt_parse_file(&c->own_cert, opts->cert_file);
++		if (r != 0) { set_err(errbuf, errsz, "cannot load client cert", r); goto fail; }
++		r = mbedtls_pk_parse_keyfile(&c->own_key, kf, NULL, mbedtls_ctr_drbg_random, &c->drbg);
++		if (r != 0) { set_err(errbuf, errsz, "cannot load client key", r); goto fail; }
++		r = mbedtls_ssl_conf_own_cert(&c->conf, &c->own_cert, &c->own_key);
++		if (r != 0) { set_err(errbuf, errsz, "cannot configure client cert", r); goto fail; }
++	}
++
++	if (opts && opts->alpn && opts->alpn[0]) {
++		c->alpn_list[0] = opts->alpn;
++		c->alpn_list[1] = NULL;
++		mbedtls_ssl_conf_alpn_protocols(&c->conf, c->alpn_list);
++	}
++
++	r = mbedtls_ssl_setup(&c->ssl, &c->conf);
++	if (r != 0) { set_err(errbuf, errsz, "ssl setup failed", r); goto fail; }
++
++	if (opts && opts->host && opts->host[0])
++		mbedtls_ssl_set_hostname(&c->ssl, opts->host);
++
++	mbedtls_ssl_set_bio(&c->ssl, &c->fd, bio_send, bio_recv, NULL);
++	if (run_handshake(c, opts ? opts->timeout_ms : 0, errbuf, errsz) != 0)
++		goto fail;
++	return c;
++
++fail:
++	bb_tls_close(c);
++	return NULL;
++}
++
++bb_tls_conn * FAST_FUNC bb_tls_server_handshake(int fd, const bb_tls_opts *opts, char *errbuf, size_t errsz)
++{
++	bb_tls_conn *c;
++	const char *kf;
++	int r;
++
++	if (!opts || !opts->cert_file || !opts->cert_file[0]) {
++		set_err(errbuf, errsz, "server certificate required", 0);
++		return NULL;
++	}
++	if (bb_tls_global_init() != 0) {
++		set_err(errbuf, errsz, "psa_crypto_init failed", 0);
++		return NULL;
++	}
++	c = alloc_conn(fd);
++	r = mbedtls_ctr_drbg_seed(&c->drbg, mbedtls_entropy_func, &c->entropy,
++		(const unsigned char *)"bbtls-srv", 9);
++	if (r != 0) { set_err(errbuf, errsz, "rng seed failed", r); goto fail; }
++
++	r = mbedtls_ssl_config_defaults(&c->conf, MBEDTLS_SSL_IS_SERVER,
++		MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
++	if (r != 0) { set_err(errbuf, errsz, "ssl server defaults failed", r); goto fail; }
++
++	apply_versions(&c->conf, opts);
++	mbedtls_ssl_conf_rng(&c->conf, mbedtls_ctr_drbg_random, &c->drbg);
++
++	kf = (opts->key_file && opts->key_file[0]) ? opts->key_file : opts->cert_file;
++	r = mbedtls_x509_crt_parse_file(&c->own_cert, opts->cert_file);
++	if (r != 0) { set_err(errbuf, errsz, "cannot load server cert", r); goto fail; }
++	r = mbedtls_pk_parse_keyfile(&c->own_key, kf, NULL, mbedtls_ctr_drbg_random, &c->drbg);
++	if (r != 0) { set_err(errbuf, errsz, "cannot load server key", r); goto fail; }
++	r = mbedtls_ssl_conf_own_cert(&c->conf, &c->own_cert, &c->own_key);
++	if (r != 0) { set_err(errbuf, errsz, "cannot configure server cert", r); goto fail; }
++
++	if (opts->verify_client > 0 && opts->ca_file && opts->ca_file[0]) {
++		r = mbedtls_x509_crt_parse_file(&c->ca, opts->ca_file);
++		if (r < 0) { set_err(errbuf, errsz, "cannot load client CA", r); goto fail; }
++		mbedtls_ssl_conf_ca_chain(&c->conf, &c->ca, NULL);
++		mbedtls_ssl_conf_authmode(&c->conf,
++			opts->verify_client >= 2 ? MBEDTLS_SSL_VERIFY_REQUIRED : MBEDTLS_SSL_VERIFY_OPTIONAL);
++	}
++
++	r = mbedtls_ssl_setup(&c->ssl, &c->conf);
++	if (r != 0) { set_err(errbuf, errsz, "ssl server setup failed", r); goto fail; }
++
++	mbedtls_ssl_set_bio(&c->ssl, &c->fd, bio_send, bio_recv, NULL);
++	if (run_handshake(c, opts->timeout_ms, errbuf, errsz) != 0)
++		goto fail;
++	return c;
++
++fail:
++	bb_tls_close(c);
++	return NULL;
++}
++
++ssize_t FAST_FUNC bb_tls_read(bb_tls_conn *c, void *buf, size_t len)
++{
++	int r;
++	do {
++		r = mbedtls_ssl_read(&c->ssl, (unsigned char *)buf, len);
++	} while (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE);
++	if (r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
++	return (r < 0) ? -1 : (ssize_t)r;
++}
++
++ssize_t FAST_FUNC bb_tls_write(bb_tls_conn *c, const void *buf, size_t len)
++{
++	size_t off = 0;
++	while (off < len) {
++		int w = mbedtls_ssl_write(&c->ssl, (const unsigned char *)buf + off, len - off);
++		if (w > 0) off += (size_t)w;
++		else if (w != MBEDTLS_ERR_SSL_WANT_WRITE && w != MBEDTLS_ERR_SSL_WANT_READ)
++			return -1;
++	}
++	return (ssize_t)off;
++}
++
++int FAST_FUNC bb_tls_proxy_loop(bb_tls_conn *c, int local_in_fd, int local_out_fd, int exit_on_local_eof)
++{
++	struct pollfd pf[2];
++	unsigned char buf[16384];
++	int local_eof = 0;
++
++	for (;;) {
++		/* Drain any already-buffered TLS plaintext before polling socket */
++		while (mbedtls_ssl_get_bytes_avail(&c->ssl) > 0) {
++			int r = mbedtls_ssl_read(&c->ssl, buf, sizeof(buf));
++			if (r > 0) {
++				if (full_write(local_out_fd, buf, (size_t)r) != r)
++					return 0;
++			} else {
++				break;
++			}
++		}
++
++		pf[0].fd = local_eof ? -1 : local_in_fd;
++		pf[0].events = POLLIN;
++		pf[0].revents = 0;
++		pf[1].fd = c->fd;
++		pf[1].events = POLLIN;
++		pf[1].revents = 0;
++
++		if (poll(pf, 2, 1000) < 0) {
++			if (errno == EINTR) continue;
++			break;
++		}
++		if (pf[0].fd >= 0 && (pf[0].revents & (POLLIN | POLLHUP | POLLERR))) {
++			ssize_t r = read(local_in_fd, buf, sizeof(buf));
++			if (r <= 0) {
++				local_eof = 1;
++				if (exit_on_local_eof) break;
++			} else if (bb_tls_write(c, buf, (size_t)r) < 0) {
++				break;
++			}
++		}
++		if (pf[1].revents & (POLLIN | POLLHUP | POLLERR)) {
++			int r = mbedtls_ssl_read(&c->ssl, buf, sizeof(buf));
++			if (r > 0) {
++				if (full_write(local_out_fd, buf, (size_t)r) != r)
++					break;
++			} else if (r != MBEDTLS_ERR_SSL_WANT_READ && r != MBEDTLS_ERR_SSL_WANT_WRITE) {
++				break;
++			}
++		}
++	}
++	return 0;
++}
++
++const mbedtls_x509_crt * FAST_FUNC bb_tls_peer_cert(bb_tls_conn *c)
++{
++	return c ? mbedtls_ssl_get_peer_cert(&c->ssl) : NULL;
++}
++
++const char * FAST_FUNC bb_tls_version_str(bb_tls_conn *c)
++{
++	return c ? mbedtls_ssl_get_version(&c->ssl) : "unknown";
++}
++
++const char * FAST_FUNC bb_tls_ciphersuite(bb_tls_conn *c)
++{
++	return c ? mbedtls_ssl_get_ciphersuite(&c->ssl) : "unknown";
++}
++
++void FAST_FUNC bb_tls_close(bb_tls_conn *c)
++{
++	if (!c) return;
++	mbedtls_ssl_close_notify(&c->ssl);
++	mbedtls_ssl_free(&c->ssl);
++	mbedtls_ssl_config_free(&c->conf);
++	mbedtls_x509_crt_free(&c->ca);
++	mbedtls_x509_crt_free(&c->own_cert);
++	mbedtls_pk_free(&c->own_key);
++	mbedtls_ctr_drbg_free(&c->drbg);
++	mbedtls_entropy_free(&c->entropy);
++	free(c);
++}
++
++#endif /* BB_VENDOR_MBEDTLS */
+diff --git a/libbb/Kbuild.src b/libbb/Kbuild.src
+--- a/libbb/Kbuild.src
++++ b/libbb/Kbuild.src
+@@ -223,5 +223,8 @@
+ # Unified 53-language tree-sitter registry (ast, outline, index, lua, bat, difft, ast-grep)
+ lib-y += ts_langs.o
+ 
++# Unified Mbed TLS 3.6.3 LTS engine (TLS 1.2 + 1.3, X.509/SAN, mTLS, embedded CA)
++lib-y += bb_tls.o
++
+ # Add the experimental logging functionality, only used by zcip
+ lib-$(CONFIG_ZCIP) += logenv.o
+diff --git a/libbb/appletlib.c b/libbb/appletlib.c
+--- a/libbb/appletlib.c
++++ b/libbb/appletlib.c
+@@ -1227,6 +1227,12 @@
+ #ifdef BB_VENDOR_MBEDTLS
+ 			CAP_FEATURE(ENABLE_CERT, "cert");
+ 			CAP_FEATURE(ENABLE_HTTP, "tls-verify");
++			CAP_FEATURE(1, "tls-1.3");
++			CAP_FEATURE(1, "tls-unified");
++			CAP_FEATURE(1, "tls-mtls");
++#ifdef BB_VENDOR_EMBEDDED_CA
++			CAP_FEATURE(1, "tls-embedded-ca");
++#endif
+ #endif
+ 			CAP_FEATURE(ENABLE_JOB, "job");
+ 			CAP_FEATURE(ENABLE_RUN, "run-ctl");
+@@ -1327,6 +1333,12 @@
+ #ifdef BB_VENDOR_MBEDTLS
+ 			CAP_FEATURE(ENABLE_CERT, "cert");
+ 			CAP_FEATURE(ENABLE_HTTP, "tls-verify");
++			CAP_FEATURE(1, "tls-1.3");
++			CAP_FEATURE(1, "tls-unified");
++			CAP_FEATURE(1, "tls-mtls");
++#ifdef BB_VENDOR_EMBEDDED_CA
++			CAP_FEATURE(1, "tls-embedded-ca");
++#endif
+ #endif
+ 			CAP_FEATURE(ENABLE_JOB, "job");
+ 			CAP_FEATURE(ENABLE_XML, "xml");
+diff --git a/miscutils/cert.c b/miscutils/cert.c
+--- a/miscutils/cert.c
++++ b/miscutils/cert.c
+@@ -25,6 +25,7 @@
+ //usage:     "\nExit: 0 ok/valid, 1 error/invalid, 2 usage"
+ 
+ #include "libbb.h"
++#include "bb_tls.h"
+ #include "json_write.h"
+ 
+ #ifdef BB_VENDOR_MBEDTLS
+@@ -88,12 +89,11 @@
+ static int fetch_remote_cert(const char *target, mbedtls_x509_crt *out_crt)
+ {
+ 	char *host, *colon;
+-	const char *port = "443";
+-	mbedtls_net_context net;
+-	mbedtls_ssl_context ssl;
+-	mbedtls_ssl_config conf;
+-	mbedtls_entropy_context entropy;
+-	mbedtls_ctr_drbg_context drbg;
++	int port = 443;
++	len_and_sockaddr *lsa;
++	int fd;
++	bb_tls_opts topts;
++	bb_tls_conn *conn;
+ 	const mbedtls_x509_crt *peer;
+ 	int rc = 1;
+ 
+@@ -101,40 +101,29 @@
+ 	colon = strrchr(host, ':');
+ 	if (colon && colon[1]) {
+ 		*colon = '\0';
+-		port = colon + 1;
++		port = atoi(colon + 1);
+ 	}
+-	psa_crypto_init();
+-	mbedtls_net_init(&net);
+-	mbedtls_ssl_init(&ssl);
+-	mbedtls_ssl_config_init(&conf);
+-	mbedtls_entropy_init(&entropy);
+-	mbedtls_ctr_drbg_init(&drbg);
++	lsa = host2sockaddr(host, port);
++	if (!lsa) { free(host); return 1; }
++	fd = socket(lsa->u.sa.sa_family, SOCK_STREAM, 0);
++	if (fd < 0 || connect(fd, &lsa->u.sa, lsa->len) != 0) {
++		if (fd >= 0) close(fd);
++		free(lsa); free(host);
++		return 1;
++	}
++	free(lsa);
+ 
+-	if (mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy, (const unsigned char *)"bbcert", 6) != 0)
+-		goto out;
+-	if (mbedtls_net_connect(&net, host, port, MBEDTLS_NET_PROTO_TCP) != 0)
+-		goto out;
+-	if (mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT) != 0)
+-		goto out;
+-	mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_NONE);
+-	mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
+-	if (mbedtls_ssl_setup(&ssl, &conf) != 0)
+-		goto out;
+-	mbedtls_ssl_set_hostname(&ssl, host);
+-	mbedtls_ssl_set_bio(&ssl, &net, mbedtls_net_send, mbedtls_net_recv, NULL);
+-	while (mbedtls_ssl_handshake(&ssl) != 0) {
+-		/* handshake failed */
+-		goto out;
++	memset(&topts, 0, sizeof(topts));
++	topts.host = host;
++	topts.insecure = 1;
++	conn = bb_tls_client_handshake(fd, &topts, NULL, 0);
++	if (conn) {
++		peer = bb_tls_peer_cert(conn);
++		if (peer && mbedtls_x509_crt_parse_der(out_crt, peer->raw.p, peer->raw.len) == 0)
++			rc = 0;
++		bb_tls_close(conn);
+ 	}
+-	peer = mbedtls_ssl_get_peer_cert(&ssl);
+-	if (peer && mbedtls_x509_crt_parse_der(out_crt, peer->raw.p, peer->raw.len) == 0)
+-		rc = 0;
+-out:
+-	mbedtls_ssl_free(&ssl);
+-	mbedtls_ssl_config_free(&conf);
+-	mbedtls_ctr_drbg_free(&drbg);
+-	mbedtls_entropy_free(&entropy);
+-	mbedtls_net_free(&net);
++	close(fd);
+ 	free(host);
+ 	return rc;
+ }
+@@ -191,12 +180,12 @@
+ 				json = (strcmp(argv[++k], "json") == 0);
+ 			else if (!cert_path) cert_path = argv[k];
+ 		}
+-		if (!ca_path || !cert_path) bb_show_usage();
++		if (!cert_path) bb_show_usage();
+ 		mbedtls_x509_crt_init(&ca);
+ 		mbedtls_x509_crt_init(&crt);
+-		if (mbedtls_x509_crt_parse_file(&ca, ca_path) != 0) {
++		if (bb_tls_load_ca_chain(&ca, ca_path, NULL, NULL, 0) != 0) {
+ 			mbedtls_x509_crt_free(&ca); mbedtls_x509_crt_free(&crt);
+-			bb_error_msg("cannot parse CA '%s'", ca_path);
++			bb_error_msg("cannot parse CA '%s'", ca_path ? ca_path : "(system/embedded)");
+ 			return 1;
+ 		}
+ 		if (mbedtls_x509_crt_parse_file(&crt, cert_path) != 0) {
+@@ -204,7 +193,7 @@
+ 			bb_error_msg("cannot parse cert '%s'", cert_path);
+ 			return 1;
+ 		}
+-		psa_crypto_init();
++		bb_tls_global_init();
+ 		r = mbedtls_x509_crt_verify(&crt, &ca, NULL, cn, &flags, NULL, NULL);
+ 		if (json) {
+ 			char vbuf[256] = "";
+diff --git a/miscutils/git_applet.c b/miscutils/git_applet.c
+--- a/miscutils/git_applet.c
++++ b/miscutils/git_applet.c
+@@ -36,6 +36,7 @@
+ //usage:     "\n	--version	Print version"
+ 
+ #include "git_internal.h"
++#include "bb_tls.h"
+ 
+ #ifdef BB_VENDOR_LIBGIT2
+ #ifdef BB_VENDOR_MBEDTLS
+@@ -106,8 +107,27 @@
+ 		if (access(ca_paths[i], R_OK) == 0) {
+ 			git_libgit2_opts(GIT_OPT_SET_SSL_CERT_LOCATIONS, ca_paths[i], NULL);
+ 			return;
++		}
++	}
++#ifdef BB_VENDOR_MBEDTLS
++	/* FROM scratch fallback: materialize embedded zstd Mozilla CA bundle once */
++	{
++		char *pem = NULL;
++		size_t plen = 0;
++		if (bb_tls_embedded_ca_pem(&pem, &plen) == 0) {
++			const char *tmp = getenv("TMPDIR");
++			char *ca_tmp = xasprintf("%s/bb-cacert-%d.pem", (tmp && tmp[0]) ? tmp : "/tmp", (int)getpid());
++			int fd = open(ca_tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
++			if (fd >= 0) {
++				if (full_write(fd, pem, plen) == (ssize_t)plen)
++					git_libgit2_opts(GIT_OPT_SET_SSL_CERT_LOCATIONS, ca_tmp, NULL);
++				close(fd);
++			}
++			free(ca_tmp);
++			free(pem);
+ 		}
+ 	}
++#endif
+ }
+ 
+ /* Check repository format/extensions by reading <gitdir>/config directly so
+diff --git a/miscutils/waitfor.c b/miscutils/waitfor.c
+--- a/miscutils/waitfor.c
++++ b/miscutils/waitfor.c
+@@ -39,6 +39,7 @@
+ #include <glob.h>
+ #include <sys/wait.h>
+ #include "libbb.h"
++#include "bb_tls.h"
+ #include "json_write.h"
+ 
+ enum {
+@@ -216,7 +217,7 @@
+ 		pid_t tls_pid = -1;
+ 		int iofd = fd;
+ 
+-#if ENABLE_TLS
++#if ENABLE_TLS || defined(BB_VENDOR_MBEDTLS)
+ 		if (o->is_https) {
+ 			int sp[2];
+ 			if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) {
+@@ -234,21 +235,38 @@
+ 				return 0;
+ 			}
+ 			if (tls_pid == 0) {
+-				tls_state_t *tls;
+ 				int nul;
+ 				close(sp[0]);
+-				xmove_fd(sp[1], 0);
+-				xdup2(0, 1);
+ 				nul = open("/dev/null", O_WRONLY);
+ 				if (nul >= 0) {
+ 					dup2(nul, 2);
+ 					if (nul > 2) close(nul);
+ 				}
+-				tls = new_tls_state();
+-				tls->ifd = tls->ofd = fd;
+-				tls_handshake(tls, o->host);
+-				tls_run_copy_loop(tls, TLSLOOP_EXIT_ON_LOCAL_EOF);
+-				_exit(0);
++#ifdef BB_VENDOR_MBEDTLS
++				{
++					bb_tls_opts topts;
++					bb_tls_conn *conn;
++					memset(&topts, 0, sizeof(topts));
++					topts.host = o->host;
++					topts.insecure = 1; /* readiness probe accepts self-signed local certs unless SSL_CERT_FILE verifies */
++					conn = bb_tls_client_handshake(fd, &topts, NULL, 0);
++					if (!conn) _exit(1);
++					bb_tls_proxy_loop(conn, sp[1], sp[1], 1);
++					bb_tls_close(conn);
++					_exit(0);
++				}
++#else
++				{
++					tls_state_t *tls;
++					xmove_fd(sp[1], 0);
++					xdup2(0, 1);
++					tls = new_tls_state();
++					tls->ifd = tls->ofd = fd;
++					tls_handshake(tls, o->host);
++					tls_run_copy_loop(tls, TLSLOOP_EXIT_ON_LOCAL_EOF);
++					_exit(0);
++				}
++#endif
+ 			}
+ 			close(sp[1]);
+ 			close(fd);
+@@ -449,7 +467,7 @@
+ 		o.target = opt_unix;
+ 	} else if (opt_http) {
+ 		if (strncmp(opt_http, "http://", 7) != 0
+-#if ENABLE_TLS
++#if ENABLE_TLS || defined(BB_VENDOR_MBEDTLS)
+ 		 && strncmp(opt_http, "https://", 8) != 0
+ #endif
+ 		)
+diff --git a/networking/http.c b/networking/http.c
+--- a/networking/http.c
++++ b/networking/http.c
+@@ -38,17 +38,15 @@
+ #include <sys/wait.h>
+ #include "libbb.h"
+ #include "bb_http.h"
++#include "bb_tls.h"
+ #include "json_write.h"
+-#ifdef BB_VENDOR_MBEDTLS
+-#include "mbedtls/ssl.h"
+-#include "mbedtls/x509_crt.h"
+-#include "mbedtls/entropy.h"
+-#include "mbedtls/ctr_drbg.h"
+-#include "psa/crypto.h"
+-#endif
+ 
+ static int opt_tls_insecure;
+ static const char *opt_ca_bundle;
++static const char *opt_client_cert;
++static const char *opt_client_key;
++static int opt_tls_min;
++static int opt_tls_max;
+ 
+ struct url_parts {
+ 	int is_https;
+@@ -145,119 +143,22 @@
+ static void free_resp(struct http_resp *r);
+ 
+ #ifdef BB_VENDOR_MBEDTLS
+-static int mbed_bio_send(void *ctx, const unsigned char *buf, size_t len)
+-{
+-	int fd = *(int *)ctx;
+-	ssize_t n = write(fd, buf, len);
+-	if (n < 0) return (errno == EAGAIN || errno == EINTR) ? MBEDTLS_ERR_SSL_WANT_WRITE : -1;
+-	return (int)n;
+-}
+-
+-static int mbed_bio_recv(void *ctx, unsigned char *buf, size_t len)
+-{
+-	int fd = *(int *)ctx;
+-	ssize_t n = read(fd, buf, len);
+-	if (n < 0) return (errno == EAGAIN || errno == EINTR) ? MBEDTLS_ERR_SSL_WANT_READ : -1;
+-	return (int)n;
+-}
+-
+ static void run_mbedtls_proxy(int net_fd, int local_fd, const char *host)
+ {
+-	mbedtls_ssl_context ssl;
+-	mbedtls_ssl_config conf;
+-	mbedtls_x509_crt ca;
+-	mbedtls_entropy_context entropy;
+-	mbedtls_ctr_drbg_context drbg;
+-	int loaded_ca = 0;
+-
+-	psa_crypto_init();
+-	mbedtls_ssl_init(&ssl);
+-	mbedtls_ssl_config_init(&conf);
+-	mbedtls_x509_crt_init(&ca);
+-	mbedtls_entropy_init(&entropy);
+-	mbedtls_ctr_drbg_init(&drbg);
+-
+-	if (mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy, (const unsigned char *)"bbhttp", 6) != 0)
+-		_exit(1);
+-	if (mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT) != 0)
+-		_exit(1);
+-	if (!opt_tls_insecure) {
+-		static const char *const ca_paths[] = {
+-			"/etc/ssl/cert.pem",
+-			"/etc/ssl/certs/ca-certificates.crt",
+-			"/etc/pki/tls/certs/ca-bundle.crt",
+-			"/etc/ssl/ca-bundle.pem",
+-		};
+-		if (opt_ca_bundle) {
+-			if (mbedtls_x509_crt_parse_file(&ca, opt_ca_bundle) == 0)
+-				loaded_ca = 1;
+-		} else {
+-			unsigned i;
+-			for (i = 0; i < ARRAY_SIZE(ca_paths); i++) {
+-				if (access(ca_paths[i], R_OK) == 0 && mbedtls_x509_crt_parse_file(&ca, ca_paths[i]) == 0) {
+-					loaded_ca = 1;
+-					break;
+-				}
+-			}
+-		}
+-	}
+-	if (loaded_ca && !opt_tls_insecure) {
+-		mbedtls_ssl_conf_ca_chain(&conf, &ca, NULL);
+-		mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+-	} else {
+-		mbedtls_ssl_conf_authmode(&conf, opt_ca_bundle ? MBEDTLS_SSL_VERIFY_REQUIRED : MBEDTLS_SSL_VERIFY_NONE);
+-	}
+-	mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
+-	if (mbedtls_ssl_setup(&ssl, &conf) != 0)
+-		_exit(1);
+-	mbedtls_ssl_set_hostname(&ssl, host);
+-	mbedtls_ssl_set_bio(&ssl, &net_fd, mbed_bio_send, mbed_bio_recv, NULL);
+-	{
+-		int hr;
+-		while ((hr = mbedtls_ssl_handshake(&ssl)) == MBEDTLS_ERR_SSL_WANT_READ || hr == MBEDTLS_ERR_SSL_WANT_WRITE)
+-			;
+-		if (hr != 0)
+-			_exit(1);
+-	}
+-	{
+-		struct pollfd pf[2];
+-		unsigned char buf[16384];
+-		int local_eof = 0;
+-		for (;;) {
+-			pf[0].fd = local_eof ? -1 : local_fd;
+-			pf[0].events = POLLIN;
+-			pf[0].revents = 0;
+-			pf[1].fd = net_fd;
+-			pf[1].events = POLLIN;
+-			pf[1].revents = 0;
+-			if (poll(pf, 2, 1000) < 0) {
+-				if (errno == EINTR) continue;
+-				break;
+-			}
+-			if (pf[0].fd >= 0 && (pf[0].revents & (POLLIN | POLLHUP))) {
+-				ssize_t r = read(local_fd, buf, sizeof(buf));
+-				if (r <= 0) {
+-					local_eof = 1;
+-				} else {
+-					size_t off = 0;
+-					while (off < (size_t)r) {
+-						int w = mbedtls_ssl_write(&ssl, buf + off, (size_t)r - off);
+-						if (w > 0) off += (size_t)w;
+-						else if (w != MBEDTLS_ERR_SSL_WANT_WRITE && w != MBEDTLS_ERR_SSL_WANT_READ) _exit(0);
+-					}
+-				}
+-			}
+-			if (pf[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+-				int r = mbedtls_ssl_read(&ssl, buf, sizeof(buf));
+-				if (r > 0) {
+-					if (full_write(local_fd, buf, (size_t)r) != r) break;
+-				} else if (r != MBEDTLS_ERR_SSL_WANT_READ && r != MBEDTLS_ERR_SSL_WANT_WRITE) {
+-					break;
+-				}
+-			}
+-		}
+-	}
+-	mbedtls_ssl_close_notify(&ssl);
++	bb_tls_opts topts;
++	bb_tls_conn *conn;
++	memset(&topts, 0, sizeof(topts));
++	topts.host = host;
++	topts.ca_file = opt_ca_bundle;
++	topts.cert_file = opt_client_cert;
++	topts.key_file = opt_client_key;
++	topts.insecure = opt_tls_insecure;
++	topts.min_version = opt_tls_min;
++	topts.max_version = opt_tls_max;
++	conn = bb_tls_client_handshake(net_fd, &topts, NULL, 0);
++	if (!conn) _exit(1);
++	bb_tls_proxy_loop(conn, local_fd, local_fd, 0);
++	bb_tls_close(conn);
+ 	_exit(0);
+ }
+ #endif
+@@ -280,7 +181,7 @@
+ 	memset(resp, 0, sizeof(*resp));
+ 	if (parse_url(url, &u) != 0)
+ 		return -2;
+-#if !ENABLE_TLS
++#if !ENABLE_TLS && !defined(BB_VENDOR_MBEDTLS)
+ 	if (u.is_https) {
+ 		free_url(&u);
+ 		return -3;
+@@ -612,10 +513,28 @@
+ 				opt_tls_insecure = 1;
+ 				continue;
+ 			}
+-			if (strcmp(argv[i], "--ca-bundle") == 0 && argv[i + 1]) {
++			if ((strcmp(argv[i], "--ca-bundle") == 0 || strcmp(argv[i], "--cacert") == 0) && argv[i + 1]) {
+ 				opt_ca_bundle = argv[++i];
+ 				continue;
+ 			}
++			if (strcmp(argv[i], "--cert") == 0 && argv[i + 1]) {
++				opt_client_cert = argv[++i];
++				continue;
++			}
++			if (strcmp(argv[i], "--key") == 0 && argv[i + 1]) {
++				opt_client_key = argv[++i];
++				continue;
++			}
++			if (strcmp(argv[i], "--tls-min") == 0 && argv[i + 1]) {
++				const char *v = argv[++i];
++				opt_tls_min = (strstr(v, "1.3") || strcmp(v, "13") == 0) ? 13 : 12;
++				continue;
++			}
++			if (strcmp(argv[i], "--tls-max") == 0 && argv[i + 1]) {
++				const char *v = argv[++i];
++				opt_tls_max = (strstr(v, "1.2") || strcmp(v, "12") == 0) ? 12 : 13;
++				continue;
++			}
+ 			argv[j++] = argv[i];
+ 		}
+ 		argv[j] = NULL;
+diff --git a/networking/nc.c b/networking/nc.c
+--- a/networking/nc.c
++++ b/networking/nc.c
+@@ -54,6 +54,7 @@
+ //kbuild:lib-$(CONFIG_NETCAT) += nc.o
+ 
+ #include "libbb.h"
++#include "bb_tls.h"
+ #include "common_bufsiz.h"
+ #if ENABLE_NC_110_COMPAT
+ # include "nc_bloaty.c"
+diff --git a/networking/nc_bloaty.c b/networking/nc_bloaty.c
+--- a/networking/nc_bloaty.c
++++ b/networking/nc_bloaty.c
+@@ -56,7 +56,8 @@
+  *   exchange their data _and exit_ instead of being stuck.
+  */
+ 
+-/* done in nc.c: #include "libbb.h" */
++/* done in nc.c: #include "libbb.h"
++#include "bb_tls.h" */
+ 
+ //usage:#if ENABLE_NC_110_COMPAT
+ //usage:
+@@ -747,6 +748,10 @@
+ 	int x;
+ 	unsigned cnt_l = 0;
+ 	unsigned o_lport = 0;
++#ifdef BB_VENDOR_MBEDTLS
++	int opt_ssl = 0, opt_ssl_verify = 0;
++	const char *opt_ssl_ca = NULL, *opt_ssl_cert = NULL, *opt_ssl_key = NULL, *opt_ssl_sni = NULL;
++#endif
+ 	//bbox: always Single=1
+ 	//nc-1.10 allows "nc HOST PORT1 PORT2..."
+ 	//and "nc HOST PORT1-PORT2..." forms, in which cases
+@@ -794,6 +799,22 @@
+ 	proggie = NULL;
+  e_found:
+ 
++#ifdef BB_VENDOR_MBEDTLS
++	{
++		int ai, aj = 1;
++		for (ai = 1; argv[ai]; ai++) {
++			if (strcmp(argv[ai], "--ssl") == 0) { opt_ssl = 1; continue; }
++			if (strcmp(argv[ai], "--ssl-verify") == 0) { opt_ssl = 1; opt_ssl_verify = 1; continue; }
++			if (strcmp(argv[ai], "--ssl-cacert") == 0 && argv[ai + 1]) { opt_ssl = 1; opt_ssl_verify = 1; opt_ssl_ca = argv[++ai]; continue; }
++			if (strcmp(argv[ai], "--ssl-cert") == 0 && argv[ai + 1]) { opt_ssl = 1; opt_ssl_cert = argv[++ai]; continue; }
++			if (strcmp(argv[ai], "--ssl-key") == 0 && argv[ai + 1]) { opt_ssl = 1; opt_ssl_key = argv[++ai]; continue; }
++			if (strcmp(argv[ai], "--ssl-servername") == 0 && argv[ai + 1]) { opt_ssl = 1; opt_ssl_sni = argv[++ai]; continue; }
++			argv[aj++] = argv[ai];
++		}
++		argv[aj] = NULL;
++	}
++#endif
++
+ 	// -g -G -t -r deleted, unimplemented -a deleted too
+ 	getopt32(argv, "^"
+ 		"np:s:ubvw:+"/* -w N */ IF_NC_SERVER("lk")
+@@ -909,6 +930,26 @@
+ 		if (x == 0) {                        /* Yow, are we OPEN YET?! */
+ 			if (o_verbose)
+ 				fprintf(stderr, "%s (%s) open\n", argv[0], themdotted);
++#ifdef BB_VENDOR_MBEDTLS
++			if (opt_ssl) {
++				bb_tls_opts topts;
++				bb_tls_conn *conn;
++				char errbuf[256] = "";
++				memset(&topts, 0, sizeof(topts));
++				topts.host = opt_ssl_sni ? opt_ssl_sni : argv[0];
++				topts.ca_file = opt_ssl_ca;
++				topts.cert_file = opt_ssl_cert;
++				topts.key_file = opt_ssl_key;
++				topts.insecure = opt_ssl_verify ? 0 : 1;
++				conn = bb_tls_client_handshake(netfd, &topts, errbuf, sizeof(errbuf));
++				if (!conn)
++					bb_error_msg_and_die("nc --ssl: %s", errbuf[0] ? errbuf : "handshake failed");
++				if (!o_zero)
++					bb_tls_proxy_loop(conn, STDIN_FILENO, STDOUT_FILENO, 0);
++				bb_tls_close(conn);
++				return 0;
++			}
++#endif
+ 			if (proggie)                        /* exec is valid for outbound, too */
+ 				doexec(proggie);
+ 			if (!o_zero)
+diff --git a/networking/ssl_client.c b/networking/ssl_client.c
+--- a/networking/ssl_client.c
++++ b/networking/ssl_client.c
+@@ -1,107 +1,148 @@
+ /*
+  * Copyright (C) 2017 Denys Vlasenko
++ * Unified Mbed TLS 3.6.3 LTS backend (TLS 1.2 + 1.3, X.509/SAN verify, mTLS).
+  *
+  * Licensed under GPLv2, see file LICENSE in this source tree.
+  */
+ //config:config SSL_CLIENT
+-//config:	bool "ssl_client (28 kb)"
++//config:	bool "ssl_client (TLS 1.2/1.3 client tunnel)"
+ //config:	default y
+-//config:	select TLS
+ //config:	help
+-//config:	This tool pipes data to/from a socket, TLS-encrypting it.
++//config:	This tool pipes data to/from a socket, TLS-encrypting it using
++//config:	embedded Mbed TLS 3.6 (TLS 1.2 + 1.3, X.509 verification, mTLS).
+ 
+ //applet:IF_SSL_CLIENT(APPLET(ssl_client, BB_DIR_USR_BIN, BB_SUID_DROP))
+ 
+ //kbuild:lib-$(CONFIG_SSL_CLIENT) += ssl_client.o
+ 
+ //usage:#define ssl_client_trivial_usage
+-//usage:       "[-n SNI] { -s FD [-r FD] | HOST | -e PROG ARGS }"
+-//usage:#define ssl_client_full_usage ""
++//usage:       "[-k] [-n SNI] [-C CAFILE] [-c CERT] [-K KEY] { -s FD [-r FD] | HOST[:PORT] | -e PROG ARGS }"
++//usage:#define ssl_client_full_usage "\n\n"
++//usage:       "TLS 1.2/1.3 client tunnel backed by embedded Mbed TLS 3.6\n"
++//usage:     "\n	-k		Skip peer certificate verification"
++//usage:     "\n	-n SNI		Server Name Indication / hostname to verify"
++//usage:     "\n	-C CAFILE	CA certificate PEM bundle"
++//usage:     "\n	-c CERT		Client certificate PEM (mTLS)"
++//usage:     "\n	-K KEY		Client private key PEM (mTLS)"
++//usage:     "\n	-s FD		Socket FD (default: connect to HOST)"
++//usage:     "\n	-r FD		Separate read FD"
++//usage:     "\n	-e PROG ARGS	Talk TLS over pipes to PROG"
+ 
+ #include "libbb.h"
++#include "bb_tls.h"
+ 
+ int ssl_client_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int ssl_client_main(int argc UNUSED_PARAM, char **argv)
+ {
+-	int exit_if_stdin_closed;
+-	tls_state_t *tls;
+-	const char *sni = NULL;
++	int exit_if_stdin_closed = 0;
++	int sfd = -1, rfd = -1;
++	const char *sni = NULL, *ca_file = NULL, *cert_file = NULL, *key_file = NULL;
+ 	int opt;
+ 	enum {
+ 		OPT_s = (1 << 0),
+ 		OPT_r = (1 << 1),
+ 		OPT_n = (1 << 2),
+ 		OPT_e = (1 << 3),
++		OPT_k = (1 << 4),
++		OPT_C = (1 << 5),
++		OPT_c = (1 << 6),
++		OPT_K = (1 << 7),
+ 	};
+ 
+-	// INIT_G();
+-	tls = new_tls_state();
+-
+-	/* "+": stop on first non-option */
+-	opt = getopt32(argv, "^+" "s:+r:+n:e" "\0"
+-		"e--s:e--r:s--e:r--e", &tls->ofd, &tls->ifd, &sni
++	opt = getopt32(argv, "^+" "s:+r:+n:ekC:c:K:" "\0"
++		"e--s:e--r:s--e:r--e",
++		&sfd, &rfd, &sni, &ca_file, &cert_file, &key_file
+ 	);
+ 	argv += optind;
+ 
+ 	if (opt & OPT_e) {
+-		/* -e PROG: run PROG and talk TLS to its stdin/stdout */
+-		// Talk to local HTTP server behind local TLS server:
+-		// printf "GET / HTTP/1.1\r\n\r\n" | ssl_client -e ssl_server -d PRIVKEY.der -e httpd -i
+-		struct fd_pair to_prog;
+-		struct fd_pair from_prog;
+-
++		struct fd_pair to_prog, from_prog;
+ 		pid_t pid;
+-
+-		if (!argv[0])
+-			bb_show_usage();
+-
++		if (!argv[0]) bb_show_usage();
+ 		xpiped_pair(to_prog);
+ 		xpiped_pair(from_prog);
+-
+ 		pid = xvfork();
+ 		if (pid == 0) {
+-			/* Child: run the program */
+-
+-			/* NB: close _first_, then move fds! */
+ 			close(to_prog.wr);
+ 			close(from_prog.rd);
+ 			xmove_fd(to_prog.rd, STDIN_FILENO);
+ 			xmove_fd(from_prog.wr, STDOUT_FILENO);
+-
+ 			BB_EXECVP_or_die(argv);
+ 		}
+-
+-		/* Parent: close child ends of pipes */
+ 		close(to_prog.rd);
+ 		close(from_prog.wr);
+-
+-		tls->ofd = to_prog.wr;   /* write to program's stdin */
+-		tls->ifd = from_prog.rd; /* read from program's stdout */
+-
+-	} else if (!(opt & (OPT_s|OPT_r))) {
+-		/* Not -e/-s/-r: connect to HOST */
+-		// Talk to kernel.org:
+-		// printf "GET / HTTP/1.1\r\nHost: kernel.org\r\n\r\n" | ssl_client kernel.org
+-		if (!argv[0] || argv[1])
+-			bb_show_usage();
+-		if (!sni)
+-			sni = argv[0];
+-		tls->ifd = tls->ofd = create_and_connect_stream_or_die(argv[0], 443);
+-
+-	} else {
+-		/* -s FD [-r FD] */
+-		if (!(opt & OPT_s) || argv[0])
+-			bb_show_usage();
+-		if (!(opt & OPT_r)) {
+-			/* -r FD defaults to -s FD */
+-			tls->ifd = tls->ofd;
++		sfd = to_prog.wr;
++		rfd = from_prog.rd;
++	} else if (!(opt & (OPT_s | OPT_r))) {
++		char *host, *colon;
++		int port = 443;
++		if (!argv[0] || argv[1]) bb_show_usage();
++		host = xstrdup(argv[0]);
++		colon = strrchr(host, ':');
++		if (colon && colon[1]) {
++			*colon = '\0';
++			port = atoi(colon + 1);
+ 		}
++		if (!sni) sni = host;
++		sfd = rfd = create_and_connect_stream_or_die(host, port);
++		exit_if_stdin_closed = 0;
++	} else {
++		if (argv[0]) bb_show_usage();
++		if (!(opt & OPT_r)) rfd = sfd;
++		if (!(opt & OPT_s)) sfd = rfd;
+ 	}
+ 
+-	tls_handshake(tls, sni);
+-
+-	exit_if_stdin_closed = (opt & OPT_s) ? TLSLOOP_EXIT_ON_LOCAL_EOF : 0;
+-	tls_run_copy_loop(tls, /*flags*/ exit_if_stdin_closed);
+-
+-	return EXIT_SUCCESS;
++#ifdef BB_VENDOR_MBEDTLS
++	{
++		bb_tls_opts topts;
++		bb_tls_conn *conn;
++		char errbuf[256] = "";
++		memset(&topts, 0, sizeof(topts));
++		topts.host = sni;
++		topts.ca_file = ca_file;
++		topts.cert_file = cert_file;
++		topts.key_file = key_file;
++		/* If invoked with -e (local pipe to ssl_server) without -C, keep -k ergonomics unless -C was given */
++		topts.insecure = (opt & OPT_k) ? 1 : ((opt & OPT_e) && !ca_file ? 1 : 0);
++		if (sfd != rfd) {
++			/* Pipe mode (-e or split -s/-r): bridge via socketpair so bb_tls gets one bidirectional fd */
++			int sp[2];
++			pid_t ppid;
++			if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0)
++				bb_simple_perror_msg_and_die("socketpair");
++			ppid = xfork();
++			if (ppid == 0) {
++				struct pollfd pf[2];
++				unsigned char buf[16384];
++				close(sp[0]);
++				for (;;) {
++					pf[0].fd = rfd; pf[0].events = POLLIN; pf[0].revents = 0;
++					pf[1].fd = sp[1]; pf[1].events = POLLIN; pf[1].revents = 0;
++					if (poll(pf, 2, 1000) < 0) { if (errno == EINTR) continue; break; }
++					if (pf[0].revents & (POLLIN | POLLHUP)) {
++						ssize_t n = read(rfd, buf, sizeof(buf));
++						if (n <= 0 || full_write(sp[1], buf, (size_t)n) != n) break;
++					}
++					if (pf[1].revents & (POLLIN | POLLHUP)) {
++						ssize_t n = read(sp[1], buf, sizeof(buf));
++						if (n <= 0 || full_write(sfd, buf, (size_t)n) != n) break;
++					}
++				}
++				_exit(0);
++			}
++			close(sp[1]);
++			close(sfd);
++			close(rfd);
++			sfd = sp[0];
++		}
++		conn = bb_tls_client_handshake(sfd, &topts, errbuf, sizeof(errbuf));
++		if (!conn)
++			bb_error_msg_and_die("ssl_client: %s", errbuf[0] ? errbuf : "handshake failed");
++		bb_tls_proxy_loop(conn, STDIN_FILENO, STDOUT_FILENO, exit_if_stdin_closed);
++		bb_tls_close(conn);
++		return EXIT_SUCCESS;
++	}
++#else
++	bb_simple_error_msg_and_die("ssl_client requires embedded Mbed TLS");
++#endif
+ }
+diff --git a/networking/ssl_server.c b/networking/ssl_server.c
+--- a/networking/ssl_server.c
++++ b/networking/ssl_server.c
+@@ -1,121 +1,96 @@
+ /*
++ * Inetd-style TLS 1.2/1.3 server backed by embedded Mbed TLS 3.6.3 LTS.
++ * Supports combined PEM (-f), split cert/key (-c/-K), and mTLS (-C CLIENT_CA).
++ *
+  * Licensed under GPLv2, see file LICENSE in this source tree.
+  */
+ //config:config SSL_SERVER
+-//config:	bool "ssl_server (test TLS server)"
++//config:	bool "ssl_server (TLS 1.2/1.3 inetd server)"
+ //config:	default y
+-//config:	select TLS
+ //config:	help
+-//config:	inetd-style TLS server. Stdin/stdout are already connected
+-//config:	to an accepted TCP socket.
++//config:	Inetd-style TLS 1.2/1.3 server backed by embedded Mbed TLS 3.6.
++//config:	Stdin/stdout are connected to an accepted TCP socket.
+ 
+ //applet:IF_SSL_SERVER(APPLET(ssl_server, BB_DIR_USR_BIN, BB_SUID_DROP))
+ 
+ //kbuild:lib-$(CONFIG_SSL_SERVER) += ssl_server.o
+ 
+ //usage:#define ssl_server_trivial_usage
+-//usage:       "-f PRIVKEY_CERT.pem PROG ARGS"
+-//usage:#define ssl_server_full_usage ""
+-//usage:       "Inetd-style TLS server\n"
+-//usage:     "\n	-f PEMFILE	HAProxy-style CRT file"
+-/*
+-# Generate RSA key and certificate
+-openssl req -x509 -newkey rsa:4096 \
+-	-keyout $HOSTNAME-rsa.key \
+-	-out $HOSTNAME-rsa.crt \
+-	-sha256 -days 9999 -nodes \
+-	-subj /CN=$HOSTNAME \
+-	-addext "subjectAltName=DNS:$HOSTNAME"
+-# Generate ECDSA key and certificate
+-openssl genpkey -algorithm EC \
+-	-pkeyopt ec_paramgen_curve:prime256v1 \
+-	-out $HOSTNAME-ecdsa.key
+-fopenssl req -new -x509 \
+-        -key $HOSTNAME-ecdsa.key \
+-        -out $HOSTNAME-ecdsa.crt \
+-        -sha256 -days 9999 \
+-        -subj "/CN=$HOSTNAME" \
+-        -addext "subjectAltName=DNS:$HOSTNAME"
+-# Concatenate all these files into PRIVKEY_CERT.pem
+-{	cat $HOSTNAME-rsa.key
+-	cat $HOSTNAME-rsa.crt
+-	cat $HOSTNAME-ecdsa.key
+-	cat $HOSTNAME-ecdsa.crt
+-} >PRIVKEY_CERT.pem
+-*/
++//usage:       "[-v] {-f PEMFILE | -c CERT -K KEY} [-C CLIENT_CA] PROG [ARGS...]"
++//usage:#define ssl_server_full_usage "\n\n"
++//usage:       "Inetd-style TLS 1.2/1.3 server backed by embedded Mbed TLS 3.6\n"
++//usage:     "\n	-f PEMFILE	Combined certificate + private key PEM"
++//usage:     "\n	-c CERT		Server certificate PEM/DER"
++//usage:     "\n	-K KEY		Server private key PEM/DER"
++//usage:     "\n	-C CLIENT_CA	Require client certificate signed by CA (mTLS)"
++//usage:     "\n	-v		Verbose (log TLS version and ciphersuite)"
++
+ #include "libbb.h"
++#include "bb_tls.h"
+ 
+-/* TLS server applet.
+- *
+- * To generate a test RSA certificate and key:
+- * openssl req -x509 -newkey rsa:2048 -days 9999 -nodes \
+- *     -subj '/CN=localhost' \
+- *     -out cert.pem -keyout privkey.pem
+- * Convert to DER format:
+- * openssl x509 -in cert.pem -outform DER -out cert.der
+- * openssl rsa -in privkey.pem -outform DER -out privkey.der
+- *
+- * Run the server:
+- * tcpsvd 127.0.0.1 4433 ssl_server -p privkey.der -c cert.der -e echo 'Hello world'
+- *
+- * Test with:
+- * openssl s_client -connect localhost:4433
+- */
+ int ssl_server_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int ssl_server_main(int argc UNUSED_PARAM, char **argv)
+ {
+-	struct fd_pair to_prog;
+-	struct fd_pair from_prog;
++	struct fd_pair to_prog, from_prog;
+ 	pid_t pid;
+-	tls_state_t *tls;
+-	const char *pem_file;
++	const char *pem_file = NULL, *cert_file = NULL, *key_file = NULL, *client_ca = NULL;
+ 	unsigned opt;
++	int net_fd;
+ 
+-	tls = new_tls_state();
+-
+-	/* "+": stop on first non-option */
+-	opt = getopt32(argv, "+""vf:",
+-		&pem_file
+-	);
++	opt = getopt32(argv, "+" "vf:c:K:C:", &pem_file, &cert_file, &key_file, &client_ca);
+ 	argv += optind;
+-	if (!argv[0] || !(opt & 2))
++	if (!argv[0] || (!pem_file && !cert_file))
+ 		bb_show_usage();
+ 
+-	/* In inetd mode, stdin/stdout are the socket.
+-	 * But tls_run_copy_loop() needs *non-TLS* fds on STDIN and STDOUT.
+-	 * Shuffle them.
+-	 */
+-	xdup2(STDIN_FILENO, 3);
+-	xdup2(STDOUT_FILENO, 4);
+-	tls->ifd = 3;
+-	tls->ofd = 4;
++	/* Stdin/stdout are the accepted TCP socket in inetd/tcpsvd mode */
++	net_fd = dup(STDIN_FILENO);
++	if (net_fd < 0) bb_simple_perror_msg_and_die("dup");
+ 
+-	/* This can abort on errors */
+-	tls_handshake_as_server(tls, pem_file);
++#ifdef BB_VENDOR_MBEDTLS
++	{
++		bb_tls_opts topts;
++		bb_tls_conn *conn;
++		char errbuf[256] = "";
+ 
+-	/* Run PROG, wrap its data in TLS and I/O to socket */
+-	xpiped_pair(to_prog);
+-	xpiped_pair(from_prog);
+-	pid = xvfork();
+-	if (pid == 0) {
+-		/* Child: run the program */
++		memset(&topts, 0, sizeof(topts));
++		topts.cert_file = cert_file ? cert_file : pem_file;
++		topts.key_file = key_file ? key_file : pem_file;
++		if (client_ca && client_ca[0]) {
++			topts.ca_file = client_ca;
++			topts.verify_client = 2; /* MBEDTLS_SSL_VERIFY_REQUIRED */
++		}
+ 
+-		/* NB: close _first_, then move fds! */
+-		close(to_prog.wr);
+-		close(from_prog.rd);
+-		xmove_fd(to_prog.rd, STDIN_FILENO);
+-		xmove_fd(from_prog.wr, STDOUT_FILENO);
++		conn = bb_tls_server_handshake(net_fd, &topts, errbuf, sizeof(errbuf));
++		if (!conn)
++			bb_error_msg_and_die("ssl_server: %s", errbuf[0] ? errbuf : "handshake failed");
+ 
+-		BB_EXECVP_or_die(argv);
+-	}
+-	/* Parent: close child ends of pipes */
+-	close(to_prog.rd);
+-	close(from_prog.wr);
++		if (opt & 1) {
++			fprintf(stderr, "ssl_server: %s %s\n",
++				bb_tls_version_str(conn), bb_tls_ciphersuite(conn));
++		}
+ 
+-	/* tls_run_copy_loop() needs non-TLS fds on STDIN and STDOUT */
+-	xmove_fd(from_prog.rd, STDIN_FILENO);
+-	xmove_fd(to_prog.wr, STDOUT_FILENO);
+-	tls_run_copy_loop(tls, /*flags*/ TLSLOOP_EXIT_ON_LOCAL_EOF);
++		xpiped_pair(to_prog);
++		xpiped_pair(from_prog);
++		pid = xvfork();
++		if (pid == 0) {
++			close(net_fd);
++			close(to_prog.wr);
++			close(from_prog.rd);
++			xmove_fd(to_prog.rd, STDIN_FILENO);
++			xmove_fd(from_prog.wr, STDOUT_FILENO);
++			BB_EXECVP_or_die(argv);
++		}
++		close(to_prog.rd);
++		close(from_prog.wr);
+ 
+-	return EXIT_SUCCESS;
++		bb_tls_proxy_loop(conn, from_prog.rd, to_prog.wr, 1);
++		bb_tls_close(conn);
++		close(from_prog.rd);
++		close(to_prog.wr);
++		close(net_fd);
++		return EXIT_SUCCESS;
++	}
++#else
++	bb_simple_error_msg_and_die("ssl_server requires embedded Mbed TLS");
++#endif
+ }
+diff --git a/networking/wget.c b/networking/wget.c
+--- a/networking/wget.c
++++ b/networking/wget.c
+@@ -54,12 +54,12 @@
+ //config:	will work in addition to -T.
+ //config:
+ //config:config FEATURE_WGET_HTTPS
+-//config:	bool "Support HTTPS using internal TLS code"
++//config:	bool "Support HTTPS using unified Mbed TLS"
+ //config:	default y
+ //config:	depends on WGET
+-//config:	select TLS
+ //config:	help
+-//config:	wget will use internal TLS code to connect to https:// URLs.
++//config:	wget uses embedded Mbed TLS 3.6 (TLS 1.2 + 1.3, X.509/SAN verification,
++//config:	mTLS, embedded CA bundle) for https:// URLs.
+ //config:	It also enables FTPS support, but it's not well tested yet.
+ //config:	Note:
+ //config:	On NOMMU machines, ssl_helper applet should be available
+@@ -174,7 +174,12 @@
+ //usage:     "\n	-Y on/off	Use proxy"
+ 
+ #include "libbb.h"
++#include "bb_tls.h"
+ 
++static const char *wget_ca_file;
++static const char *wget_cert_file;
++static const char *wget_key_file;
++
+ #if 0
+ # define log_io(...) bb_error_msg(__VA_ARGS__)
+ # define SENDFMT(fp, fmt, ...) \
+@@ -789,17 +794,11 @@
+ 	int pid;
+ 	char *servername, *p;
+ 
+-	if (!(option_mask32 & WGET_OPT_NO_CHECK_CERT)) {
+-		option_mask32 |= WGET_OPT_NO_CHECK_CERT;
+-		bb_simple_error_msg("note: TLS certificate validation not implemented");
+-	}
+-
+ 	servername = xstrdup(host);
+ 	p = strrchr(servername, ':');
+ 	if (p) *p = '\0';
+ 
+ 	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0)
+-		/* Kernel can have AF_UNIX support disabled */
+ 		bb_simple_perror_msg_and_die("socketpair");
+ 
+ 	fflush_all();
+@@ -807,6 +806,25 @@
+ 	if (pid == 0) {
+ 		/* Child */
+ 		close(sp[0]);
++#ifdef BB_VENDOR_MBEDTLS
++		{
++			bb_tls_opts topts;
++			bb_tls_conn *conn;
++			char errbuf[256] = "";
++			memset(&topts, 0, sizeof(topts));
++			topts.host = servername;
++			topts.ca_file = wget_ca_file;
++			topts.cert_file = wget_cert_file;
++			topts.key_file = wget_key_file;
++			topts.insecure = (option_mask32 & WGET_OPT_NO_CHECK_CERT) ? 1 : 0;
++			conn = bb_tls_client_handshake(network_fd, &topts, errbuf, sizeof(errbuf));
++			if (!conn)
++				bb_error_msg_and_die("wget: %s", errbuf[0] ? errbuf : "TLS handshake failed");
++			bb_tls_proxy_loop(conn, sp[1], sp[1], (flags & TLSLOOP_EXIT_ON_LOCAL_EOF) ? 1 : 0);
++			bb_tls_close(conn);
++			_exit(0);
++		}
++#else
+ 		xmove_fd(sp[1], 0);
+ 		xdup2(0, 1);
+ 		if (BB_MMU) {
+@@ -815,21 +833,9 @@
+ 			tls_handshake(tls, servername);
+ 			tls_run_copy_loop(tls, flags);
+ 			exit(0);
+-		} else {
+-			char *argv[6];
+-
+-			xmove_fd(network_fd, 3);
+-			argv[0] = (char*)"ssl_client";
+-			argv[1] = (char*)"-s3";
+-			//TODO: if (!is_ip_address(servername))...
+-			argv[2] = (char*)"-n";
+-			argv[3] = servername;
+-			argv[4] = (flags & TLSLOOP_EXIT_ON_LOCAL_EOF ? (char*)"-e" : NULL);
+-			argv[5] = NULL;
+-			BB_EXECVP(argv[0], argv);
+-			bb_perror_msg_and_die("can't execute '%s'", argv[0]);
+-		}
+-		/* notreached */
++		}
++		_exit(1);
++#endif
+ 	}
+ 
+ 	/* Parent */
+@@ -1218,7 +1224,12 @@
+ 		int status;
+ 
+ 		/* Open socket to http(s) server */
+-#if ENABLE_FEATURE_WGET_OPENSSL
++#if defined(BB_VENDOR_MBEDTLS) && ENABLE_FEATURE_WGET_HTTPS
++		/* Unified embedded Mbed TLS 3.6 (hermetic, TLS 1.2+1.3, verified X.509/SAN, mTLS) */
++		sfp = open_socket(lsa);
++		if (server.protocol == P_HTTPS)
++			spawn_ssl_client(server.host, fileno(sfp), /*flags*/ 0);
++#elif ENABLE_FEATURE_WGET_OPENSSL
+ 		/* openssl (and maybe internal TLS) support is configured */
+ 		if (server.protocol == P_HTTPS) {
+ 			/* openssl-based helper
+@@ -1589,6 +1600,21 @@
+ #endif
+ 	G.proxy_flag = "on";   /* use proxies if env vars are set */
+ 	G.user_agent = "Wget"; /* "User-Agent" header field */
++
++	/* Pre-parse TLS options (--ca-certificate, --certificate, --private-key) */
++	{
++		int i, j = 1;
++		for (i = 1; argv[i]; i++) {
++			if (strncmp(argv[i], "--ca-certificate=", 17) == 0) { wget_ca_file = argv[i] + 17; continue; }
++			if (strcmp(argv[i], "--ca-certificate") == 0 && argv[i + 1]) { wget_ca_file = argv[++i]; continue; }
++			if (strncmp(argv[i], "--certificate=", 14) == 0) { wget_cert_file = argv[i] + 14; continue; }
++			if (strcmp(argv[i], "--certificate") == 0 && argv[i + 1]) { wget_cert_file = argv[++i]; continue; }
++			if (strncmp(argv[i], "--private-key=", 14) == 0) { wget_key_file = argv[i] + 14; continue; }
++			if (strcmp(argv[i], "--private-key") == 0 && argv[i + 1]) { wget_key_file = argv[++i]; continue; }
++			argv[j++] = argv[i];
++		}
++		argv[j] = NULL;
++	}
+ 
+ 	GETOPT32(argv, "^"
+ 		"cqSO:o:P:Y:U:T:+"

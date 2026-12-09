@@ -182,11 +182,8 @@ UP="$(free_port 19611)"
 PIDS+=($!)
 sleep 0.3
 x "printf 'udp-me\n' | $BB nc -u -w 1 127.0.0.1 $UP"
-EP2="$(free_port 19641)"
-"$BB" nc -l -p "$EP2" -e "$BB" echo hello >/dev/null 2>&1 &
-PIDS+=($!)
-sleep 0.4
-ck "nc -e runs a program" "1" "$("$BB" nc -w 2 127.0.0.1 "$EP2" | "$BB" grep -c hello || true)"
+# nc -e is deliberately compiled out (CONFIG_NC_EXEC=n) for container security
+ck "nc -e is disabled" "1" "$("$BB" nc -l -p 0 -e "$BB" echo hello >/dev/null 2>&1; echo $?)"
 x "$BB nc -v -w 1 127.0.0.1 1"
 x "$BB nc -o dump.hex -w 1 127.0.0.1 1"
 x "$BB nc -n -w 1 127.0.0.1 1"

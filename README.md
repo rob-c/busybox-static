@@ -4,10 +4,11 @@ Statically linked [busybox](https://busybox.net) built from **upstream git maste
 (1.39.0.git)** for Linux and macOS — tuned for **ultra-low latency**, **macOS ↔ Linux
 flag parity**, and **agent/automation workflows** in one self-contained binary.
 
-**Project release: `0.9.0`** (see [VERSION](VERSION) and [CHANGELOG.md](CHANGELOG.md)) —
-58 incremental patches (`patches/0001`–`0058`) plus 7 statically linked GPLv2-compatible
+**Project release: `0.10.0`** (see [VERSION](VERSION) and [CHANGELOG.md](CHANGELOG.md)) —
+84 incremental patches (`patches/0001`–`0084`) plus 10 statically linked GPLv2-compatible
 C libraries (Lua 5.4.7, SQLite 3.49.1, zstd 1.5.7, PCRE2 10.45, tree-sitter 0.25.3 with
-14 language grammars, libyaml 0.2.5, and Mbed TLS 3.6.3 LTS).
+53 language grammars, libyaml 0.2.5, Mbed TLS 3.6.3 LTS, jq 1.7.1, samurai 1.2, and
+libgit2 1.9.7).
 
 > **New here?** Read **[What `busybox-static` Does Better Than Stock BusyBox & System Tools](docs/CAPABILITIES-VS-STOCK.md)**
 > for measured head-to-head benchmarks and feature comparisons, and **[Applets & Recipes](docs/APPLETS-AND-RECIPES.md)**
@@ -15,13 +16,13 @@ C libraries (Lua 5.4.7, SQLite 3.49.1, zstd 1.5.7, PCRE2 10.45, tree-sitter 0.25
 
 | target | format | link | applets | runs on |
 |---|---|---|---|---|
-| `linux-amd64` | ELF x86-64 | **fully static** (musl, 0 `NEEDED`) | 459 | any Linux kernel (`FROM scratch` ready) |
-| `linux-arm64` | ELF aarch64 | **fully static** (musl, 0 `NEEDED`) | 459 | any Linux kernel (`FROM scratch` ready) |
-| `darwin-arm64` | Mach-O arm64 | **libSystem only** (5 dyld inits; lazy `IOKit`) | 310 | **every Apple Silicon Mac (11.0+)** |
-| `darwin-amd64` | Mach-O x86-64 | **libSystem only** (lazy `IOKit`) | 310 | **every Intel Mac (10.13+) + Rosetta** |
-| `darwin-universal` | universal2 (both) | **libSystem only** (lazy `IOKit`) | 310 | **every Mac, one file** |
-| `darwin-arm64-pure` | Mach-O arm64 | **libSystem only** (no `dlopen`) | 307 | every Apple Silicon Mac (11.0+) |
-| `darwin-amd64-pure` | Mach-O x86-64 | **libSystem only** (no `dlopen`) | 307 | every Intel Mac (10.13+) |
+| `linux-amd64` | ELF x86-64 | **fully static** (musl, 0 `NEEDED`) | 477 | any Linux kernel (`FROM scratch` ready) |
+| `linux-arm64` | ELF aarch64 | **fully static** (musl, 0 `NEEDED`) | 477 | any Linux kernel (`FROM scratch` ready) |
+| `darwin-arm64` | Mach-O arm64 | **libSystem only** (5 dyld inits; lazy `IOKit`/`Security`) | 329 | **every Apple Silicon Mac (11.0+)** |
+| `darwin-amd64` | Mach-O x86-64 | **libSystem only** (lazy `IOKit`/`Security`) | 329 | **every Intel Mac (10.13+) + Rosetta** |
+| `darwin-universal` | universal2 (both) | **libSystem only** (lazy `IOKit`/`Security`) | 329 | **every Mac, one file** |
+| `darwin-arm64-pure` | Mach-O arm64 | **libSystem only** (no `dlopen`) | 326 | every Apple Silicon Mac (11.0+) |
+| `darwin-amd64-pure` | Mach-O x86-64 | **libSystem only** (no `dlopen`) | 326 | every Intel Mac (10.13+) |
 
 Since 0.9.0 (`patches/0050`), **even the full Darwin builds link `/usr/lib/libSystem.B.dylib`
 alone** — `iostat` and `lsblk` lazy-`dlopen()` `IOKit` and `CoreFoundation` on first use
@@ -34,12 +35,15 @@ at compile time so they never call `dlopen()` at all.
 
 ## Why this build exists (highlights)
 
-- **One binary, 64 `--caps` features, 7 embedded C engines:** full POSIX userland +
-  supervised execution (`run`/`log`/`job`/`waitfor`/`brief`), version-guarded atomic edits
-  (`peek`/`replace`/`writefile`/`checkpoint`/`snapshot`), tree-sitter AST & FTS5 code index
-  (`ast`/`outline`/`index`/`search`/`codestat`), structured data (`json`+gron, `yaml`,
-  `toml`, `xml`, `dotenv`, `csv`, `semver`, `codec`), verified TLS (`http`, `cert`),
-  `zstd`/`tar --zstd`/`zip`, `sqlite` 3.49.1, and `lua` 5.4.7 (with 12 `bb.*` C helpers and
+- **One binary, 84 `--caps` features, 10 embedded C engines:** full POSIX userland +
+  LLM dev toolbelt (`rg`, `fd`, `git`, `jq`, `yq`, `bat`, `sd`, `fzf`, `scc`, `gron`,
+  `difft`, `ast-grep`, `ninja`, `just`, `mlr`, `curl`, `duckdb`), supervised execution
+  (`run`/`log`/`job`/`waitfor`/`brief`), version-guarded atomic edits
+  (`peek`/`replace`/`writefile`/`checkpoint`/`snapshot`), 53-language tree-sitter AST &
+  FTS5 code index (`ast`/`outline`/`index`/`search`/`codestat`), structured data (`json`,
+  `yaml`, `toml`, `xml`, `dotenv`, `csv`, `semver`, `codec`), unified verified TLS 1.2/1.3
+  (`http`, `curl`, `wget`, `ssl_client`, `ssl_server`, `nc --ssl`, `waitfor`, `cert`, `git`),
+  `zstd`/`tar --zstd`/`zip`, `sqlite` 3.49.1, and `lua` 5.4.7 (with `bb.*` C helpers and
   a persistent `--server` NDJSON coprocess at **~35 µs/request**).
 - **Built for latency, not flash size (`patches/0050`–`0058`):**
   - `-O2` (`-mcpu=apple-m1` on Darwin arm64), `-O3` vendor libraries, zero `.eh_frame` bloat
@@ -184,9 +188,9 @@ at `-O1`) via `./vendor/build-vendor.sh`. Every library is GPLv2-compatible:
 
 ---
 
-## Patch series (`patches/0001`–`0058`)
+## Patch series (`patches/0001`–`0084`)
 
-The entire divergence from upstream BusyBox is maintained as 58 ordered, independently
+The entire divergence from upstream BusyBox is maintained as 84 ordered, independently
 auditable patches (verified by `busybox patchcheck -d patches` and
 `./tests/patch-reconstruct.sh`):
 
@@ -200,6 +204,13 @@ auditable patches (verified by `busybox patchcheck -d patches` and
 | `0015`–`0016`, `0019`, `0024`, `0034`–`0036`, `0045`–`0049` | Hardening & bugfixes | Stream/error diagnostics, memory leak fixes, shared `json_write`, `ash` quoted-heredoc `0x81` fix, `run` prune/timeline/idle fixes, `job`/`ast`/`peek`/`replace`/`procinfo`/`log`/`sed`/`lua` upgrades, `killall5`/`envdir` crash fixes |
 | `0032`–`0033`, `0037`–`0040`, `0042`–`0044` | Coding-agent & embedded tiers | `files`, `checkpoint`, `plan`, `file`, `search` (PCRE2), `csv`, `diffstat`, `writefile`, `zip`, `http` (Mbed TLS), `ports`, `toml`, `dotenv`, `codec`, `semver`, `lua` 5.4, `sqlite` 3, `zstd`/`tar --zstd`, `job`, `run --ctl-sock`, `ast`, `index`, `yaml`, `cert`, `json --gron`, `xml`, `fswatch`, `codestat`, `procinfo` |
 | `0050`–`0058` | 0.9.0 Latency & VirtioFS | Darwin lazy `dlopen` (1 dylib, 5 inits), `kqueue` reap & deferred reaper, `-O2` + `-mcpu=apple-m1` + `-O3` vendor libs, Darwin `posix_spawn`, VirtioFS `bb_is_fuse_path()` + 64 KB buffers + non-WAL SQLite, Linux `-O2` + `.eh_frame` drop, `ash` self-exec `NOFORK` + `EV_EXIT` + Darwin `GETOPT_RESET`, `sed` early-exit, `job` `kqueue`/`inotify`, `run` inline scan + 16 KB timeline buffer + `.seq` + `pidfd_open`/`close_range`, ARMv8 NEON HW SHA-256, `lua --server` |
+| `0060`–`0064` | Fast grep/search | SIMD substring engine, 256 KB block scanner, pthread work-stealing walk, linear-time regex verifier, `bb.grep` in Lua |
+| `0065`–`0068` | **`rg` and `fd`** | ripgrep-compatible `rg` (`--json` NDJSON, globs, language types, `-P`/`-U`, PCRE2 default engine) and fd-compatible `fd` (`-t/-e/-E/-S`, `-x/-X`, placeholder expansion), on a shared walker (`libbb/fastwalk.c`), the absolute-path ignore stack with nested-repo scope reset (`libbb/gitignore.c` v2) and a 45-language type table (`libbb/filetypes.c`). Verified by `tests/rg-fd-parity.sh` (230 cases against the upstream Rust binaries) |
+| `0069`–`0073`, `0077`–`0080` | **One-binary LLM toolbelt & `ash` bashisms** | `jq` (jqlang 1.7.1 + `bb.jq`), `yq`, `ninja` (samurai 1.2), `bat`, `sd`, `fzf`, `scc`, `gron`, `difft`, `ast-grep`, `just`, `mlr`, `curl`, `duckdb`, `ash` `[[ =~ ]]`/`BASH_REMATCH`/arrays/`mapfile`, `rg --passthru` & braced replace |
+| `0074`, `0076` | **53 tree-sitter grammars** | Unified 53-language symbol registry powering `ast`, `index`, `bat`, `difft`, `ast-grep`, `outline`, `codestat` |
+| `0075` | **Native `git` applet** | `libgit2` 1.9.7 + `bb.git` Lua bindings: full local/remote workflow, HTTPS/HTTP/SSH (`GIT_SSH_EXEC`), real hooks, GPG/SSH signing, credential helpers, `rebase`/`worktree`/`submodule`/`reflog`/`shortlog`/`for-each-ref`/`format-patch`/plumbing (`tests/git-parity.sh` 61/61 on Darwin & Linux) |
+| `0081` | **Unified Mbed TLS 3.6.3 LTS** | `libbb/bb_tls.c` powering `http`, `curl`, `wget`, `ssl_client`, `ssl_server`, `nc --ssl`, `waitfor`, `cert`, `git` (TLS 1.2 + 1.3, X.509/SAN verify, mTLS, system CA bundles); retires legacy unverified `networking/tls*.c` (`CONFIG_TLS=n`, `CONFIG_FEATURE_WGET_OPENSSL=n`) |
+| `0082`–`0084` | **Security & gotcha hardening** | `patchapply`/`run`/`job`/`bat`/`git`/`rg` hardening, `nc -e` compiled out (`CONFIG_NC_EXEC=n`), `dpkg -x`, live macOS `Security.framework` lazy CA trust store (still 1 dylib), accurate `http`/`curl` `TLS_CERT_ERROR`/`TLS_ERROR` codes, `wget` CA docs/aliases & clean error prefixes, `ssl_client -w` idle timeout, `tar` symlink traversal guard + `O_NOFOLLOW` + safe empty-dir replacement |
 
 ---
 
@@ -262,7 +273,7 @@ Everything disabled on macOS is hard-wired to Linux kernel ABIs or meaningless o
 
 ## Testing, coverage & benchmarks
 
-51 targeted test suites live in `tests/`, plus root harnesses and benchmarks:
+52 targeted test suites live in `tests/`, plus root harnesses and benchmarks:
 
 ```sh
 # Core & feature suites
@@ -279,8 +290,12 @@ Everything disabled on macOS is hard-wired to Linux kernel ABIs or meaningless o
 ./tests/tier4-embedded.sh       dist/darwin-arm64/bin/busybox   # 42 Lua/SQLite/zstd/PCRE2/AST checks
 ./tests/bugfix-0.8.3.sh         dist/darwin-arm64/bin/busybox   # 40 regression checks
 
+# rg/fd takeover: 230 differential cases against the upstream Rust binaries
+./tests/rg-fd-parity.sh                                   # needs rg and fd on PATH
+./scripts/bench-rg-fd.sh                                  # p50 vs upstream, per workload
+
 # Patch integrity
-./dist/darwin-arm64/bin/busybox patchcheck -d patches           # 58/58 structural checks
+./dist/darwin-arm64/bin/busybox patchcheck -d patches           # 84/84 structural checks
 ./tests/patch-reconstruct.sh                                    # proves patches/ reproduces src/ (0 diffs)
 
 # Stress & adversarial (~1,270 hostile-input checks)
@@ -299,8 +314,8 @@ Everything disabled on macOS is hard-wired to Linux kernel ABIs or meaningless o
 
 ```text
 README.md               project overview, targets, architecture, test commands
-CHANGELOG.md            release history (0.1.0 – 0.9.0)
-VERSION                 current project release version (0.9.0)
+CHANGELOG.md            release history (0.1.0 – 0.10.0)
+VERSION                 current project release version (0.10.0)
 RELEASING.md            release & upstream-bump runbook
 BUSYBOX-CONTRACT.md     stable CLI/JSON contract consumed by pi/agy plugins
 AGENT-FEATURES.md       original agent-applet design record (patches 0006–0008)
@@ -313,10 +328,10 @@ build-all.sh            clean build of all targets + universal2 lipo
 mklipo.sh               combine Darwin arm64 + amd64 into universal2 + ad-hoc sign
 pack-release.sh         assemble release/ (binaries + GPLv2 source tarball + patches + configs)
 vendor/                 pinned GPLv2-compatible C libraries + fetch/build scripts
-patches/                58 ordered patches reproducing src/ with 0 diffs
+patches/                84 ordered patches reproducing src/ with 0 diffs
 prune/                  Darwin Kconfig disable list (darwin-off.txt) + helpers
 scripts/                coverage gate, Darwin & Docker guest latency harnesses
-tests/                  51 regression, coverage, parity, and perf test suites
+tests/                  68 regression, coverage, parity, and perf test suites
 LICENSE                 BusyBox GPLv2 text (v2 only, no "or later")
 src/                    upstream clone, patched in place (git-ignored)
 build/<target>/         out-of-tree build dirs (git-ignored)

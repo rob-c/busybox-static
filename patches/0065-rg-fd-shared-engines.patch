@@ -1,0 +1,1157 @@
+--- a/include/filetypes.h
++++ b/include/filetypes.h
+@@ -0,0 +1,22 @@
++/* filetypes.h - built-in language/type table shared by rg and fd.
++ *
++ * SPDX-License-Identifier: GPL-2.0
++ */
++#ifndef BB_FILETYPES_H
++#define BB_FILETYPES_H 1
++
++#include <stdio.h>
++
++/* 1 if NAME is a known type ('c', 'py', 'rust', ...). */
++int bb_ftype_known(const char *name) FAST_FUNC;
++
++/* 1 if PATH belongs to type NAME. `base` may be NULL (it is then derived). */
++int bb_ftype_match(const char *name, const char *path) FAST_FUNC;
++
++/* Add "NAME:GLOB[,GLOB]" (ripgrep's --type-add syntax). Returns 1 on success. */
++int bb_ftype_add(const char *spec) FAST_FUNC;
++
++/* Print the type table ("NAME: glob glob") the way --type-list does. */
++void bb_ftype_list(FILE *fp) FAST_FUNC;
++
++#endif /* BB_FILETYPES_H */
+--- a/include/fastwalk.h
++++ b/include/fastwalk.h
+@@ -0,0 +1,63 @@
++/* fastwalk.h - one directory walker for rg and fd.
++ *
++ * Depth-first, readdir/d_type driven, with the absolute-path ignore stack
++ * (gitignore.h v2) applied to directories *before* they are opened, so an
++ * ignored subtree costs zero descendant syscalls.
++ *
++ * SPDX-License-Identifier: GPL-2.0
++ */
++#ifndef BB_FASTWALK_H
++#define BB_FASTWALK_H 1
++
++#include <sys/stat.h>
++
++struct fw_entry {
++	const char *path;    /* path as printed: root + "/" + rel, "./" kept */
++	const char *abs;     /* absolute path, no trailing slash */
++	const char *rel;     /* relative to the walk root, "" for the root */
++	const char *name;    /* basename */
++	int depth;           /* direct children of the root are depth 1 */
++	int is_dir;
++	int is_link;         /* entry itself is a symlink (even if followed) */
++	int is_special;      /* fifo, socket, device */
++	const struct stat *st;
++};
++
++struct fw_ops {
++	/* Called before a directory is opened.  1 = report (when report_dirs)
++	 * and descend, 0 = silent skip, 2 = report but do not descend (--prune). */
++	int (*dir_ok)(void *ctx, const struct fw_entry *e);
++	/* A regular file (or, with report_dirs, a directory) to consider. */
++	void (*hit)(void *ctx, const struct fw_entry *e);
++	/* Report directories through hit() as well. */
++	int report_dirs;
++	/* Non-zero stops the whole walk (--max-results). */
++	int (*stop)(void *ctx);
++};
++
++struct fw_opts {
++	int hidden;          /* 0: skip dot entries */
++	int follow;          /* -L */
++	int one_fs;
++	int max_depth;       /* <= 0: unlimited */
++	int min_depth;       /* report nothing shallower than this */
++	int require_git;     /* fd default: .gitignore only inside a repo */
++	int sort_entries;    /* read + sort each directory before reporting (fd) */
++	int no_ignore;
++	int no_ignore_vcs;
++	int no_ignore_parent;
++	int no_ignore_global;
++	const char *ignore_file;      /* --ignore-file PATH */
++	const char *const *dot_names; /* {".gitignore", ".ignore", ".rgignore", NULL} */
++};
++
++/* Walk ROOT (which may be "." or a file). Returns 0, or 2 on a fatal error. */
++int bb_fw_walk(const char *root, const struct fw_opts *o,
++		const struct fw_ops *ops, void *ctx) FAST_FUNC;
++
++/* Is PATH absolute? */
++int bb_fw_path_abs(const char *path) FAST_FUNC;
++/* Absolute form of PATH (no trailing slash). Caller frees. */
++char *bb_fw_abspath(const char *path) FAST_FUNC;
++
++#endif /* BB_FASTWALK_H */
+--- a/libbb/filetypes.c
++++ b/libbb/filetypes.c
+@@ -0,0 +1,204 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * filetypes - the language file-type table rg -t/--type and fd --type share.
++ *
++ * ripgrep ships ~180 types; the 45 below cover everything an LLM filters by in
++ * practice and cost ~2 KB of rodata. --type-add appends to the same table at
++ * run time, so a missing language is one flag away.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//kbuild:lib-y += filetypes.o
++
++#include "libbb.h"
++#include "filetypes.h"
++#include <fnmatch.h>
++
++struct bb_ftype {
++	const char *name;   /* NULL terminates the built-in table */
++	const char *globs;  /* space separated */
++};
++
++static const struct bb_ftype builtin_types[] = {
++	{ "c",          "*.c *.h *.H *.cats" },
++	{ "cpp",        "*.cpp *.cc *.cxx *.c++ *.hpp *.hh *.hxx *.h++ *.h *.H *.inl *.ipp *.tcc" },
++	{ "cmake",      "CMakeLists.txt *.cmake" },
++	{ "config",     "*.cfg *.conf *.config *.ini *.properties *.rc" },
++	{ "css",        "*.css *.scss *.sass *.less" },
++	{ "csv",        "*.csv *.tsv" },
++	{ "docker",     "Dockerfile Dockerfile.* *.dockerfile docker-compose.yml docker-compose.yaml" },
++	{ "elixir",     "*.ex *.exs" },
++	{ "erlang",     "*.erl *.hrl" },
++	{ "go",         "*.go go.mod go.sum" },
++	{ "haskell",    "*.hs *.lhs" },
++	{ "html",       "*.html *.htm *.xhtml *.shtml" },
++	{ "java",       "*.java *.properties" },
++	{ "js",         "*.js *.mjs *.cjs *.jsx" },
++	{ "json",       "*.json *.json5 *.ndjson *.webmanifest" },
++	{ "julia",      "*.jl" },
++	{ "kotlin",     "*.kt *.kts" },
++	{ "lock",       "*.lock *.lockb package-lock.json yarn.lock Cargo.lock pnpm-lock.yaml poetry.lock Gemfile.lock composer.lock" },
++	{ "log",        "*.log" },
++	{ "lua",        "*.lua" },
++	{ "make",       "Makefile makefile GNUmakefile *.mk *.mak Makefile.*" },
++	{ "markdown",   "*.md *.markdown *.mdown *.mkd *.mkdn" },
++	{ "md",         "*.md *.markdown" },
++	{ "nix",        "*.nix" },
++	{ "objc",       "*.m *.mm *.h" },
++	{ "perl",       "*.pl *.pm *.t" },
++	{ "php",        "*.php *.php3 *.php4 *.php5 *.phtml" },
++	{ "proto",      "*.proto" },
++	{ "py",         "*.py *.pyi *.pyw" },
++	{ "python",     "*.py *.pyi *.pyw" },
++	{ "rb",         "*.rb *.rake *.gemspec Rakefile Gemfile" },
++	{ "ruby",       "*.rb *.rake *.gemspec Rakefile Gemfile" },
++	{ "rust",       "*.rs" },
++	{ "rs",         "*.rs" },
++	{ "scala",      "*.scala *.sbt" },
++	{ "sh",         "*.sh *.bash *.zsh *.ksh *.ash" },
++	{ "bash",       "*.bash *.sh" },
++	{ "zsh",        "*.zsh" },
++	{ "sql",        "*.sql" },
++	{ "swift",      "*.swift" },
++	{ "tf",         "*.tf *.tfvars *.tfstate" },
++	{ "toml",       "*.toml Cargo.toml" },
++	{ "ts",         "*.ts *.mts *.cts" },
++	{ "tsx",        "*.tsx" },
++	{ "txt",        "*.txt *.text" },
++	{ "vue",        "*.vue" },
++	{ "xml",        "*.xml *.xsl *.xslt *.xsd *.svg *.plist" },
++	{ "yaml",       "*.yaml *.yml" },
++	{ "zig",        "*.zig" },
++	{ NULL, NULL }
++};
++
++/* --type-add entries, appended after the built-ins. */
++static struct bb_ftype *extra_types;
++static unsigned n_extra, cap_extra;
++
++/* Match BASE against a space separated glob list. */
++static int glob_list_match(const char *globs, const char *base)
++{
++	const char *p = globs;
++
++	while (*p) {
++		const char *e;
++		char *pat;
++
++		while (*p == ' ')
++			p++;
++		if (!*p)
++			break;
++		e = p;
++		while (*e && *e != ' ')
++			e++;
++		pat = xstrndup(p, (size_t)(e - p));
++		if (fnmatch(pat, base, 0) == 0) {
++			free(pat);
++			return 1;
++		}
++		free(pat);
++		p = e;
++	}
++	return 0;
++}
++
++int FAST_FUNC bb_ftype_known(const char *name)
++{
++	unsigned i;
++
++	if (!name || !*name)
++		return 0;
++	for (i = 0; builtin_types[i].name; i++)
++		if (strcmp(builtin_types[i].name, name) == 0)
++			return 1;
++	for (i = 0; i < n_extra; i++)
++		if (strcmp(extra_types[i].name, name) == 0)
++			return 1;
++	return 0;
++}
++
++int FAST_FUNC bb_ftype_match(const char *name, const char *path)
++{
++	const char *base;
++	unsigned i;
++
++	if (!name || !path)
++		return 0;
++	base = strrchr(path, '/');
++	base = base ? base + 1 : path;
++	for (i = 0; builtin_types[i].name; i++)
++		if (strcmp(builtin_types[i].name, name) == 0)
++			return glob_list_match(builtin_types[i].globs, base);
++	/* Later --type-add entries extend an earlier one of the same name. */
++	for (i = 0; i < n_extra; i++)
++		if (strcmp(extra_types[i].name, name) == 0
++		 && glob_list_match(extra_types[i].globs, base))
++			return 1;
++	return 0;
++}
++
++int FAST_FUNC bb_ftype_add(const char *spec)
++{
++	const char *colon;
++	char *name, *globs;
++
++	if (!spec)
++		return 0;
++	colon = strchr(spec, ':');
++	if (!colon || colon == spec || !colon[1])
++		return 0;
++	name = xstrndup(spec, (size_t)(colon - spec));
++	globs = xstrdup(colon + 1);
++	/* ripgrep accepts comma separated globs too; normalise to spaces. */
++	{
++		char *q = globs;
++		while (*q) {
++			if (*q == ',' && q > globs && q[-1] != '\\')
++				*q = ' ';
++			q++;
++		}
++	}
++	if (n_extra >= cap_extra) {
++		cap_extra = cap_extra ? cap_extra * 2 : 8;
++		extra_types = xrealloc(extra_types, cap_extra * sizeof(extra_types[0]));
++	}
++	extra_types[n_extra].name = name;
++	extra_types[n_extra].globs = globs;
++	n_extra++;
++	return 1;
++}
++
++/* ripgrep's format: "name: glob, glob" */
++static void print_type(FILE *fp, const char *name, const char *globs)
++{
++	const char *p = globs;
++
++	fprintf(fp, "%s: ", name);
++	while (*p) {
++		const char *e;
++
++		while (*p == ' ')
++			p++;
++		if (!*p)
++			break;
++		e = p;
++		while (*e && *e != ' ')
++			e++;
++		fprintf(fp, "%.*s", (int)(e - p), p);
++		p = e;
++		if (*p)
++			fputs(", ", fp);
++	}
++	putc('\n', fp);
++}
++
++void FAST_FUNC bb_ftype_list(FILE *fp)
++{
++	unsigned i;
++
++	for (i = 0; builtin_types[i].name; i++)
++		print_type(fp, builtin_types[i].name, builtin_types[i].globs);
++	for (i = 0; i < n_extra; i++)
++		print_type(fp, extra_types[i].name, extra_types[i].globs);
++}
+--- a/libbb/fastwalk.c
++++ b/libbb/fastwalk.c
+@@ -0,0 +1,389 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * fastwalk - the shared directory walker behind rg and fd.
++ *
++ * Depth first, one readdir pass per directory, d_type before stat, and the
++ * absolute-path ignore stack consulted before an ignored directory is opened:
++ * node_modules/, target/ and .git/ cost no descendant syscalls at all.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//kbuild:lib-y += fastwalk.o
++
++#include "libbb.h"
++#include "gitignore.h"
++#include "fastwalk.h"
++#include <dirent.h>
++
++struct wdir {
++	struct wdir *up;
++	dev_t dev;
++	ino_t ino;
++};
++
++struct walk_state {
++	const struct fw_opts *o;
++	const struct fw_ops *ops;
++	void *ctx;
++	struct bb_gi2 *gi;
++	unsigned global_mark;   /* end of the global + ancestor chain */
++	unsigned next_scope;    /* next ignore scope id for a nested repo */
++	dev_t root_dev;
++	int stop;
++	struct wdir *ancestors;   /* for -L: directories currently being walked */
++	const char *const *dot_names;   /* .gitignore dropped outside a repo */
++};
++
++int FAST_FUNC bb_fw_path_abs(const char *path)
++{
++	return path && path[0] == '/';
++}
++
++static char *chomp_slash(char *s)
++{
++	size_t l = strlen(s);
++
++	while (l > 1 && s[l - 1] == '/')
++		s[--l] = '\0';
++	return s;
++}
++
++/* Absolute, symlink preserving, no trailing slash, no "." or ".." components. */
++char * FAST_FUNC bb_fw_abspath(const char *path)
++{
++	char *cwd, *out, *w;
++	const char *p;
++
++	if (!path || !*path)
++		path = ".";
++	if (path[0] == '/') {
++		out = xstrdup(path);
++	} else {
++		cwd = xrealloc_getcwd_or_warn(NULL);
++		if (path[0] == '.' && path[1] == '\0')
++			out = xstrdup(cwd);
++		else
++			out = xasprintf("%s/%s", cwd, path);
++		free(cwd);
++	}
++	w = out;
++	p = out;
++	while (*p) {
++		if (p[0] == '/' && p[1] == '/') {
++			p++;
++			continue;
++		}
++		if (p[0] == '/' && p[1] == '.' && (p[2] == '/' || p[2] == '\0')) {
++			p += 2;
++			continue;
++		}
++		if (p[0] == '/' && p[1] == '.' && p[2] == '.'
++		 && (p[3] == '/' || p[3] == '\0')) {
++			while (w > out && w[-1] != '/')
++				w--;
++			if (w > out)
++				w--;
++			p += 3;
++			continue;
++		}
++		*w++ = *p++;
++	}
++	if (w == out)
++		*w++ = '/';
++	*w = '\0';
++	return chomp_slash(out);
++}
++
++static int has_dot_git(const char *abs_dir)
++{
++	char *p = concat_path_file(abs_dir, ".git");
++	struct stat st;
++	int r = (lstat(p, &st) == 0);
++
++	free(p);
++	return r;
++}
++
++static int is_ignored(struct walk_state *w, const char *abs, int is_dir,
++		unsigned scope)
++{
++	if (w->o->no_ignore)
++		return 0;
++	return bb_gi2_match_scoped(w->gi, abs, is_dir, scope);
++}
++
++static void walk_dir(struct walk_state *w, const char *abs_dir, const char *disp_dir,
++		const char *rel_dir, int depth, unsigned parent_mark, unsigned scope);
++
++/* 1 when this directory is already being walked (a symlink cycle under -L). */
++static int is_cycle(const struct walk_state *w, const struct stat *st)
++{
++	const struct wdir *d;
++
++	if (!w->o->follow)
++		return 0;
++	for (d = w->ancestors; d; d = d->up)
++		if (d->dev == st->st_dev && d->ino == st->st_ino)
++			return 1;
++	return 0;
++}
++
++/* Handle one directory entry: filters, ignore, report, descend. */
++static void walk_entry(struct walk_state *w, const char *name,
++		const char *abs_dir, const char *disp_dir, const char *rel_dir,
++		int depth, unsigned mark, unsigned scope, int limit)
++{
++	char *abs, *disp, *rel;
++	struct stat st;
++	struct fw_entry e;
++	int is_link, is_special, is_dir;
++
++	if (name[0] == '.' && (!name[1] || (name[1] == '.' && !name[2])))
++		return;
++	if (!w->o->hidden && name[0] == '.')
++		return;
++
++	abs = concat_path_file(abs_dir, name);
++	disp = concat_path_file(disp_dir, name);
++	rel = *rel_dir ? concat_path_file(rel_dir, name) : xstrdup(name);
++
++	if (lstat(abs, &st) != 0) {
++		free(abs);
++		free(disp);
++		free(rel);
++		return;
++	}
++	is_link = S_ISLNK(st.st_mode) ? 1 : 0;
++	if (is_link && w->o->follow) {
++		struct stat st2;
++
++		if (stat(abs, &st2) == 0)
++			st = st2;
++	}
++	is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
++	is_special = (!is_dir && !S_ISREG(st.st_mode)) ? 1 : 0;
++
++	if ((w->o->one_fs && st.st_dev != w->root_dev)
++	 || is_ignored(w, abs, is_dir, scope)
++	 || depth + 1 > limit
++	) {
++		free(abs);
++		free(disp);
++		free(rel);
++		return;
++	}
++
++	memset(&e, 0, sizeof(e));
++	e.path = disp;
++	e.abs = abs;
++	e.rel = rel;
++	e.name = name;
++	e.depth = depth + 1;
++	e.is_link = is_link;
++	e.is_special = is_special;
++	e.st = &st;
++
++	if (is_link && !w->o->follow) {
++		/* A symlink is an entry to report (fd -t l), never a directory
++		 * to descend into. */
++		if (depth + 1 >= w->o->min_depth)
++			w->ops->hit(w->ctx, &e);
++	} else if (is_dir) {
++		int descend = 1;
++
++		e.is_dir = 1;
++		if (w->ops->dir_ok) {
++			int v = w->ops->dir_ok(w->ctx, &e);
++
++			if (v == 0) {
++				free(abs);
++				free(disp);
++				free(rel);
++				return;
++			}
++			descend = (v == 1);
++		}
++		if (w->ops->report_dirs && !is_link && depth + 1 >= w->o->min_depth)
++			w->ops->hit(w->ctx, &e);
++		if (descend && !w->stop)
++			walk_dir(w, abs, disp, rel, depth + 1, mark, scope);
++	} else if (depth + 1 >= w->o->min_depth) {
++		w->ops->hit(w->ctx, &e);
++	}
++
++	if (w->ops->stop && w->ops->stop(w->ctx))
++		w->stop = 1;
++
++	free(abs);
++	free(disp);
++	free(rel);
++}
++
++static int cmp_names(const void *a, const void *b)
++{
++	return strcmp(*(char *const *)a, *(char *const *)b);
++}
++
++static void walk_dir(struct walk_state *w, const char *abs_dir, const char *disp_dir,
++		const char *rel_dir, int depth, unsigned parent_mark, unsigned parent_scope)
++{
++	DIR *dp;
++	struct dirent *de;
++	unsigned mark, scope = parent_scope;
++	int limit = w->o->max_depth > 0 ? w->o->max_depth : 0x7fffffff;
++	struct wdir self;
++	struct wdir *saved_ancestors;
++	struct stat dst;
++
++	if (w->stop)
++		return;
++	/* -L: a symlink back to a directory already being walked is a cycle. */
++	saved_ancestors = w->ancestors;
++	if (w->o->follow && stat(abs_dir, &dst) == 0) {
++		if (is_cycle(w, &dst)) {
++			w->ancestors = saved_ancestors;
++			return;
++		}
++		self.up = saved_ancestors;
++		self.dev = dst.st_dev;
++		self.ino = dst.st_ino;
++		w->ancestors = &self;
++	}
++
++	dp = opendir(abs_dir);
++	if (!dp) {
++		bb_perror_msg("%s", abs_dir);
++		w->ancestors = saved_ancestors;
++		return;
++	}
++
++	/* A nested repository starts a fresh ignore scope: the ancestor chain
++	 * stops applying here, without being discarded for this walk's siblings. */
++	if (depth > 0 && has_dot_git(abs_dir))
++		scope = w->next_scope++;
++	bb_gi2_set_scope(w->gi, scope);
++	if (w->dot_names)
++		bb_gi2_load_dir(w->gi, abs_dir, w->dot_names);
++	/* Children pop back to here: this directory's own rules stay in force
++	 * until the walk leaves it, and a nested repo's reset is not undone. */
++	mark = bb_gi2_mark(w->gi);
++
++	if (w->o->sort_entries) {
++		/* fd reports in a stable order: read the whole directory first. */
++		char **names = NULL;
++		unsigned n = 0, cap = 0, i;
++
++		while ((de = readdir(dp)) != NULL) {
++			if (n >= cap) {
++				cap = cap ? cap * 2 : 32;
++				names = xrealloc(names, cap * sizeof(names[0]));
++			}
++			names[n++] = xstrdup(de->d_name);
++		}
++		qsort(names, n, sizeof(names[0]), cmp_names);
++		for (i = 0; i < n && !w->stop; i++)
++			walk_entry(w, names[i], abs_dir, disp_dir, rel_dir, depth, mark,
++					scope, limit);
++		for (i = 0; i < n; i++)
++			free(names[i]);
++		free(names);
++	} else {
++		while (!w->stop && (de = readdir(dp)) != NULL)
++			walk_entry(w, de->d_name, abs_dir, disp_dir, rel_dir, depth, mark,
++					scope, limit);
++	}
++	closedir(dp);
++
++	bb_gi2_pop(w->gi, parent_mark);
++	w->ancestors = saved_ancestors;
++}
++
++/* The caller's dot-file list without ".gitignore". */
++static const char *const *dot_names_without_vcs(const char *const *names)
++{
++	static const char *filtered[8];
++	unsigned i, n = 0;
++
++	for (i = 0; names[i] && n + 1 < ARRAY_SIZE(filtered); i++)
++		if (strcmp(names[i], ".gitignore") != 0)
++			filtered[n++] = names[i];
++	filtered[n] = NULL;
++	return filtered;
++}
++
++int FAST_FUNC bb_fw_walk(const char *root_path, const struct fw_opts *o,
++		const struct fw_ops *ops, void *ctx)
++{
++	struct walk_state w;
++	struct stat st;
++	struct fw_entry e;
++	char *root_abs;
++	char *disp;
++	int rc = 0;
++
++	if (!root_path || !*root_path)
++		root_path = ".";
++
++	root_abs = bb_fw_abspath(root_path);
++	if (stat(root_abs, &st) != 0) {
++		bb_perror_msg("%s", root_path);
++		free(root_abs);
++		return 2;
++	}
++
++	memset(&w, 0, sizeof(w));
++	w.o = o;
++	w.ops = ops;
++	w.ctx = ctx;
++	w.root_dev = st.st_dev;
++	w.gi = bb_gi2_new();
++	/* Outside a repository .gitignore files mean nothing, unless the caller
++	 * asked for them anyway (fd --no-require-git, rg --no-require-git). */
++	w.dot_names = o->dot_names;
++	if (o->dot_names
++	 && (o->no_ignore_vcs
++	     || (o->require_git && !bb_gi2_repo_at(root_abs)))) {
++		w.dot_names = dot_names_without_vcs(o->dot_names);
++	}
++	/* VCS directories are skipped by default; --hidden reaches inside them,
++	 * which is what both ripgrep and fd do. */
++	if (!o->no_ignore && !o->no_ignore_vcs && !o->hidden)
++		bb_gi2_add_vcs_defaults(w.gi);
++	if (!o->no_ignore && !o->no_ignore_global)
++		bb_gi2_load_global(w.gi);
++	/* Scope 1: the search root and its ancestor ignore chain. */
++	w.next_scope = 2;
++	bb_gi2_set_scope(w.gi, 1);
++	if (!o->no_ignore && !o->no_ignore_parent)
++		bb_gi2_load_parents(w.gi, root_abs, o->require_git, o->dot_names);
++	w.global_mark = bb_gi2_mark(w.gi);
++	if (!o->no_ignore && o->ignore_file) {
++		bb_gi2_set_scope(w.gi, 0);
++		bb_gi2_load_file(w.gi, o->ignore_file, "");
++		bb_gi2_set_scope(w.gi, 1);
++	}
++
++	memset(&e, 0, sizeof(e));
++	disp = xstrdup(root_path);
++	e.path = disp;
++	e.abs = root_abs;
++	e.rel = "";
++	e.name = disp;
++	e.st = &st;
++
++	if (S_ISDIR(st.st_mode)) {
++		e.is_dir = 1;
++		walk_dir(&w, root_abs, disp, "", 0, w.global_mark, 1);
++	} else if (S_ISREG(st.st_mode)) {
++		if (ops->hit)
++			ops->hit(ctx, &e);
++	} else {
++		bb_error_msg("%s: not a regular file or directory", root_path);
++		rc = 2;
++	}
++
++	bb_gi2_free(w.gi);
++	free(disp);
++	free(root_abs);
++	return rc;
++}
+--- a/include/gitignore.h
++++ b/include/gitignore.h
+@@ -31,4 +31,49 @@
+  */
+ int bb_gitignore_match(const struct bb_gitignore *gi, const char *rel_path, int is_dir) FAST_FUNC;
+ 
++
++/* ---- v2: absolute-path ignore stack (rg, fd) --------------------------- */
++
++struct bb_gi2;
++
++struct bb_gi2 *bb_gi2_new(void) FAST_FUNC;
++void bb_gi2_free(struct bb_gi2 *gi) FAST_FUNC;
++
++/* .git/, .hg/, .svn/ */
++void bb_gi2_add_vcs_defaults(struct bb_gi2 *gi) FAST_FUNC;
++
++unsigned bb_gi2_mark(const struct bb_gi2 *gi) FAST_FUNC;
++void bb_gi2_pop(struct bb_gi2 *gi, unsigned mark) FAST_FUNC;
++
++/* Load rules from FILE with every pattern anchored at DIR_ABS. */
++int bb_gi2_load_file(struct bb_gi2 *gi, const char *file_path, const char *dir_abs) FAST_FUNC;
++
++/* Load DIR_ABS/<name> for each name in the NULL terminated list. */
++int bb_gi2_load_dir(struct bb_gi2 *gi, const char *dir_abs, const char *const *names) FAST_FUNC;
++
++/* Ancestor chain above START_ABS. require_git stops it at the nearest .git. */
++int bb_gi2_load_parents(struct bb_gi2 *gi, const char *start_abs, int require_git,
++		const char *const *names) FAST_FUNC;
++
++/* 1 when START_ABS or an ancestor contains .git. Outside a repository neither
++ * ripgrep nor fd honours .gitignore files at all (see --no-require-git). */
++int bb_gi2_repo_at(const char *start_abs) FAST_FUNC;
++
++/* $XDG_CONFIG_HOME/git/ignore or ~/.config/git/ignore. */
++int bb_gi2_load_global(struct bb_gi2 *gi) FAST_FUNC;
++
++/* 1 if the absolute path ABS (no trailing slash) is ignored. */
++int bb_gi2_match(const struct bb_gi2 *gi, const char *abs, int is_dir) FAST_FUNC;
++
++/* Rules loaded after bb_gi2_set_scope() only apply to that scope; scope 0 is
++ * the user level (VCS defaults, XDG git/ignore) and always applies. A nested
++ * repository enters a fresh scope, so ancestor .gitignore files stop applying
++ * to that subtree without being thrown away for its siblings. */
++void bb_gi2_set_scope(struct bb_gi2 *gi, unsigned scope) FAST_FUNC;
++int bb_gi2_match_scoped(const struct bb_gi2 *gi, const char *abs, int is_dir,
++		unsigned scope) FAST_FUNC;
++
++/* '**'-aware path glob (rg --glob, fd --glob/--exclude). icase folds ASCII. */
++int bb_glob_path(const char *pat, const char *path, int icase) FAST_FUNC;
++
+ #endif
+--- a/libbb/gitignore.c
++++ b/libbb/gitignore.c
+@@ -15,6 +15,7 @@
+ #include <fnmatch.h>
+ 
+ struct gi_rule {
++	unsigned scope;  /* ignore-scope id; 0 = user level, always applies */
+ 	char *base;      /* relative dir prefix without trailing slash, or "" */
+ 	char *pat;       /* pattern without leading/trailing slash or '!' */
+ 	unsigned neg:1;
+@@ -274,9 +275,404 @@
+ 			hit = glob_match_path(r->pat, sub);
+ 		} else {
+ 			hit = (fnmatch(r->pat, base_name, 0) == 0);
++		}
++		if (hit)
++			ignored = r->neg ? 0 : 1;
++	}
++	return ignored;
++}
++
++/* ===================== v2: absolute-path ignore stack =====================
++ *
++ * rg and fd need the ripgrep/fd ignore crate's model, which the relative-path
++ * API above cannot express: rules loaded from an ancestor directory are
++ * matched against the path relative to *that* ancestor.  Keeping every rule's
++ * base as the absolute directory it came from makes both cases the same
++ * operation, so the walker only ever hands over an absolute path.
++ *
++ * Roots, in ascending precedence (a later match wins):
++ *   global (XDG / ~/.config/git/ignore, core.excludesFile)
++ *   every ancestor directory of the search root, root-most first
++ *   each directory as the walk descends into it (.gitignore, .ignore, .rgignore)
++ *   --ignore-file PATH
++ */
++struct bb_gi2 {
++	struct gi_rule *rules;
++	unsigned n, cap;
++	unsigned cur_scope;
++};
++
++struct bb_gi2 * FAST_FUNC bb_gi2_new(void)
++{
++	return xzalloc(sizeof(struct bb_gi2));
++}
++
++void FAST_FUNC bb_gi2_free(struct bb_gi2 *gi)
++{
++	unsigned i;
++
++	if (!gi)
++		return;
++	for (i = 0; i < gi->n; i++)
++		free_rule(&gi->rules[i]);
++	free(gi->rules);
++	free(gi);
++}
++
++unsigned FAST_FUNC bb_gi2_mark(const struct bb_gi2 *gi)
++{
++	return gi ? gi->n : 0;
++}
++
++void FAST_FUNC bb_gi2_pop(struct bb_gi2 *gi, unsigned mark)
++{
++	if (!gi)
++		return;
++	while (gi->n > mark) {
++		gi->n--;
++		free_rule(&gi->rules[gi->n]);
++	}
++}
++
++static void gi2_add_rule(struct bb_gi2 *gi, const char *base, const char *line, size_t len)
++{
++	struct gi_rule r;
++	const char *p = line;
++	size_t end = len;
++
++	memset(&r, 0, sizeof(r));
++	r.scope = gi->cur_scope;
++
++	while (end > 0 && (p[end - 1] == '\r' || p[end - 1] == '\n'))
++		end--;
++	while (end > 0 && p[end - 1] == ' ') {
++		if (end >= 2 && p[end - 2] == '\\')
++			break;
++		end--;
++	}
++	if (end == 0 || p[0] == '#')
++		return;
++	if (p[0] == '!') {
++		r.neg = 1;
++		p++;
++		end--;
++	} else if (end >= 2 && p[0] == '\\' && (p[1] == '#' || p[1] == '!')) {
++		p++;
++		end--;
++	}
++	if (end == 0)
++		return;
++	if (p[end - 1] == '/') {
++		r.dir_only = 1;
++		end--;
++	}
++	if (end == 0)
++		return;
++	if (p[0] == '/') {
++		r.has_slash = 1;
++		p++;
++		end--;
++	}
++	if (end == 0)
++		return;
++	if (!r.has_slash && memchr(p, '/', end) != NULL)
++		r.has_slash = 1;
++	/* Normalise the base: absolute, no trailing slash. */
++	{
++		size_t blen = base ? strlen(base) : 0;
++		while (blen > 0 && base[blen - 1] == '/')
++			blen--;
++		r.base = xstrndup(base ? base : "", blen);
++	}
++	r.pat = xstrndup(p, end);
++
++	if (gi->n >= gi->cap) {
++		gi->cap = gi->cap ? gi->cap * 2 : 32;
++		gi->rules = xrealloc(gi->rules, gi->cap * sizeof(gi->rules[0]));
++	}
++	gi->rules[gi->n++] = r;
++}
++
++void FAST_FUNC bb_gi2_set_scope(struct bb_gi2 *gi, unsigned scope)
++{
++	if (gi)
++		gi->cur_scope = scope;
++}
++
++void FAST_FUNC bb_gi2_add_vcs_defaults(struct bb_gi2 *gi)
++{
++	if (!gi)
++		return;
++	gi2_add_rule(gi, "", ".git/", 5);
++	gi2_add_rule(gi, "", ".hg/", 4);
++	gi2_add_rule(gi, "", ".svn/", 5);
++}
++
++int FAST_FUNC bb_gi2_load_file(struct bb_gi2 *gi, const char *file_path, const char *dir_abs)
++{
++	FILE *fp;
++	char *line;
++	unsigned before;
++
++	if (!gi || !file_path)
++		return 0;
++	fp = fopen(file_path, "r");
++	if (!fp)
++		return 0;
++	before = gi->n;
++	while ((line = xmalloc_fgetline(fp)) != NULL) {
++		gi2_add_rule(gi, dir_abs, line, strlen(line));
++		free(line);
++	}
++	fclose(fp);
++	return (int)(gi->n - before);
++}
++
++/* Load <dir>/<name> for every name in the NULL terminated list. */
++int FAST_FUNC bb_gi2_load_dir(struct bb_gi2 *gi, const char *dir_abs,
++		const char *const *names)
++{
++	int added = 0;
++
++	if (!gi || !dir_abs || !names)
++		return 0;
++	for (; *names; names++) {
++		char *p = concat_path_file(dir_abs, *names);
++		added += bb_gi2_load_file(gi, p, dir_abs);
++		free(p);
++	}
++	return added;
++}
++
++/* Strip trailing slashes in place; returns the string. */
++static char *chomp_slash(char *s)
++{
++	size_t l = strlen(s);
++
++	while (l > 1 && s[l - 1] == '/')
++		s[--l] = '\0';
++	return s;
++}
++
++/* 1 if DIR contains a .git entry (dir or gitfile). */
++static int has_git_dir(const char *dir)
++{
++	char *p = concat_path_file(dir, ".git");
++	int r = (access(p, F_OK) == 0);
++	free(p);
++	return r;
++}
++
++/*
++ * Load the ignore chain that applies *above* the search root.
++ *
++ * require_git: stop at the nearest directory containing .git and ignore every
++ * ancestor above it (fd/ripgrep inside a repository).  When no .git exists the
++ * chain is empty, which is fd's "gitignore outside a repo is ignored" rule --
++ * `--no-require-git` clears the flag and the whole ancestor chain is used.
++ *
++ * Returns the number of rules added.
++ */
++int FAST_FUNC bb_gi2_load_parents(struct bb_gi2 *gi, const char *start_abs,
++		int require_git, const char *const *names)
++{
++	char **chain = NULL;
++	unsigned nchain = 0, i, first;
++	int added = 0;
++	int git_at = -1;
++	char *cur;
++
++	if (!gi || !start_abs)
++		return 0;
++	/* chain[0] is the search root, chain[n-1] the topmost ancestor. */
++	cur = xstrdup(start_abs);
++	chomp_slash(cur);
++	for (;;) {
++		char *slash;
++
++		chain = xrealloc(chain, (nchain + 1) * sizeof(chain[0]));
++		chain[nchain++] = xstrdup(cur);
++		if (has_git_dir(cur) && git_at < 0)
++			git_at = (int)nchain - 1;
++		slash = strrchr(cur, '/');
++		if (!slash || slash == cur)
++			break;
++		*slash = '\0';
++	}
++	free(cur);
++
++	/* Inside a repository the chain starts at the repo root: nothing above it
++	 * applies.  Outside one, ripgrep and fd honour no .gitignore at all unless
++	 * --no-require-git was given. */
++	if (git_at >= 0) {
++		/* The repository root is the floor: only directories between it and
++		 * the search root contribute, never anything above the repo. */
++		first = (unsigned)git_at;
++	} else if (!require_git) {
++		first = nchain;
++	} else {
++		for (i = 0; i < nchain; i++)
++			free(chain[i]);
++		free(chain);
++		return 0;
++	}
++
++	for (i = first; i-- > 1;)
++		added += bb_gi2_load_dir(gi, chain[i], names);
++
++	for (i = 0; i < nchain; i++)
++		free(chain[i]);
++	free(chain);
++	return added;
++}
++
++/* 1 when START_ABS or one of its ancestors contains .git, i.e. when .gitignore
++ * files are meaningful at all (ripgrep and fd honour none outside a repo). */
++int FAST_FUNC bb_gi2_repo_at(const char *start_abs)
++{
++	char *cur;
++	int found = 0;
++
++	if (!start_abs)
++		return 0;
++	cur = xstrdup(start_abs);
++	chomp_slash(cur);
++	for (;;) {
++		char *slash;
++
++		if (has_git_dir(cur)) {
++			found = 1;
++			break;
+ 		}
++		slash = strrchr(cur, '/');
++		if (!slash || slash == cur)
++			break;
++		*slash = '\0';
++	}
++	free(cur);
++	return found;
++}
++
++/* $XDG_CONFIG_HOME/git/ignore, else ~/.config/git/ignore. */
++int FAST_FUNC bb_gi2_load_global(struct bb_gi2 *gi)
++{
++	const char *xdg = getenv("XDG_CONFIG_HOME");
++	const char *home = getenv("HOME");
++	char *path;
++	int added = 0;
++
++	if (!gi)
++		return 0;
++	if (xdg && *xdg)
++		path = concat_path_file(xdg, "git/ignore");
++	else if (home && *home)
++		path = concat_path_file(home, ".config/git/ignore");
++	else
++		return 0;
++	added = bb_gi2_load_file(gi, path, "");
++	free(path);
++	return added;
++}
++
++/* Match ABS (absolute, no trailing slash) against the rule stack. */
++int FAST_FUNC bb_gi2_match_scoped(const struct bb_gi2 *gi, const char *abs,
++		int is_dir, unsigned scope)
++{
++	const char *base_name;
++	int ignored = 0;
++	unsigned i;
++
++	if (!gi || !abs || !*abs)
++		return 0;
++	base_name = strrchr(abs, '/');
++	base_name = base_name ? base_name + 1 : abs;
++
++	for (i = 0; i < gi->n; i++) {
++		const struct gi_rule *r = &gi->rules[i];
++		const char *sub = abs;
++		size_t bl;
++		int hit;
++
++		if (r->scope && r->scope != scope)
++			continue;
++		if (r->dir_only && !is_dir)
++			continue;
++		bl = strlen(r->base);
++		if (bl) {
++			if (strncmp(abs, r->base, bl) != 0)
++				continue;
++			if (abs[bl] == '/')
++				sub = abs + bl + 1;
++			else if (abs[bl] == '\0')
++				sub = base_name;   /* the base itself */
++			else
++				continue;
++		} else if (!r->has_slash) {
++			/* Global (base "") non-slash rules match the basename anywhere. */
++			sub = base_name;
++		} else {
++			/* Global slash rule: try it at every path component. */
++			const char *s2 = abs;
++			int inner = 0;
++
++			while (*s2) {
++				if (glob_match_path(r->pat, s2)) {
++					inner = 1;
++					break;
++				}
++				s2 = strchr(s2, '/');
++				if (!s2)
++					break;
++				s2++;
++			}
++			if (inner)
++				ignored = r->neg ? 0 : 1;
++			continue;
++		}
++		if (r->has_slash)
++			hit = glob_match_path(r->pat, sub);
++		else
++			hit = (fnmatch(r->pat, sub, 0) == 0);
+ 		if (hit)
+ 			ignored = r->neg ? 0 : 1;
+ 	}
+ 	return ignored;
+ }
++
++int FAST_FUNC bb_gi2_match(const struct bb_gi2 *gi, const char *abs, int is_dir)
++{
++	return bb_gi2_match_scoped(gi, abs, is_dir, gi ? gi->cur_scope : 0);
++}
++
++/* ---- glob matching shared by rg --glob and fd (--glob, --exclude) --------
++ *
++ * Path-aware: '*' and '?' never cross '/', '**' does, '**\/' matches zero or
++ * more leading components.  icase folds ASCII only, which is what both tools
++ * do for -i.
++ */
++int FAST_FUNC bb_glob_path(const char *pat, const char *path, int icase)
++{
++	char *p, *s;
++	int r;
++
++	if (!pat || !path)
++		return 0;
++	if (!icase)
++		return glob_match_path(pat, path);
++	p = xstrdup(pat);
++	s = xstrdup(path);
++	{
++		char *q;
++
++		for (q = p; *q; q++)
++			if ((unsigned char)*q < 0x80)
++				*q = tolower((unsigned char)*q);
++		for (q = s; *q; q++)
++			if ((unsigned char)*q < 0x80)
++				*q = tolower((unsigned char)*q);
++	}
++	r = glob_match_path(p, s);
++	free(p);
++	free(s);
++	return r;
++}

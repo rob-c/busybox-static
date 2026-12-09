@@ -1,0 +1,2186 @@
+diff --git a/miscutils/just_applet.c b/miscutils/just_applet.c
+new file mode 100644
+--- /dev/null
++++ b/miscutils/just_applet.c
+@@ -0,0 +1,1031 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * just - command runner for justfiles.
++ *
++ * Features:
++ *   - Upward discovery, -f/-d, set shell/dotenv-load/export/quiet
++ *   - `import 'file.just'` / `import? 'file.just'`
++ *   - Variables, `+` concat, backticks, `if a == b { x } else { y }` (== / !=),
++ *     triple-quoted strings, and ~18 built-in functions
++ *   - Attributes: [private], [linux], [macos], [unix], [no-cd],
++ *     [working-directory: 'dir'], [group('name')], [doc('...')]
++ *   - Parameterized dependencies (`all: (build "release")`), variadic * / +,
++ *     shebang recipes, posix_spawn execution, --list/--summary/-n/--show/--evaluate
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config JUST
++//config:	bool "just (justfile command runner)"
++//config:	default n
++//config:	help
++//config:	  Clean-room justfile parser and runner supporting discovery, import,
++//config:	  if/else, built-in functions, attributes, parameterized deps,
++//config:	  dotenv-load, shebang recipes, --list, --summary, --dry-run, --show.
++
++//applet:IF_JUST(APPLET(just, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_JUST) += just_applet.o
++
++//usage:#define just_trivial_usage
++//usage:       "[-f FILE] [-d DIR] [-l|--list] [--summary] [-n|--dry-run] [--show R] [--evaluate [V]] [--set K V] [RECIPE [ARGS...]]"
++//usage:#define just_full_usage "\n\n"
++//usage:       "Run recipes from a justfile\n"
++//usage:     "\n	-f, --justfile FILE	Use FILE as justfile"
++//usage:     "\n	-d, --working-directory DIR	Set working directory"
++//usage:     "\n	-l, --list		List available recipes"
++//usage:     "\n	--summary		List recipe names on one line"
++//usage:     "\n	-n, --dry-run		Print commands without running them"
++//usage:     "\n	--show RECIPE		Show recipe definition"
++//usage:     "\n	--evaluate [VAR]	Evaluate and print variables"
++//usage:     "\n	--set VAR VAL		Override variable VAR with VAL"
++//usage:     "\n	-q, --quiet		Suppress command echoing"
++
++#include "libbb.h"
++#include "json_write.h"
++#include <spawn.h>
++#include <sys/wait.h>
++#include <time.h>
++#ifdef BB_VENDOR_PCRE2
++#define PCRE2_CODE_UNIT_WIDTH 8
++#define PCRE2_STATIC
++#include "pcre2.h"
++#endif
++extern char **environ;
++
++#define JUST_MAX_VARS 128
++#define JUST_MAX_RECIPES 256
++#define JUST_MAX_PARAMS 16
++#define JUST_MAX_DEPS 16
++
++struct just_var {
++	char *name;
++	char *val;
++	int exported;
++};
++
++struct just_param {
++	char *name;
++	char *def;
++	int variadic; /* 1='*', 2='+' */
++};
++
++struct just_dep {
++	char *name;
++	char *args[8];
++	int nargs;
++};
++
++struct just_recipe {
++	char *name;
++	char *doc;
++	char *group;
++	char *workdir;
++	int quiet;
++	int priv;
++	int no_cd;
++	int pos_args;
++	int os_mask; /* 0=all, 1=linux, 2=macos */
++	struct just_param params[JUST_MAX_PARAMS];
++	int nparams;
++	struct just_dep deps[JUST_MAX_DEPS];
++	int ndeps;
++	char **lines;
++	int nlines, cap_lines;
++	int ran;
++};
++
++struct just_state {
++	struct just_var vars[JUST_MAX_VARS];
++	int nvars;
++	struct just_recipe recipes[JUST_MAX_RECIPES];
++	int nrecipes;
++	char *shell_bin;
++	char *shell_arg;
++	int dotenv_load;
++	int export_all;
++	int pos_args_all;
++	int quiet_all;
++	int dry_run;
++	int verbose;
++	char *justfile_dir;
++	char *invoc_dir;
++};
++
++static const char *jvar_get(const struct just_state *st, const char *name)
++{
++	for (int i = 0; i < st->nvars; i++)
++		if (strcmp(st->vars[i].name, name) == 0) return st->vars[i].val;
++	return NULL;
++}
++
++static void jvar_set(struct just_state *st, const char *name, const char *val, int exported)
++{
++	for (int i = 0; i < st->nvars; i++) {
++		if (strcmp(st->vars[i].name, name) == 0) {
++			free(st->vars[i].val);
++			st->vars[i].val = xstrdup(val);
++			if (exported) st->vars[i].exported = 1;
++			return;
++		}
++	}
++	if (st->nvars < JUST_MAX_VARS) {
++		st->vars[st->nvars].name = xstrdup(name);
++		st->vars[st->nvars].val = xstrdup(val);
++		st->vars[st->nvars].exported = exported;
++		st->nvars++;
++	}
++}
++
++static char *trim_ws_dup(const char *s, size_t n)
++{
++	while (n > 0 && (*s == ' ' || *s == '\t' || *s == '\r')) { s++; n--; }
++	while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r')) n--;
++	return xstrndup(s, n);
++}
++
++static char *run_backtick(const struct just_state *st, const char *cmd)
++{
++	int pfd[2];
++	if (pipe(pfd) != 0) return xstrdup("");
++	posix_spawn_file_actions_t fa;
++	posix_spawn_file_actions_init(&fa);
++	posix_spawn_file_actions_addclose(&fa, pfd[0]);
++	posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
++	posix_spawn_file_actions_addclose(&fa, pfd[1]);
++	char *argv_sh[] = { st->shell_bin, st->shell_arg, (char *)cmd, NULL };
++	pid_t pid = -1;
++	int sp = posix_spawnp(&pid, st->shell_bin, &fa, NULL, argv_sh, environ);
++	posix_spawn_file_actions_destroy(&fa);
++	close(pfd[1]);
++	size_t len = 0;
++	char *out = bb_read_fd_all(pfd[0], 1024 * 1024, &len);
++	close(pfd[0]);
++	int status = 0;
++	if (sp == 0 && pid > 0) waitpid(pid, &status, 0);
++	if (!out) return xstrdup("");
++	while (len > 0 && (out[len - 1] == '\n' || out[len - 1] == '\r')) out[--len] = '\0';
++	return out;
++}
++
++static char *eval_expr(const struct just_state *st, const char *expr);
++
++static int split_fn_args(const char *s, char *out[4])
++{
++	int n = 0, in_q = 0, par = 0;
++	const char *st = s;
++	for (const char *p = s; ; p++) {
++		if (*p == '\0' || (*p == ',' && !in_q && par == 0)) {
++			if (n < 4) out[n++] = trim_ws_dup(st, (size_t)(p - st));
++			if (*p == '\0') break;
++			st = p + 1;
++		} else if (in_q) {
++			if (*p == '\\' && in_q == '"' && p[1]) p++;
++			else if (*p == in_q) in_q = 0;
++		} else {
++			if (*p == '"' || *p == '\'' || *p == '`') in_q = *p;
++			else if (*p == '(') par++;
++			else if (*p == ')' && par > 0) par--;
++		}
++	}
++	return n;
++}
++
++static char *eval_builtin_fn(const struct just_state *st, const char *fn, const char *raw_args)
++{
++	if (strcmp(fn, "os") == 0) {
++#ifdef __APPLE__
++		return xstrdup("macos");
++#else
++		return xstrdup("linux");
++#endif
++	}
++	if (strcmp(fn, "os_family") == 0) return xstrdup("unix");
++	if (strcmp(fn, "arch") == 0) {
++#if defined(__aarch64__) || defined(__arm64__)
++		return xstrdup("aarch64");
++#else
++		return xstrdup("x86_64");
++#endif
++	}
++	if (strcmp(fn, "num_cpus") == 0) return xasprintf("%ld", sysconf(_SC_NPROCESSORS_ONLN));
++	if (strcmp(fn, "justfile_directory") == 0) return xstrdup(st->justfile_dir ? st->justfile_dir : ".");
++	if (strcmp(fn, "invocation_directory") == 0) return xstrdup(st->invoc_dir ? st->invoc_dir : ".");
++
++	char *a[4] = {0};
++	int na = split_fn_args(raw_args, a);
++	char *v0 = (na >= 1 && a[0][0]) ? eval_expr(st, a[0]) : xstrdup("");
++	char *v1 = (na >= 2) ? eval_expr(st, a[1]) : NULL;
++	char *v2 = (na >= 3) ? eval_expr(st, a[2]) : NULL;
++	char *res = NULL;
++
++	if (strcmp(fn, "env_var") == 0 || strcmp(fn, "env_var_or_default") == 0 || strcmp(fn, "env") == 0) {
++		const char *ev = getenv(v0);
++		res = ev ? xstrdup(ev) : xstrdup(v1 ? v1 : "");
++	} else if (strcmp(fn, "uppercase") == 0) {
++		res = xstrdup(v0);
++		for (char *p = res; *p; p++) *p = (char)toupper((unsigned char)*p);
++	} else if (strcmp(fn, "lowercase") == 0) {
++		res = xstrdup(v0);
++		for (char *p = res; *p; p++) *p = (char)tolower((unsigned char)*p);
++	} else if (strcmp(fn, "trim") == 0) {
++		res = trim_ws_dup(v0, strlen(v0));
++	} else if (strcmp(fn, "replace") == 0 && v1 && v2) {
++		size_t l0 = strlen(v0), l1 = strlen(v1), l2 = strlen(v2);
++		size_t cap = l0 + 64, o = 0;
++		res = xmalloc(cap);
++		for (size_t i = 0; i < l0; ) {
++			if (l1 > 0 && i + l1 <= l0 && memcmp(v0 + i, v1, l1) == 0) {
++				while (o + l2 + 1 > cap) { cap *= 2; res = xrealloc(res, cap); }
++				memcpy(res + o, v2, l2); o += l2; i += l1;
++			} else {
++				if (o + 2 > cap) { cap *= 2; res = xrealloc(res, cap); }
++				res[o++] = v0[i++];
++			}
++		}
++		res[o] = '\0';
++	} else if (strcmp(fn, "join") == 0 && v1) {
++		res = xasprintf("%s/%s", v0, v1);
++	} else if (strcmp(fn, "file_name") == 0) {
++		const char *sl = strrchr(v0, '/');
++		res = xstrdup(sl ? sl + 1 : v0);
++	} else if (strcmp(fn, "parent_directory") == 0) {
++		const char *sl = strrchr(v0, '/');
++		res = sl ? xstrndup(v0, (size_t)(sl - v0)) : xstrdup(".");
++	} else if (strcmp(fn, "extension") == 0) {
++		const char *dot = strrchr(v0, '.');
++		res = xstrdup(dot ? dot + 1 : "");
++	} else if (strcmp(fn, "file_stem") == 0) {
++		const char *sl = strrchr(v0, '/');
++		const char *base = sl ? sl + 1 : v0;
++		const char *dot = strrchr(base, '.');
++		res = dot ? xstrndup(base, (size_t)(dot - base)) : xstrdup(base);
++	} else if (strcmp(fn, "path_exists") == 0) {
++		res = xstrdup(access(v0, F_OK) == 0 ? "true" : "false");
++	} else if (strcmp(fn, "sha256") == 0) {
++		char hex[65];
++		bb_sha256_hex(v0, strlen(v0), hex);
++		res = xstrdup(hex);
++	} else if (strcmp(fn, "quote") == 0) {
++		res = xasprintf("'%s'", v0);
++	} else if (strcmp(fn, "canonicalize") == 0) {
++		char rp[PATH_MAX];
++		res = xstrdup(realpath(v0, rp) ? rp : v0);
++	} else if (strcmp(fn, "kebabcase") == 0 || strcmp(fn, "snakecase") == 0) {
++		char sep = (fn[0] == 'k') ? '-' : '_';
++		size_t cap = strlen(v0) * 2 + 4, o = 0;
++		res = xmalloc(cap);
++		for (size_t i = 0; v0[i]; i++) {
++			unsigned char c = (unsigned char)v0[i];
++			if (c == ' ' || c == '_' || c == '-') { if (o > 0 && res[o - 1] != sep) res[o++] = sep; }
++			else if (isupper(c) && i > 0 && islower((unsigned char)v0[i - 1])) { res[o++] = sep; res[o++] = (char)tolower(c); }
++			else res[o++] = (char)tolower(c);
++		}
++		res[o] = '\0';
++	} else if (strcmp(fn, "capitalize") == 0) {
++		res = xstrdup(v0);
++		for (size_t i = 0; res[i]; i++)
++			res[i] = (i == 0) ? (char)toupper((unsigned char)res[i]) : (char)tolower((unsigned char)res[i]);
++	} else if (strcmp(fn, "datetime") == 0) {
++		time_t now = time(NULL);
++		struct tm tm; localtime_r(&now, &tm);
++		char tb[128];
++		strftime(tb, sizeof(tb), v0[0] ? v0 : "%Y-%m-%d", &tm);
++		res = xstrdup(tb);
++	} else if (strcmp(fn, "shell") == 0) {
++		res = run_backtick(st, v0);
++	} else if (strcmp(fn, "choose") == 0 && v1) {
++		int cnt = atoi(v0);
++		size_t al = strlen(v1);
++		res = xmalloc((size_t)(cnt > 0 ? cnt : 0) + 1);
++		for (int k = 0; k < cnt && al > 0; k++) res[k] = v1[(size_t)k % al];
++		res[cnt > 0 ? cnt : 0] = '\0';
++	} else {
++		res = xstrdup(v0);
++	}
++
++	free(v0); free(v1); free(v2);
++	for (int k = 0; k < na; k++) free(a[k]);
++	return res;
++}
++
++static char *eval_atom(const struct just_state *st, const char *s)
++{
++	while (*s == ' ' || *s == '\t') s++;
++	size_t n = strlen(s);
++	while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t')) n--;
++	if (n == 0) return xstrdup("");
++
++	/* if A ==|!=|=~ B { X } else [if ...] { Y } */
++	if (strncmp(s, "if ", 3) == 0) {
++		const char *lb = strchr(s + 3, '{');
++		const char *rb = lb ? strchr(lb + 1, '}') : NULL;
++		const char *el = rb ? strstr(rb + 1, "else") : NULL;
++		if (lb && rb && el) {
++			char *cond = trim_ws_dup(s + 3, (size_t)(lb - (s + 3)));
++			const char *op = strstr(cond, "==");
++			int kind = 0; /* 0=eq, 1=ne, 2=regex */
++			if (!op) { op = strstr(cond, "!="); kind = 1; }
++			if (!op) { op = strstr(cond, "=~"); kind = 2; }
++			int truth = 0;
++			if (op) {
++				char *ls = trim_ws_dup(cond, (size_t)(op - cond));
++				char *lv = eval_expr(st, ls);
++				char *rv = eval_expr(st, op + 2);
++				if (kind == 2) {
++#ifdef BB_VENDOR_PCRE2
++					int ec = 0; PCRE2_SIZE eo = 0;
++					pcre2_code *re = pcre2_compile((PCRE2_SPTR)rv, strlen(rv), PCRE2_UTF, &ec, &eo, NULL);
++					if (re) {
++						pcre2_match_data *md = pcre2_match_data_create_from_pattern(re, NULL);
++						truth = (pcre2_match(re, (PCRE2_SPTR)lv, strlen(lv), 0, 0, md, NULL) >= 0);
++						pcre2_match_data_free(md); pcre2_code_free(re);
++					}
++#endif
++				} else {
++					int eq = (strcmp(lv, rv) == 0);
++					truth = (kind == 1) ? !eq : eq;
++				}
++				free(ls); free(lv); free(rv);
++			}
++			free(cond);
++			if (truth) {
++				char *branch = trim_ws_dup(lb + 1, (size_t)(rb - lb - 1));
++				char *res = eval_expr(st, branch);
++				free(branch);
++				return res;
++			}
++			const char *after_else = el + 4;
++			while (*after_else == ' ' || *after_else == '\t') after_else++;
++			if (strncmp(after_else, "if ", 3) == 0)
++				return eval_atom(st, after_else);
++			const char *lb2 = strchr(after_else, '{');
++			const char *rb2 = lb2 ? strrchr(lb2 + 1, '}') : NULL;
++			if (lb2 && rb2) {
++				char *branch = trim_ws_dup(lb2 + 1, (size_t)(rb2 - lb2 - 1));
++				char *res = eval_expr(st, branch);
++				free(branch);
++				return res;
++			}
++		}
++	}
++
++	if ((s[0] == '"' && n >= 2 && s[n - 1] == '"') || (s[0] == '\'' && n >= 2 && s[n - 1] == '\'')) {
++		char *out = xmalloc(n);
++		size_t o = 0;
++		for (size_t i = 1; i + 1 < n; i++) {
++			if (s[0] == '"' && s[i] == '\\' && i + 2 < n) {
++				i++;
++				if (s[i] == 'n') out[o++] = '\n';
++				else if (s[i] == 't') out[o++] = '\t';
++				else out[o++] = s[i];
++			} else {
++				out[o++] = s[i];
++			}
++		}
++		out[o] = '\0';
++		return out;
++	}
++	if (s[0] == '`' && n >= 2 && s[n - 1] == '`') {
++		char *cmd = xstrndup(s + 1, n - 2);
++		char *res = run_backtick(st, cmd);
++		free(cmd);
++		return res;
++	}
++	const char *lp = memchr(s, '(', n);
++	if (lp && s[n - 1] == ')') {
++		char *fn = trim_ws_dup(s, (size_t)(lp - s));
++		char *args = xstrndup(lp + 1, (size_t)((s + n - 1) - (lp + 1)));
++		char *res = eval_builtin_fn(st, fn, args);
++		free(fn); free(args);
++		return res;
++	}
++	char *ident = xstrndup(s, n);
++	const char *v = jvar_get(st, ident);
++	if (v) { free(ident); return xstrdup(v); }
++	return ident;
++}
++
++static char *eval_expr(const struct just_state *st, const char *expr)
++{
++	while (*expr == ' ' || *expr == '\t') expr++;
++	if (strncmp(expr, "if ", 3) == 0) return eval_atom(st, expr);
++	int in_q = 0, paren = 0;
++	for (const char *p = expr; *p; p++) {
++		if (in_q) {
++			if (*p == '\\' && in_q == '"' && p[1]) { p++; continue; }
++			if (*p == in_q) in_q = 0;
++		} else {
++			if (*p == '"' || *p == '\'' || *p == '`') in_q = *p;
++			else if (*p == '(') paren++;
++			else if (*p == ')' && paren > 0) paren--;
++			else if (*p == '+' && paren == 0) {
++				char *lsrc = xstrndup(expr, (size_t)(p - expr));
++				char *lv = eval_atom(st, lsrc);
++				char *rv = eval_expr(st, p + 1);
++				char *joined = xasprintf("%s%s", lv, rv);
++				free(lsrc); free(lv); free(rv);
++				return joined;
++			}
++		}
++	}
++	return eval_atom(st, expr);
++}
++
++static void load_dotenv_file(struct just_state *st, const char *dir)
++{
++	char *path = xasprintf("%s/.env", dir ? dir : ".");
++	int fd = open(path, O_RDONLY);
++	free(path);
++	if (fd < 0) return;
++	size_t len = 0;
++	char *buf = bb_read_fd_all(fd, 1024 * 1024, &len);
++	close(fd);
++	if (!buf) return;
++	size_t pos = 0;
++	while (pos < len) {
++		const char *nl = memchr(buf + pos, '\n', len - pos);
++		size_t ll = nl ? (size_t)(nl - (buf + pos)) : (len - pos);
++		char *line = trim_ws_dup(buf + pos, ll);
++		pos = nl ? (size_t)(nl - buf) + 1 : len;
++		if (line[0] && line[0] != '#') {
++			char *s = line;
++			if (strncmp(s, "export ", 7) == 0) s += 7;
++			char *eq = strchr(s, '=');
++			if (eq) {
++				*eq = '\0';
++				char *k = trim_ws_dup(s, strlen(s));
++				char *v = trim_ws_dup(eq + 1, strlen(eq + 1));
++				size_t vl = strlen(v);
++				if (vl >= 2 && ((v[0] == '"' && v[vl - 1] == '"') || (v[0] == '\'' && v[vl - 1] == '\''))) {
++					v[vl - 1] = '\0';
++					setenv(k, v + 1, 0);
++				} else {
++					setenv(k, v, 0);
++				}
++				free(k); free(v);
++			}
++		}
++		free(line);
++	}
++	free(buf);
++	(void)st;
++}
++
++static char *interpolate_line(const struct just_state *st, const char *line,
++	const char **pnames, const char **pvals, int np)
++{
++	size_t cap = strlen(line) + 64, len = 0;
++	char *out = xmalloc(cap);
++	for (const char *p = line; *p; ) {
++		if (p[0] == '{' && p[1] == '{') {
++			if (p[2] == '{' && p[3] == '{') {
++				if (len + 3 > cap) { cap *= 2; out = xrealloc(out, cap); }
++				out[len++] = '{'; out[len++] = '{';
++				p += 4;
++				continue;
++			}
++			const char *close = strstr(p + 2, "}}");
++			if (close) {
++				char *inner = trim_ws_dup(p + 2, (size_t)(close - (p + 2)));
++				const char *val = NULL;
++				for (int i = 0; i < np; i++)
++					if (strcmp(pnames[i], inner) == 0) { val = pvals[i]; break; }
++				char *evald = NULL;
++				if (!val) { evald = eval_expr(st, inner); val = evald; }
++				size_t vl = strlen(val);
++				while (len + vl + 1 > cap) { cap *= 2; out = xrealloc(out, cap); }
++				memcpy(out + len, val, vl);
++				len += vl;
++				free(evald); free(inner);
++				p = close + 2;
++				continue;
++			}
++		}
++		if (len + 2 > cap) { cap *= 2; out = xrealloc(out, cap); }
++		out[len++] = *p++;
++	}
++	out[len] = '\0';
++	return out;
++}
++
++static char *extract_quoted_attr(const char *s)
++{
++	const char *q1 = strchr(s, '\'');
++	if (!q1) q1 = strchr(s, '"');
++	if (!q1) return NULL;
++	const char *q2 = strchr(q1 + 1, *q1);
++	return q2 ? xstrndup(q1 + 1, (size_t)(q2 - q1 - 1)) : NULL;
++}
++
++static int parse_justfile(struct just_state *st, const char *buf, size_t len, const char *base_dir, const char *mod_prefix)
++{
++	struct just_recipe *cur = NULL;
++	char *pending_doc = NULL, *pending_group = NULL, *pending_wd = NULL;
++	int pending_priv = 0, pending_nocd = 0, pending_os = 0, pending_posargs = 0;
++	size_t pos = 0;
++	while (pos < len) {
++		const char *nl = memchr(buf + pos, '\n', len - pos);
++		size_t ll = nl ? (size_t)(nl - (buf + pos)) : (len - pos);
++		if (ll > 0 && buf[pos + ll - 1] == '\r') ll--;
++		const char *line = buf + pos;
++		pos = nl ? (size_t)(nl - buf) + 1 : len;
++
++		if (cur && (ll == 0 || line[0] == ' ' || line[0] == '\t')) {
++			if (ll == 0) continue;
++			size_t ind = 0;
++			while (ind < ll && (line[ind] == ' ' || line[ind] == '\t')) ind++;
++			if (cur->nlines == cur->cap_lines) {
++				cur->cap_lines = cur->cap_lines ? cur->cap_lines * 2 : 8;
++				cur->lines = xrealloc(cur->lines, (size_t)cur->cap_lines * sizeof(char *));
++			}
++			cur->lines[cur->nlines++] = xstrndup(line + ind, ll - ind);
++			continue;
++		}
++		cur = NULL;
++
++		char *t = trim_ws_dup(line, ll);
++		if (t[0] == '\0') {
++			free(pending_doc); pending_doc = NULL;
++			free(pending_group); pending_group = NULL;
++			free(pending_wd); pending_wd = NULL;
++			pending_priv = pending_nocd = pending_os = 0;
++			free(t);
++			continue;
++		}
++		if (t[0] == '#') {
++			free(pending_doc);
++			const char *d = t + 1;
++			while (*d == ' ' || *d == '\t') d++;
++			pending_doc = xstrdup(d);
++			free(t);
++			continue;
++		}
++		if (t[0] == '[') {
++			if (strstr(t, "private")) pending_priv = 1;
++			if (strstr(t, "no-cd")) pending_nocd = 1;
++			if (strstr(t, "positional-arguments")) pending_posargs = 1;
++			if (strstr(t, "linux")) pending_os |= 1;
++			if (strstr(t, "macos")) pending_os |= 2;
++			if (strstr(t, "unix")) pending_os |= 3;
++			if (strstr(t, "group")) { free(pending_group); pending_group = extract_quoted_attr(t); }
++			if (strstr(t, "working-directory")) { free(pending_wd); pending_wd = extract_quoted_attr(t); }
++			if (strstr(t, "doc")) { free(pending_doc); pending_doc = extract_quoted_attr(t); }
++			free(t);
++			continue;
++		}
++		if (strncmp(t, "mod ", 4) == 0 || strncmp(t, "mod? ", 5) == 0) {
++			int opt = (t[3] == '?');
++			char *mname = trim_ws_dup(t + (opt ? 5 : 4), strlen(t + (opt ? 5 : 4)));
++			char *p1 = xasprintf("%s/%s.just", base_dir ? base_dir : ".", mname);
++			char *p2 = xasprintf("%s/%s/mod.just", base_dir ? base_dir : ".", mname);
++			const char *mp = (access(p1, R_OK) == 0) ? p1 : p2;
++			int mfd = open(mp, O_RDONLY);
++			if (mfd >= 0) {
++				size_t mlen = 0;
++				char *mbuf = bb_read_fd_all(mfd, 2 * 1024 * 1024, &mlen);
++				close(mfd);
++				if (mbuf) { parse_justfile(st, mbuf, mlen, base_dir, mname); free(mbuf); }
++			} else if (!opt) {
++				bb_perror_msg_and_die("just: mod %s", mname);
++			}
++			free(p1); free(p2); free(mname); free(t);
++			continue;
++		}
++		if (strncmp(t, "import ", 7) == 0 || strncmp(t, "import? ", 8) == 0) {
++			int opt = (t[6] == '?');
++			char *rel = extract_quoted_attr(t);
++			if (rel) {
++				char *ipath = (rel[0] == '/') ? xstrdup(rel) : xasprintf("%s/%s", base_dir ? base_dir : ".", rel);
++				int ifd = open(ipath, O_RDONLY);
++				if (ifd >= 0) {
++					size_t ilen = 0;
++					char *ibuf = bb_read_fd_all(ifd, 2 * 1024 * 1024, &ilen);
++					close(ifd);
++					if (ibuf) { parse_justfile(st, ibuf, ilen, base_dir, mod_prefix); free(ibuf); }
++				} else if (!opt) {
++					bb_perror_msg_and_die("just: import %s", ipath);
++				}
++				free(ipath); free(rel);
++			}
++			free(t);
++			continue;
++		}
++		if (strncmp(t, "set ", 4) == 0) {
++			const char *s = t + 4;
++			if (strncmp(s, "dotenv-load", 11) == 0) st->dotenv_load = 1;
++			else if (strncmp(s, "export", 6) == 0) st->export_all = 1;
++			else if (strncmp(s, "positional-arguments", 20) == 0) st->pos_args_all = 1;
++			else if (strncmp(s, "quiet", 5) == 0) st->quiet_all = 1;
++			else if (strncmp(s, "shell", 5) == 0) {
++				const char *q1 = strchr(s, '"');
++				if (!q1) q1 = strchr(s, '\'');
++				if (q1) {
++					char qc = *q1;
++					const char *q2 = strchr(q1 + 1, qc);
++					if (q2) {
++						free(st->shell_bin);
++						st->shell_bin = xstrndup(q1 + 1, (size_t)(q2 - q1 - 1));
++						const char *q3 = strchr(q2 + 1, qc);
++						if (q3) {
++							const char *q4 = strchr(q3 + 1, qc);
++							if (q4) { free(st->shell_arg); st->shell_arg = xstrndup(q3 + 1, (size_t)(q4 - q3 - 1)); }
++						}
++					}
++				}
++			}
++			free(pending_doc); pending_doc = NULL;
++			free(t);
++			continue;
++		}
++		const char *assign = strstr(t, ":=");
++		if (assign) {
++			const char *lhs = t;
++			int exp = st->export_all;
++			if (strncmp(lhs, "export ", 7) == 0) { exp = 1; lhs += 7; }
++			char *vname = trim_ws_dup(lhs, (size_t)(assign - lhs));
++			const char *rhs = assign + 2;
++			while (*rhs == ' ' || *rhs == '\t') rhs++;
++			char *vval;
++			/* Multi-line triple-quoted string */
++			if (strncmp(rhs, "\"\"\"", 3) == 0 || strncmp(rhs, "'''", 3) == 0) {
++				char delim[4] = { rhs[0], rhs[0], rhs[0], '\0' };
++				const char *endq = strstr(buf + pos, delim);
++				if (endq) {
++					vval = xstrndup(buf + pos, (size_t)(endq - (buf + pos)));
++					const char *after = memchr(endq + 3, '\n', (size_t)((buf + len) - (endq + 3)));
++					pos = after ? (size_t)(after - buf) + 1 : len;
++				} else {
++					vval = xstrdup("");
++				}
++			} else {
++				vval = eval_expr(st, rhs);
++			}
++			if (!jvar_get(st, vname)) jvar_set(st, vname, vval, exp);
++			free(vname); free(vval);
++			free(pending_doc); pending_doc = NULL;
++			free(t);
++			continue;
++		}
++		char *colon = strchr(t, ':');
++		if (colon && st->nrecipes < JUST_MAX_RECIPES) {
++			struct just_recipe *r = &st->recipes[st->nrecipes++];
++			memset(r, 0, sizeof(*r));
++			r->doc = pending_doc; pending_doc = NULL;
++			r->group = pending_group; pending_group = NULL;
++			r->workdir = pending_wd; pending_wd = NULL;
++			r->priv = pending_priv; pending_priv = 0;
++			r->no_cd = pending_nocd; pending_nocd = 0;
++			r->pos_args = pending_posargs; pending_posargs = 0;
++			r->os_mask = pending_os; pending_os = 0;
++
++			char *hdr = trim_ws_dup(t, (size_t)(colon - t));
++			char *p = hdr;
++			if (*p == '@') { r->quiet = 1; p++; }
++			char *sp = p;
++			while (*sp && *sp != ' ' && *sp != '\t') sp++;
++			char *raw_name = xstrndup(p, (size_t)(sp - p));
++			r->name = mod_prefix ? xasprintf("%s::%s", mod_prefix, raw_name) : xstrdup(raw_name);
++			if (raw_name[0] == '_') r->priv = 1;
++			free(raw_name);
++
++			p = sp;
++			while (*p && r->nparams < JUST_MAX_PARAMS) {
++				while (*p == ' ' || *p == '\t') p++;
++				if (!*p) break;
++				int var = 0;
++				if (*p == '*') { var = 1; p++; }
++				else if (*p == '+') { var = 2; p++; }
++				char *tok_s = p;
++				int in_q = 0;
++				while (*p && (in_q || (*p != ' ' && *p != '\t'))) {
++					if (*p == '"' || *p == '\'') in_q = (in_q == *p) ? 0 : (in_q ? in_q : *p);
++					p++;
++				}
++				char *tok = xstrndup(tok_s, (size_t)(p - tok_s));
++				char *eq = strchr(tok, '=');
++				struct just_param *pr = &r->params[r->nparams++];
++				pr->variadic = var;
++				if (eq) { *eq = '\0'; pr->name = xstrdup(tok); pr->def = eval_expr(st, eq + 1); }
++				else { pr->name = xstrdup(tok); pr->def = NULL; }
++				free(tok);
++			}
++			free(hdr);
++
++			/* Parse plain AND parameterized deps: `dep1 (dep2 "arg1" arg2)` */
++			const char *dp = colon + 1;
++			while (*dp && r->ndeps < JUST_MAX_DEPS) {
++				while (*dp == ' ' || *dp == '\t') dp++;
++				if (!*dp || *dp == '#') break;
++				struct just_dep *dep = &r->deps[r->ndeps++];
++				memset(dep, 0, sizeof(*dep));
++				if (*dp == '(') {
++					dp++;
++					const char *close = strchr(dp, ')');
++					char *inner = close ? xstrndup(dp, (size_t)(close - dp)) : xstrdup(dp);
++					dp = close ? close + 1 : dp + strlen(dp);
++					const char *ip = inner;
++					while (*ip == ' ' || *ip == '\t') ip++;
++					const char *ns = ip;
++					while (*ip && *ip != ' ' && *ip != '\t') ip++;
++					dep->name = xstrndup(ns, (size_t)(ip - ns));
++					while (*ip && dep->nargs < 8) {
++						while (*ip == ' ' || *ip == '\t') ip++;
++						if (!*ip) break;
++						const char *as = ip;
++						int in_q = 0;
++						while (*ip && (in_q || (*ip != ' ' && *ip != '\t'))) {
++							if (*ip == '"' || *ip == '\'') in_q = (in_q == *ip) ? 0 : (in_q ? in_q : *ip);
++							ip++;
++						}
++						char *raw_a = xstrndup(as, (size_t)(ip - as));
++						dep->args[dep->nargs++] = eval_expr(st, raw_a);
++						free(raw_a);
++					}
++					free(inner);
++				} else {
++					const char *ns = dp;
++					while (*dp && *dp != ' ' && *dp != '\t') dp++;
++					dep->name = xstrndup(ns, (size_t)(dp - ns));
++				}
++			}
++			cur = r;
++		}
++		free(t);
++	}
++	free(pending_doc); free(pending_group); free(pending_wd);
++	return 0;
++}
++
++static struct just_recipe *find_recipe(struct just_state *st, const char *name)
++{
++#ifdef __APPLE__
++	int cur_os = 2;
++#else
++	int cur_os = 1;
++#endif
++	for (int i = 0; i < st->nrecipes; i++) {
++		if (strcmp(st->recipes[i].name, name) == 0 &&
++		    (st->recipes[i].os_mask == 0 || (st->recipes[i].os_mask & cur_os)))
++			return &st->recipes[i];
++	}
++	return NULL;
++}
++
++static int run_recipe(struct just_state *st, struct just_recipe *r, char **args, int nargs)
++{
++	for (int i = 0; i < r->ndeps; i++) {
++		struct just_recipe *d = find_recipe(st, r->deps[i].name);
++		if (!d) bb_error_msg_and_die("just: unknown dependency '%s'", r->deps[i].name);
++		if (!d->ran || r->deps[i].nargs > 0) {
++			int rc = run_recipe(st, d, r->deps[i].args, r->deps[i].nargs);
++			if (rc != 0) return rc;
++		}
++	}
++
++	const char *pnames[JUST_MAX_PARAMS];
++	const char *pvals[JUST_MAX_PARAMS];
++	char *alloc_vals[JUST_MAX_PARAMS] = {0};
++	int ai = 0;
++	for (int i = 0; i < r->nparams; i++) {
++		pnames[i] = r->params[i].name;
++		if (r->params[i].variadic) {
++			if (r->params[i].variadic == 2 && ai >= nargs)
++				bb_error_msg_and_die("just: recipe '%s' missing required variadic argument '%s'", r->name, r->params[i].name);
++			size_t cap = 64, len = 0;
++			char *joined = xmalloc(cap);
++			joined[0] = '\0';
++			for (; ai < nargs; ai++) {
++				size_t al = strlen(args[ai]);
++				while (len + al + 2 > cap) { cap *= 2; joined = xrealloc(joined, cap); }
++				if (len > 0) joined[len++] = ' ';
++				memcpy(joined + len, args[ai], al);
++				len += al;
++				joined[len] = '\0';
++			}
++			if (len == 0 && r->params[i].def) { free(joined); joined = xstrdup(r->params[i].def); }
++			alloc_vals[i] = joined;
++			pvals[i] = joined;
++		} else if (ai < nargs) {
++			pvals[i] = args[ai++];
++		} else if (r->params[i].def) {
++			pvals[i] = r->params[i].def;
++		} else {
++			bb_error_msg_and_die("just: recipe '%s' missing argument '%s'", r->name, r->params[i].name);
++		}
++	}
++
++	for (int i = 0; i < st->nvars; i++)
++		if (st->vars[i].exported || st->export_all)
++			setenv(st->vars[i].name, st->vars[i].val, 1);
++
++	char saved_cwd[PATH_MAX];
++	int changed_wd = 0;
++	if ((r->workdir || r->no_cd) && getcwd(saved_cwd, sizeof(saved_cwd))) {
++		const char *target_wd = r->workdir ? r->workdir : st->invoc_dir;
++		if (chdir(target_wd) == 0) changed_wd = 1;
++	}
++
++	int rc = 0;
++	if (r->nlines > 0 && strncmp(r->lines[0], "#!", 2) == 0) {
++		char tmp[] = "/tmp/just-XXXXXX";
++		int fd = mkstemp(tmp);
++		if (fd < 0) bb_perror_msg_and_die("just: mkstemp");
++		for (int i = 0; i < r->nlines; i++) {
++			char *exp = interpolate_line(st, r->lines[i], pnames, pvals, r->nparams);
++			if (st->dry_run) fprintf(stderr, "%s\n", exp);
++			else { full_write(fd, exp, strlen(exp)); full_write(fd, "\n", 1); }
++			free(exp);
++		}
++		fchmod(fd, 0700);
++		close(fd);
++		if (!st->dry_run) {
++			char *argv_sb[] = { tmp, NULL };
++			pid_t pid = -1;
++			int status = 0;
++			if (posix_spawn(&pid, tmp, NULL, NULL, argv_sb, environ) == 0)
++				waitpid(pid, &status, 0);
++			rc = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
++		}
++		unlink(tmp);
++	} else {
++		for (int i = 0; i < r->nlines; i++) {
++			char *exp = interpolate_line(st, r->lines[i], pnames, pvals, r->nparams);
++			const char *cmd = exp;
++			int silent = r->quiet || st->quiet_all;
++			int ignore_err = 0;
++			while (*cmd == '@' || *cmd == '-') {
++				if (*cmd == '@') silent = !r->quiet;
++				else if (*cmd == '-') ignore_err = 1;
++				cmd++;
++			}
++			if (!silent || st->dry_run || st->verbose)
++				fprintf(stderr, "%s\n", cmd);
++			if (!st->dry_run) {
++				char *argv_sh[JUST_MAX_PARAMS + 6];
++				int ac = 0;
++				argv_sh[ac++] = st->shell_bin;
++				argv_sh[ac++] = st->shell_arg;
++				argv_sh[ac++] = (char *)cmd;
++				if (r->pos_args || st->pos_args_all) {
++					argv_sh[ac++] = r->name;
++					for (int p = 0; p < r->nparams; p++) argv_sh[ac++] = (char *)pvals[p];
++				}
++				argv_sh[ac] = NULL;
++				pid_t pid = -1;
++				int status = 0;
++				if (posix_spawnp(&pid, st->shell_bin, NULL, NULL, argv_sh, environ) == 0)
++					waitpid(pid, &status, 0);
++				int lrc = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
++				if (lrc != 0 && !ignore_err) { free(exp); rc = lrc; break; }
++			}
++			free(exp);
++		}
++	}
++
++	if (changed_wd) (void)chdir(saved_cwd);
++	for (int i = 0; i < r->nparams; i++) free(alloc_vals[i]);
++	r->ran = 1;
++	return rc;
++}
++
++static char *discover_justfile(void)
++{
++	static const char *const names[] = { "justfile", "Justfile", ".justfile", NULL };
++	char cwd[PATH_MAX];
++	if (!getcwd(cwd, sizeof(cwd))) return NULL;
++	for (;;) {
++		for (int i = 0; names[i]; i++) {
++			char *p = xasprintf("%s/%s", cwd, names[i]);
++			if (access(p, R_OK) == 0) return p;
++			free(p);
++		}
++		char *slash = strrchr(cwd, '/');
++		if (!slash || slash == cwd) break;
++		*slash = '\0';
++	}
++	return NULL;
++}
++
++int just_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int just_main(int argc, char **argv)
++{
++	struct just_state st;
++	memset(&st, 0, sizeof(st));
++	st.shell_bin = xstrdup("sh");
++	st.shell_arg = xstrdup("-cu");
++
++	char cwd[PATH_MAX];
++	st.invoc_dir = xstrdup(getcwd(cwd, sizeof(cwd)) ? cwd : ".");
++
++	const char *jf_opt = NULL, *wd_opt = NULL, *show_rec = NULL;
++	int do_list = 0, do_summary = 0, do_eval = 0, do_dump = 0;
++
++	int i = 1;
++	for (; i < argc; i++) {
++		const char *a = argv[i];
++		if (strcmp(a, "--") == 0) { i++; break; }
++		if ((strcmp(a, "-f") == 0 || strcmp(a, "--justfile") == 0) && i + 1 < argc) jf_opt = argv[++i];
++		else if (strncmp(a, "--justfile=", 11) == 0) jf_opt = a + 11;
++		else if ((strcmp(a, "-d") == 0 || strcmp(a, "--working-directory") == 0) && i + 1 < argc) wd_opt = argv[++i];
++		else if (strncmp(a, "--working-directory=", 20) == 0) wd_opt = a + 20;
++		else if (strcmp(a, "-l") == 0 || strcmp(a, "--list") == 0) do_list = 1;
++		else if (strcmp(a, "--summary") == 0) do_summary = 1;
++		else if (strcmp(a, "-n") == 0 || strcmp(a, "--dry-run") == 0) st.dry_run = 1;
++		else if (strcmp(a, "-q") == 0 || strcmp(a, "--quiet") == 0) st.quiet_all = 1;
++		else if (strcmp(a, "-v") == 0 || strcmp(a, "--verbose") == 0) st.verbose = 1;
++		else if (strcmp(a, "--dump") == 0) do_dump = 1;
++		else if (strcmp(a, "--evaluate") == 0) do_eval = 1;
++		else if (strcmp(a, "--show") == 0 && i + 1 < argc) show_rec = argv[++i];
++		else if (strcmp(a, "--set") == 0 && i + 2 < argc) {
++			const char *k = argv[++i], *v = argv[++i];
++			jvar_set(&st, k, v, 0);
++		} else if (strcmp(a, "-V") == 0 || strcmp(a, "--version") == 0) {
++			puts("just (busybox-static)"); return 0;
++		} else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
++			bb_show_usage();
++		} else if (a[0] == '-' && a[1] != '\0') {
++			bb_error_msg_and_die("just: unknown option %s", a);
++		} else break;
++	}
++
++	char *jf = jf_opt ? xstrdup(jf_opt) : discover_justfile();
++	if (!jf) bb_simple_error_msg_and_die("just: no justfile found");
++
++	char *jf_copy = xstrdup(jf);
++	char *sl = strrchr(jf_copy, '/');
++	st.justfile_dir = xstrdup(sl ? (sl == jf_copy ? "/" : (*sl = '\0', jf_copy)) : ".");
++	free(jf_copy);
++
++	int fd = open(jf, O_RDONLY);
++	if (fd < 0) bb_perror_msg_and_die("just: %s", jf);
++	size_t len = 0;
++	char *buf = bb_read_fd_all(fd, 4 * 1024 * 1024, &len);
++	close(fd);
++	if (!buf) bb_simple_error_msg_and_die("just: read failed");
++
++	parse_justfile(&st, buf, len, st.justfile_dir, NULL);
++
++	if (do_dump) { fwrite(buf, 1, len, stdout); free(buf); free(jf); return 0; }
++	if (st.dotenv_load) load_dotenv_file(&st, st.justfile_dir);
++
++	if (wd_opt) { if (chdir(wd_opt) != 0) bb_perror_msg_and_die("just: chdir %s", wd_opt); }
++	else if (!jf_opt && strcmp(st.justfile_dir, ".") != 0) {
++		if (chdir(st.justfile_dir) != 0) bb_perror_msg_and_die("just: chdir %s", st.justfile_dir);
++	}
++
++	if (do_list) {
++		puts("Available recipes:");
++		for (int k = 0; k < st.nrecipes; k++) {
++			struct just_recipe *r = &st.recipes[k];
++			if (r->priv) continue;
++			printf("    %s", r->name);
++			for (int p = 0; p < r->nparams; p++) {
++				printf(" %s%s", r->params[p].variadic == 1 ? "*" : (r->params[p].variadic == 2 ? "+" : ""), r->params[p].name);
++				if (r->params[p].def) printf("='%s'", r->params[p].def);
++			}
++			if (r->group) printf(" [%s]", r->group);
++			if (r->doc) printf(" # %s", r->doc);
++			putchar('\n');
++		}
++		free(buf); free(jf); return 0;
++	}
++	if (do_summary) {
++		int first = 1;
++		for (int k = 0; k < st.nrecipes; k++) {
++			if (st.recipes[k].priv) continue;
++			if (!first) putchar(' ');
++			fputs(st.recipes[k].name, stdout);
++			first = 0;
++		}
++		putchar('\n');
++		free(buf); free(jf); return 0;
++	}
++	if (do_eval) {
++		if (i < argc) {
++			const char *v = jvar_get(&st, argv[i]);
++			if (!v) bb_error_msg_and_die("just: unknown variable '%s'", argv[i]);
++			puts(v);
++		} else {
++			for (int k = 0; k < st.nvars; k++)
++				printf("%s := \"%s\"\n", st.vars[k].name, st.vars[k].val);
++		}
++		free(buf); free(jf); return 0;
++	}
++	if (show_rec) {
++		struct just_recipe *r = find_recipe(&st, show_rec);
++		if (!r) bb_error_msg_and_die("just: unknown recipe '%s'", show_rec);
++		printf("%s:", r->name);
++		for (int d = 0; d < r->ndeps; d++) printf(" %s", r->deps[d].name);
++		putchar('\n');
++		for (int l = 0; l < r->nlines; l++) printf("    %s\n", r->lines[l]);
++		free(buf); free(jf); return 0;
++	}
++
++	if (st.nrecipes == 0) { free(buf); free(jf); return 0; }
++	struct just_recipe *target = (i < argc) ? find_recipe(&st, argv[i]) : &st.recipes[0];
++	if (!target) bb_error_msg_and_die("just: unknown recipe '%s'", argv[i]);
++	int rc = run_recipe(&st, target, (i + 1 < argc) ? &argv[i + 1] : NULL, (i + 1 < argc) ? (argc - i - 1) : 0);
++
++	free(buf); free(jf);
++	return rc;
++}
+diff --git a/miscutils/mlr_applet.c b/miscutils/mlr_applet.c
+new file mode 100644
+--- /dev/null
++++ b/miscutils/mlr_applet.c
+@@ -0,0 +1,1145 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * mlr - Miller-compatible tabular/record stream processor.
++ *
++ * Formats: CSV, TSV, JSON, JSONL, DKVP, PPRINT, Markdown (+ shorthands --c2j etc.)
++ * Verbs (chained via `then`):
++ *   cat, head, tail, tac, cut, sort, uniq, count, stats1, filter (&&/||/!/()/PCRE2 =~),
++ *   put ($dst = expr w/ arithmetic, concat, functions), join (-j/-f/--ul),
++ *   rename, reorder, top, sample (-k N), step (-a rsum,delta,counter), histogram
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config MLR
++//config:	bool "mlr (Miller-compatible CSV/TSV/JSON/DKVP record processor)"
++//config:	default n
++//config:	help
++//config:	  Record-stream processor for CSV, TSV, JSON, JSONL, and DKVP with
++//config:	  chained `then` verbs: cat, head, tail, tac, cut, sort, uniq, count,
++//config:	  stats1, filter, put, join, rename, reorder, top, sample, step, histogram.
++
++//applet:IF_MLR(APPLET(mlr, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_MLR) += mlr_applet.o
++
++//usage:#define mlr_trivial_usage
++//usage:       "[--csv|--tsv|--json|--jsonl|--c2j|--j2c|--c2p|--c2m] VERB [OPTS] [then VERB ...] [FILES...]"
++//usage:#define mlr_full_usage "\n\n"
++//usage:       "Process CSV/TSV/JSON/JSONL/DKVP record streams\n"
++//usage:     "\nFormats: --csv, --tsv, --json, --jsonl, --dkvp, --iFMT, --oFMT (--opprint, --omd)"
++//usage:     "\nShorthands: --c2j, --j2c, --c2p, --c2m, --c2t, --t2c, --t2j, --j2t"
++//usage:     "\nVerbs: cat, head, tail, tac, cut, sort, uniq, count, stats1, filter, put, join,"
++//usage:     "\n       rename, reorder, top, sample, step, histogram"
++
++#include "libbb.h"
++#include "json_write.h"
++#include <math.h>
++#ifdef BB_VENDOR_JQ
++#include "jv.h"
++#endif
++#ifdef BB_VENDOR_PCRE2
++#define PCRE2_CODE_UNIT_WIDTH 8
++#define PCRE2_STATIC
++#include "pcre2.h"
++#endif
++
++enum mlr_fmt { FMT_DKVP = 0, FMT_CSV, FMT_TSV, FMT_JSON, FMT_JSONL, FMT_PPRINT, FMT_MD };
++
++struct mlr_kv { char *k; char *v; };
++struct mlr_rec { struct mlr_kv *f; int nf, cap; };
++struct mlr_table { struct mlr_rec *rows; size_t n, cap; };
++
++static void rec_set(struct mlr_rec *r, const char *k, const char *v)
++{
++	for (int i = 0; i < r->nf; i++) {
++		if (strcmp(r->f[i].k, k) == 0) {
++			free(r->f[i].v);
++			r->f[i].v = xstrdup(v);
++			return;
++		}
++	}
++	if (r->nf == r->cap) {
++		r->cap = r->cap ? r->cap * 2 : 8;
++		r->f = xrealloc(r->f, (size_t)r->cap * sizeof(*r->f));
++	}
++	r->f[r->nf].k = xstrdup(k);
++	r->f[r->nf].v = xstrdup(v);
++	r->nf++;
++}
++
++static const char *rec_get(const struct mlr_rec *r, const char *k)
++{
++	for (int i = 0; i < r->nf; i++)
++		if (strcmp(r->f[i].k, k) == 0) return r->f[i].v;
++	return NULL;
++}
++
++static void rec_free(struct mlr_rec *r)
++{
++	for (int i = 0; i < r->nf; i++) { free(r->f[i].k); free(r->f[i].v); }
++	free(r->f); r->f = NULL; r->nf = r->cap = 0;
++}
++
++static struct mlr_rec *tbl_push(struct mlr_table *t)
++{
++	if (t->n == t->cap) {
++		t->cap = t->cap ? t->cap * 2 : 64;
++		t->rows = xrealloc(t->rows, t->cap * sizeof(*t->rows));
++	}
++	memset(&t->rows[t->n], 0, sizeof(struct mlr_rec));
++	return &t->rows[t->n++];
++}
++
++static void tbl_free(struct mlr_table *t)
++{
++	for (size_t i = 0; i < t->n; i++) rec_free(&t->rows[i]);
++	free(t->rows); t->rows = NULL; t->n = t->cap = 0;
++}
++
++static int parse_delim_line(const char *s, size_t len, char sep, char ***out_fields)
++{
++	int cap = 16, n = 0;
++	char **fs = xmalloc((size_t)cap * sizeof(char *));
++	size_t i = 0;
++	for (;;) {
++		if (n == cap) { cap *= 2; fs = xrealloc(fs, (size_t)cap * sizeof(char *)); }
++		size_t bcap = 32, blen = 0;
++		char *b = xmalloc(bcap);
++		if (i < len && s[i] == '"' && sep == ',') {
++			i++;
++			while (i < len) {
++				if (s[i] == '"') {
++					if (i + 1 < len && s[i + 1] == '"') {
++						if (blen + 2 > bcap) { bcap *= 2; b = xrealloc(b, bcap); }
++						b[blen++] = '"'; i += 2;
++					} else { i++; break; }
++				} else {
++					if (blen + 2 > bcap) { bcap *= 2; b = xrealloc(b, bcap); }
++					b[blen++] = s[i++];
++				}
++			}
++			while (i < len && s[i] != sep) i++;
++		} else {
++			while (i < len && s[i] != sep) {
++				if (blen + 2 > bcap) { bcap *= 2; b = xrealloc(b, bcap); }
++				b[blen++] = s[i++];
++			}
++		}
++		b[blen] = '\0';
++		fs[n++] = b;
++		if (i < len && s[i] == sep) { i++; continue; }
++		break;
++	}
++	*out_fields = fs;
++	return n;
++}
++
++static void load_delim(struct mlr_table *t, const char *buf, size_t len, char sep)
++{
++	char **hdr = NULL;
++	int nhdr = 0;
++	size_t pos = 0;
++	while (pos < len) {
++		const char *nl = memchr(buf + pos, '\n', len - pos);
++		size_t ll = nl ? (size_t)(nl - (buf + pos)) : (len - pos);
++		if (ll > 0 && buf[pos + ll - 1] == '\r') ll--;
++		const char *line = buf + pos;
++		pos = nl ? (size_t)(nl - buf) + 1 : len;
++		if (ll == 0) continue;
++		char **fs = NULL;
++		int nf = parse_delim_line(line, ll, sep, &fs);
++		if (!hdr) { hdr = fs; nhdr = nf; }
++		else {
++			struct mlr_rec *r = tbl_push(t);
++			for (int k = 0; k < nf; k++) {
++				char kbuf[32];
++				const char *kn = (k < nhdr) ? hdr[k] : (snprintf(kbuf, sizeof(kbuf), "%d", k + 1), kbuf);
++				rec_set(r, kn, fs[k]);
++				free(fs[k]);
++			}
++			free(fs);
++		}
++	}
++	for (int k = 0; k < nhdr; k++) free(hdr[k]);
++	free(hdr);
++}
++
++static void load_dkvp(struct mlr_table *t, const char *buf, size_t len)
++{
++	size_t pos = 0;
++	while (pos < len) {
++		const char *nl = memchr(buf + pos, '\n', len - pos);
++		size_t ll = nl ? (size_t)(nl - (buf + pos)) : (len - pos);
++		if (ll > 0 && buf[pos + ll - 1] == '\r') ll--;
++		char *line = xstrndup(buf + pos, ll);
++		pos = nl ? (size_t)(nl - buf) + 1 : len;
++		if (line[0]) {
++			struct mlr_rec *r = tbl_push(t);
++			int idx = 1;
++			char *tok = strtok(line, ",");
++			while (tok) {
++				char *eq = strchr(tok, '=');
++				if (eq) { *eq = '\0'; rec_set(r, tok, eq + 1); }
++				else { char kb[16]; snprintf(kb, sizeof(kb), "%d", idx); rec_set(r, kb, tok); }
++				idx++;
++				tok = strtok(NULL, ",");
++			}
++		}
++		free(line);
++	}
++}
++
++#ifdef BB_VENDOR_JQ
++static void push_jv_obj(struct mlr_table *t, jv obj)
++{
++	if (jv_get_kind(obj) != JV_KIND_OBJECT) { jv_free(obj); return; }
++	struct mlr_rec *r = tbl_push(t);
++	jv_object_foreach(obj, k, v) {
++		if (jv_get_kind(v) == JV_KIND_STRING) rec_set(r, jv_string_value(k), jv_string_value(v));
++		else { jv d = jv_dump_string(jv_copy(v), 0); rec_set(r, jv_string_value(k), jv_string_value(d)); jv_free(d); }
++		jv_free(k); jv_free(v);
++	}
++	jv_free(obj);
++}
++
++static void load_json(struct mlr_table *t, const char *buf, size_t len)
++{
++	struct jv_parser *p = jv_parser_new(0);
++	jv_parser_set_buf(p, buf, (int)len, 0);
++	jv v;
++	while (jv_is_valid(v = jv_parser_next(p))) {
++		if (jv_get_kind(v) == JV_KIND_ARRAY) {
++			int an = jv_array_length(jv_copy(v));
++			for (int i = 0; i < an; i++) push_jv_obj(t, jv_array_get(jv_copy(v), i));
++			jv_free(v);
++		} else push_jv_obj(t, v);
++	}
++	jv_free(v);
++	jv_parser_free(p);
++}
++#endif
++
++static void load_by_fmt(struct mlr_table *t, enum mlr_fmt fmt, const char *buf, size_t len)
++{
++	if (fmt == FMT_CSV) load_delim(t, buf, len, ',');
++	else if (fmt == FMT_TSV) load_delim(t, buf, len, '\t');
++#ifdef BB_VENDOR_JQ
++	else if (fmt == FMT_JSON || fmt == FMT_JSONL) load_json(t, buf, len);
++#endif
++	else load_dkvp(t, buf, len);
++}
++
++static int split_csv_arg(const char *arg, char **out, int max)
++{
++	int n = 0;
++	char *dup = xstrdup(arg);
++	char *tok = strtok(dup, ",");
++	while (tok && n < max) { out[n++] = xstrdup(tok); tok = strtok(NULL, ","); }
++	free(dup);
++	return n;
++}
++
++static const char *g_sort_field = NULL;
++static int g_sort_num = 0, g_sort_rev = 0;
++
++static int cmp_mlr_rec(const void *pa, const void *pb)
++{
++	const struct mlr_rec *a = (const struct mlr_rec *)pa;
++	const struct mlr_rec *b = (const struct mlr_rec *)pb;
++	const char *va = rec_get(a, g_sort_field);
++	const char *vb = rec_get(b, g_sort_field);
++	if (!va) va = "";
++	if (!vb) vb = "";
++	int d = g_sort_num ? ((strtod(va, NULL) < strtod(vb, NULL)) ? -1 : (strtod(va, NULL) > strtod(vb, NULL) ? 1 : 0)) : strcmp(va, vb);
++	return g_sort_rev ? -d : d;
++}
++
++static int cmp_dbl(const void *a, const void *b)
++{
++	double da = *(const double *)a, db = *(const double *)b;
++	return (da < db) ? -1 : (da > db ? 1 : 0);
++}
++
++static int mlr_regex_match(const char *hay, const char *pat)
++{
++#ifdef BB_VENDOR_PCRE2
++	int ec = 0; PCRE2_SIZE eo = 0;
++	pcre2_code *re = pcre2_compile((PCRE2_SPTR)pat, strlen(pat), PCRE2_UTF, &ec, &eo, NULL);
++	if (!re) return strstr(hay, pat) != NULL;
++	pcre2_match_data *md = pcre2_match_data_create_from_pattern(re, NULL);
++	int rc = pcre2_match(re, (PCRE2_SPTR)hay, strlen(hay), 0, 0, md, NULL);
++	pcre2_match_data_free(md);
++	pcre2_code_free(re);
++	return rc >= 0;
++#else
++	return strstr(hay, pat) != NULL;
++#endif
++}
++
++/* Recursive-descent boolean filter evaluator supporting &&, ||, !, (...), and PCRE2 =~ / !~ */
++static int eval_filter_or(const struct mlr_rec *r, const char **pp);
++
++static void skip_sp(const char **pp) { while (**pp == ' ' || **pp == '\t') (*pp)++; }
++
++static char *read_val_tok(const struct mlr_rec *r, const char **pp)
++{
++	skip_sp(pp);
++	const char *p = *pp;
++	if (*p == '$') {
++		p++;
++		const char *s = p;
++		while (*p && (isalnum((unsigned char)*p) || *p == '_' || *p == '.')) p++;
++		char *k = xstrndup(s, (size_t)(p - s));
++		const char *v = rec_get(r, k);
++		free(k);
++		*pp = p;
++		return xstrdup(v ? v : "");
++	}
++	if (*p == '"' || *p == '\'') {
++		char q = *p++;
++		const char *s = p;
++		while (*p && *p != q) p++;
++		char *v = xstrndup(s, (size_t)(p - s));
++		if (*p == q) p++;
++		*pp = p;
++		return v;
++	}
++	const char *s = p;
++	while (*p && *p != ' ' && *p != '\t' && *p != ')' && *p != '&' && *p != '|' && *p != ';') p++;
++	*pp = p;
++	return xstrndup(s, (size_t)(p - s));
++}
++
++static int eval_filter_atom(const struct mlr_rec *r, const char **pp)
++{
++	skip_sp(pp);
++	if (**pp == '!') { (*pp)++; return !eval_filter_atom(r, pp); }
++	if (**pp == '(') {
++		(*pp)++;
++		int v = eval_filter_or(r, pp);
++		skip_sp(pp);
++		if (**pp == ')') (*pp)++;
++		return v;
++	}
++	char *lhs = read_val_tok(r, pp);
++	skip_sp(pp);
++	char op[3] = {0};
++	if ((*pp)[0] && strchr("=!<>", (*pp)[0])) {
++		op[0] = *(*pp)++;
++		if ((*pp)[0] == '=' || (*pp)[0] == '~') op[1] = *(*pp)++;
++	}
++	if (!op[0]) { int ok = (lhs[0] != '\0' && strcmp(lhs, "0") != 0 && strcmp(lhs, "false") != 0); free(lhs); return ok; }
++	char *rhs = read_val_tok(r, pp);
++	int ok = 0;
++	if (strcmp(op, "==") == 0) ok = (strcmp(lhs, rhs) == 0);
++	else if (strcmp(op, "!=") == 0) ok = (strcmp(lhs, rhs) != 0);
++	else if (strcmp(op, "=~") == 0) ok = mlr_regex_match(lhs, rhs);
++	else if (strcmp(op, "!~") == 0) ok = !mlr_regex_match(lhs, rhs);
++	else {
++		double a = strtod(lhs, NULL), b = strtod(rhs, NULL);
++		if (strcmp(op, ">") == 0) ok = (a > b);
++		else if (strcmp(op, ">=") == 0) ok = (a >= b);
++		else if (strcmp(op, "<") == 0) ok = (a < b);
++		else if (strcmp(op, "<=") == 0) ok = (a <= b);
++	}
++	free(lhs); free(rhs);
++	return ok;
++}
++
++static int eval_filter_and(const struct mlr_rec *r, const char **pp)
++{
++	int v = eval_filter_atom(r, pp);
++	for (;;) {
++		skip_sp(pp);
++		if ((*pp)[0] == '&' && (*pp)[1] == '&') { (*pp) += 2; int rhs = eval_filter_atom(r, pp); v = v && rhs; }
++		else break;
++	}
++	return v;
++}
++
++static int eval_filter_or(const struct mlr_rec *r, const char **pp)
++{
++	int v = eval_filter_and(r, pp);
++	for (;;) {
++		skip_sp(pp);
++		if ((*pp)[0] == '|' && (*pp)[1] == '|') { (*pp) += 2; int rhs = eval_filter_and(r, pp); v = v || rhs; }
++		else break;
++	}
++	return v;
++}
++
++/* Evaluate one `put` RHS expression: supports functions, string concat `.`, and + - * / % */
++static char *eval_put_expr(const struct mlr_rec *r, const char *expr);
++
++static char *eval_put_prim(const struct mlr_rec *r, const char **pp)
++{
++	skip_sp(pp);
++	const char *p = *pp;
++	/* Builtin function call: fn(arg) */
++	if (isalpha((unsigned char)*p)) {
++		const char *fs = p;
++		while (isalnum((unsigned char)*p) || *p == '_') p++;
++		if (*p == '(') {
++			char *fn = xstrndup(fs, (size_t)(p - fs));
++			p++;
++			const char *as = p;
++			int par = 1;
++			while (*p && par > 0) { if (*p == '(') par++; else if (*p == ')') par--; if (par > 0) p++; }
++			char *arg_src = xstrndup(as, (size_t)(p - as));
++			if (*p == ')') p++;
++			*pp = p;
++			char *val = eval_put_expr(r, arg_src);
++			free(arg_src);
++			char *res;
++			if (strcmp(fn, "toupper") == 0) { res = xstrdup(val); for (char *c = res; *c; c++) *c = (char)toupper((unsigned char)*c); }
++			else if (strcmp(fn, "tolower") == 0) { res = xstrdup(val); for (char *c = res; *c; c++) *c = (char)tolower((unsigned char)*c); }
++			else if (strcmp(fn, "strlen") == 0) res = xasprintf("%zu", strlen(val));
++			else if (strcmp(fn, "round") == 0) res = xasprintf("%.10g", round(strtod(val, NULL)));
++			else if (strcmp(fn, "floor") == 0) res = xasprintf("%.10g", floor(strtod(val, NULL)));
++			else if (strcmp(fn, "ceil") == 0) res = xasprintf("%.10g", ceil(strtod(val, NULL)));
++			else if (strcmp(fn, "abs") == 0) res = xasprintf("%.10g", fabs(strtod(val, NULL)));
++			else if (strcmp(fn, "int") == 0) res = xasprintf("%lld", (long long)strtod(val, NULL));
++			else res = xstrdup(val);
++			free(fn); free(val);
++			return res;
++		}
++	}
++	return read_val_tok(r, pp);
++}
++
++static char *eval_put_expr(const struct mlr_rec *r, const char *expr)
++{
++	const char *p = expr;
++	char *acc = eval_put_prim(r, &p);
++	for (;;) {
++		skip_sp(&p);
++		char op = *p;
++		if (op == '.' && p[1] != '\0') {
++			p++;
++			char *rhs = eval_put_prim(r, &p);
++			char *j = xasprintf("%s%s", acc, rhs);
++			free(acc); free(rhs); acc = j;
++		} else if (op == '+' || op == '-' || op == '*' || op == '/' || op == '%') {
++			p++;
++			char *rhs = eval_put_prim(r, &p);
++			double a = strtod(acc, NULL), b = strtod(rhs, NULL), res = 0;
++			if (op == '+') res = a + b;
++			else if (op == '-') res = a - b;
++			else if (op == '*') res = a * b;
++			else if (op == '/') res = (b != 0.0) ? (a / b) : 0.0;
++			else res = (b != 0.0) ? fmod(a, b) : 0.0;
++			free(acc); free(rhs);
++			acc = xasprintf("%.10g", res);
++		} else break;
++	}
++	return acc;
++}
++
++static void run_put_stmt(struct mlr_rec *r, const char *program)
++{
++	char *dup = xstrdup(program);
++	char *stmt = strtok(dup, ";");
++	while (stmt) {
++		while (*stmt == ' ' || *stmt == '\t') stmt++;
++		if (*stmt == '$') {
++			char *eq = strchr(stmt, '=');
++			if (eq) {
++				char *ke = eq;
++				while (ke > stmt + 1 && (ke[-1] == ' ' || ke[-1] == '\t')) ke--;
++				char *k = xstrndup(stmt + 1, (size_t)(ke - (stmt + 1)));
++				char *v = eval_put_expr(r, eq + 1);
++				rec_set(r, k, v);
++				free(k); free(v);
++			}
++		}
++		stmt = strtok(NULL, ";");
++	}
++	free(dup);
++}
++
++static void run_verb(struct mlr_table *t, char **vargv, int vargc, enum mlr_fmt ifmt)
++{
++	if (vargc == 0) return;
++	const char *v = vargv[0];
++	if (strcmp(v, "cat") == 0) return;
++
++	if (strcmp(v, "tac") == 0) {
++		for (size_t i = 0; i < t->n / 2; i++) {
++			struct mlr_rec tmp = t->rows[i]; t->rows[i] = t->rows[t->n - 1 - i]; t->rows[t->n - 1 - i] = tmp;
++		}
++		return;
++	}
++	if (strcmp(v, "head") == 0) {
++		size_t n = 10;
++		for (int i = 1; i + 1 < vargc; i++)
++			if (strcmp(vargv[i], "-n") == 0) n = (size_t)strtoull(vargv[++i], NULL, 10);
++		for (size_t i = n; i < t->n; i++) rec_free(&t->rows[i]);
++		if (t->n > n) t->n = n;
++		return;
++	}
++	if (strcmp(v, "tail") == 0) {
++		size_t n = 10;
++		for (int i = 1; i + 1 < vargc; i++)
++			if (strcmp(vargv[i], "-n") == 0) n = (size_t)strtoull(vargv[++i], NULL, 10);
++		if (t->n > n) {
++			size_t drop = t->n - n;
++			for (size_t i = 0; i < drop; i++) rec_free(&t->rows[i]);
++			memmove(t->rows, t->rows + drop, n * sizeof(*t->rows));
++			t->n = n;
++		}
++		return;
++	}
++	if (strcmp(v, "sample") == 0) {
++		size_t k = 10;
++		for (int i = 1; i + 1 < vargc; i++)
++			if (strcmp(vargv[i], "-k") == 0) k = (size_t)strtoull(vargv[++i], NULL, 10);
++		if (k < t->n) {
++			/* Deterministic reservoir-style evenly spaced sample */
++			struct mlr_table nt = {0};
++			for (size_t i = 0; i < k; i++) {
++				size_t idx = (i * t->n) / k;
++				struct mlr_rec *nr = tbl_push(&nt);
++				for (int f = 0; f < t->rows[idx].nf; f++)
++					rec_set(nr, t->rows[idx].f[f].k, t->rows[idx].f[f].v);
++			}
++			tbl_free(t);
++			*t = nt;
++		}
++		return;
++	}
++	if (strcmp(v, "put") == 0 && vargc >= 2) {
++		for (size_t i = 0; i < t->n; i++) run_put_stmt(&t->rows[i], vargv[1]);
++		return;
++	}
++	if (strcmp(v, "join") == 0) {
++		const char *jkey = NULL, *rfile = NULL;
++		int left_outer = 0;
++		for (int i = 1; i < vargc; i++) {
++			if (strcmp(vargv[i], "-j") == 0 && i + 1 < vargc) jkey = vargv[++i];
++			else if (strcmp(vargv[i], "-f") == 0 && i + 1 < vargc) rfile = vargv[++i];
++			else if (strcmp(vargv[i], "--ul") == 0) left_outer = 1;
++		}
++		if (!jkey || !rfile) return;
++		int rfd = open(rfile, O_RDONLY);
++		if (rfd < 0) bb_perror_msg_and_die("mlr: join %s", rfile);
++		size_t rlen = 0;
++		char *rbuf = bb_read_fd_all(rfd, 64 * 1024 * 1024, &rlen);
++		close(rfd);
++		struct mlr_table rt = {0};
++		load_by_fmt(&rt, ifmt, rbuf, rlen);
++		free(rbuf);
++
++		struct mlr_table nt = {0};
++		for (size_t i = 0; i < t->n; i++) {
++			const char *lv = rec_get(&t->rows[i], jkey);
++			int matched = 0;
++			for (size_t j = 0; j < rt.n; j++) {
++				const char *rv = rec_get(&rt.rows[j], jkey);
++				if (lv && rv && strcmp(lv, rv) == 0) {
++					matched = 1;
++					struct mlr_rec *nr = tbl_push(&nt);
++					for (int f = 0; f < t->rows[i].nf; f++) rec_set(nr, t->rows[i].f[f].k, t->rows[i].f[f].v);
++					for (int f = 0; f < rt.rows[j].nf; f++) rec_set(nr, rt.rows[j].f[f].k, rt.rows[j].f[f].v);
++				}
++			}
++			if (!matched && left_outer) {
++				struct mlr_rec *nr = tbl_push(&nt);
++				for (int f = 0; f < t->rows[i].nf; f++) rec_set(nr, t->rows[i].f[f].k, t->rows[i].f[f].v);
++			}
++		}
++		tbl_free(&rt);
++		tbl_free(t);
++		*t = nt;
++		return;
++	}
++	if (strcmp(v, "step") == 0) {
++		const char *aarg = "rsum", *farg = NULL;
++		for (int i = 1; i < vargc; i++) {
++			if (strcmp(vargv[i], "-a") == 0 && i + 1 < vargc) aarg = vargv[++i];
++			else if (strcmp(vargv[i], "-f") == 0 && i + 1 < vargc) farg = vargv[++i];
++		}
++		if (!farg) return;
++		char *aggs[8]; int na = split_csv_arg(aarg, aggs, 8);
++		double rsum = 0, prev = 0;
++		for (size_t i = 0; i < t->n; i++) {
++			const char *sv = rec_get(&t->rows[i], farg);
++			double d = sv ? strtod(sv, NULL) : 0.0;
++			rsum += d;
++			double delta = (i == 0) ? 0.0 : (d - prev);
++			prev = d;
++			for (int a = 0; a < na; a++) {
++				char key[128], vb[64];
++				snprintf(key, sizeof(key), "%s_%s", farg, aggs[a]);
++				if (strcmp(aggs[a], "rsum") == 0) snprintf(vb, sizeof(vb), "%.10g", rsum);
++				else if (strcmp(aggs[a], "delta") == 0) snprintf(vb, sizeof(vb), "%.10g", delta);
++				else snprintf(vb, sizeof(vb), "%zu", i + 1);
++				rec_set(&t->rows[i], key, vb);
++			}
++		}
++		for (int a = 0; a < na; a++) free(aggs[a]);
++		return;
++	}
++	if (strcmp(v, "bar") == 0) {
++		const char *farg = NULL;
++		double lo = 0, hi = 100;
++		int w = 20;
++		for (int i = 1; i < vargc; i++) {
++			if (strcmp(vargv[i], "-f") == 0 && i + 1 < vargc) farg = vargv[++i];
++			else if (strcmp(vargv[i], "--lo") == 0 && i + 1 < vargc) lo = strtod(vargv[++i], NULL);
++			else if (strcmp(vargv[i], "--hi") == 0 && i + 1 < vargc) hi = strtod(vargv[++i], NULL);
++			else if (strcmp(vargv[i], "-w") == 0 && i + 1 < vargc) w = atoi(vargv[++i]);
++		}
++		if (!farg || hi <= lo || w <= 0) return;
++		char *bar = xmalloc((size_t)w + 4);
++		for (size_t i = 0; i < t->n; i++) {
++			const char *sv = rec_get(&t->rows[i], farg);
++			double d = sv ? strtod(sv, NULL) : lo;
++			double frac = (d - lo) / (hi - lo);
++			if (frac < 0) frac = 0;
++			if (frac > 1) frac = 1;
++			int n = (int)(frac * w + 0.5);
++			for (int k = 0; k < w; k++) bar[k] = (k < n) ? '#' : '.';
++			bar[w] = '\0';
++			rec_set(&t->rows[i], farg, bar);
++		}
++		free(bar);
++		return;
++	}
++	if (strcmp(v, "merge-fields") == 0) {
++		const char *aarg = "sum", *carg = NULL, *oarg = "merged";
++		for (int i = 1; i < vargc; i++) {
++			if (strcmp(vargv[i], "-a") == 0 && i + 1 < vargc) aarg = vargv[++i];
++			else if (strcmp(vargv[i], "-c") == 0 && i + 1 < vargc) carg = vargv[++i];
++			else if (strcmp(vargv[i], "-o") == 0 && i + 1 < vargc) oarg = vargv[++i];
++		}
++		if (!carg) return;
++		char *cols[32], *stats[8];
++		int nc = split_csv_arg(carg, cols, 32);
++		int ns = split_csv_arg(aarg, stats, 8);
++		for (size_t i = 0; i < t->n; i++) {
++			double sum = 0, mn = 0, mx = 0;
++			for (int c = 0; c < nc; c++) {
++				const char *sv = rec_get(&t->rows[i], cols[c]);
++				double d = sv ? strtod(sv, NULL) : 0.0;
++				if (c == 0 || d < mn) mn = d;
++				if (c == 0 || d > mx) mx = d;
++				sum += d;
++			}
++			for (int s = 0; s < ns; s++) {
++				double val = sum;
++				if (strcmp(stats[s], "mean") == 0) val = nc ? sum / nc : 0;
++				else if (strcmp(stats[s], "min") == 0) val = mn;
++				else if (strcmp(stats[s], "max") == 0) val = mx;
++				char vb[64], kb[128];
++				snprintf(kb, sizeof(kb), "%s_%s", oarg, stats[s]);
++				snprintf(vb, sizeof(vb), "%.10g", val);
++				rec_set(&t->rows[i], kb, vb);
++			}
++		}
++		for (int c = 0; c < nc; c++) free(cols[c]);
++		for (int s = 0; s < ns; s++) free(stats[s]);
++		return;
++	}
++	if (strcmp(v, "reshape") == 0) {
++		const char *iarg = NULL, *oarg = "key,value";
++		for (int i = 1; i < vargc; i++) {
++			if (strcmp(vargv[i], "-i") == 0 && i + 1 < vargc) iarg = vargv[++i];
++			else if (strcmp(vargv[i], "-o") == 0 && i + 1 < vargc) oarg = vargv[++i];
++		}
++		if (!iarg) return;
++		char *incols[32], *outcols[4];
++		int ni = split_csv_arg(iarg, incols, 32);
++		int no = split_csv_arg(oarg, outcols, 4);
++		const char *kname = no >= 1 ? outcols[0] : "key";
++		const char *vname = no >= 2 ? outcols[1] : "value";
++		struct mlr_table nt = {0};
++		for (size_t i = 0; i < t->n; i++) {
++			for (int c = 0; c < ni; c++) {
++				const char *val = rec_get(&t->rows[i], incols[c]);
++				struct mlr_rec *nr = tbl_push(&nt);
++				for (int f = 0; f < t->rows[i].nf; f++) {
++					int drop = 0;
++					for (int k = 0; k < ni; k++) if (strcmp(t->rows[i].f[f].k, incols[k]) == 0) { drop = 1; break; }
++					if (!drop) rec_set(nr, t->rows[i].f[f].k, t->rows[i].f[f].v);
++				}
++				rec_set(nr, kname, incols[c]);
++				rec_set(nr, vname, val ? val : "");
++			}
++		}
++		for (int c = 0; c < ni; c++) free(incols[c]);
++		for (int c = 0; c < no; c++) free(outcols[c]);
++		tbl_free(t); *t = nt;
++		return;
++	}
++	if (strcmp(v, "stats2") == 0) {
++		const char *farg = NULL;
++		for (int i = 1; i < vargc; i++)
++			if (strcmp(vargv[i], "-f") == 0 && i + 1 < vargc) farg = vargv[++i];
++		if (!farg) return;
++		char *xy[4]; int nxy = split_csv_arg(farg, xy, 4);
++		if (nxy >= 2 && t->n > 0) {
++			double sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
++			double n = (double)t->n;
++			for (size_t i = 0; i < t->n; i++) {
++				double x = strtod(rec_get(&t->rows[i], xy[0]) ? rec_get(&t->rows[i], xy[0]) : "0", NULL);
++				double y = strtod(rec_get(&t->rows[i], xy[1]) ? rec_get(&t->rows[i], xy[1]) : "0", NULL);
++				sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y;
++			}
++			double den = sqrt((n * sxx - sx * sx) * (n * syy - sy * sy));
++			double corr = den > 0 ? (n * sxy - sx * sy) / den : 0.0;
++			double sl_den = (n * sxx - sx * sx);
++			double slope = sl_den != 0 ? (n * sxy - sx * sy) / sl_den : 0.0;
++			double icpt = (sy - slope * sx) / n;
++			struct mlr_table nt = {0};
++			struct mlr_rec *nr = tbl_push(&nt);
++			char b1[64], b2[64], b3[64];
++			snprintf(b1, sizeof(b1), "%.6g", corr);
++			snprintf(b2, sizeof(b2), "%.6g", slope);
++			snprintf(b3, sizeof(b3), "%.6g", icpt);
++			rec_set(nr, "corr", b1); rec_set(nr, "slope", b2); rec_set(nr, "intercept", b3);
++			tbl_free(t); *t = nt;
++		}
++		for (int c = 0; c < nxy; c++) free(xy[c]);
++		return;
++	}
++	if (strcmp(v, "histogram") == 0) {
++		const char *farg = NULL;
++		double lo = 0, hi = 100;
++		int nbins = 10;
++		for (int i = 1; i < vargc; i++) {
++			if (strcmp(vargv[i], "-f") == 0 && i + 1 < vargc) farg = vargv[++i];
++			else if (strcmp(vargv[i], "--lo") == 0 && i + 1 < vargc) lo = strtod(vargv[++i], NULL);
++			else if (strcmp(vargv[i], "--hi") == 0 && i + 1 < vargc) hi = strtod(vargv[++i], NULL);
++			else if (strcmp(vargv[i], "--nbins") == 0 && i + 1 < vargc) nbins = atoi(vargv[++i]);
++		}
++		if (!farg || nbins <= 0 || hi <= lo) return;
++		size_t *bins = xzalloc((size_t)nbins * sizeof(size_t));
++		double bw = (hi - lo) / (double)nbins;
++		for (size_t i = 0; i < t->n; i++) {
++			const char *sv = rec_get(&t->rows[i], farg);
++			if (!sv) continue;
++			double d = strtod(sv, NULL);
++			if (d < lo || d > hi) continue;
++			int b = (int)((d - lo) / bw);
++			if (b >= nbins) b = nbins - 1;
++			bins[b]++;
++		}
++		struct mlr_table nt = {0};
++		for (int b = 0; b < nbins; b++) {
++			struct mlr_rec *nr = tbl_push(&nt);
++			char s1[32], s2[32], s3[32];
++			snprintf(s1, sizeof(s1), "%.10g", lo + b * bw);
++			snprintf(s2, sizeof(s2), "%.10g", lo + (b + 1) * bw);
++			snprintf(s3, sizeof(s3), "%zu", bins[b]);
++			rec_set(nr, "bin_lo", s1); rec_set(nr, "bin_hi", s2); rec_set(nr, "count", s3);
++		}
++		free(bins);
++		tbl_free(t);
++		*t = nt;
++		return;
++	}
++	if (strcmp(v, "sort") == 0 || strcmp(v, "top") == 0) {
++		int is_top = (strcmp(v, "top") == 0);
++		size_t top_n = 10;
++		g_sort_field = NULL; g_sort_num = is_top ? 1 : 0; g_sort_rev = is_top ? 1 : 0;
++		for (int i = 1; i < vargc; i++) {
++			if (strcmp(vargv[i], "-f") == 0 && i + 1 < vargc) g_sort_field = vargv[++i];
++			else if (strcmp(vargv[i], "-n") == 0 && i + 1 < vargc) {
++				if (is_top) top_n = (size_t)strtoull(vargv[++i], NULL, 10);
++				else { g_sort_num = 1; g_sort_field = vargv[++i]; }
++			} else if (strcmp(vargv[i], "-r") == 0 && i + 1 < vargc) { g_sort_rev = 1; g_sort_field = vargv[++i]; }
++			else if (strcmp(vargv[i], "-nr") == 0 && i + 1 < vargc) { g_sort_num = 1; g_sort_rev = 1; g_sort_field = vargv[++i]; }
++			else if (strcmp(vargv[i], "-a") == 0 && is_top) g_sort_rev = 0;
++		}
++		if (g_sort_field && t->n > 1) qsort(t->rows, t->n, sizeof(*t->rows), cmp_mlr_rec);
++		if (is_top && t->n > top_n) {
++			for (size_t i = top_n; i < t->n; i++) rec_free(&t->rows[i]);
++			t->n = top_n;
++		}
++		return;
++	}
++	if (strcmp(v, "cut") == 0 || strcmp(v, "reorder") == 0) {
++		int excl = 0, ordered = (strcmp(v, "reorder") == 0);
++		const char *farg = NULL;
++		for (int i = 1; i < vargc; i++) {
++			if (strcmp(vargv[i], "-x") == 0) excl = 1;
++			else if (strcmp(vargv[i], "-o") == 0) ordered = 1;
++			else if (strcmp(vargv[i], "-f") == 0 && i + 1 < vargc) farg = vargv[++i];
++		}
++		if (!farg) return;
++		char *fs[64];
++		int nf = split_csv_arg(farg, fs, 64);
++		for (size_t r = 0; r < t->n; r++) {
++			struct mlr_rec nr = {0};
++			if (ordered && !excl) {
++				for (int k = 0; k < nf; k++) {
++					const char *val = rec_get(&t->rows[r], fs[k]);
++					if (val) rec_set(&nr, fs[k], val);
++				}
++				if (strcmp(v, "reorder") == 0) {
++					for (int j = 0; j < t->rows[r].nf; j++)
++						if (!rec_get(&nr, t->rows[r].f[j].k))
++							rec_set(&nr, t->rows[r].f[j].k, t->rows[r].f[j].v);
++				}
++			} else {
++				for (int j = 0; j < t->rows[r].nf; j++) {
++					int in_list = 0;
++					for (int k = 0; k < nf; k++)
++						if (strcmp(t->rows[r].f[j].k, fs[k]) == 0) { in_list = 1; break; }
++					if (excl ? !in_list : in_list) rec_set(&nr, t->rows[r].f[j].k, t->rows[r].f[j].v);
++				}
++			}
++			rec_free(&t->rows[r]);
++			t->rows[r] = nr;
++		}
++		for (int k = 0; k < nf; k++) free(fs[k]);
++		return;
++	}
++	if (strcmp(v, "rename") == 0 && vargc >= 2) {
++		char *pairs[64];
++		int np = split_csv_arg(vargv[1], pairs, 64);
++		for (size_t r = 0; r < t->n; r++) {
++			for (int j = 0; j < t->rows[r].nf; j++) {
++				for (int k = 0; k + 1 < np; k += 2) {
++					if (strcmp(t->rows[r].f[j].k, pairs[k]) == 0) {
++						free(t->rows[r].f[j].k);
++						t->rows[r].f[j].k = xstrdup(pairs[k + 1]);
++						break;
++					}
++				}
++			}
++		}
++		for (int k = 0; k < np; k++) free(pairs[k]);
++		return;
++	}
++	if (strcmp(v, "filter") == 0 && vargc >= 2) {
++		size_t out = 0;
++		for (size_t i = 0; i < t->n; i++) {
++			const char *ep = vargv[1];
++			if (eval_filter_or(&t->rows[i], &ep)) {
++				if (out != i) t->rows[out] = t->rows[i];
++				out++;
++			} else {
++				rec_free(&t->rows[i]);
++			}
++		}
++		t->n = out;
++		return;
++	}
++	if (strcmp(v, "count") == 0 || strcmp(v, "uniq") == 0) {
++		const char *garg = NULL;
++		int do_count = (strcmp(v, "count") == 0);
++		for (int i = 1; i < vargc; i++) {
++			if (strcmp(vargv[i], "-c") == 0) do_count = 1;
++			else if (strcmp(vargv[i], "-g") == 0 && i + 1 < vargc) garg = vargv[++i];
++		}
++		struct mlr_table nt = {0};
++		if (!garg) {
++			struct mlr_rec *r = tbl_push(&nt);
++			char nb[32]; snprintf(nb, sizeof(nb), "%zu", t->n);
++			rec_set(r, "count", nb);
++		} else {
++			char *gs[16]; int ng = split_csv_arg(garg, gs, 16);
++			size_t *counts = xzalloc((t->n + 1) * sizeof(size_t));
++			for (size_t i = 0; i < t->n; i++) {
++				ssize_t found = -1;
++				for (size_t j = 0; j < nt.n; j++) {
++					int eq = 1;
++					for (int k = 0; k < ng; k++) {
++						const char *a = rec_get(&t->rows[i], gs[k]), *b = rec_get(&nt.rows[j], gs[k]);
++						if (strcmp(a ? a : "", b ? b : "") != 0) { eq = 0; break; }
++					}
++					if (eq) { found = (ssize_t)j; break; }
++				}
++				if (found >= 0) counts[found]++;
++				else {
++					struct mlr_rec *nr = tbl_push(&nt);
++					for (int k = 0; k < ng; k++) { const char *a = rec_get(&t->rows[i], gs[k]); rec_set(nr, gs[k], a ? a : ""); }
++					counts[nt.n - 1] = 1;
++				}
++			}
++			if (do_count) {
++				for (size_t j = 0; j < nt.n; j++) { char nb[32]; snprintf(nb, sizeof(nb), "%zu", counts[j]); rec_set(&nt.rows[j], "count", nb); }
++			}
++			free(counts);
++			for (int k = 0; k < ng; k++) free(gs[k]);
++		}
++		tbl_free(t);
++		*t = nt;
++		return;
++	}
++	if (strcmp(v, "stats1") == 0) {
++		const char *aarg = "count", *farg = NULL, *garg = NULL;
++		for (int i = 1; i < vargc; i++) {
++			if (strcmp(vargv[i], "-a") == 0 && i + 1 < vargc) aarg = vargv[++i];
++			else if (strcmp(vargv[i], "-f") == 0 && i + 1 < vargc) farg = vargv[++i];
++			else if (strcmp(vargv[i], "-g") == 0 && i + 1 < vargc) garg = vargv[++i];
++		}
++		if (!farg) return;
++		char *aggs[16], *fs[16], *gs[16];
++		int na = split_csv_arg(aarg, aggs, 16), nf = split_csv_arg(farg, fs, 16), ng = garg ? split_csv_arg(garg, gs, 16) : 0;
++
++		struct mlr_table groups = {0};
++		int *row_grp = xmalloc((t->n + 1) * sizeof(int));
++		for (size_t i = 0; i < t->n; i++) {
++			int found = -1;
++			for (size_t j = 0; j < groups.n; j++) {
++				int eq = 1;
++				for (int k = 0; k < ng; k++) {
++					const char *a = rec_get(&t->rows[i], gs[k]), *b = rec_get(&groups.rows[j], gs[k]);
++					if (strcmp(a ? a : "", b ? b : "") != 0) { eq = 0; break; }
++				}
++				if (eq) { found = (int)j; break; }
++			}
++			if (found < 0) {
++				found = (int)groups.n;
++				struct mlr_rec *gr = tbl_push(&groups);
++				for (int k = 0; k < ng; k++) { const char *a = rec_get(&t->rows[i], gs[k]); rec_set(gr, gs[k], a ? a : ""); }
++			}
++			row_grp[i] = found;
++		}
++		double *vals = xmalloc((t->n + 1) * sizeof(double));
++		for (size_t g = 0; g < groups.n; g++) {
++			for (int fi = 0; fi < nf; fi++) {
++				size_t cnt = 0;
++				double sum = 0, mn = 0, mx = 0;
++				for (size_t i = 0; i < t->n; i++) {
++					if (row_grp[i] != (int)g) continue;
++					const char *sv = rec_get(&t->rows[i], fs[fi]);
++					if (!sv || !*sv) continue;
++					double d = strtod(sv, NULL);
++					if (cnt == 0 || d < mn) mn = d;
++					if (cnt == 0 || d > mx) mx = d;
++					sum += d; vals[cnt++] = d;
++				}
++				if (cnt > 1) qsort(vals, cnt, sizeof(double), cmp_dbl);
++				for (int ai = 0; ai < na; ai++) {
++					char key[128], vbuf[64];
++					snprintf(key, sizeof(key), "%s_%s", fs[fi], aggs[ai]);
++					if (strcmp(aggs[ai], "count") == 0) snprintf(vbuf, sizeof(vbuf), "%zu", cnt);
++					else if (strcmp(aggs[ai], "sum") == 0) snprintf(vbuf, sizeof(vbuf), "%.10g", sum);
++					else if (strcmp(aggs[ai], "min") == 0) snprintf(vbuf, sizeof(vbuf), "%.10g", cnt ? mn : 0.0);
++					else if (strcmp(aggs[ai], "max") == 0) snprintf(vbuf, sizeof(vbuf), "%.10g", cnt ? mx : 0.0);
++					else if (strcmp(aggs[ai], "mean") == 0) snprintf(vbuf, sizeof(vbuf), "%.10g", cnt ? (sum / (double)cnt) : 0.0);
++					else if (aggs[ai][0] == 'p' && isdigit((unsigned char)aggs[ai][1])) {
++						double p = strtod(aggs[ai] + 1, NULL) / 100.0;
++						size_t idx = cnt ? (size_t)(p * (double)(cnt - 1) + 0.5) : 0;
++						snprintf(vbuf, sizeof(vbuf), "%.10g", cnt ? vals[idx] : 0.0);
++					} else vbuf[0] = '\0';
++					rec_set(&groups.rows[g], key, vbuf);
++				}
++			}
++		}
++		free(vals); free(row_grp);
++		for (int k = 0; k < na; k++) free(aggs[k]);
++		for (int k = 0; k < nf; k++) free(fs[k]);
++		for (int k = 0; k < ng; k++) free(gs[k]);
++		tbl_free(t);
++		*t = groups;
++		return;
++	}
++}
++
++static void write_csv_cell(FILE *fp, const char *s, char sep)
++{
++	int quote = (sep == ',' && (strchr(s, ',') || strchr(s, '"') || strchr(s, '\n')));
++	if (!quote) { fputs(s, fp); return; }
++	fputc('"', fp);
++	for (; *s; s++) { if (*s == '"') fputc('"', fp); fputc(*s, fp); }
++	fputc('"', fp);
++}
++
++static void emit_table(FILE *fp, const struct mlr_table *t, enum mlr_fmt fmt)
++{
++	if (t->n == 0) { if (fmt == FMT_JSON) fputs("[]\n", fp); return; }
++	if (fmt == FMT_JSON || fmt == FMT_JSONL) {
++		if (fmt == FMT_JSON) fputs("[\n", fp);
++		for (size_t i = 0; i < t->n; i++) {
++			fputc('{', fp);
++			for (int k = 0; k < t->rows[i].nf; k++) {
++				if (k > 0) fputc(',', fp);
++				bb_json_write_str(fp, t->rows[i].f[k].k);
++				fputc(':', fp);
++				const char *v = t->rows[i].f[k].v;
++				char *endp = NULL;
++				if (*v && (isdigit((unsigned char)*v) || *v == '-')) (void)strtod(v, &endp);
++				if (endp && *endp == '\0') fputs(v, fp);
++				else if (strcmp(v, "true") == 0 || strcmp(v, "false") == 0 || strcmp(v, "null") == 0) fputs(v, fp);
++				else bb_json_write_str(fp, v);
++			}
++			fputc('}', fp);
++			if (fmt == FMT_JSON && i + 1 < t->n) fputc(',', fp);
++			fputc('\n', fp);
++		}
++		if (fmt == FMT_JSON) fputs("]\n", fp);
++		return;
++	}
++	if (fmt == FMT_DKVP) {
++		for (size_t i = 0; i < t->n; i++) {
++			for (int k = 0; k < t->rows[i].nf; k++) {
++				if (k > 0) fputc(',', fp);
++				fprintf(fp, "%s=%s", t->rows[i].f[k].k, t->rows[i].f[k].v);
++			}
++			fputc('\n', fp);
++		}
++		return;
++	}
++
++	char **cols = NULL;
++	int ncols = 0, cap = 0;
++	for (size_t i = 0; i < t->n; i++) {
++		for (int k = 0; k < t->rows[i].nf; k++) {
++			int seen = 0;
++			for (int c = 0; c < ncols; c++) if (strcmp(cols[c], t->rows[i].f[k].k) == 0) { seen = 1; break; }
++			if (!seen) {
++				if (ncols == cap) { cap = cap ? cap * 2 : 16; cols = xrealloc(cols, (size_t)cap * sizeof(char *)); }
++				cols[ncols++] = t->rows[i].f[k].k;
++			}
++		}
++	}
++
++	if (fmt == FMT_CSV || fmt == FMT_TSV) {
++		char sep = (fmt == FMT_TSV) ? '\t' : ',';
++		for (int c = 0; c < ncols; c++) { if (c > 0) fputc(sep, fp); write_csv_cell(fp, cols[c], sep); }
++		fputc('\n', fp);
++		for (size_t i = 0; i < t->n; i++) {
++			for (int c = 0; c < ncols; c++) {
++				if (c > 0) fputc(sep, fp);
++				const char *v = rec_get(&t->rows[i], cols[c]);
++				write_csv_cell(fp, v ? v : "", sep);
++			}
++			fputc('\n', fp);
++		}
++	} else {
++		size_t *w = xzalloc((size_t)ncols * sizeof(size_t));
++		for (int c = 0; c < ncols; c++) w[c] = strlen(cols[c]);
++		for (size_t i = 0; i < t->n; i++) {
++			for (int c = 0; c < ncols; c++) {
++				const char *v = rec_get(&t->rows[i], cols[c]);
++				size_t l = v ? strlen(v) : 0;
++				if (l > w[c]) w[c] = l;
++			}
++		}
++		if (fmt == FMT_MD) {
++			fputc('|', fp);
++			for (int c = 0; c < ncols; c++) fprintf(fp, " %-*s |", (int)w[c], cols[c]);
++			fputs("\n|", fp);
++			for (int c = 0; c < ncols; c++) { fputc(' ', fp); for (size_t k = 0; k < w[c]; k++) fputc('-', fp); fputs(" |", fp); }
++			fputc('\n', fp);
++			for (size_t i = 0; i < t->n; i++) {
++				fputc('|', fp);
++				for (int c = 0; c < ncols; c++) {
++					const char *v = rec_get(&t->rows[i], cols[c]);
++					fprintf(fp, " %-*s |", (int)w[c], v ? v : "");
++				}
++				fputc('\n', fp);
++			}
++		} else {
++			for (int c = 0; c < ncols; c++) fprintf(fp, "%s%-*s", c ? " " : "", (int)w[c], cols[c]);
++			fputc('\n', fp);
++			for (size_t i = 0; i < t->n; i++) {
++				for (int c = 0; c < ncols; c++) {
++					const char *v = rec_get(&t->rows[i], cols[c]);
++					fprintf(fp, "%s%-*s", c ? " " : "", (int)w[c], v ? v : "");
++				}
++				fputc('\n', fp);
++			}
++		}
++		free(w);
++	}
++	free(cols);
++}
++
++static int is_mlr_verb(const char *s)
++{
++	static const char *const vs[] = {
++		"cat", "head", "tail", "tac", "cut", "sort", "uniq", "count",
++		"stats1", "stats2", "filter", "put", "join", "rename", "reorder", "top",
++		"sample", "step", "histogram", "bar", "merge-fields", "reshape", NULL
++	};
++	for (int i = 0; vs[i]; i++) if (strcmp(s, vs[i]) == 0) return 1;
++	return 0;
++}
++
++int mlr_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int mlr_main(int argc, char **argv)
++{
++	enum mlr_fmt ifmt = FMT_DKVP, ofmt = FMT_DKVP;
++	int i = 1;
++	for (; i < argc; i++) {
++		const char *a = argv[i];
++		if (strcmp(a, "--csv") == 0) ifmt = ofmt = FMT_CSV;
++		else if (strcmp(a, "--tsv") == 0) ifmt = ofmt = FMT_TSV;
++		else if (strcmp(a, "--json") == 0) ifmt = ofmt = FMT_JSON;
++		else if (strcmp(a, "--jsonl") == 0) ifmt = ofmt = FMT_JSONL;
++		else if (strcmp(a, "--dkvp") == 0) ifmt = ofmt = FMT_DKVP;
++		else if (strcmp(a, "--icsv") == 0) ifmt = FMT_CSV;
++		else if (strcmp(a, "--itsv") == 0) ifmt = FMT_TSV;
++		else if (strcmp(a, "--ijson") == 0) ifmt = FMT_JSON;
++		else if (strcmp(a, "--ijsonl") == 0) ifmt = FMT_JSONL;
++		else if (strcmp(a, "--idkvp") == 0) ifmt = FMT_DKVP;
++		else if (strcmp(a, "--ocsv") == 0) ofmt = FMT_CSV;
++		else if (strcmp(a, "--otsv") == 0) ofmt = FMT_TSV;
++		else if (strcmp(a, "--ojson") == 0) ofmt = FMT_JSON;
++		else if (strcmp(a, "--ojsonl") == 0) ofmt = FMT_JSONL;
++		else if (strcmp(a, "--odkvp") == 0) ofmt = FMT_DKVP;
++		else if (strcmp(a, "--opprint") == 0) ofmt = FMT_PPRINT;
++		else if (strcmp(a, "--omd") == 0) ofmt = FMT_MD;
++		else if (strcmp(a, "--c2j") == 0) { ifmt = FMT_CSV; ofmt = FMT_JSON; }
++		else if (strcmp(a, "--j2c") == 0) { ifmt = FMT_JSON; ofmt = FMT_CSV; }
++		else if (strcmp(a, "--c2p") == 0) { ifmt = FMT_CSV; ofmt = FMT_PPRINT; }
++		else if (strcmp(a, "--c2m") == 0) { ifmt = FMT_CSV; ofmt = FMT_MD; }
++		else if (strcmp(a, "--c2t") == 0) { ifmt = FMT_CSV; ofmt = FMT_TSV; }
++		else if (strcmp(a, "--t2c") == 0) { ifmt = FMT_TSV; ofmt = FMT_CSV; }
++		else if (strcmp(a, "--t2j") == 0) { ifmt = FMT_TSV; ofmt = FMT_JSON; }
++		else if (strcmp(a, "--j2t") == 0) { ifmt = FMT_JSON; ofmt = FMT_TSV; }
++		else if (strcmp(a, "--barred") == 0) { }
++		else if (strcmp(a, "-V") == 0 || strcmp(a, "--version") == 0) { puts("mlr (busybox-static)"); return 0; }
++		else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) bb_show_usage();
++		else break;
++	}
++
++	int verb_start[16], verb_len[16], nverbs = 0, file_start = argc;
++	while (i < argc && is_mlr_verb(argv[i]) && nverbs < 16) {
++		verb_start[nverbs] = i;
++		int j = i + 1;
++		while (j < argc && strcmp(argv[j], "then") != 0) {
++			if (argv[j][0] != '-' && !(j > i + 1 && argv[j - 1][0] == '-') &&
++			    !(j == i + 1 && (strcmp(argv[i], "filter") == 0 || strcmp(argv[i], "rename") == 0 || strcmp(argv[i], "put") == 0)) &&
++			    (strcmp(argv[j], "-") == 0 || access(argv[j], R_OK) == 0)) {
++				file_start = j;
++				break;
++			}
++			j++;
++		}
++		verb_len[nverbs] = j - i;
++		nverbs++;
++		if (file_start < argc) break;
++		if (j < argc && strcmp(argv[j], "then") == 0) i = j + 1;
++		else { i = j; break; }
++	}
++	if (file_start == argc && i < argc) file_start = i;
++
++	struct mlr_table tbl = {0};
++	if (file_start >= argc) {
++		size_t len = 0;
++		char *buf = bb_read_fd_all(STDIN_FILENO, 64 * 1024 * 1024, &len);
++		if (buf) { load_by_fmt(&tbl, ifmt, buf, len); free(buf); }
++	} else {
++		for (int fi = file_start; fi < argc; fi++) {
++			int fd = strcmp(argv[fi], "-") == 0 ? STDIN_FILENO : open(argv[fi], O_RDONLY);
++			if (fd < 0) bb_perror_msg_and_die("mlr: %s", argv[fi]);
++			size_t len = 0;
++			char *buf = bb_read_fd_all(fd, 64 * 1024 * 1024, &len);
++			if (fd != STDIN_FILENO) close(fd);
++			if (buf) { load_by_fmt(&tbl, ifmt, buf, len); free(buf); }
++		}
++	}
++
++	for (int v = 0; v < nverbs; v++)
++		run_verb(&tbl, &argv[verb_start[v]], verb_len[v], ifmt);
++
++	emit_table(stdout, &tbl, ofmt);
++	tbl_free(&tbl);
++	return 0;
++}

@@ -1,0 +1,288 @@
+--- a/miscutils/lua_applet.c
++++ b/miscutils/lua_applet.c
+@@ -69,6 +69,8 @@
+ #endif
+ 
+ #ifdef BB_VENDOR_LUA
++#include "simd_search.h"
++#include <fnmatch.h>
+ #include "lua.h"
+ #include "lauxlib.h"
+ #include "lualib.h"
+@@ -407,10 +409,266 @@
+ 			lua_rawseti(L, -2, (lua_Integer)(i + 1));
+ 		}
+ 		globfree(&g);
++	}
++	return 1;
++}
++
++
++/* ---- bb.grep(haystack, needle [, icase]) -> offset|nil ----
++ * SIMD substring search (libbb/simd_search.c): the same engine grep's block
++ * scanner uses, exposed to scripts. Offsets are 1-based to match Lua. */
++static int l_bb_grep(lua_State *L)
++{
++	size_t hlen = 0, nlen = 0;
++	const char *hay = luaL_checklstring(L, 1, &hlen);
++	const char *needle = luaL_checklstring(L, 2, &nlen);
++	int icase = lua_toboolean(L, 3);
++	const void *hit = icase
++		? bb_memmem_ci_simd(hay, hlen, needle, nlen)
++		: bb_memmem_simd(hay, hlen, needle, nlen);
++
++	if (!hit) {
++		lua_pushnil(L);
++		return 1;
+ 	}
++	lua_pushinteger(L, (lua_Integer)((const char *)hit - hay) + 1);
+ 	return 1;
++}
++
++/* Shared by bb.grep_file and bb.search: scan one buffer, return the match count
++ * and append {line=, text=} entries to the table at `tbl`. */
++static long lua_scan_buffer(lua_State *L, const char *data, size_t len,
++		const char *needle, size_t nlen, int icase, long max,
++		int tbl, int want_text)
++{
++	const char *p = data, *end = data + len;
++	long lineno = 0, found = 0;
++
++	while (p < end) {
++		const char *nl = memchr(p, '\n', (size_t)(end - p));
++		const char *line_end = nl ? nl : end;
++		const void *hit;
++
++		lineno++;
++		hit = icase
++			? bb_memmem_ci_simd(p, (size_t)(line_end - p), needle, nlen)
++			: bb_memmem_simd(p, (size_t)(line_end - p), needle, nlen);
++		if (hit) {
++			found++;
++			if (tbl && found <= max) {
++				lua_createtable(L, 0, want_text ? 2 : 1);
++				lua_pushinteger(L, (lua_Integer)lineno);
++				lua_setfield(L, -2, "line");
++				if (want_text) {
++					size_t tlen = (size_t)(line_end - p);
++					while (tlen && (p[tlen - 1] == '\r'))
++						tlen--;
++					lua_pushlstring(L, p, tlen);
++					lua_setfield(L, -2, "text");
++				}
++				lua_rawseti(L, tbl, (lua_Integer)lua_rawlen(L, tbl) + 1);
++			}
++			if (found >= max)
++				break;
++		}
++		if (!nl)
++			break;
++		p = nl + 1;
++	}
++	return found;
+ }
+ 
++static int lua_opts(lua_State *L, int idx, int *icase, long *max, const char **glob)
++{
++	*icase = 0;
++	*max = 100;
++	*glob = NULL;
++	if (lua_istable(L, idx)) {
++		lua_getfield(L, idx, "icase");
++		*icase = lua_toboolean(L, -1);
++		lua_pop(L, 1);
++		lua_getfield(L, idx, "max");
++		if (lua_isnumber(L, -1))
++			*max = (long)lua_tointeger(L, -1);
++		lua_pop(L, 1);
++		lua_getfield(L, idx, "glob");
++		if (lua_isstring(L, -1))
++			*glob = lua_tostring(L, -1);
++		lua_pop(L, 1);
++	}
++	if (*max < 1)
++		*max = 1;
++	return 0;
++}
++
++/* ---- bb.grep_file(path, needle [, opts]) ----
++ * opts = { icase = bool, max = N, text = bool }
++ * Returns { count = N, matches = { {line=, text=}, ... } } or nil, err.
++ * count is the number of matching lines (capped at max), so a script can tell
++ * "no match" from "first N of many". */
++static int l_bb_grep_file(lua_State *L)
++{
++	const char *path = luaL_checkstring(L, 1);
++	size_t nlen = 0;
++	const char *needle = luaL_checklstring(L, 2, &nlen);
++	int icase, want_text = 1;   /* text is the useful default for a script */
++	long max, count;
++	const char *glob UNUSED_PARAM;
++	int fd;
++	char *data;
++	size_t len = 0;
++
++	lua_opts(L, 3, &icase, &max, &glob);
++	if (lua_istable(L, 3)) {
++		lua_getfield(L, 3, "text");
++		if (!lua_isnil(L, -1))
++			want_text = lua_toboolean(L, -1);
++		lua_pop(L, 1);
++	}
++	if (nlen == 0) {
++		lua_pushnil(L);
++		lua_pushstring(L, "empty needle");
++		return 2;
++	}
++	fd = open(path, O_RDONLY);
++	if (fd < 0) {
++		lua_pushnil(L);
++		lua_pushstring(L, strerror(errno));
++		return 2;
++	}
++	data = bb_read_fd_all(fd, 256 * 1024 * 1024, &len);
++	close(fd);
++	if (!data) {
++		lua_pushnil(L);
++		lua_pushstring(L, strerror(errno));
++		return 2;
++	}
++	lua_newtable(L);
++	lua_pushstring(L, "matches");
++	lua_newtable(L);
++	{
++		int tbl = lua_gettop(L);
++		count = lua_scan_buffer(L, data, len, needle, nlen, icase, max,
++				tbl, want_text);
++		lua_settable(L, -3);          /* t.matches = { ... } */
++	}
++	lua_pushinteger(L, (lua_Integer)count);
++	lua_setfield(L, -2, "count");
++	free(data);
++	return 1;
++}
++
++/* ---- bb.search(dir, needle [, opts]) ----
++ * Recursive scan with the same SIMD engine. opts adds { glob = "*.c" } to
++ * restrict the files visited. Returns
++ *   { files = N, hits = { {path=, line=, text=}, ... } }
++ * with the hits capped at max; files counts every file with at least one hit. */
++static long lua_search_dir(lua_State *L, const char *dir, const char *needle,
++		size_t nlen, int icase, long max, const char *glob,
++		int tbl, long *nfiles);
++
++static long lua_search_scan_file(lua_State *L, const char *path, const char *needle,
++		size_t nlen, int icase, long max, int tbl)
++{
++	int fd = open(path, O_RDONLY);
++	char *data;
++	size_t len = 0;
++	long count;
++
++	if (fd < 0)
++		return 0;
++	data = bb_read_fd_all(fd, 64 * 1024 * 1024, &len);
++	close(fd);
++	if (!data)
++		return 0;
++	if (len && memchr(data, '\0', len < 4096 ? len : 4096)) {
++		free(data);                    /* binary: skip, like search(1) */
++		return 0;
++	}
++	{
++		int before = tbl ? (int)lua_rawlen(L, tbl) : 0;
++		count = lua_scan_buffer(L, data, len, needle, nlen, icase, max,
++				tbl, 1);
++		if (tbl && (int)lua_rawlen(L, tbl) > before) {
++			int i;
++			for (i = before + 1; i <= (int)lua_rawlen(L, tbl); i++) {
++				lua_rawgeti(L, tbl, i);
++				lua_pushstring(L, path);
++				lua_setfield(L, -2, "path");
++				lua_pop(L, 1);
++			}
++		}
++	}
++	free(data);
++	return count;
++}
++
++static long lua_search_dir(lua_State *L, const char *dir, const char *needle,
++		size_t nlen, int icase, long max, const char *glob,
++		int tbl, long *nfiles)
++{
++	DIR *d = opendir(dir);
++	struct dirent *de;
++	long total = 0;
++
++	if (!d)
++		return 0;
++	while ((de = readdir(d)) != NULL) {
++		char *child;
++
++		if (de->d_name[0] == '.' && (de->d_name[1] == '\0'
++				|| (de->d_name[1] == '.' && de->d_name[2] == '\0')))
++			continue;
++		child = concat_path_file(dir, de->d_name);
++		if (de->d_type == DT_DIR) {
++			total += lua_search_dir(L, child, needle, nlen, icase, max, glob,
++					tbl, nfiles);
++		} else if (de->d_type == DT_REG && (!glob || fnmatch(glob, child, 0) == 0)) {
++			long c = lua_search_scan_file(L, child, needle, nlen, icase, max, tbl);
++			if (c) {
++				total += c;
++				(*nfiles)++;
++			}
++		}
++		free(child);
++		if (total >= max)
++			break;
++	}
++	closedir(d);
++	return total;
++}
++
++static int l_bb_search(lua_State *L)
++{
++	const char *dir = luaL_checkstring(L, 1);
++	size_t nlen = 0;
++	const char *needle = luaL_checklstring(L, 2, &nlen);
++	int icase;
++	long max, nfiles = 0, hits;
++	const char *glob;
++
++	lua_opts(L, 3, &icase, &max, &glob);
++	if (nlen == 0) {
++		lua_pushnil(L);
++		lua_pushstring(L, "empty needle");
++		return 2;
++	}
++	lua_newtable(L);
++	{
++		int tbl;
++		lua_pushstring(L, "hits");
++		lua_newtable(L);
++		tbl = lua_gettop(L);
++		hits = lua_search_dir(L, dir, needle, nlen, icase, max, glob, tbl, &nfiles);
++		lua_settable(L, -3);
++		lua_pushinteger(L, (lua_Integer)hits);
++		lua_setfield(L, -2, "matches");
++	}
++	lua_pushinteger(L, (lua_Integer)nfiles);
++	lua_setfield(L, -2, "files");
++	return 1;
++}
++
+ #ifdef BB_VENDOR_PCRE2
+ /* ---- bb.pcre_match(pat, str [, icase]) ---- */
+ static int l_bb_pcre_match(lua_State *L)
+@@ -680,6 +938,9 @@
+ 	{ "json_decode",     l_bb_json_decode },
+ 	{ "json_encode",     l_bb_json_encode },
+ 	{ "glob",            l_bb_glob },
++	{ "grep",            l_bb_grep },
++	{ "grep_file",       l_bb_grep_file },
++	{ "search",          l_bb_search },
+ #ifdef BB_VENDOR_PCRE2
+ 	{ "pcre_match",      l_bb_pcre_match },
+ 	{ "pcre_gsub",       l_bb_pcre_gsub },

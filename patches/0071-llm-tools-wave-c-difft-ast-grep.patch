@@ -1,0 +1,1420 @@
+diff --git a/miscutils/difft_applet.c b/miscutils/difft_applet.c
+new file mode 100644
+--- /dev/null
++++ b/miscutils/difft_applet.c
+@@ -0,0 +1,613 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * difft - structural AST-aware diff over embedded tree-sitter (14 languages).
++ *
++ * Features:
++ *   - Tree-sitter syntactic token Myers diff (ignores formatting & comments)
++ *   - True two-column --display side-by-side (--width W), inline, and json
++ *   - Intra-line token-level ANSI highlighting + exact token spans in JSON
++ *   - Recursive directory diffing (`difft dir1 dir2`)
++ *   - GIT_EXTERNAL_DIFF 7-argument calling convention
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config DIFFT
++//config:	bool "difft (structural tree-sitter AST diff)"
++//config:	default n
++//config:	help
++//config:	  Structural diff tool over embedded tree-sitter (14 languages).
++//config:	  Supports side-by-side, inline, and json display, intra-line token
++//config:	  highlights, recursive directory diffs, and GIT_EXTERNAL_DIFF.
++
++//applet:IF_DIFFT(APPLET(difft, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_DIFFT) += difft_applet.o
++
++//usage:#define difft_trivial_usage
++//usage:       "[--display inline|side-by-side|json] [--width N] [--color=WHEN] [--exit-code] [--check-only] [-C N] OLD NEW"
++//usage:#define difft_full_usage "\n\n"
++//usage:       "Structural AST-aware diff across 14 languages (files or directories)\n"
++//usage:     "\n	--display MODE		inline (default), side-by-side, json"
++//usage:     "\n	--width N		Terminal width for side-by-side (default 120)"
++//usage:     "\n	--color=WHEN		auto, always, never"
++//usage:     "\n	--exit-code		Exit 1 when syntactic changes exist"
++//usage:     "\n	--check-only		Report only whether files differ syntactically"
++//usage:     "\n	--skip-unchanged	Emit nothing for syntactically identical files"
++//usage:     "\n	--check-comments	Treat comment changes as syntactic changes"
++//usage:     "\n	--context N		Context lines around hunks (default 3)"
++//usage:     "\n	--override GLOB:LANG	Override language for matching paths"
++
++#include "libbb.h"
++#include "json_write.h"
++#include <fnmatch.h>
++#include <dirent.h>
++
++#ifdef BB_VENDOR_TREESITTER
++#include "ts_langs.h"
++#endif
++
++struct dtok {
++	const char *text;
++	uint32_t len;
++	uint32_t line; /* 1-based */
++	uint32_t col;  /* 0-based byte col within line */
++	uint64_t hash;
++	int changed;
++};
++
++struct dline {
++	const char *ptr;
++	size_t len;
++	int changed;
++};
++
++struct dfile {
++	char *buf;
++	size_t len;
++	struct dline *lines;
++	size_t nlines;
++	struct dtok *toks;
++	size_t ntoks, cap_toks;
++};
++
++struct difft_opts {
++	const char *display;
++	const char *override_lang;
++	const char *override_glob;
++	int use_color;
++	int exit_code;
++	int check_only;
++	int skip_unchanged;
++	int check_comments;
++	int context;
++	int width;
++};
++
++static uint64_t fnv1a_tok(const char *kind, const char *s, size_t n)
++{
++	uint64_t h = 14695981039346656037ULL;
++	for (const unsigned char *p = (const unsigned char *)kind; *p; p++) {
++		h ^= *p; h *= 1099511628211ULL;
++	}
++	h ^= 0xff; h *= 1099511628211ULL;
++	for (size_t i = 0; i < n; i++) {
++		h ^= (unsigned char)s[i]; h *= 1099511628211ULL;
++	}
++	return h;
++}
++
++static void index_lines(struct dfile *df)
++{
++	size_t cap = 64;
++	df->lines = xmalloc(cap * sizeof(*df->lines));
++	df->nlines = 0;
++	size_t pos = 0;
++	while (pos < df->len) {
++		const char *nl = memchr(df->buf + pos, '\n', df->len - pos);
++		size_t llen = nl ? (size_t)(nl - (df->buf + pos)) : (df->len - pos);
++		if (llen > 0 && df->buf[pos + llen - 1] == '\r') llen--;
++		if (df->nlines == cap) { cap *= 2; df->lines = xrealloc(df->lines, cap * sizeof(*df->lines)); }
++		df->lines[df->nlines].ptr = df->buf + pos;
++		df->lines[df->nlines].len = llen;
++		df->lines[df->nlines].changed = 0;
++		df->nlines++;
++		pos = nl ? (size_t)(nl - df->buf) + 1 : df->len;
++	}
++}
++
++#ifdef BB_VENDOR_TREESITTER
++static const TSLanguage *difft_ts_lang(const char *lang, const char *path, const char **out_name)
++{
++	const struct bb_ts_lang *l = lang ? bb_ts_lang_by_name(lang) : bb_ts_lang_by_path(path);
++	if (!l) return NULL;
++	*out_name = l->display;
++	return l->fn();
++}
++
++static void collect_ts_tokens(TSNode node, struct dfile *df, int check_comments)
++{
++	const char *t = ts_node_type(node);
++	if (!check_comments && strstr(t, "comment"))
++		return;
++	uint32_t nc = ts_node_child_count(node);
++	if (nc == 0) {
++		uint32_t s = ts_node_start_byte(node);
++		uint32_t e = ts_node_end_byte(node);
++		if (e > df->len) e = (uint32_t)df->len;
++		while (s < e && (df->buf[s] == ' ' || df->buf[s] == '\t' || df->buf[s] == '\r' || df->buf[s] == '\n')) s++;
++		while (e > s && (df->buf[e - 1] == ' ' || df->buf[e - 1] == '\t' || df->buf[e - 1] == '\r' || df->buf[e - 1] == '\n')) e--;
++		if (s >= e) return;
++		TSPoint pt = ts_node_start_point(node);
++		if (df->ntoks == df->cap_toks) {
++			df->cap_toks = df->cap_toks ? df->cap_toks * 2 : 256;
++			df->toks = xrealloc(df->toks, df->cap_toks * sizeof(*df->toks));
++		}
++		struct dtok *tk = &df->toks[df->ntoks++];
++		tk->text = df->buf + s;
++		tk->len = e - s;
++		tk->line = pt.row + 1;
++		tk->col = pt.column;
++		tk->hash = fnv1a_tok(t, tk->text, tk->len);
++		tk->changed = 0;
++		return;
++	}
++	for (uint32_t i = 0; i < nc; i++)
++		collect_ts_tokens(ts_node_child(node, i), df, check_comments);
++}
++#endif
++
++static void collect_line_tokens(struct dfile *df)
++{
++	df->cap_toks = df->nlines ? df->nlines : 1;
++	df->toks = xmalloc(df->cap_toks * sizeof(*df->toks));
++	df->ntoks = 0;
++	for (size_t i = 0; i < df->nlines; i++) {
++		struct dtok *tk = &df->toks[df->ntoks++];
++		tk->text = df->lines[i].ptr;
++		tk->len = (uint32_t)df->lines[i].len;
++		tk->line = (uint32_t)(i + 1);
++		tk->col = 0;
++		tk->hash = fnv1a_tok("line", tk->text, tk->len);
++		tk->changed = 0;
++	}
++}
++
++static int tok_eq(const struct dtok *a, const struct dtok *b)
++{
++	return a->hash == b->hash && a->len == b->len && memcmp(a->text, b->text, a->len) == 0;
++}
++
++static int diff_tokens(struct dtok *a, size_t n, struct dtok *b, size_t m)
++{
++	size_t pre = 0;
++	while (pre < n && pre < m && tok_eq(&a[pre], &b[pre])) pre++;
++	size_t suf = 0;
++	while (suf < n - pre && suf < m - pre && tok_eq(&a[n - 1 - suf], &b[m - 1 - suf])) suf++;
++
++	size_t na = n - pre - suf;
++	size_t nb = m - pre - suf;
++	if (na == 0 && nb == 0) return 0;
++
++	struct dtok *aa = a + pre;
++	struct dtok *bb = b + pre;
++
++	size_t max_d = na + nb;
++	if (max_d > 4096) max_d = 4096;
++	int offset = (int)max_d;
++	size_t vlen = 2 * max_d + 1;
++	int *v = xzalloc(vlen * sizeof(int));
++	int **trace = xmalloc((max_d + 1) * sizeof(int *));
++	int found_d = -1;
++
++	for (int d = 0; d <= (int)max_d; d++) {
++		trace[d] = xmalloc((2 * (size_t)d + 1) * sizeof(int));
++		for (int k = -d; k <= d; k += 2) {
++			int x;
++			if (k == -d || (k != d && v[offset + k - 1] < v[offset + k + 1]))
++				x = v[offset + k + 1];
++			else
++				x = v[offset + k - 1] + 1;
++			int y = x - k;
++			while (x < (int)na && y < (int)nb && tok_eq(&aa[x], &bb[y])) { x++; y++; }
++			v[offset + k] = x;
++			trace[d][k + d] = x;
++			if (x >= (int)na && y >= (int)nb) { found_d = d; break; }
++		}
++		if (found_d >= 0) break;
++	}
++
++	if (found_d < 0) {
++		for (size_t i = 0; i < na; i++) aa[i].changed = 1;
++		for (size_t i = 0; i < nb; i++) bb[i].changed = 1;
++		for (int d = 0; d <= (int)max_d; d++) free(trace[d]);
++		free(trace); free(v);
++		return 1;
++	}
++
++	int x = (int)na, y = (int)nb;
++	for (int d = found_d; d > 0; d--) {
++		int k = x - y;
++		int prev_k = (k == -d || (k != d && trace[d - 1][k - 1 + (d - 1)] < trace[d - 1][k + 1 + (d - 1)])) ? (k + 1) : (k - 1);
++		int prev_x = trace[d - 1][prev_k + (d - 1)];
++		int prev_y = prev_x - prev_k;
++		while (x > prev_x && y > prev_y) { x--; y--; }
++		if (x == prev_x) { if (y > 0) bb[y - 1].changed = 1; y--; }
++		else { if (x > 0) aa[x - 1].changed = 1; x--; }
++	}
++
++	for (int d = 0; d <= found_d; d++) free(trace[d]);
++	free(trace); free(v);
++	return 1;
++}
++
++static void free_dfile(struct dfile *df)
++{
++	free(df->buf); free(df->lines); free(df->toks);
++}
++
++static int load_dfile(const char *path, struct dfile *df)
++{
++	memset(df, 0, sizeof(*df));
++	if (strcmp(path, "/dev/null") == 0) {
++		df->buf = xstrdup("");
++		df->len = 0;
++		index_lines(df);
++		return 0;
++	}
++	int fd = open(path, O_RDONLY);
++	if (fd < 0) return -1;
++	df->buf = bb_read_fd_all(fd, 16 * 1024 * 1024, &df->len);
++	close(fd);
++	if (!df->buf) return -1;
++	index_lines(df);
++	return 0;
++}
++
++/* Emit slice [slice_off, slice_off+max_cols) of a source line with intra-line bold highlights. */
++static size_t emit_hl_slice(const struct dfile *df, size_t line_idx, size_t slice_off,
++	int use_color, const char *base_ansi, const char *hi_ansi, size_t max_cols)
++{
++	const char *s = df->lines[line_idx].ptr;
++	size_t n = df->lines[line_idx].len;
++	if (slice_off >= n) return 0;
++	size_t rem = n - slice_off;
++	size_t lim = (max_cols && rem > max_cols) ? (slice_off + max_cols) : n;
++	if (!use_color) {
++		fwrite(s + slice_off, 1, lim - slice_off, stdout);
++		return lim - slice_off;
++	}
++	uint32_t lineno = (uint32_t)(line_idx + 1);
++	size_t pos = slice_off;
++	fputs(base_ansi, stdout);
++	for (size_t t = 0; t < df->ntoks; t++) {
++		if (!df->toks[t].changed || df->toks[t].line != lineno) continue;
++		size_t ts = df->toks[t].col, te = ts + df->toks[t].len;
++		if (te <= slice_off) continue;
++		if (ts >= lim) break;
++		if (ts < slice_off) ts = slice_off;
++		if (te > lim) te = lim;
++		if (ts > pos) fwrite(s + pos, 1, ts - pos, stdout);
++		fputs(hi_ansi, stdout);
++		fwrite(s + ts, 1, te - ts, stdout);
++		fputs(base_ansi, stdout);
++		pos = te;
++	}
++	if (pos < lim) fwrite(s + pos, 1, lim - pos, stdout);
++	fputs("\033[0m", stdout);
++	return lim - slice_off;
++}
++
++static void emit_json_side(const struct dfile *df, size_t line_idx, const char *side)
++{
++	uint32_t lineno = (uint32_t)(line_idx + 1);
++	printf("{\"%s\":{\"line_number\":%zu,\"changes\":[", side, line_idx);
++	int first = 1;
++	for (size_t t = 0; t < df->ntoks; t++) {
++		if (!df->toks[t].changed || df->toks[t].line != lineno) continue;
++		if (!first) putchar(',');
++		first = 0;
++		printf("{\"start\":%u,\"end\":%u,\"content\":", df->toks[t].col, df->toks[t].col + df->toks[t].len);
++		bb_json_write_str_n(stdout, df->toks[t].text, df->toks[t].len);
++		putchar('}');
++	}
++	fputs("]}}", stdout);
++}
++
++static int diff_two_files(const char *old_path, const char *new_path, const char *label, const struct difft_opts *o)
++{
++	struct dfile df1, df2;
++	if (load_dfile(old_path, &df1) != 0) bb_perror_msg_and_die("difft: %s", old_path);
++	if (load_dfile(new_path, &df2) != 0) { free_dfile(&df1); bb_perror_msg_and_die("difft: %s", new_path); }
++
++	const char *lang_name = "Text";
++	const char *forced_lang = NULL;
++	if (o->override_glob && o->override_lang) {
++		size_t glen = (size_t)(o->override_lang - 1 - o->override_glob);
++		char *g = xstrndup(o->override_glob, glen);
++		if (fnmatch(g, label, 0) == 0) forced_lang = o->override_lang;
++		free(g);
++	}
++
++#ifdef BB_VENDOR_TREESITTER
++	const TSLanguage *tsl = difft_ts_lang(forced_lang, label, &lang_name);
++	if (!tsl) tsl = difft_ts_lang(forced_lang, old_path, &lang_name);
++	if (tsl && df1.len <= 1024 * 1024 && df2.len <= 1024 * 1024) {
++		TSParser *p = ts_parser_new();
++		ts_parser_set_language(p, tsl);
++		TSTree *t1 = ts_parser_parse_string(p, NULL, df1.buf, (uint32_t)df1.len);
++		TSTree *t2 = ts_parser_parse_string(p, NULL, df2.buf, (uint32_t)df2.len);
++		if (t1) { collect_ts_tokens(ts_tree_root_node(t1), &df1, o->check_comments); ts_tree_delete(t1); }
++		if (t2) { collect_ts_tokens(ts_tree_root_node(t2), &df2, o->check_comments); ts_tree_delete(t2); }
++		ts_parser_delete(p);
++	} else {
++		collect_line_tokens(&df1);
++		collect_line_tokens(&df2);
++	}
++#else
++	collect_line_tokens(&df1);
++	collect_line_tokens(&df2);
++#endif
++
++	int differs = diff_tokens(df1.toks, df1.ntoks, df2.toks, df2.ntoks);
++	for (size_t i = 0; i < df1.ntoks; i++)
++		if (df1.toks[i].changed && df1.toks[i].line >= 1 && df1.toks[i].line <= df1.nlines)
++			df1.lines[df1.toks[i].line - 1].changed = 1;
++	for (size_t i = 0; i < df2.ntoks; i++)
++		if (df2.toks[i].changed && df2.toks[i].line >= 1 && df2.toks[i].line <= df2.nlines)
++			df2.lines[df2.toks[i].line - 1].changed = 1;
++
++	if (strcmp(o->display, "json") == 0) {
++		fputs("{\"path\":", stdout);
++		bb_json_write_str(stdout, label);
++		fputs(",\"language\":", stdout);
++		bb_json_write_str(stdout, lang_name);
++		printf(",\"status\":%s,\"chunks\":[", differs ? "\"changed\"" : "\"unchanged\"");
++		if (differs) {
++			putchar('[');
++			int first = 1;
++			for (size_t i = 0; i < df1.nlines; i++) {
++				if (!df1.lines[i].changed) continue;
++				if (!first) putchar(',');
++				first = 0;
++				emit_json_side(&df1, i, "lhs");
++			}
++			for (size_t i = 0; i < df2.nlines; i++) {
++				if (!df2.lines[i].changed) continue;
++				if (!first) putchar(',');
++				first = 0;
++				emit_json_side(&df2, i, "rhs");
++			}
++			putchar(']');
++		}
++		puts("]}");
++	} else if (!differs) {
++		if (!o->skip_unchanged)
++			printf("%s --- %s\nNo syntactic changes.\n", label, lang_name);
++	} else if (o->check_only) {
++		printf("%s --- %s (has syntactic changes)\n", label, lang_name);
++	} else {
++		printf("%s --- %s\n", label, lang_name);
++		size_t maxl = df1.nlines > df2.nlines ? df1.nlines : df2.nlines;
++		int prev_shown = -1;
++		int sbs = (strcmp(o->display, "side-by-side") == 0);
++		size_t colw = (o->width > 24) ? (size_t)((o->width - 14) / 2) : 32;
++		for (size_t i = 0; i < maxl; i++) {
++			int near = 0;
++			size_t lo = i > (size_t)o->context ? i - (size_t)o->context : 0;
++			size_t hi = i + (size_t)o->context;
++			for (size_t k = lo; k <= hi && k < maxl; k++) {
++				if ((k < df1.nlines && df1.lines[k].changed) || (k < df2.nlines && df2.lines[k].changed)) {
++					near = 1; break;
++				}
++			}
++			if (!near) continue;
++			if (prev_shown >= 0 && (int)i > prev_shown + 1) puts("...");
++			prev_shown = (int)i;
++			int c1 = (i < df1.nlines && df1.lines[i].changed);
++			int c2 = (i < df2.nlines && df2.lines[i].changed);
++			if (sbs) {
++				size_t l1 = (i < df1.nlines) ? df1.lines[i].len : 0;
++				size_t l2 = (i < df2.nlines) ? df2.lines[i].len : 0;
++				size_t rows = 1;
++				size_t r1 = l1 ? (l1 + colw - 1) / colw : 1;
++				size_t r2 = l2 ? (l2 + colw - 1) / colw : 1;
++				if (r1 > rows) rows = r1;
++				if (r2 > rows) rows = r2;
++				for (size_t row = 0; row < rows; row++) {
++					size_t off = row * colw;
++					if (i < df1.nlines && (row == 0 || off < l1)) {
++						if (row == 0) printf("%4zu ", i + 1);
++						else fputs("   . ", stdout);
++						size_t w = c1 ? emit_hl_slice(&df1, i, off, o->use_color, "\033[31m", "\033[1;31m", colw)
++						              : emit_hl_slice(&df1, i, off, 0, "", "", colw);
++						while (w++ < colw) putchar(' ');
++					} else {
++						printf("     %*s", (int)colw, "");
++					}
++					fputs(" │ ", stdout);
++					if (i < df2.nlines && (row == 0 || off < l2)) {
++						if (row == 0) printf("%4zu ", i + 1);
++						else fputs("   . ", stdout);
++						if (c2) emit_hl_slice(&df2, i, off, o->use_color, "\033[32m", "\033[1;32m", colw);
++						else emit_hl_slice(&df2, i, off, 0, "", "", colw);
++					}
++					putchar('\n');
++				}
++			} else if (!c1 && !c2) {
++				if (i < df2.nlines) {
++					printf("%4zu %4zu   ", i + 1, i + 1);
++					fwrite(df2.lines[i].ptr, 1, df2.lines[i].len, stdout);
++					putchar('\n');
++				}
++			} else {
++				if (c1) {
++					printf("%4zu      - ", i + 1);
++					emit_hl_slice(&df1, i, 0, o->use_color, "\033[31m", "\033[1;31m", 0);
++					putchar('\n');
++				}
++				if (c2) {
++					printf("     %4zu + ", i + 1);
++					emit_hl_slice(&df2, i, 0, o->use_color, "\033[32m", "\033[1;32m", 0);
++					putchar('\n');
++				}
++			}
++		}
++	}
++
++	free_dfile(&df1);
++	free_dfile(&df2);
++	return differs;
++}
++
++struct strvec {
++	char **items;
++	size_t n, cap;
++};
++
++static void sv_push(struct strvec *v, char *s)
++{
++	if (v->n == v->cap) { v->cap = v->cap ? v->cap * 2 : 32; v->items = xrealloc(v->items, v->cap * sizeof(char *)); }
++	v->items[v->n++] = s;
++}
++
++static int cmp_strp(const void *a, const void *b)
++{
++	return strcmp(*(const char *const *)a, *(const char *const *)b);
++}
++
++static void collect_rel_files(const char *root, const char *rel, struct strvec *out)
++{
++	char *dirp = rel[0] ? xasprintf("%s/%s", root, rel) : xstrdup(root);
++	DIR *d = opendir(dirp);
++	free(dirp);
++	if (!d) return;
++	struct dirent *de;
++	while ((de = readdir(d)) != NULL) {
++		if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0 || strcmp(de->d_name, ".git") == 0)
++			continue;
++		char *subrel = rel[0] ? xasprintf("%s/%s", rel, de->d_name) : xstrdup(de->d_name);
++		char *full = xasprintf("%s/%s", root, subrel);
++		struct stat st;
++		memset(&st, 0, sizeof(st));
++		if (lstat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
++			collect_rel_files(root, subrel, out);
++			free(subrel);
++		} else if (S_ISREG(st.st_mode)) {
++			sv_push(out, subrel);
++		} else {
++			free(subrel);
++		}
++		free(full);
++	}
++	closedir(d);
++}
++
++static int diff_dirs(const char *d1, const char *d2, const struct difft_opts *o)
++{
++	struct strvec f1 = {0}, f2 = {0};
++	collect_rel_files(d1, "", &f1);
++	collect_rel_files(d2, "", &f2);
++	qsort(f1.items, f1.n, sizeof(char *), cmp_strp);
++	qsort(f2.items, f2.n, sizeof(char *), cmp_strp);
++
++	int any = 0;
++	size_t i = 0, j = 0;
++	while (i < f1.n || j < f2.n) {
++		int c = (i >= f1.n) ? 1 : (j >= f2.n ? -1 : strcmp(f1.items[i], f2.items[j]));
++		if (c == 0) {
++			char *p1 = xasprintf("%s/%s", d1, f1.items[i]);
++			char *p2 = xasprintf("%s/%s", d2, f2.items[j]);
++			any |= diff_two_files(p1, p2, f1.items[i], o);
++			free(p1); free(p2);
++			i++; j++;
++		} else if (c < 0) {
++			char *p1 = xasprintf("%s/%s", d1, f1.items[i]);
++			any |= diff_two_files(p1, "/dev/null", f1.items[i], o);
++			free(p1);
++			i++;
++		} else {
++			char *p2 = xasprintf("%s/%s", d2, f2.items[j]);
++			any |= diff_two_files("/dev/null", p2, f2.items[j], o);
++			free(p2);
++			j++;
++		}
++	}
++	for (i = 0; i < f1.n; i++) free(f1.items[i]);
++	for (j = 0; j < f2.n; j++) free(f2.items[j]);
++	free(f1.items); free(f2.items);
++	return any;
++}
++
++int difft_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int difft_main(int argc, char **argv)
++{
++	struct difft_opts o;
++	memset(&o, 0, sizeof(o));
++	o.display = "inline";
++	o.context = 3;
++	o.width = 120;
++	int color_mode = 0;
++	const char *pos[8];
++	int npos = 0;
++
++	for (int i = 1; i < argc; i++) {
++		const char *a = argv[i];
++		if (strcmp(a, "--") == 0) {
++			for (int j = i + 1; j < argc && npos < 8; j++) pos[npos++] = argv[j];
++			break;
++		}
++		if (strcmp(a, "--display") == 0 && i + 1 < argc) o.display = argv[++i];
++		else if (strncmp(a, "--display=", 10) == 0) o.display = a + 10;
++		else if (strcmp(a, "--color") == 0 && i + 1 < argc) {
++			const char *v = argv[++i];
++			color_mode = (strcmp(v, "always") == 0) ? 1 : (strcmp(v, "never") == 0 ? 2 : 0);
++		} else if (strncmp(a, "--color=", 8) == 0) {
++			const char *v = a + 8;
++			color_mode = (strcmp(v, "always") == 0) ? 1 : (strcmp(v, "never") == 0 ? 2 : 0);
++		} else if (strcmp(a, "--width") == 0 && i + 1 < argc) o.width = atoi(argv[++i]);
++		else if (strncmp(a, "--width=", 8) == 0) o.width = atoi(a + 8);
++		else if (strcmp(a, "--exit-code") == 0) o.exit_code = 1;
++		else if (strcmp(a, "--check-only") == 0) o.check_only = 1;
++		else if (strcmp(a, "--skip-unchanged") == 0) o.skip_unchanged = 1;
++		else if (strcmp(a, "--check-comments") == 0) o.check_comments = 1;
++		else if ((strcmp(a, "--context") == 0 || strcmp(a, "-C") == 0) && i + 1 < argc) o.context = atoi(argv[++i]);
++		else if (strncmp(a, "--context=", 10) == 0) o.context = atoi(a + 10);
++		else if (strcmp(a, "--override") == 0 && i + 1 < argc) {
++			const char *ov = argv[++i];
++			const char *col = strchr(ov, ':');
++			if (col) { o.override_glob = ov; o.override_lang = col + 1; }
++		} else if (strcmp(a, "-V") == 0 || strcmp(a, "--version") == 0) {
++			puts("difft (busybox-static, tree-sitter 0.25.3)");
++			return 0;
++		} else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
++			bb_show_usage();
++		} else if (a[0] == '-' && a[1] != '\0') {
++			if (strcmp(a, "--background") == 0 || strcmp(a, "--tab-width") == 0) {
++				if (i + 1 < argc) i++;
++			}
++		} else if (npos < 8) {
++			pos[npos++] = a;
++		}
++	}
++
++	o.use_color = (color_mode == 1) || (color_mode == 0 && isatty(STDOUT_FILENO));
++
++	const char *old_path, *new_path, *label;
++	if (npos == 7) {
++		label = pos[0]; old_path = pos[1]; new_path = pos[4];
++	} else if (npos == 2) {
++		old_path = pos[0]; new_path = pos[1]; label = pos[1];
++	} else {
++		bb_show_usage();
++	}
++
++	struct stat st1, st2;
++	int differs;
++	if (stat(old_path, &st1) == 0 && S_ISDIR(st1.st_mode) &&
++	    stat(new_path, &st2) == 0 && S_ISDIR(st2.st_mode)) {
++		differs = diff_dirs(old_path, new_path, &o);
++	} else {
++		differs = diff_two_files(old_path, new_path, label, &o);
++	}
++	return (o.exit_code && differs) ? 1 : 0;
++}
+diff --git a/miscutils/ast_grep_applet.c b/miscutils/ast_grep_applet.c
+new file mode 100644
+--- /dev/null
++++ b/miscutils/ast_grep_applet.c
+@@ -0,0 +1,797 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * ast-grep (sg) - structural AST pattern search, multi-rule YAML scan & rewrite
++ * over embedded tree-sitter (53 languages) + libyaml + PCRE2 + SIMD prefilter.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config AST_GREP
++//config:	bool "ast-grep / sg (structural tree-sitter code search & rewrite)"
++//config:	default n
++//config:	help
++//config:	  Structural code search, YAML rule & sgconfig.yml scanning, and
++//config:	  rewrite across 53 languages with $VAR / $$$ARGS metavariables.
++
++//applet:IF_AST_GREP(APPLET_ODDNAME(ast-grep, ast_grep, BB_DIR_USR_BIN, BB_SUID_DROP, ast_grep))
++//applet:IF_AST_GREP(APPLET_ODDNAME(sg, ast_grep, BB_DIR_USR_BIN, BB_SUID_DROP, ast_grep))
++
++//kbuild:lib-$(CONFIG_AST_GREP) += ast_grep_applet.o
++
++//usage:#define ast_grep_trivial_usage
++//usage:       "[run|scan] [-p PATTERN] [--rule FILE|DIR] [-c sgconfig.yml] [-r REWRITE] [-l LANG] [-A/-B/-C N] [-U] [--json] [PATH...]"
++//usage:#define ast_grep_full_usage "\n\n"
++//usage:       "Structural AST code search, YAML rule scan, and rewrite (53 languages)\n"
++//usage:     "\n	-p, --pattern PAT	AST pattern with $VAR, $_, $$$ARGS metavariables"
++//usage:     "\n	--rule FILE|DIR		YAML rule file or directory of .yml rules"
++//usage:     "\n	-c, --config FILE	Project sgconfig.yml (ruleDirs)"
++//usage:     "\n	-r, --rewrite STR	Replacement template using captured $VAR / $$$ARGS"
++//usage:     "\n	-l, --lang LANG		Language (53 languages supported)"
++//usage:     "\n	-A/-B/-C N		Context lines after/before/around each match"
++//usage:     "\n	-U, --update-all	Apply rewrites in place (atomic)"
++//usage:     "\n	--json			Output matches as JSON array"
++
++#include "libbb.h"
++#include "json_write.h"
++#include "fastwalk.h"
++#include "simd_search.h"
++#include <dirent.h>
++
++#ifdef BB_VENDOR_YAML
++#define YAML_DECLARE_STATIC
++#include "yaml.h"
++#endif
++
++#ifdef BB_VENDOR_PCRE2
++#define PCRE2_CODE_UNIT_WIDTH 8
++#define PCRE2_STATIC
++#include "pcre2.h"
++#endif
++
++#ifdef BB_VENDOR_TREESITTER
++#include "ts_langs.h"
++
++#define MAX_MV 32
++#define MAX_SUBRULES 8
++
++struct mv_def { char name[64]; char ph[32]; int variadic; };
++struct mv_bind { int bound; uint32_t start; uint32_t end; };
++
++struct ag_match {
++	uint32_t start, end, line, col;
++	struct mv_bind binds[MAX_MV];
++};
++
++struct ag_pattern {
++	const struct bb_ts_lang *lang;
++	char *rewritten;
++	size_t rewritten_len;
++	TSTree *tree;
++	TSNode root;
++	struct mv_def mvs[MAX_MV];
++	int nmv;
++	char prefilter[64];
++	size_t prefilter_len;
++};
++
++struct ag_rule {
++	const struct bb_ts_lang *lang;
++	char *id, *message, *severity, *fix, *kind, *regex_pat;
++	struct ag_pattern pat;      int has_pat;
++	struct ag_pattern inside_p; int has_inside;
++	struct ag_pattern has_p;    int has_child;
++	struct ag_pattern not_p;    int has_not;
++	struct ag_pattern follows_p;  int has_follows;
++	struct ag_pattern precedes_p; int has_precedes;
++	struct ag_pattern any_pats[MAX_SUBRULES]; int nany;
++	struct ag_pattern all_pats[MAX_SUBRULES]; int nall;
++};
++
++static int find_or_add_mv(struct ag_pattern *pat, const char *name, size_t nlen, int variadic)
++{
++	for (int i = 0; i < pat->nmv; i++)
++		if (strlen(pat->mvs[i].name) == nlen && memcmp(pat->mvs[i].name, name, nlen) == 0 && pat->mvs[i].variadic == variadic)
++			return i;
++	if (pat->nmv >= MAX_MV) return -1;
++	int idx = pat->nmv++;
++	if (nlen >= sizeof(pat->mvs[idx].name)) nlen = sizeof(pat->mvs[idx].name) - 1;
++	memcpy(pat->mvs[idx].name, name, nlen);
++	pat->mvs[idx].name[nlen] = '\0';
++	pat->mvs[idx].variadic = variadic;
++	snprintf(pat->mvs[idx].ph, sizeof(pat->mvs[idx].ph), "__BB_MV_%d__", idx);
++	return idx;
++}
++
++static int lookup_mv_by_text(const struct ag_pattern *pat, const char *s, size_t n)
++{
++	if (n < 10 || memcmp(s, "__BB_MV_", 8) != 0) return -1;
++	for (int i = 0; i < pat->nmv; i++)
++		if (strlen(pat->mvs[i].ph) == n && memcmp(pat->mvs[i].ph, s, n) == 0) return i;
++	return -1;
++}
++
++static TSNode find_pattern_node(TSNode node, uint32_t pstart, uint32_t pend)
++{
++	for (;;) {
++		uint32_t nc = ts_node_named_child_count(node);
++		TSNode best = node;
++		int found = 0;
++		for (uint32_t i = 0; i < nc; i++) {
++			TSNode ch = ts_node_named_child(node, i);
++			if (ts_node_start_byte(ch) <= pstart && ts_node_end_byte(ch) >= pend) {
++				best = ch; found = 1; break;
++			}
++		}
++		if (!found) break;
++		if (ts_node_start_byte(best) == ts_node_start_byte(node) &&
++		    ts_node_end_byte(best) == ts_node_end_byte(node) &&
++		    !ts_node_is_null(ts_node_parent(node)) &&
++		    strcmp(ts_node_type(node), "expression_statement") != 0) {
++			break;
++		}
++		node = best;
++	}
++	return node;
++}
++
++static void compile_ag_pattern(struct ag_pattern *pat, const char *raw, const struct bb_ts_lang *lang)
++{
++	memset(pat, 0, sizeof(*pat));
++	pat->lang = lang;
++
++	size_t rlen = strlen(raw);
++	size_t cap = rlen * 2 + 64, olen = 0, best_lit_len = 0;
++	char *out = xmalloc(cap);
++
++	for (size_t i = 0; i < rlen; ) {
++		int is_var = 0, variadic = 0;
++		size_t vstart = i;
++		if (raw[i] == '$') {
++			if (i + 3 < rlen && raw[i + 1] == '$' && raw[i + 2] == '$' &&
++			    (isupper((unsigned char)raw[i + 3]) || raw[i + 3] == '_')) {
++				is_var = 1; variadic = 1; vstart = i + 3;
++			} else if (i + 1 < rlen && (isupper((unsigned char)raw[i + 1]) || raw[i + 1] == '_')) {
++				is_var = 1; variadic = 0; vstart = i + 1;
++			}
++		}
++		if (is_var) {
++			size_t j = vstart;
++			while (j < rlen && (isupper((unsigned char)raw[j]) || isdigit((unsigned char)raw[j]) || raw[j] == '_')) j++;
++			int idx = find_or_add_mv(pat, raw + vstart, j - vstart, variadic);
++			if (idx >= 0) {
++				size_t pl = strlen(pat->mvs[idx].ph);
++				while (olen + pl + 16 > cap) { cap *= 2; out = xrealloc(out, cap); }
++				memcpy(out + olen, pat->mvs[idx].ph, pl);
++				olen += pl;
++			}
++			i = j;
++		} else {
++			if (isalnum((unsigned char)raw[i]) || raw[i] == '_') {
++				size_t j = i;
++				while (j < rlen && (isalnum((unsigned char)raw[j]) || raw[j] == '_')) j++;
++				size_t ll = j - i;
++				if (ll > best_lit_len && ll < sizeof(pat->prefilter)) {
++					best_lit_len = ll;
++					memcpy(pat->prefilter, raw + i, ll);
++					pat->prefilter[ll] = '\0';
++					pat->prefilter_len = ll;
++				}
++			}
++			while (olen + 4 > cap) { cap *= 2; out = xrealloc(out, cap); }
++			out[olen++] = raw[i++];
++		}
++	}
++	out[olen] = '\0';
++
++	TSParser *parser = ts_parser_new();
++	ts_parser_set_language(parser, lang->fn());
++
++	TSTree *tr = ts_parser_parse_string(parser, NULL, out, (uint32_t)olen);
++	uint32_t pstart = 0, pend = (uint32_t)olen;
++	while (pstart < pend && isspace((unsigned char)out[pstart])) pstart++;
++	while (pend > pstart && isspace((unsigned char)out[pend - 1])) pend--;
++
++	if (tr && ts_node_has_error(ts_tree_root_node(tr)) && lang->wrap_pre[0] != '\0') {
++		char *wrapped = xasprintf("%s%s%s", lang->wrap_pre, out, lang->wrap_suf);
++		TSTree *wtr = ts_parser_parse_string(parser, NULL, wrapped, (uint32_t)strlen(wrapped));
++		if (wtr && !ts_node_has_error(ts_tree_root_node(wtr))) {
++			ts_tree_delete(tr); free(out);
++			tr = wtr; out = wrapped; olen = strlen(out);
++			pstart = (uint32_t)strlen(lang->wrap_pre);
++			pend = pstart + (uint32_t)(olen - strlen(lang->wrap_pre) - strlen(lang->wrap_suf));
++			while (pstart < pend && isspace((unsigned char)out[pstart])) pstart++;
++			while (pend > pstart && isspace((unsigned char)out[pend - 1])) pend--;
++		} else {
++			if (wtr) ts_tree_delete(wtr);
++			free(wrapped);
++		}
++	}
++	ts_parser_delete(parser);
++	pat->rewritten = out;
++	pat->rewritten_len = olen;
++	pat->tree = tr;
++	pat->root = find_pattern_node(ts_tree_root_node(tr), pstart, pend);
++}
++
++static void free_ag_pattern(struct ag_pattern *pat)
++{
++	if (pat->tree) ts_tree_delete(pat->tree);
++	free(pat->rewritten);
++}
++
++static int node_is_mv(const struct ag_pattern *pat, TSNode pnode)
++{
++	uint32_t s = ts_node_start_byte(pnode), e = ts_node_end_byte(pnode);
++	if (e <= pat->rewritten_len && e > s) {
++		int idx = lookup_mv_by_text(pat, pat->rewritten + s, e - s);
++		if (idx >= 0) return idx;
++	}
++	if (strcmp(ts_node_type(pnode), "expression_statement") == 0 && ts_node_named_child_count(pnode) == 1)
++		return node_is_mv(pat, ts_node_named_child(pnode, 0));
++	return -1;
++}
++
++static int match_nodes(const struct ag_pattern *pat, TSNode pnode,
++	const char *src, TSNode cnode, struct mv_bind binds[MAX_MV])
++{
++	int mv = node_is_mv(pat, pnode);
++	if (mv >= 0) {
++		uint32_t cs = ts_node_start_byte(cnode), ce = ts_node_end_byte(cnode);
++		if (strcmp(pat->mvs[mv].name, "_") == 0) return 1;
++		if (binds[mv].bound) {
++			size_t bl = binds[mv].end - binds[mv].start;
++			return (ce - cs == bl && memcmp(src + binds[mv].start, src + cs, bl) == 0);
++		}
++		binds[mv].bound = 1; binds[mv].start = cs; binds[mv].end = ce;
++		return 1;
++	}
++
++	if (strcmp(ts_node_type(pnode), ts_node_type(cnode)) != 0) return 0;
++
++	uint32_t pnc = ts_node_child_count(pnode), cnc = ts_node_child_count(cnode);
++	if (pnc == 0 && cnc == 0) {
++		uint32_t ps = ts_node_start_byte(pnode), pe = ts_node_end_byte(pnode);
++		uint32_t cs = ts_node_start_byte(cnode), ce = ts_node_end_byte(cnode);
++		return (pe - ps == ce - cs) && memcmp(pat->rewritten + ps, src + cs, pe - ps) == 0;
++	}
++
++	uint32_t pi = 0, ci = 0;
++	while (pi < pnc) {
++		TSNode pch = ts_node_child(pnode, pi);
++		int pmv = node_is_mv(pat, pch);
++		if (pmv >= 0 && pat->mvs[pmv].variadic) {
++			uint32_t rem_p = pnc - (pi + 1);
++			uint32_t c_end = (cnc >= rem_p) ? (cnc - rem_p) : ci;
++			if (c_end < ci) return 0;
++			if (strcmp(pat->mvs[pmv].name, "_") != 0) {
++				uint32_t vs = (ci < c_end) ? ts_node_start_byte(ts_node_child(cnode, ci)) : ts_node_start_byte(cnode);
++				uint32_t ve = (ci < c_end) ? ts_node_end_byte(ts_node_child(cnode, c_end - 1)) : vs;
++				if (binds[pmv].bound) {
++					size_t bl = binds[pmv].end - binds[pmv].start;
++					if (ve - vs != bl || memcmp(src + binds[pmv].start, src + vs, bl) != 0) return 0;
++				} else {
++					binds[pmv].bound = 1; binds[pmv].start = vs; binds[pmv].end = ve;
++				}
++			}
++			ci = c_end; pi++;
++			continue;
++		}
++		while (ci < cnc && strstr(ts_node_type(ts_node_child(cnode, ci)), "comment")) ci++;
++		if (ci >= cnc) return 0;
++		if (!match_nodes(pat, pch, src, ts_node_child(cnode, ci), binds)) return 0;
++		pi++; ci++;
++	}
++	while (ci < cnc && strstr(ts_node_type(ts_node_child(cnode, ci)), "comment")) ci++;
++	return ci == cnc;
++}
++
++static int subtree_contains_pat(const struct ag_pattern *pat, const char *src, TSNode node)
++{
++	struct mv_bind b[MAX_MV]; memset(b, 0, sizeof(b));
++	if (match_nodes(pat, pat->root, src, node, b)) return 1;
++	uint32_t nc = ts_node_child_count(node);
++	for (uint32_t i = 0; i < nc; i++)
++		if (subtree_contains_pat(pat, src, ts_node_child(node, i))) return 1;
++	return 0;
++}
++
++static int ancestor_matches_pat(const struct ag_pattern *pat, const char *src, TSNode node)
++{
++	TSNode cur = ts_node_parent(node);
++	while (!ts_node_is_null(cur)) {
++		struct mv_bind b[MAX_MV]; memset(b, 0, sizeof(b));
++		if (match_nodes(pat, pat->root, src, cur, b)) return 1;
++		cur = ts_node_parent(cur);
++	}
++	return 0;
++}
++
++static int sibling_matches_pat(const struct ag_pattern *pat, const char *src, TSNode node, int dir)
++{
++	TSNode base = node;
++	TSNode p = ts_node_parent(base);
++	if (!ts_node_is_null(p) && strcmp(ts_node_type(p), "expression_statement") == 0)
++		base = p;
++	TSNode cur = (dir < 0) ? ts_node_prev_named_sibling(base) : ts_node_next_named_sibling(base);
++	while (!ts_node_is_null(cur)) {
++		if (subtree_contains_pat(pat, src, cur)) return 1;
++		cur = (dir < 0) ? ts_node_prev_named_sibling(cur) : ts_node_next_named_sibling(cur);
++	}
++	return 0;
++}
++
++static int node_matches_regex(const char *src, TSNode node, const char *pat)
++{
++	uint32_t s = ts_node_start_byte(node), e = ts_node_end_byte(node);
++#ifdef BB_VENDOR_PCRE2
++	int ec = 0; PCRE2_SIZE eo = 0;
++	pcre2_code *re = pcre2_compile((PCRE2_SPTR)pat, strlen(pat), PCRE2_UTF, &ec, &eo, NULL);
++	if (!re) return 0;
++	pcre2_match_data *md = pcre2_match_data_create_from_pattern(re, NULL);
++	int rc = pcre2_match(re, (PCRE2_SPTR)(src + s), e - s, 0, 0, md, NULL);
++	pcre2_match_data_free(md); pcre2_code_free(re);
++	return rc >= 0;
++#else
++	return memmem(src + s, e - s, pat, strlen(pat)) != NULL;
++#endif
++}
++
++static int match_rule(const struct ag_rule *rule, const char *src, TSNode node, struct mv_bind binds[MAX_MV], const struct ag_pattern **matched_pat)
++{
++	*matched_pat = &rule->pat;
++	if (rule->kind && strcmp(ts_node_type(node), rule->kind) != 0) return 0;
++	if (rule->has_pat) {
++		if (!match_nodes(&rule->pat, rule->pat.root, src, node, binds)) return 0;
++	} else if (rule->nany > 0) {
++		int ok = 0;
++		for (int i = 0; i < rule->nany; i++) {
++			memset(binds, 0, sizeof(struct mv_bind) * MAX_MV);
++			if (match_nodes(&rule->any_pats[i], rule->any_pats[i].root, src, node, binds)) {
++				*matched_pat = &rule->any_pats[i]; ok = 1; break;
++			}
++		}
++		if (!ok) return 0;
++	}
++	for (int i = 0; i < rule->nall; i++) {
++		struct mv_bind ab[MAX_MV]; memset(ab, 0, sizeof(ab));
++		if (!match_nodes(&rule->all_pats[i], rule->all_pats[i].root, src, node, ab)) return 0;
++	}
++	if (rule->regex_pat && !node_matches_regex(src, node, rule->regex_pat)) return 0;
++	if (rule->has_inside && !ancestor_matches_pat(&rule->inside_p, src, node)) return 0;
++	if (rule->has_child && !subtree_contains_pat(&rule->has_p, src, node)) return 0;
++	if (rule->has_follows && !sibling_matches_pat(&rule->follows_p, src, node, -1)) return 0;
++	if (rule->has_precedes && !sibling_matches_pat(&rule->precedes_p, src, node, 1)) return 0;
++	if (rule->has_not) {
++		struct mv_bind nb[MAX_MV]; memset(nb, 0, sizeof(nb));
++		if (match_nodes(&rule->not_p, rule->not_p.root, src, node, nb)) return 0;
++	}
++	return 1;
++}
++
++struct ag_ctx {
++	struct ag_rule *rules;
++	int nrules, cap_rules;
++	const char *rewrite;
++	int update_all, json_out, before_ctx, after_ctx, total_matches;
++	TSParser *parser;
++};
++
++struct ag_mlist { struct ag_match *items; const struct ag_pattern **pats; size_t n, cap; };
++
++static void walk_cst_find(const struct ag_rule *rule, const char *src, TSNode node, struct ag_mlist *ml)
++{
++	struct mv_bind binds[MAX_MV]; memset(binds, 0, sizeof(binds));
++	const struct ag_pattern *mp = NULL;
++	if (match_rule(rule, src, node, binds, &mp)) {
++		if (ml->n == ml->cap) {
++			ml->cap = ml->cap ? ml->cap * 2 : 16;
++			ml->items = xrealloc(ml->items, ml->cap * sizeof(*ml->items));
++			ml->pats = xrealloc(ml->pats, ml->cap * sizeof(*ml->pats));
++		}
++		TSPoint pt = ts_node_start_point(node);
++		struct ag_match *m = &ml->items[ml->n];
++		ml->pats[ml->n++] = mp;
++		m->start = ts_node_start_byte(node); m->end = ts_node_end_byte(node);
++		m->line = pt.row + 1; m->col = pt.column;
++		memcpy(m->binds, binds, sizeof(binds));
++		return;
++	}
++	uint32_t nc = ts_node_child_count(node);
++	for (uint32_t i = 0; i < nc; i++) walk_cst_find(rule, src, ts_node_child(node, i), ml);
++}
++
++static char *expand_ag_rewrite(const struct ag_pattern *pat, const char *tpl, const char *src, const struct mv_bind binds[MAX_MV], size_t *out_len)
++{
++	size_t tlen = strlen(tpl), cap = tlen + 64, len = 0;
++	char *out = xmalloc(cap);
++	for (size_t i = 0; i < tlen; ) {
++		int is_var = 0, variadic = 0;
++		size_t vstart = i;
++		if (tpl[i] == '$') {
++			if (i + 3 < tlen && tpl[i + 1] == '$' && tpl[i + 2] == '$' && (isupper((unsigned char)tpl[i + 3]) || tpl[i + 3] == '_')) {
++				is_var = 1; variadic = 1; vstart = i + 3;
++			} else if (i + 1 < tlen && (isupper((unsigned char)tpl[i + 1]) || tpl[i + 1] == '_')) {
++				is_var = 1; variadic = 0; vstart = i + 1;
++			}
++		}
++		if (is_var) {
++			size_t j = vstart;
++			while (j < tlen && (isupper((unsigned char)tpl[j]) || isdigit((unsigned char)tpl[j]) || tpl[j] == '_')) j++;
++			size_t nlen = j - vstart;
++			int found = -1;
++			for (int k = 0; k < pat->nmv; k++)
++				if (pat->mvs[k].variadic == variadic && strlen(pat->mvs[k].name) == nlen && memcmp(pat->mvs[k].name, tpl + vstart, nlen) == 0) { found = k; break; }
++			if (found >= 0 && binds[found].bound) {
++				size_t bl = binds[found].end - binds[found].start;
++				while (len + bl + 1 > cap) { cap *= 2; out = xrealloc(out, cap); }
++				memcpy(out + len, src + binds[found].start, bl); len += bl; i = j; continue;
++			}
++		}
++		if (len + 2 > cap) { cap *= 2; out = xrealloc(out, cap); }
++		out[len++] = tpl[i++];
++	}
++	out[len] = '\0'; *out_len = len;
++	return out;
++}
++
++static void print_context_lines(const char *path, const char *src, size_t slen, uint32_t match_line, int before, int after)
++{
++	uint32_t lo = (match_line > (uint32_t)before) ? (match_line - (uint32_t)before) : 1;
++	uint32_t hi = match_line + (uint32_t)after, cur = 1;
++	size_t pos = 0;
++	while (pos < slen && cur <= hi) {
++		const char *nl = memchr(src + pos, '\n', slen - pos);
++		size_t ll = nl ? (size_t)(nl - (src + pos)) : (slen - pos);
++		if (cur >= lo && cur <= hi) {
++			printf("%s%c%u%c ", path, cur == match_line ? ':' : '-', cur, cur == match_line ? ':' : '-');
++			fwrite(src + pos, 1, ll, stdout); putchar('\n');
++		}
++		pos = nl ? (size_t)(nl - src) + 1 : slen; cur++;
++	}
++}
++
++static void ag_process_file(struct ag_ctx *ctx, const char *path)
++{
++	const struct bb_ts_lang *flang = bb_ts_lang_by_path(path);
++	if (!flang) return;
++
++	int any_rule = 0;
++	for (int r = 0; r < ctx->nrules; r++) if (ctx->rules[r].lang == flang) { any_rule = 1; break; }
++	if (!any_rule) return;
++
++	int fd = open(path, O_RDONLY);
++	if (fd < 0) return;
++	size_t slen = 0;
++	char *src = bb_read_fd_all(fd, 16 * 1024 * 1024, &slen);
++	close(fd);
++	if (!src || slen == 0) { free(src); return; }
++
++	TSTree *tr = NULL;
++	for (int r = 0; r < ctx->nrules; r++) {
++		struct ag_rule *rule = &ctx->rules[r];
++		if (rule->lang != flang) continue;
++		if (rule->has_pat && rule->pat.prefilter_len > 0 &&
++		    !bb_memmem_simd(src, slen, rule->pat.prefilter, rule->pat.prefilter_len))
++			continue;
++		if (!tr) {
++			ts_parser_set_language(ctx->parser, flang->fn());
++			tr = ts_parser_parse_string(ctx->parser, NULL, src, (uint32_t)slen);
++			if (!tr) break;
++		}
++		struct ag_mlist ml = {0};
++		walk_cst_find(rule, src, ts_tree_root_node(tr), &ml);
++		const char *rw = ctx->rewrite ? ctx->rewrite : rule->fix;
++		for (size_t i = 0; i < ml.n; i++) {
++			struct ag_match *m = &ml.items[i];
++			const struct ag_pattern *mp = ml.pats[i];
++			if (ctx->json_out) {
++				if (ctx->total_matches > 0) putchar(',');
++				fputs("{\"file\":", stdout); bb_json_write_str(stdout, path);
++				if (rule->id) { fputs(",\"ruleId\":", stdout); bb_json_write_str(stdout, rule->id); }
++				if (rule->message) { fputs(",\"message\":", stdout); bb_json_write_str(stdout, rule->message); }
++				printf(",\"range\":{\"start\":{\"line\":%u,\"column\":%u},\"byteOffset\":{\"start\":%u,\"end\":%u}},\"text\":",
++					m->line - 1, m->col, m->start, m->end);
++				bb_json_write_str_n(stdout, src + m->start, m->end - m->start);
++				if (rw) {
++					size_t rl = 0; char *rep = expand_ag_rewrite(mp, rw, src, m->binds, &rl);
++					fputs(",\"replacement\":", stdout); bb_json_write_str_n(stdout, rep, rl); free(rep);
++				}
++				putchar('}');
++			} else if (!ctx->update_all) {
++				if (ctx->before_ctx > 0 || ctx->after_ctx > 0) {
++					print_context_lines(path, src, slen, m->line, ctx->before_ctx, ctx->after_ctx);
++				} else {
++					if (rule->id) printf("[%s] ", rule->id);
++					printf("%s:%u:%u: ", path, m->line, m->col + 1);
++					fwrite(src + m->start, 1, m->end - m->start, stdout);
++					if (rule->message) printf("  # %s", rule->message);
++					if (rw) {
++						size_t rl = 0; char *rep = expand_ag_rewrite(mp, rw, src, m->binds, &rl);
++						fputs("  =>  ", stdout); fwrite(rep, 1, rl, stdout); free(rep);
++					}
++					putchar('\n');
++				}
++			}
++			ctx->total_matches++;
++		}
++		if (ml.n > 0 && rw && ctx->update_all) {
++			size_t cap = slen + 256, olen = 0, pos = 0;
++			char *out = xmalloc(cap);
++			for (size_t i = 0; i < ml.n; i++) {
++				struct ag_match *m = &ml.items[i];
++				size_t pre = m->start - pos, rl = 0;
++				char *rep = expand_ag_rewrite(ml.pats[i], rw, src, m->binds, &rl);
++				while (olen + pre + rl + 1 > cap) { cap *= 2; out = xrealloc(out, cap); }
++				memcpy(out + olen, src + pos, pre); olen += pre;
++				memcpy(out + olen, rep, rl); olen += rl;
++				pos = m->end; free(rep);
++			}
++			size_t tail = slen - pos;
++			while (olen + tail + 1 > cap) { cap *= 2; out = xrealloc(out, cap); }
++			memcpy(out + olen, src + pos, tail); olen += tail;
++			struct stat st;
++			mode_t mode = (stat(path, &st) == 0) ? (st.st_mode & 07777) : 0644;
++			char *tmp = xasprintf("%s.sg.XXXXXX", path);
++			int tfd = mkstemp(tmp);
++			if (tfd >= 0) { fchmod(tfd, mode); full_write(tfd, out, olen); close(tfd); xrename(tmp, path); }
++			free(tmp); free(out);
++		}
++		free(ml.items); free(ml.pats);
++	}
++	if (tr) ts_tree_delete(tr);
++	free(src);
++}
++
++#ifdef BB_VENDOR_YAML
++static struct ag_rule *push_rule(struct ag_ctx *ctx)
++{
++	if (ctx->nrules == ctx->cap_rules) {
++		ctx->cap_rules = ctx->cap_rules ? ctx->cap_rules * 2 : 8;
++		ctx->rules = xrealloc(ctx->rules, (size_t)ctx->cap_rules * sizeof(*ctx->rules));
++	}
++	struct ag_rule *r = &ctx->rules[ctx->nrules++];
++	memset(r, 0, sizeof(*r));
++	return r;
++}
++
++static const char *ymap_scalar(yaml_document_t *doc, yaml_node_t *map, const char *key)
++{
++	if (!map || map->type != YAML_MAPPING_NODE) return NULL;
++	for (yaml_node_pair_t *p = map->data.mapping.pairs.start; p < map->data.mapping.pairs.top; p++) {
++		yaml_node_t *k = yaml_document_get_node(doc, p->key);
++		yaml_node_t *v = yaml_document_get_node(doc, p->value);
++		if (k && k->type == YAML_SCALAR_NODE && strcmp((const char *)k->data.scalar.value, key) == 0 &&
++		    v && v->type == YAML_SCALAR_NODE)
++			return (const char *)v->data.scalar.value;
++	}
++	return NULL;
++}
++
++static yaml_node_t *ymap_node(yaml_document_t *doc, yaml_node_t *map, const char *key)
++{
++	if (!map || map->type != YAML_MAPPING_NODE) return NULL;
++	for (yaml_node_pair_t *p = map->data.mapping.pairs.start; p < map->data.mapping.pairs.top; p++) {
++		yaml_node_t *k = yaml_document_get_node(doc, p->key);
++		if (k && k->type == YAML_SCALAR_NODE && strcmp((const char *)k->data.scalar.value, key) == 0)
++			return yaml_document_get_node(doc, p->value);
++	}
++	return NULL;
++}
++
++static void load_yaml_rule_file(struct ag_ctx *ctx, const char *path)
++{
++	int fd = open(path, O_RDONLY);
++	if (fd < 0) bb_perror_msg_and_die("ast-grep: %s", path);
++	size_t len = 0;
++	char *buf = bb_read_fd_all(fd, 1024 * 1024, &len);
++	close(fd);
++	yaml_parser_t parser;
++	yaml_document_t doc;
++	yaml_parser_initialize(&parser);
++	yaml_parser_set_input_string(&parser, (const unsigned char *)buf, len);
++	if (!yaml_parser_load(&parser, &doc)) bb_simple_error_msg_and_die("ast-grep: invalid YAML rule file");
++	yaml_node_t *root = yaml_document_get_root_node(&doc);
++	const char *lang = ymap_scalar(&doc, root, "language");
++	const struct bb_ts_lang *li = bb_ts_lang_by_name(lang);
++	if (!li) bb_error_msg_and_die("ast-grep: unsupported rule language '%s'", lang ? lang : "");
++
++	struct ag_rule *out = push_rule(ctx);
++	out->lang = li;
++	const char *s;
++	if ((s = ymap_scalar(&doc, root, "id"))) out->id = xstrdup(s);
++	if ((s = ymap_scalar(&doc, root, "message"))) out->message = xstrdup(s);
++	if ((s = ymap_scalar(&doc, root, "severity"))) out->severity = xstrdup(s);
++	if ((s = ymap_scalar(&doc, root, "fix"))) out->fix = xstrdup(s);
++
++	yaml_node_t *rn = ymap_node(&doc, root, "rule");
++	if ((s = ymap_scalar(&doc, rn, "pattern"))) { compile_ag_pattern(&out->pat, s, li); out->has_pat = 1; }
++	if ((s = ymap_scalar(&doc, rn, "kind"))) out->kind = xstrdup(s);
++	if ((s = ymap_scalar(&doc, rn, "regex"))) out->regex_pat = xstrdup(s);
++	if ((s = ymap_scalar(&doc, ymap_node(&doc, rn, "inside"), "pattern"))) { compile_ag_pattern(&out->inside_p, s, li); out->has_inside = 1; }
++	if ((s = ymap_scalar(&doc, ymap_node(&doc, rn, "has"), "pattern"))) { compile_ag_pattern(&out->has_p, s, li); out->has_child = 1; }
++	if ((s = ymap_scalar(&doc, ymap_node(&doc, rn, "not"), "pattern"))) { compile_ag_pattern(&out->not_p, s, li); out->has_not = 1; }
++	if ((s = ymap_scalar(&doc, ymap_node(&doc, rn, "follows"), "pattern"))) { compile_ag_pattern(&out->follows_p, s, li); out->has_follows = 1; }
++	if ((s = ymap_scalar(&doc, ymap_node(&doc, rn, "precedes"), "pattern"))) { compile_ag_pattern(&out->precedes_p, s, li); out->has_precedes = 1; }
++	yaml_node_t *anyn = ymap_node(&doc, rn, "any");
++	if (anyn && anyn->type == YAML_SEQUENCE_NODE) {
++		for (yaml_node_item_t *it = anyn->data.sequence.items.start; it < anyn->data.sequence.items.top && out->nany < MAX_SUBRULES; it++) {
++			if ((s = ymap_scalar(&doc, yaml_document_get_node(&doc, *it), "pattern")))
++				compile_ag_pattern(&out->any_pats[out->nany++], s, li);
++		}
++	}
++	yaml_node_t *alln = ymap_node(&doc, rn, "all");
++	if (alln && alln->type == YAML_SEQUENCE_NODE) {
++		for (yaml_node_item_t *it = alln->data.sequence.items.start; it < alln->data.sequence.items.top && out->nall < MAX_SUBRULES; it++) {
++			if ((s = ymap_scalar(&doc, yaml_document_get_node(&doc, *it), "pattern")))
++				compile_ag_pattern(&out->all_pats[out->nall++], s, li);
++		}
++	}
++
++	yaml_document_delete(&doc);
++	yaml_parser_delete(&parser);
++	free(buf);
++}
++
++static void load_yaml_rule_path(struct ag_ctx *ctx, const char *path)
++{
++	struct stat st;
++	if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
++		DIR *d = opendir(path);
++		if (!d) return;
++		struct dirent *de;
++		while ((de = readdir(d)) != NULL) {
++			const char *dot = strrchr(de->d_name, '.');
++			if (dot && (strcmp(dot, ".yml") == 0 || strcmp(dot, ".yaml") == 0)) {
++				char *full = xasprintf("%s/%s", path, de->d_name);
++				load_yaml_rule_file(ctx, full);
++				free(full);
++			}
++		}
++		closedir(d);
++	} else {
++		load_yaml_rule_file(ctx, path);
++	}
++}
++
++static void load_sgconfig(struct ag_ctx *ctx, const char *cfg_path)
++{
++	int fd = open(cfg_path, O_RDONLY);
++	if (fd < 0) bb_perror_msg_and_die("ast-grep: %s", cfg_path);
++	size_t len = 0;
++	char *buf = bb_read_fd_all(fd, 1024 * 1024, &len);
++	close(fd);
++	yaml_parser_t parser;
++	yaml_document_t doc;
++	yaml_parser_initialize(&parser);
++	yaml_parser_set_input_string(&parser, (const unsigned char *)buf, len);
++	if (yaml_parser_load(&parser, &doc)) {
++		yaml_node_t *root = yaml_document_get_root_node(&doc);
++		yaml_node_t *rdirs = ymap_node(&doc, root, "ruleDirs");
++		char *base = xstrdup(cfg_path);
++		char *sl = strrchr(base, '/');
++		if (sl) *sl = '\0'; else strcpy(base, ".");
++		if (rdirs && rdirs->type == YAML_SEQUENCE_NODE) {
++			for (yaml_node_item_t *it = rdirs->data.sequence.items.start; it < rdirs->data.sequence.items.top; it++) {
++				yaml_node_t *el = yaml_document_get_node(&doc, *it);
++				if (el && el->type == YAML_SCALAR_NODE) {
++					char *dirp = xasprintf("%s/%s", base, (const char *)el->data.scalar.value);
++					load_yaml_rule_path(ctx, dirp);
++					free(dirp);
++				}
++			}
++		}
++		free(base);
++		yaml_document_delete(&doc);
++	}
++	yaml_parser_delete(&parser);
++	free(buf);
++}
++#endif
++
++static void ag_fw_hit(void *vctx, const struct fw_entry *e) { ag_process_file((struct ag_ctx *)vctx, e->path); }
++
++int ast_grep_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int ast_grep_main(int argc, char **argv)
++{
++	const char *pattern = NULL, *rule_path = NULL, *cfg_path = NULL, *rewrite = NULL, *lang_opt = NULL;
++	int update_all = 0, json_out = 0, no_ignore = 0, is_scan = 0, before_ctx = 0, after_ctx = 0;
++	int i = 1;
++
++	if (i < argc && strcmp(argv[i], "run") == 0) i++;
++	else if (i < argc && strcmp(argv[i], "scan") == 0) { is_scan = 1; i++; }
++
++	for (; i < argc; i++) {
++		const char *a = argv[i];
++		if (strcmp(a, "--") == 0) { i++; break; }
++		if ((strcmp(a, "-p") == 0 || strcmp(a, "--pattern") == 0) && i + 1 < argc) pattern = argv[++i];
++		else if (strncmp(a, "--pattern=", 10) == 0) pattern = a + 10;
++		else if ((strcmp(a, "--rule") == 0 || (is_scan && strcmp(a, "-r") == 0)) && i + 1 < argc) rule_path = argv[++i];
++		else if (strncmp(a, "--rule=", 7) == 0) rule_path = a + 7;
++		else if ((strcmp(a, "-c") == 0 || strcmp(a, "--config") == 0) && i + 1 < argc) cfg_path = argv[++i];
++		else if (strncmp(a, "--config=", 9) == 0) cfg_path = a + 9;
++		else if ((strcmp(a, "-r") == 0 || strcmp(a, "--rewrite") == 0) && i + 1 < argc) rewrite = argv[++i];
++		else if (strncmp(a, "--rewrite=", 10) == 0) rewrite = a + 10;
++		else if ((strcmp(a, "-l") == 0 || strcmp(a, "--lang") == 0) && i + 1 < argc) lang_opt = argv[++i];
++		else if (strncmp(a, "--lang=", 7) == 0) lang_opt = a + 7;
++		else if (strcmp(a, "-A") == 0 && i + 1 < argc) after_ctx = atoi(argv[++i]);
++		else if (strcmp(a, "-B") == 0 && i + 1 < argc) before_ctx = atoi(argv[++i]);
++		else if (strcmp(a, "-C") == 0 && i + 1 < argc) before_ctx = after_ctx = atoi(argv[++i]);
++		else if (strcmp(a, "-U") == 0 || strcmp(a, "--update-all") == 0) update_all = 1;
++		else if (strcmp(a, "--json") == 0 || strncmp(a, "--json=", 7) == 0) json_out = 1;
++		else if (strcmp(a, "--no-ignore") == 0) no_ignore = 1;
++		else if (strcmp(a, "-V") == 0 || strcmp(a, "--version") == 0) { puts("ast-grep (busybox-static, tree-sitter 0.25.3, 53 languages)"); return 0; }
++		else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) bb_show_usage();
++		else if (a[0] == '-' && a[1] != '\0') bb_error_msg_and_die("ast-grep: unknown option %s", a);
++		else break;
++	}
++
++	if (!pattern && !rule_path && !cfg_path) bb_show_usage();
++
++	struct ag_ctx ctx;
++	memset(&ctx, 0, sizeof(ctx));
++	ctx.rewrite = rewrite; ctx.update_all = update_all; ctx.json_out = json_out;
++	ctx.before_ctx = before_ctx; ctx.after_ctx = after_ctx;
++	ctx.parser = ts_parser_new();
++
++	if (cfg_path) {
++#ifdef BB_VENDOR_YAML
++		load_sgconfig(&ctx, cfg_path);
++#endif
++	} else if (rule_path) {
++#ifdef BB_VENDOR_YAML
++		load_yaml_rule_path(&ctx, rule_path);
++#endif
++	} else if (lang_opt) {
++		const struct bb_ts_lang *li = bb_ts_lang_by_name(lang_opt);
++		if (!li) bb_error_msg_and_die("ast-grep: unsupported language '%s'", lang_opt);
++		struct ag_rule *r = push_rule(&ctx);
++		r->lang = li; compile_ag_pattern(&r->pat, pattern, li); r->has_pat = 1;
++	} else {
++		int nl = bb_ts_lang_count();
++		for (int k = 0; k < nl; k++) {
++			const struct bb_ts_lang *li = bb_ts_lang_at(k);
++			struct ag_rule *r = push_rule(&ctx);
++			r->lang = li; compile_ag_pattern(&r->pat, pattern, li); r->has_pat = 1;
++		}
++	}
++
++	if (json_out) putchar('[');
++
++	struct fw_opts fwo; memset(&fwo, 0, sizeof(fwo));
++	static const char *const dots[] = { ".gitignore", ".ignore", NULL };
++	fwo.dot_names = dots; fwo.no_ignore = no_ignore;
++	struct fw_ops ops; memset(&ops, 0, sizeof(ops)); ops.hit = ag_fw_hit;
++
++	if (i >= argc) bb_fw_walk(".", &fwo, &ops, &ctx);
++	else {
++		for (; i < argc; i++) {
++			struct stat st;
++			if (stat(argv[i], &st) == 0 && S_ISREG(st.st_mode)) ag_process_file(&ctx, argv[i]);
++			else bb_fw_walk(argv[i], &fwo, &ops, &ctx);
++		}
++	}
++
++	if (json_out) puts("]");
++
++	for (int k = 0; k < ctx.nrules; k++) {
++		free(ctx.rules[k].id); free(ctx.rules[k].message); free(ctx.rules[k].severity);
++		free(ctx.rules[k].fix); free(ctx.rules[k].kind); free(ctx.rules[k].regex_pat);
++		if (ctx.rules[k].has_pat) free_ag_pattern(&ctx.rules[k].pat);
++		if (ctx.rules[k].has_inside) free_ag_pattern(&ctx.rules[k].inside_p);
++		if (ctx.rules[k].has_child) free_ag_pattern(&ctx.rules[k].has_p);
++		if (ctx.rules[k].has_not) free_ag_pattern(&ctx.rules[k].not_p);
++		if (ctx.rules[k].has_follows) free_ag_pattern(&ctx.rules[k].follows_p);
++		if (ctx.rules[k].has_precedes) free_ag_pattern(&ctx.rules[k].precedes_p);
++		for (int a = 0; a < ctx.rules[k].nany; a++) free_ag_pattern(&ctx.rules[k].any_pats[a]);
++		for (int a = 0; a < ctx.rules[k].nall; a++) free_ag_pattern(&ctx.rules[k].all_pats[a]);
++	}
++	free(ctx.rules);
++	ts_parser_delete(ctx.parser);
++	return ctx.total_matches > 0 ? 0 : 1;
++}
++#else
++int ast_grep_main(int argc UNUSED_PARAM, char **argv UNUSED_PARAM) MAIN_EXTERNALLY_VISIBLE;
++int ast_grep_main(int argc UNUSED_PARAM, char **argv UNUSED_PARAM)
++{
++	bb_simple_error_msg_and_die("ast-grep requires embedded tree-sitter");
++}
++#endif

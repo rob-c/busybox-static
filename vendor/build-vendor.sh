@@ -27,7 +27,8 @@ if [[ ! -d "$VROOT/lua" ]] || [[ ! -f "$VROOT/sqlite/sqlite3.c" ]] || [[ ! -d "$
 fi
 
 # Cache hit check
-STAMP_KEY="$CC_CMD|$(stat -f %m "$0" 2>/dev/null || stat -c %Y "$0")"
+TS_GRAMMARS="${TS_GRAMMARS:-full}"
+STAMP_KEY="$CC_CMD|WITH_GIT=${WITH_GIT:-1}|TS_GRAMMARS=$TS_GRAMMARS|$(stat -f %m "$0" 2>/dev/null || stat -c %Y "$0")"
 if [[ -f "$LIB" ]] && [[ -f "$STAMP" ]] && [[ "$(cat "$STAMP")" == "$STAMP_KEY" ]]; then
 	exit 0
 fi
@@ -86,7 +87,7 @@ case "$CC_CMD" in
 	;;
 esac
 
-echo "    [vendor] compiling Lua 5.4, SQLite 3, zstd, PCRE2, libyaml, Mbed TLS 3.6, tree-sitter (+14 grammars)..."
+echo "    [vendor] compiling Lua 5.4, SQLite 3, zstd, PCRE2, libyaml, Mbed TLS 3.6, tree-sitter (+53 grammars)..."
 
 # 1. Lua 5.4.7 (POSIX without dlopen so static musl links with 0 NEEDED)
 for f in "$VROOT"/lua/*.c; do
@@ -155,14 +156,13 @@ PCRE2_SRCS=(
 	pcre2_xclass.c
 )
 # PCRE2's JIT lives in pcre2_jit_compile.c, which #includes ../deps/sljit/...
-# That directory is not part of the pcre2 release tarball this project unpacks
-# (it ships with the upstream git tree only), so the JIT can only be built when
-# sljit is actually present.  Turning SUPPORT_JIT on without it fails the build,
-# and vendoring another source tree needs a network fetch, which this repo does
-# not do at build time - so JIT stays off unless sljit appears.
+# fetch-vendor.sh copies deps/sljit out of the pcre2 tarball and sets SUPPORT_JIT
+# plus SLJIT_PROT_EXECUTABLE_ALLOCATOR in config.h. Both must live in config.h:
+# a -DSUPPORT_JIT here alone leaves pcre2.h and the objects disagreeing about
+# the build, and the first pcre2_match() crashes.
 PCRE2_JIT_DEFINE=""
 if [[ -f "$VROOT/pcre2/deps/sljit/sljit_src/sljitLir.c" ]] \
-&& ! grep -q '^#define SUPPORT_JIT' "$VROOT/pcre2/src/config.h" 2>/dev/null; then
+&& grep -q '^#define SUPPORT_JIT' "$VROOT/pcre2/src/config.h" 2>/dev/null; then
 	PCRE2_JIT_DEFINE="-DSUPPORT_JIT"
 fi
 for s in "${PCRE2_SRCS[@]}"; do
@@ -181,16 +181,25 @@ run_cc "$OUT/obj/ts_runtime.o" "$VROOT/treesitter/runtime/src/lib.c" \
 	-I"$VROOT/treesitter/runtime/include" \
 	-I"$VROOT/treesitter/runtime/src"
 
-# 6. tree-sitter pure-C grammars (compile huge parser.c tables with -O1 for speed & size)
-for g in c cpp python javascript typescript tsx go rust bash java json yaml html css; do
-	gdir="$VROOT/treesitter/grammars/$g/src"
+# 6. tree-sitter pure-C grammars (TS_GRAMMARS=full: 53 langs; TS_GRAMMARS=core: 14 base langs)
+CORE_GRAMMARS=" c cpp python javascript typescript tsx go rust bash java json yaml html css "
+for gpath in "$VROOT"/treesitter/grammars/*/; do
+	g="$(basename "$gpath")"
+	[[ "$g" == "common" ]] && continue
+	if [[ "$TS_GRAMMARS" == "core" ]] && [[ "$CORE_GRAMMARS" != *" $g "* ]]; then
+		continue
+	fi
+	gdir="${gpath}src"
+	[[ -f "$gdir/parser.c" ]] || continue
 	VENDOR_OPT=-O1 run_cc "$OUT/obj/ts_${g}_parser.o" "$gdir/parser.c" \
 		-O1 \
 		-I"$gdir" \
+		-I"$gpath" \
 		-I"$VROOT/treesitter/runtime/include"
 	if [[ -f "$gdir/scanner.c" ]]; then
 		run_cc "$OUT/obj/ts_${g}_scanner.o" "$gdir/scanner.c" \
 			-I"$gdir" \
+			-I"$gpath" \
 			-I"$VROOT/treesitter/runtime/include"
 	fi
 done
@@ -216,6 +225,155 @@ if [[ -d "$VROOT/mbedtls/library" ]]; then
 			-I"$VROOT/mbedtls/include" \
 			-I"$VROOT/mbedtls/library"
 	done
+fi
+
+# 9. jqlang/jq 1.7.1 (MIT) wired to embedded PCRE2 10.45
+if [[ -f "$VROOT/jq/jq.h" ]]; then
+	JQ_SRCS=(
+		builtin.c
+		bytecode.c
+		compile.c
+		execute.c
+		jq_test.c
+		jv.c
+		jv_alloc.c
+		jv_aux.c
+		jv_dtoa.c
+		jv_dtoa_tsd.c
+		jv_file.c
+		jv_parse.c
+		jv_print.c
+		jv_unicode.c
+		lexer.c
+		linker.c
+		locfile.c
+		parser.c
+		util.c
+		decNumber/decContext.c
+		decNumber/decNumber.c
+	)
+	for s in "${JQ_SRCS[@]}"; do
+		b="${s//\//_}"
+		b="${b%.c}"
+		run_cc "$OUT/obj/jq_${b}.o" "$VROOT/jq/$s" \
+			-include "$VROOT/jq/config.h" \
+			-I"$VROOT/jq" \
+			-I"$VROOT/pcre2/src"
+	done
+	run_cc "$OUT/obj/jq_main.o" "$VROOT/jq/main.c" \
+		-include "$VROOT/jq/config.h" \
+		-Dmain=bb_jq_cli_main \
+		-I"$VROOT/jq" \
+		-I"$VROOT/pcre2/src"
+fi
+
+# 10. michaelforney/samurai 1.2 (ISC/MIT pure C99 ninja-compatible build tool)
+if [[ -f "$VROOT/samurai/samu.c" ]]; then
+	SAMU_SRCS=(
+		build.c
+		deps.c
+		env.c
+		graph.c
+		htab.c
+		log.c
+		parse.c
+		scan.c
+		tool.c
+		tree.c
+		util.c
+	)
+	for s in "${SAMU_SRCS[@]}"; do
+		b="${s%.c}"
+		run_cc "$OUT/obj/samu_${b}.o" "$VROOT/samurai/$s" \
+			-include "$VROOT/samurai/samu_ns.h" \
+			-I"$VROOT/samurai"
+	done
+	run_cc "$OUT/obj/samu_samu.o" "$VROOT/samurai/samu.c" \
+		-include "$VROOT/samurai/samu_ns.h" \
+		-Dmain=bb_samu_main \
+		-I"$VROOT/samurai"
+fi
+
+# 11. libgit2 1.9.7 (GPLv2+LE; wired to embedded Mbed TLS 3.6 + PCRE2 10.45 + bundled zlib/xdiff/llhttp)
+if [[ "${WITH_GIT:-1}" == 1 ]] && [[ -f "$VROOT/libgit2/include/git2.h" ]]; then
+	LG2="$VROOT/libgit2"
+	LG2_GEN="$OUT/lg2_gen"
+	mkdir -p "$LG2_GEN"
+	cp "$VROOT/libgit2_features.h" "$LG2_GEN/git2_features.h"
+	cp "$LG2/include/git2/experimental.h" "$LG2_GEN/experimental.h"
+	LG2_FLAGS=(
+		-D_GNU_SOURCE
+		-DPCRE2_STATIC
+		-DPCRE2_CODE_UNIT_WIDTH=8
+		-DSHA1DC_NO_STANDARD_INCLUDES=1
+		'-DSHA1DC_CUSTOM_INCLUDE_SHA1_C="git2_util.h"'
+		'-DSHA1DC_CUSTOM_INCLUDE_UBC_CHECK_C="git2_util.h"'
+		-DZ_PREFIX
+		-I"$LG2_GEN"
+		-I"$LG2/include"
+		-I"$LG2/src/libgit2"
+		-I"$LG2/src/util"
+		-I"$LG2/deps/xdiff"
+		-I"$LG2/deps/zlib"
+		-I"$LG2/deps/llhttp"
+		-I"$VROOT/mbedtls/include"
+		-I"$VROOT/pcre2/src"
+	)
+	for f in "$LG2"/deps/zlib/*.c; do
+		b="$(basename "$f" .c)"
+		run_cc "$OUT/obj/lg2_zlib_${b}.o" "$f" -DZ_PREFIX -I"$LG2/deps/zlib"
+	done
+	for f in "$LG2"/deps/xdiff/*.c; do
+		b="$(basename "$f" .c)"
+		run_cc "$OUT/obj/lg2_xdiff_${b}.o" "$f" "${LG2_FLAGS[@]}"
+	done
+	for f in "$LG2"/deps/llhttp/*.c; do
+		b="$(basename "$f" .c)"
+		run_cc "$OUT/obj/lg2_llhttp_${b}.o" "$f" -I"$LG2/deps/llhttp"
+	done
+	for f in \
+		"$LG2"/src/util/*.c \
+		"$LG2"/src/util/allocators/stdalloc.c \
+		"$LG2"/src/util/allocators/failalloc.c \
+		"$LG2"/src/util/unix/*.c \
+		"$LG2"/src/util/hash/collisiondetect.c \
+		"$LG2"/src/util/hash/sha1dc/sha1.c \
+		"$LG2"/src/util/hash/sha1dc/ubc_check.c \
+		"$LG2"/src/util/hash/mbedtls.c
+	do
+		[[ -f "$f" ]] || continue
+		rel="${f#"$LG2/src/util/"}"
+		b="${rel//\//_}"
+		b="${b%.c}"
+		run_cc "$OUT/obj/lg2_util_${b}.o" "$f" "${LG2_FLAGS[@]}"
+	done
+	for f in \
+		"$LG2"/src/libgit2/*.c \
+		"$LG2"/src/libgit2/streams/mbedtls.c \
+		"$LG2"/src/libgit2/streams/registry.c \
+		"$LG2"/src/libgit2/streams/socket.c \
+		"$LG2"/src/libgit2/streams/tls.c \
+		"$LG2"/src/libgit2/transports/auth.c \
+		"$LG2"/src/libgit2/transports/credential.c \
+		"$LG2"/src/libgit2/transports/credential_helpers.c \
+		"$LG2"/src/libgit2/transports/git.c \
+		"$LG2"/src/libgit2/transports/http.c \
+		"$LG2"/src/libgit2/transports/httpclient.c \
+		"$LG2"/src/libgit2/transports/httpparser.c \
+		"$LG2"/src/libgit2/transports/local.c \
+		"$LG2"/src/libgit2/transports/smart.c \
+		"$LG2"/src/libgit2/transports/smart_pkt.c \
+		"$LG2"/src/libgit2/transports/smart_protocol.c \
+		"$LG2"/src/libgit2/transports/ssh.c \
+		"$LG2"/src/libgit2/transports/ssh_exec.c
+	do
+		[[ -f "$f" ]] || continue
+		rel="${f#"$LG2/src/libgit2/"}"
+		b="${rel//\//_}"
+		b="${b%.c}"
+		run_cc "$OUT/obj/lg2_core_${b}.o" "$f" "${LG2_FLAGS[@]}"
+	done
+	run_cc "$OUT/obj/lg2_stubs.o" "$VROOT/libgit2_stubs.c"
 fi
 
 wait_all

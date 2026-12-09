@@ -132,13 +132,15 @@ repository at this tag.
 Embedded vendor libraries statically linked into the binaries are all
 GPLv2-compatible: Lua 5.4.7 (MIT), SQLite 3.49.1 (Public Domain), zstd 1.5.7
 (BSD-3-Clause), PCRE2 10.45 (BSD-3-Clause), libyaml 0.2.5 (MIT), Mbed TLS 3.6.3
-LTS (selected under GPL-2.0-or-later), and tree-sitter 0.25.3 + 14 grammars
-(MIT).
+LTS (selected under GPL-2.0-or-later), tree-sitter 0.25.3 + 53 grammars
+(MIT/BSD/ISC/Apache-2.0), jq 1.7.1 (MIT), samurai 1.2 (ISC/MIT), and
+libgit2 1.9.7 (GPL-2.0 with linking exception).
 
 The Linux binaries statically contain musl (MIT) and compiler-rt
 (Apache-2.0 WITH LLVM-exception). All Darwin binaries link Apple's
-\`/usr/lib/libSystem.B.dylib\` alone (\`iostat\`/\`lsblk\` lazy-\`dlopen()\`
-IOKit/CoreFoundation on first use; \`-pure\` builds omit them and \`nslookup\`).
+\`/usr/lib/libSystem.B.dylib\` alone (\`iostat\`/\`lsblk\` and TLS CA root lookup
+lazy-\`dlopen()\` IOKit/CoreFoundation/Security on first use; \`-pure\` builds
+omit \`iostat\`/\`lsblk\`/\`nslookup\`).
 
 ## Assets
 

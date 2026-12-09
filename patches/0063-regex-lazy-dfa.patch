@@ -1,0 +1,916 @@
+--- /dev/null
++++ b/include/re_ldfa.h
+@@ -0,0 +1,33 @@
++/* re_ldfa.h - linear-time POSIX ERE/BRE verifier used on grep's hot path.
++ *
++ * This is not a general regex library: it answers exactly one question -- "does
++ * this line contain a match?" -- for the subset of POSIX ERE/BRE that the
++ * literal extractor cannot decide on its own. Anything outside the subset makes
++ * bb_re_ldfa_new() return NULL, and the caller keeps using regexec().
++ *
++ * The point is the worst case: a Thompson NFA simulated as a lazy DFA is
++ * O(len) per line regardless of pattern shape, so `grep -E '(a*)*b'` cannot be
++ * made to backtrack exponentially the way a backtracking engine can.
++ *
++ * SPDX-License-Identifier: GPL-2.0
++ */
++#ifndef BB_RE_LDFA_H
++#define BB_RE_LDFA_H 1
++
++#include <stddef.h>
++
++struct bb_ldfa;
++
++/* extended: 1 for ERE (-E), 0 for BRE (default). Returns NULL when the pattern
++ * uses a construct outside the supported subset. */
++struct bb_ldfa *bb_ldfa_new(const char *pattern, int extended, int icase);
++void bb_ldfa_free(struct bb_ldfa *d);
++
++/* 1 = the line contains a match, 0 = it does not, -1 = this automaton cannot
++ * decide (state cache exhausted); -1 must always fall back to regexec(). */
++int bb_ldfa_match(struct bb_ldfa *d, const char *line, size_t len);
++
++/* Number of cached DFA states (for tests and --caps style reporting). */
++unsigned bb_ldfa_states(const struct bb_ldfa *d);
++
++#endif
+
+--- /dev/null
++++ b/libbb/re_ldfa.c
+@@ -0,0 +1,864 @@
++/* re_ldfa.c - linear-time POSIX ERE/BRE verifier (patch 0063).
++ *
++ * Pipeline: parse -> Thompson NFA -> lazy DFA over 256-byte transition rows.
++ * Only "does this line contain a match" is answered, which is what grep needs
++ * on its candidate-verification path (grep -o, -w and -x stay on regexec()).
++ *
++ * Anchors are handled outside the automaton: a leading ^ injects the start only
++ * at offset 0, and a trailing $ moves acceptance to the end of the line. An
++ * anchor anywhere else makes the pattern unsupported.
++ *
++ * The result is tri-state: 1 match, 0 no match, -1 cannot decide (state cache
++ * exhausted). -1 always means the caller falls back to regexec(), so the
++ * automaton can never turn an unsupported pattern into a wrong answer.
++ *
++ * SPDX-License-Identifier: GPL-2.0
++ */
++#include "re_ldfa.h"
++
++#include <stdlib.h>
++#include <string.h>
++#include <stdio.h>
++
++static void *ldfa_zalloc(size_t n)
++{
++	return calloc(1, n);
++}
++
++#define LDFA_MAX_STATES 512
++#define LDFA_MAX_NFA    200
++#define LDFA_HASH       1024
++
++enum {
++	N_CHAR = 1,     /* one byte from cls[] */
++	N_SPLIT,        /* epsilon to a and b */
++	N_EPS,          /* epsilon to a */
++	N_ACCEPT,
++};
++
++struct nnode {
++	unsigned char kind;
++	int a, b;
++	unsigned char cls[32];   /* 256-bit set for N_CHAR */
++};
++
++struct bb_ldfa {
++	struct nnode n[LDFA_MAX_NFA];
++	int nstates;
++	int start;
++	int accept;
++	int anchor_start;
++	int anchor_end;
++	/* lazy DFA */
++	unsigned nset;
++	unsigned char startmask[32];
++	unsigned char (*setmask)[32];
++	short (*trans)[256];
++	unsigned char *accepting;
++	int *hash;
++	int exhausted;
++};
++
++/* ------------------------------------------------------------------ parser */
++struct pc {
++	const char *p;
++	const char *end;
++	int ere;
++	int icase;
++	struct bb_ldfa *d;
++	int error;
++};
++
++static int node_new(struct pc *pc, unsigned kind)
++{
++	struct bb_ldfa *d = pc->d;
++	int i;
++
++	if (d->nstates >= LDFA_MAX_NFA) {
++		pc->error = 1;
++		return -1;
++	}
++	i = d->nstates++;
++	memset(&d->n[i], 0, sizeof(d->n[i]));
++	d->n[i].kind = (unsigned char)kind;
++	d->n[i].a = d->n[i].b = -1;
++	return i;
++}
++
++static void cls_add(struct nnode *n, unsigned char c)
++{
++	n->cls[c >> 3] |= (unsigned char)(1u << (c & 7));
++}
++
++static void cls_add_fold(struct pc *pc, struct nnode *n, unsigned char c)
++{
++	cls_add(n, c);
++	if (pc->icase) {
++		if (c >= 'a' && c <= 'z')
++			cls_add(n, (unsigned char)(c - 32));
++		else if (c >= 'A' && c <= 'Z')
++			cls_add(n, (unsigned char)(c + 32));
++	}
++}
++
++static int cls_named(struct pc *pc, struct nnode *n, const char *name)
++{
++	unsigned c;
++	int known = 1;
++
++	for (c = 0; c < 256; c++) {
++		int ch = (int)c;
++		int ok = 0;
++		if (strcmp(name, "alpha") == 0) ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
++		else if (strcmp(name, "digit") == 0) ok = (ch >= '0' && ch <= '9');
++		else if (strcmp(name, "alnum") == 0) ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9');
++		else if (strcmp(name, "space") == 0) ok = ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\v';
++		else if (strcmp(name, "blank") == 0) ok = ch == ' ' || ch == '\t';
++		else if (strcmp(name, "upper") == 0) ok = (ch >= 'A' && ch <= 'Z');
++		else if (strcmp(name, "lower") == 0) ok = (ch >= 'a' && ch <= 'z');
++		else if (strcmp(name, "xdigit") == 0) ok = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
++		else if (strcmp(name, "punct") == 0) ok = ch > 32 && ch < 127 && !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'));
++		else if (strcmp(name, "print") == 0) ok = ch >= 32 && ch < 127;
++		else if (strcmp(name, "graph") == 0) ok = ch > 32 && ch < 127;
++		else if (strcmp(name, "cntrl") == 0) ok = ch < 32 || ch == 127;
++		else { known = 0; break; }
++		if (ok)
++			cls_add(n, (unsigned char)c);
++	}
++	if (!known)
++		return 0;
++	if (pc->icase) {
++		/* folding a whole class: add the opposite case of every member */
++		for (c = 'a'; c <= 'z'; c++)
++			if (n->cls[c >> 3] & (1u << (c & 7)))
++				cls_add(n, (unsigned char)(c - 32));
++		for (c = 'A'; c <= 'Z'; c++)
++			if (n->cls[c >> 3] & (1u << (c & 7)))
++				cls_add(n, (unsigned char)(c + 32));
++	}
++	return 1;
++}
++
++struct frag {
++	int in;
++	int out;
++};
++
++static void patch(struct bb_ldfa *d, int from, int to)
++{
++	if (from < 0)
++		return;
++	if (d->n[from].kind == N_SPLIT) {
++		if (d->n[from].a == -1)
++			d->n[from].a = to;
++		else
++			d->n[from].b = to;
++		return;
++	}
++	d->n[from].a = to;
++}
++
++static int parse_bracket(struct pc *pc)
++{
++	int node = node_new(pc, N_CHAR);
++	struct nnode *n;
++	int negate = 0;
++	int first = 1;
++
++	if (node < 0)
++		return -1;
++	n = &pc->d->n[node];
++	pc->p++;                       /* '[' */
++	if (pc->p < pc->end && *pc->p == '^') {
++		negate = 1;
++		pc->p++;
++	}
++	while (pc->p < pc->end && (*pc->p != ']' || first)) {
++		unsigned char lo;
++		first = 0;
++		if (*pc->p == '[' && pc->p + 1 < pc->end && pc->p[1] == ':') {
++			const char *end = NULL;
++			const char *q;
++			char name[16];
++			size_t l;
++			for (q = pc->p + 2; q + 1 < pc->end; q++)
++				if (q[0] == ':' && q[1] == ']') {
++					end = q;
++					break;
++				}
++			if (!end) {
++				pc->error = 1;
++				return -1;
++			}
++			l = (size_t)(end - (pc->p + 2));
++			if (l >= sizeof(name)) {
++				pc->error = 1;
++				return -1;
++			}
++			memcpy(name, pc->p + 2, l);
++			name[l] = '\0';
++			if (!cls_named(pc, n, name)) {
++				pc->error = 1;
++				return -1;
++			}
++			pc->p = end + 2;
++			continue;
++		}
++		if (*pc->p == '\\' && pc->p + 1 < pc->end) {
++			lo = (unsigned char)pc->p[1];
++			pc->p += 2;
++		} else {
++			lo = (unsigned char)*pc->p;
++			pc->p++;
++		}
++		if (pc->p + 1 < pc->end && *pc->p == '-' && pc->p[1] != ']') {
++			unsigned char hi;
++			pc->p++;
++			if (*pc->p == '\\' && pc->p + 1 < pc->end) {
++				hi = (unsigned char)pc->p[1];
++				pc->p += 2;
++			} else {
++				hi = (unsigned char)*pc->p;
++				pc->p++;
++			}
++			if (pc->icase) {
++				unsigned c;
++				for (c = lo; c <= hi; c++)
++					cls_add_fold(pc, n, (unsigned char)c);
++			} else {
++				unsigned c;
++				for (c = lo; c <= hi; c++)
++					cls_add(n, (unsigned char)c);
++			}
++		} else {
++			cls_add_fold(pc, n, lo);
++		}
++	}
++	if (pc->p >= pc->end || *pc->p != ']') {
++		pc->error = 1;
++		return -1;
++	}
++	pc->p++;
++	if (negate) {
++		unsigned i;
++		for (i = 0; i < 32; i++)
++			n->cls[i] = (unsigned char)~n->cls[i];
++		n->cls['\n' >> 3] &= (unsigned char)~(1u << ('\n' & 7));
++	}
++	return node;
++}
++
++static struct frag parse_alt(struct pc *pc);
++
++static struct frag parse_atom(struct pc *pc)
++{
++	struct frag f;
++	unsigned char c;
++
++	f.in = f.out = -1;
++	if (pc->p >= pc->end)
++		return f;
++	c = (unsigned char)*pc->p;
++
++	if ((pc->ere && c == '(')
++	 || (!pc->ere && c == '\\' && pc->p + 1 < pc->end && pc->p[1] == '(')) {
++		int esc = (c == '\\');
++		pc->p += esc ? 2 : 1;
++		f = parse_alt(pc);
++		if (pc->error)
++			return f;
++		if (esc) {
++			if (pc->p + 1 >= pc->end || pc->p[0] != '\\' || pc->p[1] != ')') {
++				pc->error = 1;
++				return f;
++			}
++			pc->p += 2;
++		} else {
++			if (pc->p >= pc->end || *pc->p != ')') {
++				pc->error = 1;
++				return f;
++			}
++			pc->p++;
++		}
++		return f;
++	}
++	if (c == '.') {
++		int node = node_new(pc, N_CHAR);
++		unsigned i;
++		pc->p++;
++		if (node < 0)
++			goto err;
++		for (i = 0; i < 32; i++)
++			pc->d->n[node].cls[i] = 0xFF;
++		pc->d->n[node].cls['\n' >> 3] &= (unsigned char)~(1u << ('\n' & 7));
++		f.in = f.out = node;
++		return f;
++	}
++	if (c == '[') {
++		int node = parse_bracket(pc);
++		if (node < 0)
++			goto err;
++		f.in = f.out = node;
++		return f;
++	}
++	if (c == '\\') {
++		unsigned char e;
++		int node;
++		if (pc->p + 1 >= pc->end) {
++			pc->error = 1;
++			goto err;
++		}
++		e = (unsigned char)pc->p[1];
++		if (e == 'b' || e == 'B' || e == '<' || e == '>') {
++			pc->error = 1;   /* word boundaries: an assertion, not a class */
++			goto err;
++		}
++		if (e == 'w' || e == 'W' || e == 's' || e == 'S' || e == 'd' || e == 'D') {
++			/* GNU class escapes: same membership as the POSIX classes */
++			int neg = (e == 'W' || e == 'S' || e == 'D');
++			unsigned ch;
++			node = node_new(pc, N_CHAR);
++			if (node < 0)
++				goto err;
++			for (ch = 0; ch < 256; ch++) {
++				int ok;
++				if (e == 'w' || e == 'W')
++					ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
++					  || (ch >= '0' && ch <= '9') || ch == '_';
++				else if (e == 's' || e == 'S')
++					ok = ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\v';
++				else
++					ok = (ch >= '0' && ch <= '9');
++				if (neg)
++					ok = !ok;
++				if (ok)
++					cls_add(&pc->d->n[node], (unsigned char)ch);
++			}
++			if (neg)
++				pc->d->n[node].cls['\n' >> 3] &= (unsigned char)~(1u << ('\n' & 7));
++			pc->p += 2;
++			f.in = f.out = node;
++			return f;
++		}
++		if (e >= '1' && e <= '9') {
++			pc->error = 1;   /* back reference */
++			goto err;
++		}
++		node = node_new(pc, N_CHAR);
++		if (node < 0)
++			goto err;
++		if (e == 'n') e = '\n';
++		else if (e == 't') e = '\t';
++		else if (e == 'r') e = '\r';
++		cls_add_fold(pc, &pc->d->n[node], e);
++		pc->p += 2;
++		f.in = f.out = node;
++		return f;
++	}
++	/* Metacharacters that are *not* literals in this mode, reached here
++	 * because there is nothing for them to apply to, or they are stray. In
++	 * BRE the set is much smaller: ( ) { } + ? | are ordinary characters and
++	 * reach the literal branch below. */
++	if (c == '*' || c == ']'
++	 || (pc->ere && (c == '+' || c == '?' || c == '{' || c == '|' || c == ')'))
++	 || c == '^' || c == '$') {
++		pc->error = 1;
++		goto err;
++	}
++	{
++		int node = node_new(pc, N_CHAR);
++		if (node < 0)
++			goto err;
++		cls_add_fold(pc, &pc->d->n[node], c);
++		pc->p++;
++		f.in = f.out = node;
++	}
++	return f;
++ err:
++	f.in = f.out = -1;
++	return f;
++}
++
++/* Repeat `body` min..max times (max < 0 = unbounded). Cloning the subtree is
++ * what makes {n,m} exact without a counter; a join node keeps exactly one
++ * dangling out edge for the caller to patch. */
++static int clone_node(struct pc *pc, int src, int *map)
++{
++	struct bb_ldfa *d = pc->d;
++	int copy;
++
++	if (src < 0)
++		return -1;
++	if (map[src] >= 0)
++		return map[src];
++	copy = node_new(pc, (unsigned)d->n[src].kind);
++	if (copy < 0)
++		return -1;
++	d->n[copy] = d->n[src];
++	d->n[copy].a = d->n[copy].b = -1;
++	map[src] = copy;
++	if (d->n[src].a >= 0)
++		d->n[copy].a = clone_node(pc, d->n[src].a, map);
++	if (d->n[src].kind == N_SPLIT && d->n[src].b >= 0)
++		d->n[copy].b = clone_node(pc, d->n[src].b, map);
++	return copy;
++}
++
++static struct frag clone_frag(struct pc *pc, struct frag body)
++{
++	int map[LDFA_MAX_NFA];
++	struct frag out;
++	int i;
++
++	for (i = 0; i < LDFA_MAX_NFA; i++)
++		map[i] = -1;
++	out.in = clone_node(pc, body.in, map);
++	out.out = (body.out >= 0 && body.out < LDFA_MAX_NFA && map[body.out] >= 0)
++		? map[body.out] : out.in;
++	return out;
++}
++
++static struct frag repeat_frag(struct pc *pc, struct frag body, int min, int max)
++{
++	struct bb_ldfa *d = pc->d;
++	struct frag result;
++	struct frag copy;
++	int i;
++
++	result.in = result.out = -1;
++	for (i = 0; i < min; i++) {
++		copy = clone_frag(pc, body);
++		if (pc->error || copy.in < 0)
++			goto err;
++		if (result.in < 0) {
++			result = copy;
++		} else {
++			patch(d, result.out, copy.in);
++			result.out = copy.out;
++		}
++	}
++	if (max < 0) {
++		/* body* : a split whose skip edge is the loop's exit */
++		int sp = node_new(pc, N_SPLIT);
++		if (sp < 0)
++			goto err;
++		copy = clone_frag(pc, body);
++		if (pc->error || copy.in < 0)
++			goto err;
++		d->n[sp].a = copy.in;
++		d->n[sp].b = -1;
++		patch(d, copy.out, sp);
++		if (result.in < 0) {
++			result.in = sp;
++			result.out = sp;
++		} else {
++			patch(d, result.out, sp);
++			result.out = sp;
++		}
++		return result;
++	}
++	for (i = min; i < max; i++) {
++		int sp = node_new(pc, N_SPLIT);
++		int join = node_new(pc, N_EPS);
++		if (sp < 0 || join < 0)
++			goto err;
++		copy = clone_frag(pc, body);
++		if (pc->error || copy.in < 0)
++			goto err;
++		d->n[sp].a = copy.in;
++		d->n[sp].b = join;
++		patch(d, copy.out, join);
++		if (result.in < 0) {
++			result.in = sp;
++			result.out = join;
++		} else {
++			patch(d, result.out, sp);
++			result.out = join;
++		}
++	}
++	if (result.in < 0)
++		pc->error = 1;
++	return result;
++ err:
++	result.in = result.out = -1;
++	pc->error = 1;
++	return result;
++}
++
++static struct frag parse_piece(struct pc *pc)
++{
++	struct frag f = parse_atom(pc);
++
++	if (pc->error || f.in < 0)
++		return f;
++	for (;;) {
++		unsigned char c;
++		int min = -1, max = -1;
++
++		if (pc->p >= pc->end)
++			break;
++		c = (unsigned char)*pc->p;
++		if (c == '*') {
++			min = 0; max = -1; pc->p++;
++		} else if (pc->ere && c == '+') {
++			min = 1; max = -1; pc->p++;
++		} else if (pc->ere && c == '?') {
++			min = 0; max = 1; pc->p++;
++		} else if (!pc->ere && c == '\\' && pc->p + 1 < pc->end
++			   && (pc->p[1] == '+' || pc->p[1] == '?')) {
++			min = (pc->p[1] == '+') ? 1 : 0;
++			max = (pc->p[1] == '+') ? -1 : 1;
++			pc->p += 2;
++		} else if ((pc->ere && c == '{')
++			|| (!pc->ere && c == '\\' && pc->p + 1 < pc->end && pc->p[1] == '{')) {
++			const char *q = pc->p + (pc->ere ? 1 : 2);
++			const char *close;
++			int lo = 0, hi = -1;
++			if (q >= pc->end || *q < '0' || *q > '9') {
++				pc->error = 1;
++				return f;
++			}
++			while (q < pc->end && *q >= '0' && *q <= '9')
++				lo = lo * 10 + (*q++ - '0');
++			if (q < pc->end && *q == ',') {
++				q++;
++				if (q < pc->end && *q >= '0' && *q <= '9') {
++					hi = 0;
++					while (q < pc->end && *q >= '0' && *q <= '9')
++						hi = hi * 10 + (*q++ - '0');
++				} else {
++					hi = -1;
++				}
++			} else {
++				hi = lo;
++			}
++			close = q;
++			if (pc->ere) {
++				if (close >= pc->end || *close != '}') {
++					pc->error = 1;
++					return f;
++				}
++				pc->p = close + 1;
++			} else {
++				if (close + 1 >= pc->end || close[0] != '\\' || close[1] != '}') {
++					pc->error = 1;
++					return f;
++				}
++				pc->p = close + 2;
++			}
++			min = lo;
++			max = hi;
++		} else {
++			break;
++		}
++		if (max >= 0 && max < min) {
++			pc->error = 1;
++			return f;
++		}
++		if (max > 32 || min > 32) {
++			pc->error = 1;      /* refuse to expand huge intervals */
++			return f;
++		}
++		f = repeat_frag(pc, f, min, max);
++		if (pc->error)
++			return f;
++	}
++	return f;
++}
++
++static struct frag parse_concat(struct pc *pc)
++{
++	struct frag f;
++	struct frag g;
++
++	f.in = f.out = -1;
++	for (;;) {
++		unsigned char c;
++		if (pc->p >= pc->end)
++			break;
++		c = (unsigned char)*pc->p;
++		/* in BRE, | and ) are ordinary characters; only their escaped forms
++		 * end a concatenation */
++		if (pc->ere && (c == '|' || c == ')'))
++			break;
++		if (!pc->ere && c == '\\' && pc->p + 1 < pc->end
++		 && (pc->p[1] == '|' || pc->p[1] == ')'))
++			break;
++		g = parse_piece(pc);
++		if (pc->error || g.in < 0) {
++			f.in = f.out = -1;
++			return f;
++		}
++		if (f.in < 0) {
++			f = g;
++		} else {
++			patch(pc->d, f.out, g.in);
++			f.out = g.out;
++		}
++	}
++	return f;
++}
++
++static struct frag parse_alt(struct pc *pc)
++{
++	struct frag f = parse_concat(pc);
++
++	while (!pc->error) {
++		unsigned char c;
++		int is_sep;
++		struct frag g;
++		int sp, join;
++
++		if (pc->p >= pc->end)
++			break;
++		c = (unsigned char)*pc->p;
++		is_sep = (c == '|') || (!pc->ere && c == '\\' && pc->p + 1 < pc->end && pc->p[1] == '|');
++		if (!is_sep)
++			break;
++		pc->p += pc->ere ? 1 : 2;
++		g = parse_concat(pc);
++		if (pc->error || g.in < 0) {
++			f.in = f.out = -1;
++			return f;
++		}
++		sp = node_new(pc, N_SPLIT);
++		join = node_new(pc, N_EPS);
++		if (sp < 0 || join < 0) {
++			f.in = f.out = -1;
++			return f;
++		}
++		pc->d->n[sp].a = f.in;
++		pc->d->n[sp].b = g.in;
++		patch(pc->d, f.out, join);
++		patch(pc->d, g.out, join);
++		f.in = sp;
++		f.out = join;
++	}
++	return f;
++}
++
++struct bb_ldfa *bb_ldfa_new(const char *pattern, int extended, int icase)
++{
++	struct bb_ldfa *d;
++	struct pc pc;
++	struct frag f;
++	const char *end;
++	int acc;
++
++	if (!pattern || !pattern[0])
++		return NULL;
++	if (strlen(pattern) > 512)
++		return NULL;
++
++	d = ldfa_zalloc(sizeof(*d));
++	if (!d)
++		return NULL;
++	memset(&pc, 0, sizeof(pc));
++	pc.p = pattern;
++	pc.ere = extended;
++	pc.icase = icase != 0;
++	pc.d = d;
++	end = pattern + strlen(pattern);
++
++	if (pc.p < end && *pc.p == '^') {
++		d->anchor_start = 1;
++		pc.p++;
++	}
++	if (end > pc.p && end[-1] == '$') {
++		/* a trailing $ is an anchor only when it is not escaped */
++		int escaped = 0;
++		const char *q;
++		for (q = pc.p; q < end - 1; q++) {
++			if (*q == '\\')
++				escaped = !escaped;
++			else
++				escaped = 0;
++		}
++		if (!escaped) {
++			d->anchor_end = 1;
++			end--;
++		}
++	}
++	pc.end = end;
++
++	f = parse_alt(&pc);
++	if (pc.error || f.in < 0 || pc.p != pc.end) {
++		bb_ldfa_free(d);
++		return NULL;
++	}
++	acc = node_new(&pc, N_ACCEPT);
++	if (acc < 0) {
++		bb_ldfa_free(d);
++		return NULL;
++	}
++	patch(d, f.out, acc);
++	d->accept = acc;
++	d->start = f.in;
++
++	d->setmask = ldfa_zalloc(LDFA_MAX_STATES * 32);
++	d->trans = ldfa_zalloc(LDFA_MAX_STATES * sizeof(d->trans[0]));
++	d->accepting = ldfa_zalloc(LDFA_MAX_STATES);
++	d->hash = ldfa_zalloc(LDFA_HASH * sizeof(d->hash[0]));
++	if (!d->setmask || !d->trans || !d->accepting || !d->hash) {
++		bb_ldfa_free(d);
++		return NULL;
++	}
++	memset(d->hash, 0xFF, LDFA_HASH * sizeof(d->hash[0]));
++	d->nset = 0;
++	return d;
++}
++
++void bb_ldfa_free(struct bb_ldfa *d)
++{
++	if (!d)
++		return;
++	free(d->setmask);
++	free(d->trans);
++	free(d->accepting);
++	free(d->hash);
++	free(d);
++}
++
++unsigned bb_ldfa_states(const struct bb_ldfa *d)
++{
++	return d ? d->nset : 0;
++}
++
++/* ------------------------------------------------------------ the automaton */
++static void set_add_closure(const struct bb_ldfa *d, unsigned char *mask, int node)
++{
++	int stack[LDFA_MAX_NFA];
++	int top = 0;
++
++	if (node < 0)
++		return;
++	stack[top++] = node;
++	while (top > 0) {
++		int n = stack[--top];
++		unsigned byte = (unsigned)n >> 3;
++		unsigned char bit = (unsigned char)(1u << ((unsigned)n & 7));
++		if (mask[byte] & bit)
++			continue;
++		mask[byte] |= bit;
++		switch (d->n[n].kind) {
++		case N_SPLIT:
++			if (d->n[n].b >= 0)
++				stack[top++] = d->n[n].b;
++			/* fall through */
++		case N_EPS:
++			if (d->n[n].a >= 0)
++				stack[top++] = d->n[n].a;
++			break;
++		}
++	}
++}
++
++/* Intern a state set; returns its index or -1 when the cache is exhausted. */
++static int dfa_intern(struct bb_ldfa *d, const unsigned char *mask)
++{
++	unsigned h = 2166136261u;
++	unsigned i;
++	int probe;
++
++	for (i = 0; i < 32; i++)
++		h = (h ^ mask[i]) * 16777619u;
++	probe = (int)(h & (LDFA_HASH - 1));
++	for (i = 0; i < LDFA_HASH; i++) {
++		int idx = d->hash[(probe + (int)i) & (LDFA_HASH - 1)];
++		if (idx < 0)
++			break;
++		if (memcmp(d->setmask[idx], mask, 32) == 0)
++			return idx;
++	}
++	if (d->nset >= LDFA_MAX_STATES)
++		return -1;
++	{
++		int idx = (int)d->nset++;
++		memcpy(d->setmask[idx], mask, 32);
++		d->accepting[idx] = (unsigned char)((mask[d->accept >> 3] >> (d->accept & 7)) & 1);
++		for (i = 0; i < 256; i++)
++			d->trans[idx][i] = -1;
++		for (i = 0; i < LDFA_HASH; i++) {
++			int slot = (probe + (int)i) & (LDFA_HASH - 1);
++			if (d->hash[slot] < 0) {
++				d->hash[slot] = idx;
++				break;
++			}
++		}
++		return idx;
++	}
++}
++
++/* Build the transition row for DFA state `from` (256 byte-class lookups). */
++static int dfa_row(struct bb_ldfa *d, int from)
++{
++	unsigned char nxt[32];
++	int c;
++
++	if (d->trans[from][0] != -1 || d->accepting[from] == 2)
++		return 1;
++	for (c = 0; c < 256; c++) {
++		unsigned i;
++		int idx;
++		memset(nxt, 0, sizeof(nxt));
++		for (i = 0; i < (unsigned)d->nstates; i++) {
++			if (!((d->setmask[from][i >> 3] >> (i & 7)) & 1))
++				continue;
++			if (d->n[i].kind != N_CHAR)
++				continue;
++			if (!((d->n[i].cls[c >> 3] >> (c & 7)) & 1))
++				continue;
++			set_add_closure(d, nxt, d->n[i].a);
++		}
++			if (!d->anchor_start) {
++			unsigned k;
++			for (k = 0; k < 32; k++)
++				nxt[k] = (unsigned char)(nxt[k] | d->startmask[k]);
++		}
++		idx = dfa_intern(d, nxt);
++		if (idx < 0) {
++			d->exhausted = 1;
++			return 0;
++		}
++		d->trans[from][c] = (short)idx;
++	}
++	d->accepting[from] |= 2;      /* row built marker */
++	return 1;
++}
++
++int bb_ldfa_match(struct bb_ldfa *d, const char *line, size_t len)
++{
++	unsigned char start[32];
++	int cur, i;
++
++	if (!d || d->exhausted)
++		return -1;
++
++	memset(start, 0, sizeof(start));
++	set_add_closure(d, start, d->start);
++	memcpy(d->startmask, start, 32);
++	cur = dfa_intern(d, start);
++	if (cur < 0) {
++		d->exhausted = 1;
++		return -1;
++	}
++	if (!d->anchor_end && (d->accepting[cur] & 1))
++		return 1;
++	if (!dfa_row(d, cur)) {
++		d->exhausted = 1;
++		return -1;
++	}
++	for (i = 0; i < (int)len; i++) {
++		int nxt = d->trans[cur][(unsigned char)line[i]];
++		if (nxt < 0) {
++			d->exhausted = 1;
++			return -1;
++		}
++		cur = nxt;
++		if (!d->anchor_end && (d->accepting[cur] & 1))
++			return 1;
++	}
++	if (d->anchor_end && (d->accepting[cur] & 1))
++		return 1;
++	return 0;
++}
+
+--- a/libbb/Kbuild.src
++++ b/libbb/Kbuild.src
+@@ -105,6 +105,8 @@
+ lib-y += simd_search.o
+ # parwalk: pthread work-stealing walk shared by grep -r and search (0062)
+ lib-y += parwalk.o
++# re_ldfa: linear-time ERE/BRE verifier for grep's candidate path (0063)
++lib-y += re_ldfa.o
+ lib-y += simplify_path.o
+ lib-y += single_argv.o
+ lib-y += skip_whitespace.o

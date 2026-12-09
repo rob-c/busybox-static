@@ -4,6 +4,155 @@ Project releases of `busybox-static` on top of upstream busybox
 (`1.39.0.git`). The upstream applet set is unchanged except where noted; the
 `patches/` series is the record of every local change.
 
+## 0.10.0 (2026-12-09) — One-binary LLM toolbelt, native `git`, unified TLS 1.3, 53 grammars & security hardening (patches 0059–0084)
+
+Major expansion from **459/310** to **477 Linux / 329 Darwin applets** (**84 `--caps` features**,
+10 statically linked GPLv2-compatible C libraries) while preserving the single-dylib
+Darwin invariant (`/usr/lib/libSystem.B.dylib` only) and `0 NEEDED` static musl Linux ELF.
+
+### Highlights (patches 0069–0084)
+
+- **One-binary LLM dev toolbelt (`0069`–`0073`, `0077`, `0079`–`0080`):** native `jq`
+  (vendored `jqlang/jq` 1.7.1 + `bb.jq` Lua bindings), `yq`, `ninja` (vendored
+  `samurai` 1.2), `bat`, `sd`, `fzf`, `scc`, `gron`, `difft`, `ast-grep`, `just`, `mlr`,
+  `curl`, and `duckdb` (SQLite-backed CLI shim), plus `rg --passthru` and braced replace.
+- **53 tree-sitter language grammars (`0074`, `0076`):** unified symbol registry shared
+  across `ast`, `index`, `bat`, `difft`, `ast-grep`, `outline`, and `codestat`.
+- **Native `git` applet (`0075`):** vendored `libgit2` 1.9.7 + `bb.git` Lua bindings
+  supporting local/remote workflows, HTTPS/HTTP/SSH (`GIT_SSH_EXEC`), real Git hooks,
+  GPG/SSH commit & tag signing, credential helpers (`.netrc`/`~/.git-credentials`),
+  `rebase`, `worktree`, `submodule`, `reflog`, `shortlog`, `for-each-ref`, `format-patch`,
+  and plumbing (`tests/git-parity.sh` 61/61 on Darwin & Linux; 0 cross-platform deltas
+  in `tests/git-cross-platform.sh`).
+- **`ash` bashisms (`0078`):** `[[ =~ ]]` regex matching with `BASH_REMATCH`, indexed
+  arrays, and `mapfile`/`readarray`.
+- **Unified verified Mbed TLS 3.6.3 LTS (`0081`):** `libbb/bb_tls.c` powers `http`,
+  `curl`, `wget`, `ssl_client`, `ssl_server`, `nc --ssl`, `waitfor`, `cert`, and `git`
+  with TLS 1.2 + 1.3, X.509/SAN hostname verification, mTLS, and system CA bundle
+  discovery (`WITH_EMBEDDED_CA=0` default). Retires legacy unverified `networking/tls*.c`
+  (`CONFIG_TLS=n`, `CONFIG_FEATURE_WGET_OPENSSL=n`) and enables `ssl_client`/`ssl_server`
+  on both Darwin and Linux (`tests/tls-100-parity.sh` 27/27 on both platforms).
+- **Security & gotcha hardening (`0082`–`0084`):**
+  - Hardened `patchapply`, `run`, `job`, `bat`, `git`, and `rg` (`tests/security-adversarial.sh`).
+  - Compiled out `nc -e PROG` (`CONFIG_NC_EXEC=n`) and implemented `dpkg -x`.
+  - macOS live System Root Certificates via lazy `dlopen` of `Security.framework`
+    (`SecTrustCopyAnchorCertificates`, still 1 linked dylib `/usr/lib/libSystem.B.dylib`),
+    fixing sites chaining to modern roots such as SSL.com TLS ECC Root CA 2022.
+  - Distinct TLS error reporting: `http` emits `TLS_CERT_ERROR`/`TLS_ERROR` (no longer
+    `NOT_FOUND`), `curl` exits `60`/`35`, `wget` documents `--ca-certificate`/`--no-check-certificate`
+    with `--ca-bundle`/`--cacert` aliases and single-prefixed errors, `ssl_client` gains
+    `-w SEC` idle/handshake timeout (default 30s).
+  - `tar`/`libarchive` refuses extracting through pre-existing symlinks (parent check +
+    `O_NOFOLLOW` + dir-over-symlink refusal), replaces empty directories via `rmdir()`
+    for idempotent symlink re-extraction, and reports `ENOTEMPTY` instead of `EPERM` on
+    non-empty directories (`tests/gotchas-tls-tar.sh` 27/27 on Darwin & Linux).
+
+### `rg` and `fd` applets (patches 0065–0068)
+
+`busybox rg` and `busybox fd` ship as opt-in applets (`CONFIG_RG`, `CONFIG_FD`,
+on by default in `build.sh` via `WITH_RG_FD=1`, off with `WITH_RG_FD=0`), so an
+agent container can stop downloading `BurntSushi/ripgrep` and `sharkdp/fd`.
+
+- **`rg`** speaks ripgrep's `--json` NDJSON protocol (`begin`/`match`/`context`/
+  `end`/`summary`, the same field names, the same `{"text":...}` / `{"bytes":
+  "<base64>"}` encoding, `binary_offset`, submatches per match) and the flag
+  surface `pi`'s built-in `grep` tool and LLM one-liners use: `-F -i -s -S -w -x
+  -v -e -f -P -U --multiline-dotall -n -N --column -b -H -I -l
+  --files-without-match -c --count-matches -o -r -q --files --heading
+  --color=never|auto|always -0 --max-columns(-preview) --stats --vimgrep -A -B
+  -C -m -g --iglob -t -T --type-add --type-list --hidden -u/-uu/-uuu
+  --no-ignore* --ignore-file -L -d --max-filesize -a --binary
+  --one-file-system --sort(path|modified) --sortr -j -z`.
+- **`fd`** covers `-H -I -u/-uu/-uuu --no-require-git -i -s -g -F --exact --and
+  -p -a -0 -l -t -e -E -S --changed-within/--changed-before -d --min-depth
+  --exact-depth -L --prune --one-file-system --strip-cwd-prefix -C
+  --search-path --ignore-file -q -j --max-results -1 -x/-X` with the `{}`,
+  `{/}`, `{//}`, `{.}`, `{/.}` placeholders, and prints directories with a
+  trailing `/` in fd's sorted order.
+- **Shared engines.** `libbb/fastwalk.c` walks with one `readdir` pass per
+  directory and consults the ignore stack *before* opening a directory, so an
+  ignored subtree costs no descendant syscalls; `libbb/gitignore.c` gained an
+  absolute-path v2 stack (user-level rules, the ancestor chain floored at the
+  repository root, per-directory `.gitignore`/`.ignore`/`.rgignore`, a fresh
+  scope for a nested `.git`); `libbb/filetypes.c` is a 45-language type table.
+- **Engine choice.** Regex work goes through the vendored PCRE2 in UTF mode
+  (`.` consumes a character, `[[:alpha:]]` stays ASCII, invalid UTF-8 is
+  tolerated) with a required-literal prefilter and a pure-literal fast path;
+  `POSIX regcomp` remains the fallback when the vendored PCRE2 is absent.
+
+Gates, all green on darwin-arm64 (darwin-amd64 passes the same suite under
+Rosetta; both Linux/musl builds compile and pass a smoke suite in
+`debian:bookworm-slim`):
+
+| gate | result |
+|---|---|
+| `tests/rg-fd-parity.sh` | **230 / 230** cases byte-identical to upstream `rg` 16.0.0 / `fd` 10.5.2 (stdout, stderr, exit code), on darwin-arm64 and darwin-amd64 |
+| `scripts/bench-rg-fd.sh` | every case within 2.0–2.5x of the upstream p50: 9 MB literal 10.7 vs 6.0 ms, `-i` 10.9 vs 6.6 ms, anchored regex **9.3 vs 10.1 ms**, 3,000-file walk **5.3 vs 10.6 ms**, `fd` walk **5.6 vs 6.4 ms** |
+| `grep`/`search` regressions | `tests/grep-simd-parity.sh` 56/56, `tests/llm-support.sh` 79/79, `tests/new-applets.sh` 81/81, `tests/plugin-reports.sh` 28/28 |
+
+Known, deliberate differences: `--type-list` ships ~45 languages with this
+project's glob spellings (ripgrep has ~180); walking and scanning are single
+threaded so output order is deterministic (`rg -j1` order, fd's sorted order);
+`fd -l` prints its own `ls -l`-style columns instead of calling a host `ls`;
+`-j/--threads` is accepted as a hint; `.gitignore` is honoured only inside a git
+repository (as upstream does), `--pre`, `--encoding` and `RIPGREP_CONFIG_PATH` are
+rejected rather than emulated.
+
+### Fast grep/search (patches 0059–0064)
+
+`grep` and `search` now scan in 256 KB blocks with a SIMD substring engine
+instead of one `getline()` + `regexec()` per line, recurse with a pthread
+work-stealing walk, and verify regex candidates with a linear-time automaton
+before falling back to `regexec()`. Every fast path is gated on a strict
+eligibility predicate and falls back to the untouched reference loop; output is
+byte-identical (proved by `tests/grep-simd-parity.sh`, which diffs the fast and
+forced-slow paths across 56 flag/pattern cases, and by
+`tests/search-parallel.sh` for the walk).
+
+Measured on a 25 MB / 400k-line corpus, `build/bench-driver`, darwin-arm64
+(`./scripts/bench-grep.sh`):
+
+| workload | rg | grep (fast) | grep (reference loop) | vs reference |
+| --- | ---: | ---: | ---: | ---: |
+| literal, 400k matching lines | 24.9 ms | **17.9 ms** | 1353 ms | 75.6x |
+| literal `-i` | 33.2 ms | **18.9 ms** | 1384 ms | 73.3x |
+| `-n` line numbers | 39.5 ms | **21.1 ms** | 1324 ms | 62.6x |
+| two literals (`-e -e`) | 25.1 ms | **16.2 ms** | 1232 ms | 75.9x |
+| literal `-c` | **12.5 ms** | 13.8 ms | 386 ms | 27.9x |
+| literal `-q`, no match | **6.6 ms** | 12.0 ms | 496 ms | 41.4x |
+| literal, nothing matches | **5.9 ms** | 21.3 ms | 367 ms | 17.2x |
+| regex with a literal anchor | **27.8 ms** | 75.3 ms | 1296 ms | 17.2x |
+| recursive over `src/` (3k files) | **11.2 ms** | 52.1 ms | 482 ms | 9.3x |
+
+- `0060-simd-search-lib`: `libbb/simd_search.c` — NEON / AVX2 / SSE2 / software
+  rare-byte-pair `memmem`, ASCII case-insensitive search, an 8-bucket Teddy for
+  2–8 literals, Aho-Corasick above that, a SIMD newline counter, and a
+  conservative required-literal extractor for BRE/ERE.
+- `0061-grep-block-fastpath`: the block scanner in `grep.c`, pure-literal
+  promotion, `-q`/`-l`/`-L`/`-c`/`-m` short-circuits, per-worker 4 MB staging
+  buffers written with one `full_write()` per file.
+- `0062-grep-search-parallel-walk`: `libbb/parwalk.c` (work-stealing
+  `openat()`/`d_type` walk with relative paths for `.gitignore`) plus
+  deterministic sorted output for `search`.
+- `0063-regex-lazy-dfa`: `libbb/re_ldfa.c`, a bounded lazy-DFA verifier for the
+  POSIX ERE/BRE subset — linear time per line, so `grep -E '(a*)*b'` cannot be
+  made to backtrack. Unsupported constructs and an exhausted state cache both
+  return "cannot decide", which falls back to `regexec()`.
+
+- `0064-lua-bb-grep-bindings`: `bb.grep(haystack, needle [, icase])`,
+  `bb.grep_file(path, needle [, opts])` and `bb.search(dir, needle [, opts])` on
+  the same SIMD engine, so a Lua script (or `lua --server` coprocess) searches
+  without spawning `grep`. `tests/bb-grep-lua.sh`: 25 checks.
+
+`search -P` now runs on PCRE2's JIT: `fetch-vendor.sh` copies `deps/sljit` out of
+the pcre2-10.45 tarball and enables `SUPPORT_JIT` plus
+`SLJIT_PROT_EXECUTABLE_ALLOCATOR` in `config.h`, and patches sljit's one
+glibc-only call (`secure_getenv` -> `getenv`) because Darwin has no such symbol
+while the MAP_JIT allocator is the only executable-memory path on Apple Silicon.
+Both flags have to be in `config.h`, not on a command line: a `-DSUPPORT_JIT`
+alone leaves the header and the objects disagreeing and crashes on the first
+match. `search -P` over 400k lines: 4.11 ms with the JIT, 5.06 ms without.
+
 ## 0.9.0 — 2026-12-09
 
 Fourteen patches (`0045`–`0058`) and a large change to how this project is built,

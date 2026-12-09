@@ -32,6 +32,50 @@ LLVM_BIN="${LLVM_BIN:-/opt/homebrew/opt/llvm@22/bin}"
 
 mkdir -p "$BUILD" "$DIST"
 
+# rg/fd takeover (RG-FD-TAKEOVER-PLAN.md). The two applets are opt-in in
+# upstream defconfig; agent builds want them, so default to on here.
+#   WITH_RG_FD=0   build without them (upstream-shaped busybox)
+#   WITH_RG_FD=1   ship rg + fd (the default)
+WITH_RG_FD="${WITH_RG_FD:-1}"
+if [[ "$WITH_RG_FD" == 1 ]]; then
+	RG_FD_CONFIG=("CONFIG_RG=y" "CONFIG_FD=y")
+else
+	RG_FD_CONFIG=("CONFIG_RG=n" "CONFIG_FD=n")
+fi
+
+# One-binary LLM developer tools (ONE-BINARY-LLM-PLAN.md).
+#   WITH_LLM_TOOLS=0   build without them
+#   WITH_LLM_TOOLS=1   ship gron, sd, bat, fzf, scc, jq, yq, ninja, difft, ast-grep/sg, just, mlr
+WITH_LLM_TOOLS="${WITH_LLM_TOOLS:-1}"
+if [[ "$WITH_LLM_TOOLS" == 1 ]]; then
+	LLM_TOOLS_CONFIG=(
+		"CONFIG_GRON=y" "CONFIG_SD=y" "CONFIG_BAT=y" "CONFIG_FZF=y" "CONFIG_SCC=y"
+		"CONFIG_JQ=y" "CONFIG_YQ=y" "CONFIG_NINJA=y"
+		"CONFIG_DIFFT=y" "CONFIG_AST_GREP=y"
+		"CONFIG_JUST=y" "CONFIG_MLR=y"
+		"CONFIG_CURL=y" "CONFIG_DUCKDB=y"
+	)
+else
+	LLM_TOOLS_CONFIG=(
+		"CONFIG_GRON=n" "CONFIG_SD=n" "CONFIG_BAT=n" "CONFIG_FZF=n" "CONFIG_SCC=n"
+		"CONFIG_JQ=n" "CONFIG_YQ=n" "CONFIG_NINJA=n"
+		"CONFIG_DIFFT=n" "CONFIG_AST_GREP=n"
+		"CONFIG_JUST=n" "CONFIG_MLR=n"
+		"CONFIG_CURL=n" "CONFIG_DUCKDB=n"
+	)
+fi
+
+# Lightweight git applet (GIT-APPLET-PLAN.md).
+#   WITH_GIT=0   build without libgit2 / CONFIG_GIT
+#   WITH_GIT=1   vendor libgit2 1.9.7 and ship CONFIG_GIT + bb.git.* (default)
+WITH_GIT="${WITH_GIT:-1}"
+export WITH_GIT
+if [[ "$WITH_GIT" == 1 ]]; then
+	GIT_CONFIG=("CONFIG_GIT=y")
+else
+	GIT_CONFIG=("CONFIG_GIT=n")
+fi
+
 case "$TARGET" in
 linux-amd64) ZIGTRIPLE=x86_64-linux-musl ; LD_EMUL=elf_x86_64 ;;
 linux-arm64) ZIGTRIPLE=aarch64-linux-musl; LD_EMUL=aarch64linux ;;
@@ -124,11 +168,23 @@ if [[ -n "$ZIGTRIPLE" ]]; then
 		"CONFIG_FSWATCH=y"
 		"CONFIG_CODESTAT=y"
 		"CONFIG_PROCINFO=y"
+		# rg/fd applets (RG-FD-TAKEOVER-PLAN.md), off with WITH_RG_FD=0
+		"${RG_FD_CONFIG[@]}"
+		"${LLM_TOOLS_CONFIG[@]}"
+		"${GIT_CONFIG[@]}"
 		# ar: upstream says "needs to be improved"; its long-name archives
 		# are unreadable by BSD/GNU ar, so it is deliberately off (see docs).
 		"CONFIG_AR=n"
 		"CONFIG_FEATURE_AR_CREATE=n"
 		"CONFIG_FEATURE_AR_LONG_FILENAMES=n"
+		# Unified Mbed TLS 3.6 replaces legacy unverified networking/tls*.c (~3,700 LOC retired)
+		"CONFIG_TLS=n"
+		"CONFIG_FEATURE_WGET_OPENSSL=n"
+		"CONFIG_SSL_CLIENT=y"
+		"CONFIG_SSL_SERVER=y"
+		# Security hardening: disable nc -e PROG backdoor and enable path-traversal stripping in cpio/rpm/ar/dpkg
+		"CONFIG_NC_EXEC=n"
+		"CONFIG_FEATURE_PATH_TRAVERSAL_PROTECTION=y"
 		"CONFIG_UNCOMPRESS=y"
 		"CONFIG_UNLZOP=y"
 		"CONFIG_LZOPCAT=y"
@@ -211,11 +267,23 @@ else
 		"CONFIG_FSWATCH=y"
 		"CONFIG_CODESTAT=y"
 		"CONFIG_PROCINFO=y"
+		# rg/fd applets (RG-FD-TAKEOVER-PLAN.md), off with WITH_RG_FD=0
+		"${RG_FD_CONFIG[@]}"
+		"${LLM_TOOLS_CONFIG[@]}"
+		"${GIT_CONFIG[@]}"
 		# ar: upstream says "needs to be improved"; its long-name archives
 		# are unreadable by BSD/GNU ar, so it is deliberately off (see docs).
 		"CONFIG_AR=n"
 		"CONFIG_FEATURE_AR_CREATE=n"
 		"CONFIG_FEATURE_AR_LONG_FILENAMES=n"
+		# Unified Mbed TLS 3.6 replaces legacy unverified networking/tls*.c (~3,700 LOC retired)
+		"CONFIG_TLS=n"
+		"CONFIG_FEATURE_WGET_OPENSSL=n"
+		"CONFIG_SSL_CLIENT=y"
+		"CONFIG_SSL_SERVER=y"
+		# Security hardening: disable nc -e PROG backdoor and enable path-traversal stripping in cpio/rpm/ar/dpkg
+		"CONFIG_NC_EXEC=n"
+		"CONFIG_FEATURE_PATH_TRAVERSAL_PROTECTION=y"
 		"CONFIG_UNCOMPRESS=y"
 		"CONFIG_UNLZOP=y"
 		"CONFIG_LZOPCAT=y"
@@ -286,6 +354,21 @@ if [[ "${NO_VENDOR:-0}" != 1 ]] && [[ -d "$ROOT/vendor/lua" ]]; then
 	fi
 	if [[ -d "$ROOT/vendor/mbedtls/include" ]]; then
 		EXTRA_CFLAGS_VAL="$EXTRA_CFLAGS_VAL -DBB_VENDOR_MBEDTLS -I$ROOT/vendor/mbedtls/include"
+		if [[ "${WITH_EMBEDDED_CA:-0}" == 1 ]] && [[ -f "$ROOT/vendor/cacert_zstd.h" ]]; then
+			EXTRA_CFLAGS_VAL="$EXTRA_CFLAGS_VAL -DBB_VENDOR_EMBEDDED_CA -I$ROOT/vendor"
+		fi
+	fi
+	if [[ -f "$ROOT/vendor/jq/jq.h" ]]; then
+		EXTRA_CFLAGS_VAL="$EXTRA_CFLAGS_VAL -DBB_VENDOR_JQ -I$ROOT/vendor/jq"
+	fi
+	if [[ -f "$ROOT/vendor/samurai/samu.c" ]]; then
+		EXTRA_CFLAGS_VAL="$EXTRA_CFLAGS_VAL -DBB_VENDOR_SAMURAI"
+	fi
+	if [[ "${TS_GRAMMARS:-full}" == "core" ]]; then
+		EXTRA_CFLAGS_VAL="$EXTRA_CFLAGS_VAL -DBB_TS_CORE_ONLY"
+	fi
+	if [[ "$WITH_GIT" == 1 ]] && [[ -f "$ROOT/vendor/libgit2/include/git2.h" ]]; then
+		EXTRA_CFLAGS_VAL="$EXTRA_CFLAGS_VAL -DBB_VENDOR_LIBGIT2 -I$ROOT/vendor/libgit2/include"
 	fi
 	EXTRA_LDLIBS_VAL="${EXTRA_LDLIBS_VAL:+$EXTRA_LDLIBS_VAL }-L$BUILD/vendor -lbb_vendor"
 fi
@@ -386,7 +469,7 @@ LATENCY_ENV=()
 if [[ "${COVERAGE:-0}" != 1 ]]; then
 	LATENCY_ENV=(LATENCY_BUILD=1)
 fi
-make -C "$SRC" O="$BUILD" -j"$JOBS" "${TOOLCHAIN[@]}" "${LATENCY_ENV[@]}" 2>&1 \
+make -C "$SRC" O="$BUILD" -j"$JOBS" "${TOOLCHAIN[@]}" ${LATENCY_ENV[@]+"${LATENCY_ENV[@]}"} 2>&1 \
 	| grep -vE '^zig: warning|^clang: warning|warning:|note:|^ *[0-9]+ \||^ *\||^ *\^|^ +[0-9]+ \| ' || true
 
 BB="$BUILD/busybox"

@@ -1,0 +1,510 @@
+diff --git a/editors/patchapply.c b/editors/patchapply.c
+--- a/editors/patchapply.c
++++ b/editors/patchapply.c
+@@ -86,6 +86,39 @@
+ 	if (fd != STDIN_FILENO)
+ 		close(fd);
+ 	return data;
++}
++
++/* Reject absolute paths, ".." traversal, NUL, or symlink components. */
++static int is_safe_patch_path(const char *path)
++{
++	const char *p;
++	char *copy, *sl;
++	struct stat st;
++
++	if (!path || !path[0] || path[0] == '/')
++		return 0;
++	for (p = path; *p; ) {
++		const char *next = strchr(p, '/');
++		size_t clen = next ? (size_t)(next - p) : strlen(p);
++		if (clen == 2 && p[0] == '.' && p[1] == '.')
++			return 0;
++		p = next ? next + 1 : p + clen;
++	}
++	/* Refuse symlinks at the target or any existing parent directory */
++	copy = xstrdup(path);
++	for (sl = copy; ; ) {
++		char *next = strchr(sl, '/');
++		if (next) *next = '\0';
++		if (copy[0] && lstat(copy, &st) == 0 && S_ISLNK(st.st_mode)) {
++			free(copy);
++			return 0;
++		}
++		if (!next) break;
++		*next = '/';
++		sl = next + 1;
++	}
++	free(copy);
++	return 1;
+ }
+ 
+ /* Strip strip_n leading path components (and trailing timestamp after tab). */
+@@ -311,6 +344,20 @@
+ 		return 1;
+ 	}
+ 
++	/* Reject any path escaping the working tree or traversing a symlink before reading/writing. */
++	for (i = 0; i < (int)nfiles; i++) {
++		if (!is_safe_patch_path(files[i].path)) {
++			if (json) {
++				fputs("{\"schema\":1,\"status\":\"error\",\"code\":\"INVALID_PATH\",\"path\":", stdout);
++				bb_json_write_str(stdout, files[i].path ? files[i].path : "");
++				fputs(",\"message\":\"refusing unsafe or symlinked patch path\"}\n", stdout);
++			} else {
++				bb_error_msg("refusing unsafe patch path: %s", files[i].path ? files[i].path : "");
++			}
++			return 1;
++		}
++	}
++
+ 	/* Preconditions first: a stale file aborts everything before a write. */
+ 	for (i = 0; i < (int)nshas; i++) {
+ 		char *spec = shas[i];
+@@ -505,7 +552,8 @@
+ 			struct pfile *f = &files[i];
+ 
+ 			if (f->is_delete) {
+-				if (!dry_run && unlink(f->path) != 0) {
++				struct stat dst;
++				if (!dry_run && (lstat(f->path, &dst) != 0 || S_ISLNK(dst.st_mode) || unlink(f->path) != 0)) {
+ 					bb_perror_msg("%s", f->path);
+ 					rc = 1;
+ 					continue;
+@@ -522,15 +570,15 @@
+ 				continue;
+ 			}
+ 			if (!dry_run) {
+-				int lockfd = open(f->path, O_RDONLY);
++				int lockfd = open(f->path, O_RDONLY | O_NOFOLLOW);
+ 				struct stat orig_st;
+ 				int have_st = (lockfd >= 0 && fstat(lockfd, &orig_st) == 0);
+-				char *tmp = xasprintf("%s.patchapply.%u", f->path, (unsigned)getpid());
++				char *tmp = xasprintf("%s.patchapply.XXXXXX", f->path);
+ 				int fd;
+ 
+ 				if (lockfd >= 0)
+ 					flock(lockfd, LOCK_EX);
+-				fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
++				fd = mkstemp(tmp);
+ 				if (fd < 0 || full_write(fd, outs[i], outlens[i]) != (ssize_t)outlens[i]) {
+ 					bb_perror_msg("%s", f->path);
+ 					if (fd >= 0) close(fd);
+diff --git a/coreutils/run.c b/coreutils/run.c
+--- a/coreutils/run.c
++++ b/coreutils/run.c
+@@ -364,10 +364,27 @@
+ 		return given;
+ 	t = getenv("TMPDIR");
+ 	if (t && t[0])
+-		return xasprintf("%s/busybox-run", t);
+-	return "/tmp/busybox-run";
++		return xasprintf("%s/busybox-run-%u", t, (unsigned)geteuid());
++	return xasprintf("/tmp/busybox-run-%u", (unsigned)geteuid());
+ }
+ 
++static void ensure_private_dir(const char *dir, int tighten)
++{
++	struct stat st;
++	if (mkdir(dir, 0700) != 0 && errno != EEXIST)
++		bb_perror_msg_and_die("mkdir %s", dir);
++	if (lstat(dir, &st) != 0)
++		bb_perror_msg_and_die("lstat %s", dir);
++	if (!S_ISDIR(st.st_mode))
++		bb_error_msg_and_die("refusing non-directory artifact dir %s", dir);
++	if (st.st_uid != geteuid())
++		bb_error_msg_and_die("refusing foreign-owned artifact dir %s", dir);
++	if ((st.st_mode & 0022) != 0)
++		bb_error_msg_and_die("refusing group/world-writable artifact dir %s", dir);
++	if (tighten)
++		chmod(dir, 0700);
++}
++
+ static unsigned next_run_id_scan(const char *root)
+ {
+ 	DIR *d = opendir(root);
+@@ -1876,14 +1893,21 @@
+ static int ctl_bind_socket(const char *path)
+ {
+ 	int fd;
++	struct stat st;
+ 
+ 	if (!path || !*path)
+ 		return -1;
+-	unlink(path);
++	if (lstat(path, &st) == 0) {
++		if (!S_ISFIFO(st.st_mode) || st.st_uid != geteuid()) {
++			bb_error_msg("refusing to overwrite non-FIFO control path %s", path);
++			return -1;
++		}
++		unlink(path);
++	}
+ 	if (mkfifo(path, 0600) != 0)
+ 		return -1;
+ 	chmod(path, 0600);
+-	fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
++	fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+ 	if (fd < 0) {
+ 		unlink(path);
+ 		return -1;
+@@ -3019,13 +3043,9 @@
+ 	if (opt_run_dir) {
+ 		id = 1;
+ 		dir = xstrdup(opt_run_dir);
+-		if (mkdir(dir, 0700) != 0 && errno != EEXIST)
+-			bb_perror_msg_and_die("mkdir %s", dir);
+-		chmod(dir, 0700);
++		ensure_private_dir(dir, 0);
+ 	} else {
+-		if (mkdir(root, 0700) != 0 && errno != EEXIST)
+-			bb_perror_msg_and_die("mkdir %s", root);
+-		chmod(root, 0700);              /* captured output may hold secrets */
++		ensure_private_dir(root, opt_dir == NULL);
+ 		/* Claim the id with mkdir, which is atomic. Tolerating EEXIST here would
+ 		 * let two concurrent runs share one directory and truncate each other's
+ 		 * artifacts; instead, re-scan and take the next free id. */
+@@ -3047,15 +3067,17 @@
+ 		}
+ 	}
+ 
+-	art_out = open(art_path(dir, "stdout"), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+-	art_err = open(art_path(dir, "stderr"), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
++	art_out = open(art_path(dir, "stdout"), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
++	art_err = open(art_path(dir, "stderr"), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+ 	if (art_out < 0 || art_err < 0)
+ 		bb_perror_msg_and_die("cannot create artifacts in %s", dir);
+ 
+ 	tl.fd = -1;
+ 	if (tl.on) {
+ 		char *tlp = art_path(dir, "timeline");
+-		tl.fd = open(tlp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
++		tl.fd = open(tlp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
++		if (tl.fd < 0)
++			bb_perror_msg_and_die("cannot create timeline in %s", dir);
+ 		free(tlp);
+ 	}
+ 
+diff --git a/miscutils/job.c b/miscutils/job.c
+--- a/miscutils/job.c
++++ b/miscutils/job.c
+@@ -47,9 +47,37 @@
+ {
+ 	const char *t = getenv("TMPDIR");
+ 	if (!t || !*t) t = "/tmp";
+-	return xasprintf("%s/busybox-jobs", t);
++	return xasprintf("%s/busybox-jobs-%u", t, (unsigned)geteuid());
++}
++
++static void job_ensure_private_dir(const char *dir, int tighten)
++{
++	struct stat st;
++	if (mkdir(dir, 0700) != 0 && errno != EEXIST)
++		bb_perror_msg_and_die("mkdir %s", dir);
++	if (lstat(dir, &st) != 0)
++		bb_perror_msg_and_die("lstat %s", dir);
++	if (!S_ISDIR(st.st_mode))
++		bb_error_msg_and_die("refusing non-directory job root %s", dir);
++	if (st.st_uid != geteuid())
++		bb_error_msg_and_die("refusing foreign-owned job root %s", dir);
++	if ((st.st_mode & 0022) != 0)
++		bb_error_msg_and_die("refusing group/world-writable job root %s", dir);
++	if (tighten)
++		chmod(dir, 0700);
+ }
+ 
++static void validate_job_id(const char *id)
++{
++	const char *p;
++	if (!id || !*id)
++		bb_simple_error_msg_and_die("invalid empty job id");
++	for (p = id; *p; p++) {
++		if (!isalnum((unsigned char)*p) && *p != '_' && *p != '-')
++			bb_error_msg_and_die("invalid job id '%s'", id);
++	}
++}
++
+ static char *job_self_exe(void)
+ {
+ 	char *p = xmalloc_readlink("/proc/self/exe");
+@@ -675,9 +703,10 @@
+ 	if (!argv[k])
+ 		bb_show_usage();
+ 	sub = argv[k++];
++	int is_default_root = (root == NULL);
+ 	if (!root)
+ 		root = job_default_root();
+-	mkdir(root, 0700);
++	job_ensure_private_dir(root, is_default_root);
+ 
+ 	if (strcmp(sub, "start") == 0) {
+ 		const char **wait_fors = NULL;
+@@ -814,6 +843,7 @@
+ 			else bb_error_msg_and_die("unknown option '%s'", argv[k]);
+ 		}
+ 		if (!id) bb_show_usage();
++		validate_job_id(id);
+ 		jdir = xasprintf("%s/%s", root, id);
+ 		if (stat(jdir, &st) != 0) {
+ 			free(wait_fors); free(jdir); free(root);
+@@ -842,6 +872,7 @@
+ 			else if (!text) text = argv[k];
+ 		}
+ 		if (!id) bb_show_usage();
++		validate_job_id(id);
+ 		ctl = xasprintf("%s/%s/ctl.sock", root, id);
+ 		cmd = send_eof ? xstrdup("eof\n") : xasprintf("stdin %s\n", text ? text : "");
+ 		rc = ctl_send_cmd(ctl, cmd, reply, sizeof(reply));
+@@ -864,6 +895,7 @@
+ 			else if (!id && argv[k][0] != '-') id = argv[k];
+ 		}
+ 		if (!id) bb_show_usage();
++		validate_job_id(id);
+ 		jdir = xasprintf("%s/%s", root, id);
+ 		ctl = xasprintf("%s/ctl.sock", jdir);
+ 		cmd = xasprintf("sig %s\n", sig);
+diff --git a/miscutils/bat_applet.c b/miscutils/bat_applet.c
+--- a/miscutils/bat_applet.c
++++ b/miscutils/bat_applet.c
+@@ -34,13 +34,13 @@
+ 
+ #include "libbb.h"
+ #include "json_write.h"
+-#include <spawn.h>
+-#include <sys/wait.h>
+-extern char **environ;
+ 
+ #ifdef BB_VENDOR_TREESITTER
+ #include "ts_langs.h"
+ #endif
++#ifdef BB_VENDOR_LIBGIT2
++#include "git2.h"
++#endif
+ 
+ struct line_range { size_t start, end; };
+ #define MAX_RANGES 32
+@@ -113,58 +113,67 @@
+ 	free(dup);
+ }
+ 
+-/* Query git diff -U0 to build a per-line change marker array (' ', '+', '~', '_'). */
++#ifdef BB_VENDOR_LIBGIT2
++struct bat_hunk_ctx {
++	char *marks;
++	size_t nlines;
++};
++
++static int bat_git_hunk_cb(const git_diff_delta *delta UNUSED_PARAM,
++		const git_diff_hunk *hunk, void *payload)
++{
++	struct bat_hunk_ctx *hc = (struct bat_hunk_ctx *)payload;
++	if (hunk->new_lines == 0) {
++		size_t idx = ((size_t)hunk->new_start <= hc->nlines) ? (size_t)hunk->new_start : hc->nlines;
++		hc->marks[idx] = '_';
++	} else {
++		char m = (hunk->old_lines == 0) ? '+' : '~';
++		for (int k = 0; k < hunk->new_lines && (size_t)(hunk->new_start + k) <= hc->nlines; k++)
++			hc->marks[hunk->new_start + k] = m;
++	}
++	return 0;
++}
++#endif
++
++/* Compute per-line git change markers (' ', '+', '~', '_') in-process via libgit2
++ * without executing any external `git` binary from PATH. */
+ static char *load_git_changes(const char *path, size_t nlines)
+ {
+ 	char *marks = xmalloc(nlines + 2);
+ 	memset(marks, ' ', nlines + 2);
+-	int pfd[2];
+-	if (pipe(pfd) != 0) return marks;
+-	posix_spawn_file_actions_t fa;
+-	posix_spawn_file_actions_init(&fa);
+-	posix_spawn_file_actions_addclose(&fa, pfd[0]);
+-	posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
+-	posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+-	posix_spawn_file_actions_addclose(&fa, pfd[1]);
+-	char *gargv[] = { (char *)"git", (char *)"diff", (char *)"--no-color", (char *)"-U0", (char *)"--", (char *)path, NULL };
+-	pid_t pid = -1;
+-	int sp = posix_spawnp(&pid, "git", &fa, NULL, gargv, environ);
+-	posix_spawn_file_actions_destroy(&fa);
+-	close(pfd[1]);
+-	size_t dlen = 0;
+-	char *dbuf = bb_read_fd_all(pfd[0], 1024 * 1024, &dlen);
+-	close(pfd[0]);
+-	int st = 0;
+-	if (sp == 0 && pid > 0) waitpid(pid, &st, 0);
+-	if (dbuf) {
+-		size_t pos = 0;
+-		while (pos < dlen) {
+-			const char *nl = memchr(dbuf + pos, '\n', dlen - pos);
+-			size_t ll = nl ? (size_t)(nl - (dbuf + pos)) : (dlen - pos);
+-			const char *line = dbuf + pos;
+-			pos = nl ? (size_t)(nl - dbuf) + 1 : dlen;
+-			if (ll > 5 && memcmp(line, "@@ -", 4) == 0) {
+-				unsigned long old_c = 1, new_s = 0, new_c = 1;
+-				const char *comma1 = memchr(line + 4, ',', ll - 4);
+-				const char *plus = memchr(line + 4, '+', ll - 4);
+-				if (comma1 && plus && comma1 < plus) old_c = strtoul(comma1 + 1, NULL, 10);
+-				if (plus) {
+-					char *ep = NULL;
+-					new_s = strtoul(plus + 1, &ep, 10);
+-					if (ep && *ep == ',') new_c = strtoul(ep + 1, NULL, 10);
+-					if (new_c == 0) {
+-						size_t idx = (new_s <= nlines) ? new_s : nlines;
+-						marks[idx] = '_';
+-					} else {
+-						char m = (old_c == 0) ? '+' : '~';
+-						for (unsigned long k = 0; k < new_c && new_s + k <= nlines; k++)
+-							marks[new_s + k] = m;
++#ifdef BB_VENDOR_LIBGIT2
++	char abs_file[PATH_MAX], abs_wd[PATH_MAX];
++	if (realpath(path, abs_file)) {
++		git_libgit2_init();
++		char *dir = xstrdup(abs_file);
++		char *sl = strrchr(dir, '/');
++		if (sl) *sl = '\0';
++		git_repository *repo = NULL;
++		if (git_repository_open_ext(&repo, dir, 0, NULL) == 0) {
++			const char *wd = git_repository_workdir(repo);
++			if (wd && realpath(wd, abs_wd)) {
++				size_t wlen = strlen(abs_wd);
++				if (strncmp(abs_file, abs_wd, wlen) == 0 && abs_file[wlen] == '/') {
++					char *rel = abs_file + wlen + 1;
++					git_diff_options dopts = GIT_DIFF_OPTIONS_INIT;
++					git_diff *diff = NULL;
++					dopts.context_lines = 0;
++					dopts.pathspec.strings = &rel;
++					dopts.pathspec.count = 1;
++					if (git_diff_index_to_workdir(&diff, repo, NULL, &dopts) == 0) {
++						struct bat_hunk_ctx hc = { marks, nlines };
++						git_diff_foreach(diff, NULL, NULL, bat_git_hunk_cb, NULL, &hc);
++						git_diff_free(diff);
+ 					}
+ 				}
+ 			}
+-		}
+-		free(dbuf);
++			git_repository_free(repo);
++		}
++		free(dir);
+ 	}
++#else
++	(void)path;
++#endif
+ 	return marks;
+ }
+ 
+diff --git a/miscutils/git_net.c b/miscutils/git_net.c
+--- a/miscutils/git_net.c
++++ b/miscutils/git_net.c
+@@ -95,20 +95,26 @@
+ 
+ 	if (!home || !home[0] || !host || !host[0]) return -1;
+ 
+-	/* 1. ~/.git-credentials */
++	/* 1. ~/.git-credentials (exact HTTPS scheme + exact host match; never prefix-match) */
+ 	p = xasprintf("%s/.git-credentials", home);
+ 	fp = fopen(p, "r");
+ 	free(p);
+ 	if (fp) {
++		size_t hlen = strlen(host);
+ 		while (fgets(line, sizeof(line), fp)) {
+ 			char *nl = strpbrk(line, "\r\n");
+-			char *sep, *at, *colon;
++			char *sep, *at, *colon, *he;
++			size_t clen;
+ 			if (nl) *nl = '\0';
+ 			sep = strstr(line, "://");
+ 			if (!sep) continue;
++			if ((size_t)(sep - line) != 5 || strncasecmp(line, "https", 5) != 0) continue;
+ 			at = strchr(sep + 3, '@');
+ 			if (!at) continue;
+-			if (strncmp(at + 1, host, strlen(host)) != 0) continue;
++			he = at + 1;
++			while (*he && *he != '/' && *he != '?' && *he != '#') he++;
++			clen = (size_t)(he - (at + 1));
++			if (clen != hlen || strncasecmp(at + 1, host, hlen) != 0) continue;
+ 			colon = memchr(sep + 3, ':', (size_t)(at - (sep + 3)));
+ 			if (!colon) continue;
+ 			*user_out = xstrndup(sep + 3, (size_t)(colon - (sep + 3)));
+@@ -168,6 +174,10 @@
+ 	if (!(allowed_types & GIT_CREDENTIAL_USERPASS_PLAINTEXT))
+ 		return GIT_PASSTHROUGH;
+ 
++	/* Refuse to transmit stored/env credentials over plaintext http:// */
++	if (!url || strncasecmp(url, "https://", 8) != 0)
++		return GIT_PASSTHROUGH;
++
+ 	/* 1. Explicit env tokens */
+ 	user = getenv("BB_GIT_HTTP_USER");
+ 	if (!user || !user[0]) user = username_from_url;
+diff --git a/miscutils/rg_applet.c b/miscutils/rg_applet.c
+--- a/miscutils/rg_applet.c
++++ b/miscutils/rg_applet.c
+@@ -128,6 +128,7 @@
+ 	unsigned long long matched_lines, matches;
+ 	unsigned long long elapsed_ns;
+ 	unsigned long files_listed;
++	int pcre_err;
+ } G;
+ 
+ /* ---------------------------------------------------------------- output */
+@@ -360,6 +361,13 @@
+ 				int rc = pcre2_match(M.codes[i], (PCRE2_SPTR)buf, len, pos,
+ 						0, M.md, NULL);
+ 
++				if (rc < 0 && rc != PCRE2_ERROR_NOMATCH) {
++					if (!G.pcre_err) {
++						bb_error_msg("rg: PCRE2 match error %d (limit exceeded)", rc);
++						G.pcre_err = 1;
++					}
++					continue;
++				}
+ 				if (rc >= 0) {
+ 					PCRE2_SIZE *ov = pcre2_get_ovector_pointer(M.md);
+ 					size_t ms = (size_t)ov[0];
+@@ -1021,13 +1029,28 @@
+ 	}
+ 	G.searches++;
+ 
+-	len = INT_MAX - 4096;   /* busybox: *maxsz_p == 0 would read nothing */
+-	buf = (o.zip && seq_has_compressed_suffix(path))
+-		? xmalloc_open_zipped_read_close(path, &len)
+-		: xmalloc_open_read_close(path, &len);
+-	if (!buf) {
+-		bb_perror_msg("%s", path);
+-		return;
++	{
++		int is_zip = (o.zip && seq_has_compressed_suffix(path));
++		size_t cap;
++		if (o.max_filesize > 0 && (unsigned long long)o.max_filesize < (unsigned long long)(INT_MAX - 4096))
++			cap = (size_t)o.max_filesize + 1;
++		else if (is_zip)
++			cap = 64 * 1024 * 1024; /* hard decompression cap against zip/gz bombs */
++		else
++			cap = INT_MAX - 4096;   /* busybox: *maxsz_p == 0 would read nothing */
++		len = cap;
++		buf = is_zip
++			? xmalloc_open_zipped_read_close(path, &len)
++			: xmalloc_open_read_close(path, &len);
++		if (!buf) {
++			bb_perror_msg("%s", path);
++			return;
++		}
++		if (is_zip && len >= cap && o.max_filesize <= 0) {
++			bb_error_msg("rg: %s: decompressed size exceeds %zu-byte limit", path, cap);
++			free(buf);
++			return;
++		}
+ 	}
+ 	if (o.max_filesize > 0 && (long long)len > o.max_filesize) {
+ 		free(buf);
+@@ -1706,5 +1729,7 @@
+ 
+ 	if (o.list_files)
+ 		return 0;
++	if (G.pcre_err)
++		fflush_stdout_and_exit(2);
+ 	fflush_stdout_and_exit(G.searches_with_match ? 0 : 1);
+ }

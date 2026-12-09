@@ -1,0 +1,1177 @@
+--- /dev/null
++++ b/include/simd_search.h
+@@ -0,0 +1,97 @@
++/* simd_search.h - portable SIMD substring / multi-literal / newline engine.
++ *
++ * Used by grep(1) (findutils/grep.c) and search(1) (miscutils/search.c).
++ * Every entry point is a drop-in replacement for the libc scalar it names:
++ *
++ *   bb_memmem_simd()     == memmem(3)
++ *   bb_memmem_ci_simd()  == ASCII case-insensitive memmem
++ *   bb_count_nl_simd()   == count of '\n' bytes
++ *   bb_mset_find()       == earliest match of any of N literals
++ *   bb_lit_extract()     == required-literal extraction from a BRE/ERE pattern
++ *
++ * SPDX-License-Identifier: GPL-2.0
++ */
++#ifndef BB_SIMD_SEARCH_H
++#define BB_SIMD_SEARCH_H 1
++
++#include <stddef.h>
++
++/* Which back end the translation unit was compiled with. */
++enum {
++	BB_SIMD_SW = 0,
++	BB_SIMD_SSE2 = 1,
++	BB_SIMD_AVX2 = 2,
++	BB_SIMD_NEON = 3,
++};
++int bb_simd_engine(void);
++const char *bb_simd_engine_name(void);
++
++/* ---- single literal ---------------------------------------------------- */
++
++/* memmem(3) with a SIMD prefilter. nlen == 0 returns hay. */
++const void *bb_memmem_simd(const void *hay, size_t hlen,
++		const void *needle, size_t nlen);
++
++/* ASCII-only case-insensitive memmem. The caller must have established that
++ * the needle contains ASCII bytes only; UTF-8 continuation bytes (0x80..0xFF)
++ * can never fold onto an ASCII byte, so a hit here is a hit for the C/UTF-8
++ * locale. Verification of each candidate is exact (bit-5 fold on [A-Za-z] only),
++ * so a non-letter pair such as '[' / '{' can produce a candidate but never a
++ * false match. */
++const void *bb_memmem_ci_simd(const void *hay, size_t hlen,
++		const void *needle, size_t nlen);
++
++/* Count '\n' in [buf, buf+len). */
++size_t bb_count_nl_simd(const void *buf, size_t len);
++
++/* ---- multi literal ----------------------------------------------------- */
++
++#define BB_MSET_MAX 64
++
++struct bb_mset;   /* opaque */
++
++/* pats[i] has len[i] bytes. icase folds needles with the ASCII rule above.
++ * Returns NULL on allocation failure or when n == 0. */
++struct bb_mset *bb_mset_new(const char *const *pats, const unsigned *lens,
++		unsigned n, int icase);
++void bb_mset_free(struct bb_mset *s);
++unsigned bb_mset_count(const struct bb_mset *s);
++
++/* Earliest match of any needle. *which receives the needle index (or -1 when
++ * nothing matches). Returns the match pointer, or NULL. */
++const void *bb_mset_find(const struct bb_mset *s, const void *hay, size_t hlen,
++		int *which);
++
++/* ---- required-literal extraction from a BRE/ERE ------------------------ */
++
++#define BB_LIT_PURE        (1 << 0)  /* pattern is exactly this literal     */
++#define BB_LIT_ANCH_START  (1 << 1)  /* pattern begins with ^              */
++#define BB_LIT_ANCH_END    (1 << 2)  /* pattern ends with $                */
++#define BB_LIT_CASE_I      (1 << 3)  /* extracted literal folds ASCII      */
++
++struct bb_litpats {
++	char **pat;      /* required literals, NUL terminated copies */
++	unsigned *len;
++	unsigned n;
++	unsigned flags;
++};
++
++/* Extract a literal that MUST appear in every line the pattern matches.
++ *
++ * Conservative by construction: anything the extractor does not understand
++ * (back references, collating symbols, equiv classes, unknown escapes, a
++ * bracket expression before the literal run ends) truncates the requirement,
++ * and a pattern whose required literal would be empty yields n == 0 and the
++ * caller falls back to plain regexec().
++ *
++ * extended: 1 for ERE (-E), 0 for BRE (default, and -G).
++ * icase: -i; when set the returned literals are folded to lower case and the
++ *        caller must search with bb_memmem_ci_simd() / bb_mset_new(..., 1).
++ *
++ * Returns the number of literals (0 = no usable literal). Free with
++ * bb_lit_free(). */
++unsigned bb_lit_extract(const char *pattern, int extended, int icase,
++		struct bb_litpats *out);
++void bb_lit_free(struct bb_litpats *p);
++
++#endif /* BB_SIMD_SEARCH_H */
+
+--- /dev/null
++++ b/libbb/simd_search.c
+@@ -0,0 +1,1060 @@
++/* simd_search.c - portable SIMD substring / multi-literal / newline engine.
++ *
++ * Back ends, chosen at compile time:
++ *   NEON   (aarch64: Apple Silicon, any arm64 Linux)
++ *   AVX2   (x86-64 -mavx2)
++ *   SSE2   (x86-64 baseline)
++ *   SW     (everything else)
++ *
++ * Public surface: include/simd_search.h. Every function is a pure function of
++ * its arguments; nothing calls exit() or prints. Allocation failure returns
++ * NULL / 0 so the caller can fall back to its scalar path.
++ *
++ * Deliberately independent of libbb so it can be compiled and fuzzed on its
++ * own (tests/simd-search.sh does exactly that).
++ *
++ * SPDX-License-Identifier: GPL-2.0
++ */
++#include "simd_search.h"
++
++#include <string.h>
++#include <stdlib.h>
++
++#if !defined(BB_SIMD_FORCE_SW)
++#if defined(__aarch64__) && defined(__ARM_NEON)
++# include <arm_neon.h>
++# define BB_HAVE_NEON 1
++#endif
++#if defined(__x86_64__) || defined(__i386__)
++# include <emmintrin.h>
++# if defined(__SSE2__)
++#  define BB_HAVE_SSE2 1
++# endif
++# if defined(__AVX2__)
++#  include <immintrin.h>
++#  define BB_HAVE_AVX2 1
++# endif
++# if defined(__SSSE3__)
++#  include <tmmintrin.h>
++#  define BB_HAVE_SSSE3 1
++# endif
++#endif
++#endif /* BB_SIMD_FORCE_SW */
++
++int bb_simd_engine(void)
++{
++#if defined(BB_HAVE_NEON)
++	return BB_SIMD_NEON;
++#elif defined(BB_HAVE_AVX2)
++	return BB_SIMD_AVX2;
++#elif defined(BB_HAVE_SSE2)
++	return BB_SIMD_SSE2;
++#else
++	return BB_SIMD_SW;
++#endif
++}
++
++const char *bb_simd_engine_name(void)
++{
++	switch (bb_simd_engine()) {
++	case BB_SIMD_NEON: return "neon";
++	case BB_SIMD_AVX2: return "avx2";
++	case BB_SIMD_SSE2: return "sse2";
++	default:           return "sw";
++	}
++}
++
++/* Byte frequency, lower is rarer: English prose blended with C source. Only
++ * used to pick a probe byte, so approximate is enough. */
++static const unsigned char bb_byte_rank[256] = {
++	/* 00 */ 250, 250, 250, 250, 250, 250, 250, 250, 250, 200, 210, 250, 250, 200, 250, 250,
++	/* 10 */ 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250,
++	/* 20 */ 180,  90, 120, 240,  70,  60,  70,  95, 130, 130,  60,  90, 150, 110, 130,  60,
++	/* 30 */  60,  85,  95, 110, 120, 120, 120, 120, 120, 120, 100, 160, 140,  85, 140, 170,
++	/* 40 */ 235,  55,  70,  80,  65,  60,  85,  85,  95,  70, 150, 110,  95,  85,  85,  90,
++	/* 50 */  85, 190,  90,  85,  75, 120, 140, 130, 190, 195, 200,  70, 220,  70, 220,  55,
++	/* 60 */ 240,  35,  60,  70,  45,  35,  70,  70,  80,  50, 155,  95,  85,  70,  70,  75,
++	/* 70 */  70, 200,  80,  75,  60, 115, 145, 135, 205, 210, 215,  90, 245,  90, 245, 250,
++	/* 80 */ 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250,
++	250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250,
++	250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250,
++	250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250,
++	250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250,
++	250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250,
++	250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250,
++	250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250,
++};
++
++static inline unsigned char bb_fold(unsigned char c)
++{
++	return (c >= 'A' && c <= 'Z') ? (unsigned char)(c | 0x20) : c;
++}
++
++/* Filter byte for the CI gate: (c|0x20) never separates bytes that fold equal,
++ * and may only join bytes that do not, which exact verification then rejects. */
++static inline unsigned char bb_gate(unsigned char c)
++{
++	return (unsigned char)(c | 0x20);
++}
++
++static inline const unsigned char *uc(const void *p)
++{
++	return (const unsigned char *)p;
++}
++
++static int bb_memicmp_ascii(const unsigned char *h, const unsigned char *n, size_t len)
++{
++	size_t i;
++	for (i = 0; i < len; i++)
++		if (bb_fold(h[i]) != bb_fold(n[i]))
++			return 1;
++	return 0;
++}
++
++/* Probe bytes: the two rarest, with lo = the earlier offset. A candidate at
++ * hay[lo + k] and hay[lo + k + d] means a match starts at hay[k]. */
++struct bb_pair {
++	unsigned lo;        /* earlier probe offset            */
++	unsigned d;         /* distance to the later probe     */
++	unsigned char b_lo, b_hi;
++	int single;         /* 1 = only the lo probe is used   */
++};
++
++static void bb_pick_pair(const unsigned char *needle, size_t nlen, int icase,
++		struct bb_pair *pr)
++{
++	size_t i;
++	unsigned o0 = 0, o1 = 0;
++	unsigned r0 = ~0u, r1 = ~0u;
++	unsigned char b;
++
++	for (i = 0; i < nlen; i++) {
++		b = icase ? bb_gate(needle[i]) : needle[i];
++		if (bb_byte_rank[b] < r0) {
++			r0 = bb_byte_rank[b];
++			o0 = (unsigned)i;
++		}
++	}
++	for (i = 0; i < nlen; i++) {
++		if (i == o0)
++			continue;
++		b = icase ? bb_gate(needle[i]) : needle[i];
++		if (bb_byte_rank[b] < r1) {
++			r1 = bb_byte_rank[b];
++			o1 = (unsigned)i;
++		}
++	}
++	pr->single = (nlen < 2 || r1 == ~0u);
++	if (pr->single) {
++		pr->lo = o0;
++		pr->d = 0;
++		pr->b_lo = icase ? bb_gate(needle[o0]) : needle[o0];
++		pr->b_hi = pr->b_lo;
++		return;
++	}
++	if (o1 < o0) {
++		unsigned t = o0;
++		o0 = o1;
++		o1 = t;
++	}
++	pr->lo = o0;
++	pr->d = o1 - o0;
++	pr->b_lo = icase ? bb_gate(needle[o0]) : needle[o0];
++	pr->b_hi = icase ? bb_gate(needle[o1]) : needle[o1];
++}
++
++/* ------------------------------------------------------------------ scalar */
++static const void *bb_memmem_sw(const void *hay, size_t hlen,
++		const void *needle, size_t nlen)
++{
++	const unsigned char *h = uc(hay), *n = uc(needle);
++	const unsigned char *end;
++
++	if (nlen == 0)
++		return hay;
++	if (nlen > hlen)
++		return NULL;
++	end = h + (hlen - nlen);
++	h = memchr(h, n[0], hlen - nlen + 1);
++	while (h) {
++		if (memcmp(h + 1, n + 1, nlen - 1) == 0)
++			return h;
++		if (h >= end)
++			break;
++		h = memchr(h + 1, n[0], (size_t)(end - h));
++	}
++	return NULL;
++}
++
++static const void *bb_memmem_ci_sw(const void *hay, size_t hlen,
++		const void *needle, size_t nlen)
++{
++	const unsigned char *h = uc(hay), *n = uc(needle);
++	size_t i;
++
++	if (nlen == 0)
++		return hay;
++	if (nlen > hlen)
++		return NULL;
++	for (i = 0; i + nlen <= hlen; i++)
++		if (bb_memicmp_ascii(h + i, n, nlen) == 0)
++			return h + i;
++	return NULL;
++}
++
++static int bb_verify_at(const unsigned char *p, const unsigned char *n,
++		size_t nlen, int icase)
++{
++	if (icase)
++		return bb_memicmp_ascii(p, n, nlen) == 0;
++	return memcmp(p, n, nlen) == 0;
++}
++
++/* Cheap scalar re-test of the two probe bytes before paying for a full compare.
++ * A gate that fires often (common probe byte) would otherwise cost one memcmp
++ * per lane; this costs two byte compares per rejected lane. */
++static inline int bb_lane_hit(const unsigned char *h, const struct bb_pair *pr,
++		int icase)
++{
++	if (icase) {
++		if (bb_gate(h[pr->lo]) != pr->b_lo)
++			return 0;
++		if (!pr->single && bb_gate(h[pr->lo + pr->d]) != pr->b_hi)
++			return 0;
++	} else {
++		if (h[pr->lo] != pr->b_lo)
++			return 0;
++		if (!pr->single && h[pr->lo + pr->d] != pr->b_hi)
++			return 0;
++	}
++	return 1;
++}
++
++/* Scan [hay, hay+hlen-nlen] for a match, using a two-byte SIMD gate.
++ * `probe` is the number of positions the gate can test per vector load. */
++#define BB_MAX_NEEDLE_FASTPATH 64
++
++/* ==================================================================== NEON */
++#if defined(BB_HAVE_NEON)
++
++static const void *bb_memmem_vec(const void *hay, size_t hlen,
++		const void *needle, size_t nlen, int icase)
++{
++	const unsigned char *h = uc(hay), *n = uc(needle);
++	size_t npos, k = 0;
++	struct bb_pair pr;
++	const unsigned char *base;
++	uint8x16_t vb_lo, vb_hi, foldv;
++
++	if (nlen == 0)
++		return hay;
++	if (nlen > hlen)
++		return NULL;
++	if (nlen > BB_MAX_NEEDLE_FASTPATH)
++		return icase ? bb_memmem_ci_sw(hay, hlen, needle, nlen)
++			     : bb_memmem_sw(hay, hlen, needle, nlen);
++
++	bb_pick_pair(n, nlen, icase, &pr);
++	vb_lo = vdupq_n_u8(pr.b_lo);
++	vb_hi = vdupq_n_u8(pr.b_hi);
++	foldv = vdupq_n_u8(0x20);
++	npos = hlen - nlen + 1;          /* number of candidate starts */
++
++	/* gate reads [k+pr.lo, +16) and [k+pr.lo+pr.d, +16): valid while
++	 * k + pr.lo + pr.d + 16 <= hlen */
++	while (k + pr.lo + pr.d + 16 <= hlen && k < npos) {
++		uint8x16_t a = vld1q_u8(h + k + pr.lo);
++		uint8x16_t m = icase
++			? vceqq_u8(vorrq_u8(a, foldv), vorrq_u8(vb_lo, foldv))
++			: vceqq_u8(a, vb_lo);
++		if (!pr.single) {
++			uint8x16_t b = vld1q_u8(h + k + pr.lo + pr.d);
++			m = vandq_u8(m, icase
++				? vceqq_u8(vorrq_u8(b, foldv), vorrq_u8(vb_hi, foldv))
++				: vceqq_u8(b, vb_hi));
++		}
++		if (vmaxvq_u8(m) != 0) {
++			/* rare: walk the 16 lanes, but re-test the probe bytes first so a
++			 * noisy gate (a common probe byte) does not cost a memcmp per lane */
++			unsigned i;
++			for (i = 0; i < 16; i++) {
++				size_t c = k + i;
++				if (c >= npos)
++					break;
++				if (bb_lane_hit(h + c, &pr, icase)) {
++					if (bb_verify_at(h + c, n, nlen, icase))
++						return h + c;
++				}
++			}
++			if (k + 16 >= npos)
++				break;
++		}
++		k += 16;
++	}
++	(void)base;
++	for (; k < npos; k++)
++		if (bb_lane_hit(h + k, &pr, icase)
++		 && bb_verify_at(h + k, n, nlen, icase))
++			return h + k;
++	return NULL;
++}
++
++size_t bb_count_nl_simd(const void *buf, size_t len)
++{
++	const unsigned char *p = uc(buf);
++	const unsigned char *end = p + len;
++	const uint8x16_t nl = vdupq_n_u8('\n');
++	const uint8x16_t one = vdupq_n_u8(1);
++	size_t cnt = 0;
++
++	while (p + 16 * 64 <= end) {
++		uint16x8_t acc = vdupq_n_u16(0);
++		unsigned k;
++		for (k = 0; k < 64; k++) {      /* 1 KB, at most 1024 per batch */
++			acc = vaddq_u16(acc, vpaddlq_u8(
++				vandq_u8(vceqq_u8(vld1q_u8(p), nl), one)));
++			p += 16;
++		}
++		cnt += (size_t)vaddvq_u16(acc);
++	}
++	while (p < end)
++		if (*p++ == '\n')
++			cnt++;
++	return cnt;
++}
++
++/* ================================================================= x86/SSE */
++#elif defined(BB_HAVE_SSE2)
++
++static const void *bb_memmem_vec(const void *hay, size_t hlen,
++		const void *needle, size_t nlen, int icase)
++{
++	const unsigned char *h = uc(hay), *n = uc(needle);
++	size_t npos, k = 0;
++	struct bb_pair pr;
++	__m128i vb_lo, vb_hi, foldv;
++
++	if (nlen == 0)
++		return hay;
++	if (nlen > hlen)
++		return NULL;
++	if (nlen > BB_MAX_NEEDLE_FASTPATH)
++		return icase ? bb_memmem_ci_sw(hay, hlen, needle, nlen)
++			     : bb_memmem_sw(hay, hlen, needle, nlen);
++
++	bb_pick_pair(n, nlen, icase, &pr);
++	vb_lo = _mm_set1_epi8((char)pr.b_lo);
++	vb_hi = _mm_set1_epi8((char)pr.b_hi);
++	foldv = _mm_set1_epi8(0x20);
++	npos = hlen - nlen + 1;
++
++# if defined(BB_HAVE_AVX2)
++	while (k + pr.lo + pr.d + 32 <= hlen && k < npos) {
++		__m256i a = _mm256_loadu_si256((const __m256i *)(h + k + pr.lo));
++		__m256i m;
++		if (icase)
++			m = _mm256_cmpeq_epi8(_mm256_or_si256(a, _mm256_set1_epi8(0x20)),
++					_mm256_set1_epi8((char)bb_gate(pr.b_lo)));
++		else
++			m = _mm256_cmpeq_epi8(a, _mm256_set1_epi8((char)pr.b_lo));
++		if (!pr.single) {
++			__m256i b = _mm256_loadu_si256((const __m256i *)(h + k + pr.lo + pr.d));
++			if (icase)
++				m = _mm256_and_si256(m, _mm256_cmpeq_epi8(
++						_mm256_or_si256(b, _mm256_set1_epi8(0x20)),
++						_mm256_set1_epi8((char)bb_gate(pr.b_hi))));
++			else
++				m = _mm256_and_si256(m, _mm256_cmpeq_epi8(b, _mm256_set1_epi8((char)pr.b_hi)));
++		}
++		if (!_mm256_testz_si256(m, m)) {
++			unsigned i;
++			for (i = 0; i < 32 && k + i < npos; i++)
++				if (bb_lane_hit(h + k + i, &pr, icase)
++				 && bb_verify_at(h + k + i, n, nlen, icase))
++					return h + k + i;
++		}
++		k += 32;
++	}
++# endif
++	while (k + pr.lo + pr.d + 16 <= hlen && k < npos) {
++		__m128i a = _mm_loadu_si128((const __m128i *)(h + k + pr.lo));
++		__m128i m;
++		if (icase)
++			m = _mm_cmpeq_epi8(_mm_or_si128(a, foldv),
++					_mm_set1_epi8((char)bb_gate(pr.b_lo)));
++		else
++			m = _mm_cmpeq_epi8(a, vb_lo);
++		if (!pr.single) {
++			__m128i b = _mm_loadu_si128((const __m128i *)(h + k + pr.lo + pr.d));
++			if (icase)
++				m = _mm_and_si128(m, _mm_cmpeq_epi8(_mm_or_si128(b, foldv),
++						_mm_set1_epi8((char)bb_gate(pr.b_hi))));
++			else
++				m = _mm_and_si128(m, _mm_cmpeq_epi8(b, vb_hi));
++		}
++		if (_mm_movemask_epi8(m)) {
++			unsigned i;
++			for (i = 0; i < 16 && k + i < npos; i++)
++				if (bb_lane_hit(h + k + i, &pr, icase)
++				 && bb_verify_at(h + k + i, n, nlen, icase))
++					return h + k + i;
++		}
++		k += 16;
++	}
++	for (; k < npos; k++)
++		if (bb_lane_hit(h + k, &pr, icase)
++		 && bb_verify_at(h + k, n, nlen, icase))
++			return h + k;
++	return NULL;
++}
++
++size_t bb_count_nl_simd(const void *buf, size_t len)
++{
++	const unsigned char *p = uc(buf);
++	const unsigned char *end = p + len;
++	const __m128i nl = _mm_set1_epi8('\n');
++	size_t cnt = 0;
++
++	while (p + 4096 <= end) {
++		__m128i acc = _mm_setzero_si128();
++		unsigned char tmp[16];
++		unsigned k, i;
++		for (k = 0; k < 256; k++) {
++			acc = _mm_sub_epi8(acc, _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)p), nl));
++			p += 16;
++		}
++		_mm_storeu_si128((__m128i *)tmp, acc);
++		for (i = 0; i < 16; i++)
++			cnt += tmp[i];
++	}
++	while (p < end)
++		if (*p++ == '\n')
++			cnt++;
++	return cnt;
++}
++
++#else /* software */
++
++static const void *bb_memmem_vec(const void *hay, size_t hlen,
++		const void *needle, size_t nlen, int icase)
++{
++	const unsigned char *h = uc(hay), *n = uc(needle);
++	size_t npos, k;
++	struct bb_pair pr;
++
++	if (nlen == 0)
++		return hay;
++	if (nlen > hlen)
++		return NULL;
++	bb_pick_pair(n, nlen, icase, &pr);
++	npos = hlen - nlen + 1;
++	for (k = 0; k < npos; k++) {
++		if (!bb_lane_hit(h + k, &pr, icase))
++			continue;
++		if (bb_verify_at(h + k, n, nlen, icase))
++			return h + k;
++	}
++	return NULL;
++}
++
++size_t bb_count_nl_simd(const void *buf, size_t len)
++{
++	const unsigned char *p = uc(buf);
++	size_t cnt = 0, i;
++	for (i = 0; i < len; i++)
++		if (p[i] == '\n')
++			cnt++;
++	return cnt;
++}
++
++#endif
++
++const void *bb_memmem_simd(const void *hay, size_t hlen, const void *needle, size_t nlen)
++{
++	return bb_memmem_vec(hay, hlen, needle, nlen, 0);
++}
++
++const void *bb_memmem_ci_simd(const void *hay, size_t hlen, const void *needle, size_t nlen)
++{
++	/* non-ASCII needles must not use the ASCII fold */
++	size_t i;
++	for (i = 0; i < nlen; i++)
++		if (uc(needle)[i] >= 0x80)
++			return NULL;
++	return bb_memmem_vec(hay, hlen, needle, nlen, 1);
++}
++
++/* ==================================================== multi-literal set */
++struct bb_mset {
++	unsigned n;
++	unsigned char **pat;
++	unsigned *len;
++	int icase;
++	int use_teddy;
++	unsigned char lo_tab[16], hi_tab[16];
++	unsigned nstates;
++	unsigned *next;
++	unsigned char *hit;
++};
++
++unsigned bb_mset_count(const struct bb_mset *s)
++{
++	return s ? s->n : 0;
++}
++
++void bb_mset_free(struct bb_mset *s)
++{
++	unsigned i;
++	if (!s)
++		return;
++	if (s->pat) {
++		for (i = 0; i < s->n; i++)
++			free(s->pat[i]);
++		free(s->pat);
++	}
++	free(s->len);
++	free(s->next);
++	free(s->hit);
++	free(s);
++}
++
++static void bb_mset_build_ac(struct bb_mset *s)
++{
++	unsigned cap = 1, i, k;
++	unsigned *fail, *queue;
++	unsigned qhead = 0, qtail = 0;
++
++	for (i = 0; i < s->n; i++)
++		cap += s->len[i];
++	fail = calloc(cap, sizeof(fail[0]));
++	queue = calloc(cap, sizeof(queue[0]));
++	s->next = calloc((size_t)cap * 256, sizeof(s->next[0]));
++	s->hit = calloc(cap, 1);
++	if (!fail || !queue || !s->next || !s->hit) {
++		free(fail);
++		free(queue);
++		free(s->next);
++		free(s->hit);
++		s->next = NULL;
++		s->hit = NULL;
++		s->nstates = 0;
++		return;
++	}
++	s->nstates = 1;
++	for (i = 0; i < s->n; i++) {
++		unsigned st = 0;
++		for (k = 0; k < s->len[i]; k++) {
++			unsigned char c = s->pat[i][k];
++			unsigned nx;
++			if (s->icase)
++				c = bb_gate(c);
++			nx = s->next[st * 256 + c];
++			if (!nx) {
++				nx = s->nstates++;
++				s->next[st * 256 + c] = nx;
++			}
++			st = nx;
++		}
++		s->hit[st] = (unsigned char)(i + 1);
++	}
++	for (k = 0; k < 256; k++) {
++		unsigned nx = s->next[k];    /* root row */
++		if (nx)
++			queue[qtail++] = nx;
++	}
++	while (qhead < qtail) {
++		unsigned st = queue[qhead++];
++		for (k = 0; k < 256; k++) {
++			unsigned nx = s->next[st * 256 + k];
++			unsigned f;
++			if (!nx)
++				continue;
++			f = fail[st];
++			while (f && !s->next[f * 256 + k])
++				f = fail[f];
++			fail[nx] = s->next[f * 256 + k];
++			if (fail[nx] == nx)
++				fail[nx] = 0;
++			if (!s->hit[nx] && fail[nx])
++				s->hit[nx] = s->hit[fail[nx]];
++			queue[qtail++] = nx;
++		}
++	}
++	for (i = 1; i < s->nstates; i++) {
++		for (k = 0; k < 256; k++) {
++			if (!s->next[i * 256 + k]) {
++				unsigned f = fail[i];
++				s->next[i * 256 + k] = s->next[f * 256 + k];
++			}
++		}
++	}
++	free(fail);
++	free(queue);
++}
++
++struct bb_mset *bb_mset_new(const char *const *pats, const unsigned *lens,
++		unsigned n, int icase)
++{
++	struct bb_mset *s;
++	unsigned i;
++
++	if (n == 0 || n > BB_MSET_MAX)
++		return NULL;
++	s = calloc(1, sizeof(*s));
++	if (!s)
++		return NULL;
++	s->n = n;
++	s->icase = icase != 0;
++	s->pat = calloc(n, sizeof(s->pat[0]));
++	s->len = calloc(n, sizeof(s->len[0]));
++	if (!s->pat || !s->len) {
++		bb_mset_free(s);
++		return NULL;
++	}
++	for (i = 0; i < n; i++) {
++		if (lens[i] == 0) {     /* empty literal matches everywhere: caller's job */
++			bb_mset_free(s);
++			return NULL;
++		}
++		s->pat[i] = malloc(lens[i]);
++		if (!s->pat[i]) {
++			bb_mset_free(s);
++			return NULL;
++		}
++		/* store the needle unmangled: verification folds exactly, while the
++		 * probe tables use gate() bytes */
++		memcpy(s->pat[i], pats[i], lens[i]);
++		s->len[i] = lens[i];
++	}
++	s->use_teddy = 1;
++	for (i = 0; i < n; i++)
++		if (s->len[i] < 2)
++			s->use_teddy = 0;
++	if (n > 8)
++		s->use_teddy = 0;
++	if (s->use_teddy) {
++		unsigned char bucket = 1;
++		for (i = 0; i < n; i++, bucket <<= 1) {
++			unsigned char b0 = s->icase ? bb_gate(s->pat[i][0]) : s->pat[i][0];
++			unsigned char b1 = s->icase ? bb_gate(s->pat[i][1]) : s->pat[i][1];
++			s->lo_tab[b0 & 0x0F] |= bucket;
++			s->hi_tab[(b1 >> 4) & 0x0F] |= bucket;
++		}
++	} else {
++		bb_mset_build_ac(s);
++	}
++	return s;
++}
++
++static int bb_mset_verify(const struct bb_mset *s, const unsigned char *p,
++		size_t avail, unsigned mask, int *which)
++{
++	unsigned i;
++	for (i = 0; i < s->n; i++) {
++		if (!(mask & (1u << i)))
++			continue;
++		if ((size_t)s->len[i] > avail)
++			continue;      /* too close to the end to compare safely */
++		if (s->icase ? (bb_memicmp_ascii(p, s->pat[i], s->len[i]) == 0)
++			     : (memcmp(p, s->pat[i], s->len[i]) == 0)) {
++			if (which)
++				*which = (int)i;
++			return 1;
++		}
++	}
++	return 0;
++}
++
++/* append the bytes an icase needle must be searched as: gate-folded */
++const void *bb_mset_find(const struct bb_mset *s, const void *hay, size_t hlen,
++		int *which)
++{
++	const unsigned char *h = uc(hay);
++	size_t i;
++
++	if (which)
++		*which = -1;
++	if (!s || s->n == 0)
++		return NULL;
++
++	if (s->use_teddy) {
++		unsigned i = 0;
++#if defined(BB_HAVE_NEON)
++		{
++			uint8x16_t lo_t = vld1q_u8(s->lo_tab);
++			uint8x16_t hi_t = vld1q_u8(s->hi_tab);
++			uint8x16_t nib = vdupq_n_u8(0x0F);
++			uint8x16_t foldv = vdupq_n_u8(0x20);
++			/* the probe reads 16 bytes at i and 15 more at i+1 */
++			while (i + 17 <= hlen) {
++				uint8x16_t v0 = vld1q_u8(h + i);
++				uint8x16_t v1 = vld1q_u8(h + i + 1);
++				if (s->icase) {
++					v0 = vorrq_u8(v0, foldv);
++					v1 = vorrq_u8(v1, foldv);
++				}
++				{
++					uint8x16_t a = vqtbl1q_u8(lo_t, vandq_u8(v0, nib));
++					uint8x16_t b = vqtbl1q_u8(hi_t, vshrq_n_u8(v1, 4));
++					if (vmaxvq_u8(vandq_u8(a, b)) != 0) {
++						unsigned k;
++						for (k = 0; k < 16; k++) {
++							unsigned char c0 = s->icase ? bb_gate(h[i + k]) : h[i + k];
++							unsigned char c1 = s->icase ? bb_gate(h[i + k + 1]) : h[i + k + 1];
++							unsigned mask = s->lo_tab[c0 & 0x0F] & s->hi_tab[(c1 >> 4) & 0x0F];
++							if (mask && bb_mset_verify(s, h + i + k, hlen - (i + k), mask, which))
++								return h + i + k;
++						}
++					}
++				}
++				i += 16;
++			}
++		}
++#elif defined(BB_HAVE_SSSE3)
++		{
++			__m128i lo_t = _mm_loadu_si128((const __m128i *)s->lo_tab);
++			__m128i hi_t = _mm_loadu_si128((const __m128i *)s->hi_tab);
++			__m128i nib = _mm_set1_epi8(0x0F);
++			__m128i foldv = _mm_set1_epi8(0x20);
++			while (i + 17 <= hlen) {
++				__m128i v0 = _mm_loadu_si128((const __m128i *)(h + i));
++				__m128i v1 = _mm_loadu_si128((const __m128i *)(h + i + 1));
++				__m128i a, b;
++				if (s->icase) {
++					v0 = _mm_or_si128(v0, foldv);
++					v1 = _mm_or_si128(v1, foldv);
++				}
++				a = _mm_shuffle_epi8(lo_t, _mm_and_si128(v0, nib));
++				b = _mm_shuffle_epi8(hi_t, _mm_and_si128(_mm_srli_epi16(v1, 4), nib));
++				/* movemask collects bit 7 of each byte, not "byte != 0":
++				 * compare against zero first or only bucket 7 ever fires */
++				if (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(a, b),
++						_mm_setzero_si128())) != 0xFFFF) {
++					unsigned k;
++					for (k = 0; k < 16; k++) {
++						unsigned char c0 = s->icase ? bb_gate(h[i + k]) : h[i + k];
++						unsigned char c1 = s->icase ? bb_gate(h[i + k + 1]) : h[i + k + 1];
++						unsigned mask = s->lo_tab[c0 & 0x0F] & s->hi_tab[(c1 >> 4) & 0x0F];
++						if (mask && bb_mset_verify(s, h + i + k, hlen - (i + k), mask, which))
++							return h + i + k;
++					}
++				}
++				i += 16;
++			}
++		}
++#endif
++		/* the fingerprint needs two bytes; the length check lives in verify */
++		for (; i + 2 <= hlen; i++) {
++			unsigned char c0 = s->icase ? bb_gate(h[i]) : h[i];
++			unsigned char c1 = s->icase ? bb_gate(h[i + 1]) : h[i + 1];
++			unsigned mask = s->lo_tab[c0 & 0x0F] & s->hi_tab[(c1 >> 4) & 0x0F];
++			if (mask && bb_mset_verify(s, h + i, hlen - i, mask, which))
++				return h + i;
++		}
++		return NULL;
++	}
++
++	if (!s->next || !s->hit)
++		return NULL;
++	{
++		unsigned st = 0;
++		for (i = 0; i < hlen; i++) {
++			unsigned char c = s->icase ? bb_gate(h[i]) : h[i];
++			st = s->next[st * 256 + c];
++			if (s->hit[st]) {
++				unsigned idx = (unsigned)s->hit[st] - 1;
++				size_t start = i + 1 - s->len[idx];
++				/* the dense scan works on gate() bytes, which join a few
++				 * non-letter pairs; confirm against the real bytes */
++				if (!bb_mset_verify(s, h + start, hlen - start,
++						1u << idx, which))
++					continue;
++				if (which)
++					*which = (int)idx;
++				return h + start;
++			}
++		}
++	}
++	return NULL;
++}
++
++/* ============================================ BRE/ERE literal extraction */
++void bb_lit_free(struct bb_litpats *p)
++{
++	unsigned i;
++	if (!p)
++		return;
++	for (i = 0; i < p->n; i++)
++		free(p->pat[i]);
++	free(p->pat);
++	free(p->len);
++	p->pat = NULL;
++	p->len = NULL;
++	p->n = 0;
++	p->flags = 0;
++}
++
++/* A literal run. `end` is how many bytes of it are mandatory; `next_optional`
++ * removes the final byte when the atom is quantified by * ? {0,...}. */
++struct bb_run {
++	unsigned start, len;      /* byte run inside the pattern */
++};
++
++static int bb_is_meta(unsigned char c, int ere)
++{
++	switch (c) {
++	case '.': case '*': case '[': case '^': case '$': case '\\':
++		return 1;
++	case '+': case '?': case '(': case ')': case '|': case '{': case '}':
++		return ere;
++	}
++	return 0;
++}
++
++/* Skip a bracket expression starting at pat[i] == '['. Returns the index just
++ * past the closing ']' or 0 when it is unterminated. */
++static unsigned bb_skip_bracket(const char *pat, unsigned i)
++{
++	unsigned j = i + 1;
++	if (pat[j] == '^' || pat[j] == '!')
++		j++;
++	if (pat[j] == ']')
++		j++;
++	while (pat[j]) {
++		if (pat[j] == '[' && (pat[j + 1] == ':' || pat[j + 1] == '.' || pat[j + 1] == '=')) {
++			char kind = pat[j + 1];
++			j += 2;
++			while (pat[j] && !(pat[j] == kind && pat[j + 1] == ']'))
++				j++;
++			if (!pat[j])
++				return 0;
++			j += 2;
++			continue;
++		}
++		if (pat[j] == '\\') {
++			j += 2;
++			continue;
++		}
++		if (pat[j] == ']')
++			return j + 1;
++		j++;
++	}
++	return 0;
++}
++
++unsigned bb_lit_extract(const char *pattern, int extended, int icase,
++		struct bb_litpats *out)
++{
++	const char *pat = pattern;
++	unsigned i = 0, n = (unsigned)strlen(pattern);
++	unsigned best_start = 0, best_len = 0;
++	unsigned cur_start = 0, cur_len = 0;
++	unsigned last_atom = 0;      /* bytes the last atom contributed */
++	int have_cur = 0;
++	int anch_start = 0, anch_end = 0;
++	int pure = 1;
++	int bail = 0;
++	int unsafe = 0;   /* alternation / unbalanced group: no literal is required */
++
++	memset(out, 0, sizeof(*out));
++	if (n == 0)
++		return 0;
++
++	if (pat[0] == '^') {
++		anch_start = 1;
++		i = 1;
++	} else if (pat[0] == '*' || pat[0] == '+' || pat[0] == '?' || pat[0] == '{') {
++		return 0;    /* invalid or classic "repeat nothing" pattern */
++	}
++
++	while (i < n && !bail) {
++		unsigned char c = (unsigned char)pat[i];
++
++		if (c == '\\') {
++			unsigned char d = (unsigned char)pat[i + 1];
++			if (!d) {                 /* trailing backslash */
++				bail = 1;
++				break;
++			}
++			if (d >= '0' && d <= '9') {
++				bail = 1;             /* back reference: not a literal */
++				break;
++			}
++			if (d == '(' || d == ')' || d == '|' || d == '{' || d == '}'
++			 || d == '<' || d == '>' || d == '+' || d == '?') {
++				/* group, alternation, interval, GNU BRE quantifier: the run
++				 * ends here, the escaped char is not a literal byte */
++				if (d == '|' || d == ')')
++					unsafe = 1;   /* another branch may not contain it */
++				bail = 1;
++				break;
++			}
++			if ((d >= 'A' && d <= 'Z') || (d >= 'a' && d <= 'z')) {
++				bail = 1;             /* \w \s \b ... : a class */
++				break;
++			}
++			/* escaped punctuation is a literal byte, but the pattern byte run is
++			 * no longer contiguous across the backslash: close the run and
++			 * start the new one at the escaped character */
++			if (have_cur && cur_len > best_len) {
++				best_start = cur_start;
++				best_len = cur_len;
++			}
++			cur_start = i + 1;
++			cur_len = 1;
++			have_cur = 1;
++			last_atom = 1;
++			pure = 0;
++			i += 2;
++			continue;
++		}
++
++		if (c == '[') {
++			unsigned nx = bb_skip_bracket(pat, i);
++			if (!nx) {
++				bail = 1;
++				break;
++			}
++			/* the bracket is not a literal; anything before it is still
++			 * required, so close the current run and continue */
++			if (have_cur && cur_len > best_len) {
++				best_start = cur_start;
++				best_len = cur_len;
++			}
++			have_cur = 0;
++			cur_len = 0;
++			last_atom = 0;
++			pure = 0;
++			i = nx;
++			continue;
++		}
++
++		if (c == '$' && i == n - 1) {
++			anch_end = 1;
++			i++;
++			continue;
++		}
++
++		if (c == '*' || (extended && (c == '?' || c == '+' || c == '{'))) {
++			unsigned skip = i + 1;
++			unsigned minv = 1;
++			pure = 0;
++			if (extended && c == '{') {
++				/* interval: {n}, {n,}, {n,m}; drop the atom only when the
++				 * minimum is 0 */
++				unsigned j = i + 1;
++				int digits = 0;
++				minv = 0;
++				while (pat[j] >= '0' && pat[j] <= '9') {
++					minv = minv * 10 + (unsigned)(pat[j] - '0');
++					j++;
++					digits = 1;
++				}
++				if (pat[j] == ',') {
++					j++;
++					while (pat[j] >= '0' && pat[j] <= '9')
++						j++;
++				}
++				if (pat[j] != '}' || !digits) {
++					bail = 1;     /* malformed interval */
++					break;
++				}
++				skip = j + 1;
++			}
++			/* the quantified atom becomes optional unless min >= 1 */
++			if (minv == 0 && cur_len >= last_atom)
++				cur_len -= last_atom;
++			/* the run ends at the quantifier: what follows is a new run that
++			 * starts *after* it, so the pattern bytes stay contiguous */
++			if (have_cur && cur_len > best_len) {
++				best_start = cur_start;
++				best_len = cur_len;
++			}
++			have_cur = 0;
++			cur_len = 0;
++			last_atom = 0;
++			i = skip;
++			continue;
++		}
++
++		if (bb_is_meta(c, extended)) {
++			if (c == '.' || c == '^' || c == ']' || c == '}') {
++				pure = 0;
++				/* a dot or an anchor closes the run but does not require it */
++				if (have_cur && cur_len > best_len) {
++					best_start = cur_start;
++					best_len = cur_len;
++				}
++				have_cur = 0;
++				cur_len = 0;
++				last_atom = 0;
++				i++;
++				continue;
++			}
++			if (c == '|' || c == ')')
++				unsafe = 1;   /* a different branch need not contain the run */
++			bail = 1;      /* group, alternation, interval, stray ] */
++			break;
++		}
++
++		if (!have_cur) {
++			cur_start = i;
++			cur_len = 0;
++			have_cur = 1;
++		}
++		cur_len++;
++		last_atom = 1;
++		i++;
++	}
++
++	if (unsafe)
++		return 0;   /* an alternation makes every accumulated run optional in
++		             * some branch: report nothing and let the caller use regexec */
++
++	if (bail) {
++		/* What was accumulated at depth 0 before the bail out is still
++		 * required, so keep it rather than giving up entirely. */
++		if (have_cur && cur_len > best_len) {
++			best_start = cur_start;
++			best_len = cur_len;
++		}
++	} else if (have_cur && cur_len > best_len) {
++		best_start = cur_start;
++		best_len = cur_len;
++	}
++
++	if (!bail && i == n && pure && anch_start == 0 && anch_end == 0 && best_len == n) {
++		/* the whole pattern is one literal */
++		best_start = 0;
++	} else if (anch_start && best_len == 0) {
++		return 0;
++	}
++
++	if (best_len == 0)
++		return 0;
++
++	out->pat = calloc(1, sizeof(out->pat[0]));
++	out->len = calloc(1, sizeof(out->len[0]));
++	if (!out->pat || !out->len) {
++		bb_lit_free(out);
++		return 0;
++	}
++	out->pat[0] = malloc(best_len + 1);
++	if (!out->pat[0]) {
++		bb_lit_free(out);
++		return 0;
++	}
++	{
++		unsigned k;
++		for (k = 0; k < best_len; k++)
++			out->pat[0][k] = pat[best_start + k];
++	}
++	out->pat[0][best_len] = '\0';
++	out->len[0] = best_len;
++	out->n = 1;
++	out->flags = (pure && best_len == n ? BB_LIT_PURE : 0)
++		| (anch_start ? BB_LIT_ANCH_START : 0)
++		| (anch_end ? BB_LIT_ANCH_END : 0)
++		| (icase ? BB_LIT_CASE_I : 0);
++	return 1;
++}
+
+--- a/libbb/Kbuild.src
++++ b/libbb/Kbuild.src
+@@ -100,6 +100,9 @@
+ lib-y += securetty.o
+ lib-y += setup_environment.o
+ lib-y += signals.o
++# simd_search: SIMD substring / multi-literal / newline engine (patch 0060).
++# Kbuild parse rules allow '#' comments only; a C comment here is a hard error.
++lib-y += simd_search.o
+ lib-y += simplify_path.o
+ lib-y += single_argv.o
+ lib-y += skip_whitespace.o

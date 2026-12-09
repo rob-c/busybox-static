@@ -1,0 +1,1710 @@
+--- a/miscutils/rg_applet.c
++++ b/miscutils/rg_applet.c
+@@ -0,0 +1,1707 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * rg - a ripgrep-compatible recursive search for agent toolchains.
++ *
++ * Ships the wire contract pi's built-in grep tool depends on (--no-config
++ * --json --line-number --color=never --hidden [--glob] [--context]) plus the
++ * flag surface LLM shell commands type.
++ *
++ * One pass per file: matches are collected as records, then rendered either as
++ * ripgrep's NDJSON events or as text. Walking and scanning are single
++ * threaded, so the output order is the walk order (rg -j1 semantics).
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config RG
++//config:	bool "rg (30 kb)"
++//config:	default n
++//config:	help
++//config:	ripgrep-compatible recursive search: --json NDJSON events, globs,
++//config:	language types, gitignore stack, PCRE2 (-P) and multiline (-U).
++//config:	build.sh enables it with WITH_RG_FD=1.
++
++//applet:IF_RG(APPLET(rg, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_RG) += rg_applet.o
++
++//usage:#define rg_trivial_usage
++//usage:       "[-FiSwsxvlqHabNo0] [-e PAT]... [-f FILE]... [-g GLOB]... [-t TYPE]...\n"
++//usage:       "       [-A N] [-B N] [-C N] [-m N] [-j N] [-d N] [-r STR] [--json]\n"
++//usage:       "       [--files] [--stats] [--vimgrep] [--] PATTERN [PATH...]"
++//usage:#define rg_full_usage "\n\n"
++//usage:       "Search files for PATTERN (ripgrep-compatible)"
++//usage:     "\n	-F,--fixed-strings	PATTERN is literal"
++//usage:     "\n	-i,--ignore-case	Case-insensitive"
++//usage:     "\n	-s,--case-sensitive	Case-sensitive"
++//usage:     "\n	-S,--smart-case	Case-insensitive unless PATTERN has an uppercase letter"
++//usage:     "\n	-w,--word-regexp	Whole words only"
++//usage:     "\n	-x,--line-regexp	Whole lines only"
++//usage:     "\n	-v,--invert-match	Lines that do not match"
++//usage:     "\n	-e,--regexp PAT	Add a pattern (repeatable)"
++//usage:     "\n	-f,--file FILE	Read patterns from FILE (repeatable)"
++//usage:     "\n	-P,--pcre2	Perl-compatible regex (PCRE2)"
++//usage:     "\n	-U,--multiline	Patterns may span lines"
++//usage:     "\n	-n,-N,--line-number,--no-line-number	Line numbers"
++//usage:     "\n	--column	Column numbers (1-based)"
++//usage:     "\n	-b,--byte-offset	Byte offsets"
++//usage:     "\n	-H,-I,--with-filename,--no-filename	File name field"
++//usage:     "\n	-l,--files-with-matches	Only paths with a match"
++//usage:     "\n	--files-without-match	Only paths without a match"
++//usage:     "\n	-c,--count,--count-matches	Counts instead of lines"
++//usage:     "\n	-o,--only-matching	Only the matched text"
++//usage:     "\n	-r,--replace STR	Replacement ($0..$9) used when printing"
++//usage:     "\n	-q,--quiet	No output; exit 0 on the first match"
++//usage:     "\n	--files	List searchable files"
++//usage:     "\n	--json	NDJSON begin/match/context/end/summary events"
++//usage:     "\n	--heading,--no-heading	Group matches under the path"
++//usage:     "\n	--color=never|auto|always	ANSI highlighting"
++//usage:     "\n	-0,--null	NUL after file names"
++//usage:     "\n	--max-columns N	Elide lines longer than N bytes"
++//usage:     "\n	--stats	Summary after the results"
++//usage:     "\n	--vimgrep	path:line:column:text"
++//usage:     "\n	-A,-B,-C N	Context lines (--after-context, --before-context, --context)"
++//usage:     "\n	-m,--max-count N	Stop after N matching lines per file"
++//usage:     "\n	-g,--glob PAT,--iglob PAT	Include/exclude ('!' negates)"
++//usage:     "\n	-t,--type TYPE,-T,--type-not TYPE	Language type filters"
++//usage:     "\n	--type-add SPEC,--type-list	Extend or print the type table"
++//usage:     "\n	--hidden	Search dot files"
++//usage:     "\n	-u,-uu,-uuu	Ignore nothing / + hidden / + binary"
++//usage:     "\n	--no-ignore,--no-ignore-vcs,--no-ignore-parent,--no-ignore-global"
++//usage:     "\n	--ignore-file PATH	Extra gitignore file"
++//usage:     "\n	-L,--follow	Follow symlinks"
++//usage:     "\n	-d,--max-depth N	Depth limit"
++//usage:     "\n	--max-filesize SIZE	Skip files larger than SIZE (K/M/G)"
++//usage:     "\n	-a,--text,--binary	Search binary files"
++//usage:     "\n	--one-file-system	Stay on one filesystem"
++//usage:     "\n	--sort path|modified,--sortr	Deterministic order"
++//usage:     "\n	-j,--threads N	Worker hint (one deterministic pass)"
++//usage:     "\n	-z,--search-zip	Decompress .gz/.bz2/.xz/.zst before searching"
++//usage:     "\nExit: 0 match, 1 no match, 2 error"
++
++#include "libbb.h"
++#include "fastwalk.h"
++#include "filetypes.h"
++#include "gitignore.h"
++#include "json_write.h"
++#include "simd_search.h"
++#include <regex.h>
++#ifdef BB_VENDOR_PCRE2
++# define PCRE2_CODE_UNIT_WIDTH 8
++# define PCRE2_STATIC
++# include "pcre2.h"
++#endif
++
++#define RG_VERSION_STRING "ripgrep 15.0.0-busybox (busybox-static " BB_VER ")"
++
++#define MAX_SUBS 16
++
++struct rgstr {
++	char **v;
++	unsigned n, cap;
++};
++
++static void str_push(struct rgstr *s, const char *v)
++{
++	if (s->n >= s->cap) {
++		s->cap = s->cap ? s->cap * 2 : 8;
++		s->v = xrealloc(s->v, s->cap * sizeof(s->v[0]));
++	}
++	s->v[s->n++] = xstrdup(v);
++}
++
++static struct rgopts {
++	struct rgstr pats, globs, types, types_not;
++	const char *replace, *sort, *color, *ignore_file;
++	long ctx_before, ctx_after, max_count, max_columns;
++	long long max_filesize;
++	int fixed, icase, word, line_re, invert, multiline, dotall, pcre;
++	int json, line_number, column, byte_offset, with_filename, no_filename;
++	int files_with, files_without, count, count_matches, only_matching;
++	int quiet, list_files, stats, vimgrep, heading, no_heading, heading_mode;
++	int hidden, no_ignore, no_ignore_vcs, no_ignore_parent, no_ignore_global;
++	int follow, one_fs, max_depth, u_count, text, binary, sort_rev, threads, zip;
++	int null_sep, search_stdin, single_file, has_include_glob, max_columns_preview;
++} o;
++
++static struct {
++	unsigned long long searches, searches_with_match, bytes_searched;
++	unsigned long long matched_lines, matches;
++	unsigned long long elapsed_ns;
++	unsigned long files_listed;
++} G;
++
++/* ---------------------------------------------------------------- output */
++
++static char *b64enc(const unsigned char *data, size_t len)
++{
++	static const char tbl[] =
++		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++	char *out = xzalloc(((len + 2) / 3) * 4 + 1);
++	char *w = out;
++	size_t i;
++
++	for (i = 0; i + 2 < len; i += 3) {
++		unsigned v = ((unsigned)data[i] << 16) | ((unsigned)data[i + 1] << 8) | data[i + 2];
++
++		*w++ = tbl[(v >> 18) & 63];
++		*w++ = tbl[(v >> 12) & 63];
++		*w++ = tbl[(v >> 6) & 63];
++		*w++ = tbl[v & 63];
++	}
++	if (i < len) {
++		unsigned v = (unsigned)data[i] << 16;
++
++		if (i + 1 < len)
++			v |= (unsigned)data[i + 1] << 8;
++		*w++ = tbl[(v >> 18) & 63];
++		*w++ = tbl[(v >> 12) & 63];
++		*w++ = (i + 1 < len) ? tbl[(v >> 6) & 63] : '=';
++		*w++ = '=';
++	}
++	*w = '\0';
++	return out;
++}
++
++static int valid_utf8(const char *s, size_t len)
++{
++	const unsigned char *p = (const unsigned char *)s;
++	size_t i = 0;
++
++	while (i < len) {
++		unsigned c = p[i];
++
++		if (c < 0x80) {
++			i++;
++		} else if ((c & 0xe0) == 0xc0) {
++			if (i + 1 >= len || (p[i + 1] & 0xc0) != 0x80)
++				return 0;
++			i += 2;
++		} else if ((c & 0xf0) == 0xe0) {
++			if (i + 2 >= len || (p[i + 1] & 0xc0) != 0x80
++			 || (p[i + 2] & 0xc0) != 0x80)
++				return 0;
++			i += 3;
++		} else if ((c & 0xf8) == 0xf0) {
++			if (i + 3 >= len || (p[i + 1] & 0xc0) != 0x80
++			 || (p[i + 2] & 0xc0) != 0x80 || (p[i + 3] & 0xc0) != 0x80)
++				return 0;
++			i += 4;
++		} else {
++			return 0;
++		}
++	}
++	return 1;
++}
++
++/* {"text":"..."} / {"bytes":"<base64>"}: ripgrep's encoding choice */
++static void json_encoded(FILE *fp, const char *s, size_t len)
++{
++	if (valid_utf8(s, len)) {
++		fputs("{\"text\":", fp);
++		bb_json_write_str_n(fp, s, len);
++		fputc('}', fp);
++	} else {
++		char *e = b64enc((const unsigned char *)s, len);
++
++		fputs("{\"bytes\":", fp);
++		bb_json_write_str(fp, e);
++		fputc('}', fp);
++		free(e);
++	}
++}
++
++static void json_elapsed(FILE *fp, unsigned long long ns)
++{
++	fprintf(fp, "{\"secs\":%llu,\"nanos\":%llu,\"human\":\"%llu.%06llus\"}",
++		ns / 1000000000ULL, ns % 1000000000ULL,
++		ns / 1000000000ULL, (ns % 1000000000ULL) / 1000);
++}
++
++/* --------------------------------------------------------------- matcher */
++
++struct subm {
++	unsigned start, end;
++};
++
++static struct {
++	char **pats;
++	unsigned n;
++	char *prefilter;      /* required literal of the one pattern, if any */
++	unsigned prefilter_len;
++	unsigned prefilter_ci;
++	regex_t *res;
++#ifdef BB_VENDOR_PCRE2
++	pcre2_code **codes;
++	pcre2_match_data *md;
++#endif
++} M;
++
++/* Extract the literal a single pattern requires, for cheap line filtering. */
++static void match_prefilter(void)
++{
++	struct bb_litpats lp;
++
++	if (o.fixed || M.n != 1)
++		return;
++	memset(&lp, 0, sizeof(lp));
++	if (bb_lit_extract(M.pats[0], 1, o.icase, &lp) == 0) {
++		bb_lit_free(&lp);
++		return;
++	}
++	if (lp.n == 1 && lp.len[0] >= 3) {
++		M.prefilter = xstrndup(lp.pat[0], lp.len[0]);
++		M.prefilter_len = lp.len[0];
++		M.prefilter_ci = (lp.flags & BB_LIT_CASE_I) ? 1 : 0;
++	}
++	/* "hello" as a regex is "hello" as a literal: skip the engine. */
++	if (lp.n == 1 && (lp.flags & BB_LIT_PURE) && !o.word && !o.line_re
++	 && !o.multiline && (int)lp.len[0] == (int)strlen(M.pats[0])
++	) {
++		M.pats[0] = xstrndup(lp.pat[0], lp.len[0]);
++		o.fixed = 1;
++		free(M.prefilter);
++		M.prefilter = NULL;
++	}
++	bb_lit_free(&lp);
++}
++
++static void match_init(void)
++{
++	unsigned i;
++
++	if (o.fixed)
++		return;
++	match_prefilter();
++#ifdef BB_VENDOR_PCRE2
++	/* ripgrep's default engine is Unicode aware: '.' consumes a whole UTF-8
++	 * character and \w means letters. PCRE2 in UTF mode with invalid UTF-8
++	 * permitted is the closest thing available here, so it is the default
++	 * engine whenever the vendored PCRE2 is compiled in. */
++	if (!o.pcre)
++		o.pcre = 1;
++#endif
++	if (o.pcre) {
++#ifdef BB_VENDOR_PCRE2
++		/* PCRE2_UTF without PCRE2_UCP: '.' consumes a whole character and
++		 * case folding is Unicode, while [[:alpha:]] and \w stay ASCII --
++		 * exactly how ripgrep's engine classifies them. */
++		uint32_t cflags = PCRE2_MULTILINE | PCRE2_UTF | PCRE2_MATCH_INVALID_UTF;
++
++		M.codes = xzalloc(M.n * sizeof(M.codes[0]));
++		M.md = pcre2_match_data_create(MAX_SUBS, NULL);
++		if (o.icase)
++			cflags |= PCRE2_CASELESS;
++		if (o.dotall)
++			cflags |= PCRE2_DOTALL;
++		for (i = 0; i < M.n; i++) {
++			int err;
++			PCRE2_SIZE off;
++
++			M.codes[i] = pcre2_compile((PCRE2_SPTR)M.pats[i],
++					PCRE2_ZERO_TERMINATED, cflags, &err, &off, NULL);
++			if (!M.codes[i])
++				bb_error_msg_and_die("invalid PCRE2 pattern '%s'", M.pats[i]);
++		}
++		return;
++#else
++		bb_error_msg_and_die("-P requires a build with the vendored PCRE2");
++#endif
++	}
++	M.res = xzalloc(M.n * sizeof(M.res[0]));
++	for (i = 0; i < M.n; i++) {
++		if (regcomp(&M.res[i], M.pats[i],
++				REG_EXTENDED | (o.icase ? REG_ICASE : 0)) != 0)
++			bb_error_msg_and_die("invalid pattern '%s'", M.pats[i]);
++	}
++}
++
++static int is_word_char(int c)
++{
++	return isalnum(c) || c == '_';
++}
++
++/* Earliest match at or after START in BUF[0..LEN). Fills SUBS up to MAX_SUBS. */
++static int find_next(const char *buf, size_t len, size_t start,
++		size_t *s, size_t *e, struct subm *subs, unsigned *nsubs)
++{
++	size_t pos = start;
++
++	for (;;) {
++		int hit = 0;
++		unsigned i;
++
++		if (pos > len)
++			return 0;
++		if (o.fixed) {
++			for (i = 0; i < M.n; i++) {
++				size_t nl = strlen(M.pats[i]);
++				const void *p = o.icase
++					? bb_memmem_ci_simd(buf + pos, len - pos, M.pats[i], nl)
++					: bb_memmem_simd(buf + pos, len - pos, M.pats[i], nl);
++
++				if (p) {
++					size_t ms = (size_t)((const char *)p - buf);
++
++					if (!hit || ms < *s) {
++						hit = 1;
++						*s = ms;
++						*e = ms + nl;
++						if (subs && nsubs) {
++							subs[0].start = 0;
++							subs[0].end = (unsigned)nl;
++							*nsubs = 1;
++						}
++					}
++				}
++			}
++		} else if (o.pcre) {
++#ifdef BB_VENDOR_PCRE2
++			for (i = 0; i < M.n; i++) {
++				int rc = pcre2_match(M.codes[i], (PCRE2_SPTR)buf, len, pos,
++						0, M.md, NULL);
++
++				if (rc >= 0) {
++					PCRE2_SIZE *ov = pcre2_get_ovector_pointer(M.md);
++					size_t ms = (size_t)ov[0];
++
++					if (!hit || ms < *s) {
++						hit = 1;
++						*s = ms;
++						*e = (size_t)ov[1];
++						if (subs && nsubs) {
++							unsigned k, n = 0;
++
++							for (k = 0; k < (unsigned)rc && n < MAX_SUBS; k++) {
++								if (ov[2 * k] == PCRE2_UNSET)
++									continue;
++								subs[n].start = (unsigned)(ov[2 * k] - ms);
++								subs[n].end = (unsigned)(ov[2 * k + 1] - ms);
++								n++;
++							}
++							*nsubs = n;
++						}
++					}
++				}
++			}
++#endif
++		} else {
++			for (i = 0; i < M.n; i++) {
++				regmatch_t rm[MAX_SUBS];
++				int rc;
++
++#ifdef REG_STARTEND
++				rm[0].rm_so = (regoff_t)pos;
++				rm[0].rm_eo = (regoff_t)len;
++				rc = regexec(&M.res[i], buf, MAX_SUBS, rm, REG_STARTEND);
++#else
++				/* musl has no REG_STARTEND: match a private copy of the
++				 * slice and shift the offsets back. */
++				static char *slice;
++				static size_t slice_cap;
++				size_t need = len - pos;
++
++				if (need + 1 > slice_cap) {
++					slice_cap = need + 1;
++					slice = xrealloc(slice, slice_cap);
++				}
++				memcpy(slice, buf + pos, need);
++				slice[need] = '\0';
++				rc = regexec(&M.res[i], slice, MAX_SUBS, rm,
++						pos ? REG_NOTBOL : 0);
++				if (rc == 0) {
++					unsigned k;
++
++					for (k = 0; k < MAX_SUBS; k++) {
++						if (rm[k].rm_so < 0)
++							continue;
++						rm[k].rm_so += (regoff_t)pos;
++						rm[k].rm_eo += (regoff_t)pos;
++					}
++				}
++#endif
++				if (rc == 0 && rm[0].rm_so >= 0) {
++					size_t ms = (size_t)rm[0].rm_so;
++
++					if (!hit || ms < *s) {
++						unsigned k, n = 0;
++
++						hit = 1;
++						*s = ms;
++						*e = (size_t)rm[0].rm_eo;
++						if (subs && nsubs) {
++							for (k = 0; k < MAX_SUBS && rm[k].rm_so >= 0; k++) {
++								subs[n].start = (unsigned)(rm[k].rm_so - ms);
++								subs[n].end = (unsigned)(rm[k].rm_eo - ms);
++								n++;
++							}
++							*nsubs = n;
++						}
++					}
++				}
++			}
++		}
++		if (!hit)
++			return 0;
++		if (o.line_re) {
++			if (*s == 0 && *e == len)
++				return 1;
++		} else if (o.word) {
++			int left = (*s == 0) || !is_word_char((unsigned char)buf[*s - 1]);
++			int right = (*e >= len) || !is_word_char((unsigned char)buf[*e]);
++
++			if (left && right)
++				return 1;
++		} else {
++			return 1;
++		}
++		if (*e >= len)
++			return 0;
++		pos = *s + 1;
++	}
++}
++
++/* The -r expansion of one match, without the surrounding line text. The match
++ * is re-run so its capture groups are available ($1..$9). */
++static char *expand_match(const char *line, size_t len, struct subm span)
++{
++	struct subm groups[MAX_SUBS];
++	unsigned ng = 0;
++	size_t ms = 0, me = 0, cursor = 0;
++	size_t cap = 64, used = 0;
++	char *out;
++	const char *r;
++
++	if (!find_next(line, len, span.start, &ms, &me, groups, &ng))
++		ng = 0;
++	out = xmalloc(cap);
++#define ROCAP(n) do { while (used + (n) + 1 > cap) { cap = cap * 2 + (n); out = xrealloc(out, cap); } } while (0)
++	for (r = o.replace; *r;) {
++		if (r[0] == '$' && (isalnum((unsigned char)r[1]) || r[1] == '_')) {
++			const char *nm_end = r + 1;
++			unsigned n;
++			int numeric = 1;
++
++			while (isalnum((unsigned char)*nm_end) || *nm_end == '_') {
++				if (!isdigit((unsigned char)*nm_end))
++					numeric = 0;
++				nm_end++;
++			}
++			n = numeric ? (unsigned)atoi(r + 1) : 9999;
++			r = nm_end;
++			if (n < ng) {
++				size_t sl = groups[n].end - groups[n].start;
++
++				ROCAP(sl);
++				memcpy(out + used, line + ms + groups[n].start, sl);
++				used += sl;
++			}
++			continue;
++		}
++		if (r[0] == '$' && r[1] == '$') {
++			ROCAP(1);
++			out[used++] = '$';
++			r += 2;
++			continue;
++		}
++		ROCAP(1);
++		out[used++] = *r++;
++	}
++	out[used] = '\0';
++#undef ROCAP
++	cursor = 0;
++	(void)cursor;
++	return out;
++}
++
++/* -------------------------------------------------------------- per file */
++
++struct rec {
++	long line_no;
++	long long off;
++	char *text;
++	size_t len;
++	int is_match;
++	int nl;                 /* the line had a terminator in the file */
++	struct subm *subs;      /* one span per match on the line */
++	unsigned nsubs, capsubs;
++};
++
++/* Append a match span to a record (no fixed cap: a long line can carry many) */
++static void rec_add_span(struct rec *r, unsigned start, unsigned end)
++{
++	if (r->nsubs >= r->capsubs) {
++		r->capsubs = r->capsubs ? r->capsubs * 2 : 8;
++		r->subs = xrealloc(r->subs, r->capsubs * sizeof(r->subs[0]));
++	}
++	r->subs[r->nsubs].start = start;
++	r->subs[r->nsubs].end = end;
++	r->nsubs++;
++}
++
++struct found {
++	struct rec *rec;
++	unsigned n, cap;
++	unsigned long nmatches;
++	unsigned long nmatch_lines;
++	long long binary_offset;
++	int had_match;
++	int match_before_nul;
++	size_t bytes_searchable;
++};
++
++/* strndup that keeps embedded NUL bytes (binary lines carry them). */
++static char *dup_n(const char *s, size_t len)
++{
++	char *p = xmalloc(len + 1);
++
++	memcpy(p, s, len);
++	p[len] = '\0';
++	return p;
++}
++
++static void rec_push(struct found *f, struct rec *r)
++{
++	if (f->n >= f->cap) {
++		f->cap = f->cap ? f->cap * 2 : 16;
++		f->rec = xrealloc(f->rec, f->cap * sizeof(f->rec[0]));
++	}
++	f->rec[f->n++] = *r;
++}
++
++static void found_free(struct found *f)
++{
++	unsigned i;
++
++	for (i = 0; i < f->n; i++) {
++		free(f->rec[i].text);
++		free(f->rec[i].subs);
++	}
++	free(f->rec);
++	memset(f, 0, sizeof(*f));
++	f->binary_offset = -1;
++}
++
++/*
++ * Scan BUF into F. Terminators are '\n' and, once a file is known to be
++ * binary, '\0' as well -- that is how ripgrep numbers binary lines.
++ */
++static void scan_buffer(struct found *f, char *buf, size_t len)
++{
++	int binary_terms = f->binary_offset >= 0 && !o.text;
++	size_t pos = 0, search = 0;
++	long lineno = 0;
++	struct rec pend[16];
++	struct { struct subm *v; unsigned n, cap; } spans = { NULL, 0, 0 };
++	unsigned npend = 0;
++	long after_left = 0;
++
++	if (o.multiline) {
++		size_t s = 0, e = 0;
++
++		while (find_next(buf, len, search, &s, &e, NULL, NULL)) {
++			struct rec r;
++			size_t ls = s, le = e, i;
++			struct subm subs[MAX_SUBS];
++			unsigned nsubs = 0, k;
++
++			while (ls > 0 && buf[ls - 1] != '\n')
++				ls--;
++			while (le < len && buf[le] != '\n')
++				le++;
++			if (le < len)
++				le++;
++			memset(&r, 0, sizeof(r));
++			r.line_no = 1;
++			for (i = 0; i < ls; i++)
++				if (buf[i] == '\n')
++					r.line_no++;
++			r.off = (long long)ls;
++			r.len = le - ls;
++			r.text = dup_n(buf + ls, r.len);
++			r.is_match = 1;
++			if (find_next(buf, le, s, &ls, &i, subs, &nsubs)) {
++				for (k = 0; k < nsubs && k < MAX_SUBS; k++) {
++					r.subs[k].start = (unsigned)(ls + subs[k].start - (size_t)r.off);
++					r.subs[k].end = (unsigned)(ls + subs[k].end - (size_t)r.off);
++				}
++				r.nsubs = nsubs;
++			}
++			rec_push(f, &r);
++			f->nmatches++;
++			f->nmatch_lines++;
++			f->had_match = 1;
++			if (o.max_count && (long)f->nmatch_lines >= o.max_count)
++				break;
++			search = (e > s) ? e : s + 1;
++		}
++		return;
++	}
++
++	if (M.prefilter && !o.invert
++	 && !(M.prefilter_ci
++	      ? bb_memmem_ci_simd(buf, len, M.prefilter, M.prefilter_len)
++	      : bb_memmem_simd(buf, len, M.prefilter, M.prefilter_len)))
++		return;    /* the required literal is not in the file at all */
++
++	while (pos < len) {
++		const char *ls = buf + pos;
++		const char *le = ls;
++		size_t llen, s = 0, e = 0;
++		int is_match;
++
++		{
++			const char *hit = memchr(ls, '\n', len - pos);
++
++			if (hit) {
++				le = hit;
++			} else {
++				le = buf + len;
++			}
++			if (binary_terms) {
++				const char *z = memchr(ls, '\0', (size_t)(le - ls));
++
++				if (z)
++					le = z;
++			}
++		}
++		llen = (size_t)(le - buf) - pos;
++		lineno++;
++		spans.n = 0;
++
++		if (M.prefilter
++		 && !(M.prefilter_ci
++		      ? bb_memmem_ci_simd(ls, llen, M.prefilter, M.prefilter_len)
++		      : bb_memmem_simd(ls, llen, M.prefilter, M.prefilter_len))) {
++			is_match = o.invert;
++			spans.n = 0;
++		} else if (find_next(ls, llen, 0, &s, &e, NULL, NULL)) {
++			is_match = !o.invert;
++			if (o.invert) {
++				spans.n = 0;
++			} else {
++				/* One span per match: that is what ripgrep's
++				 * submatches array holds, one per hit on the line. */
++				for (;;) {
++					if (spans.n >= spans.cap) {
++						spans.cap = spans.cap ? spans.cap * 2 : 16;
++						spans.v = xrealloc(spans.v,
++							spans.cap * sizeof(spans.v[0]));
++					}
++					spans.v[spans.n].start = (unsigned)s;
++					spans.v[spans.n].end = (unsigned)e;
++					spans.n++;
++					if (!find_next(ls, llen, e > s ? e : s + 1, &s, &e,
++							NULL, NULL) || s == e)
++						break;
++				}
++			}
++		} else {
++			is_match = o.invert;
++			spans.n = 0;
++		}
++
++		if (is_match) {
++			struct rec r;
++			unsigned k;
++
++			for (k = 0; k < npend; k++)
++				rec_push(f, &pend[k]);
++			npend = 0;
++			memset(&r, 0, sizeof(r));
++			r.line_no = lineno;
++			r.off = (long long)pos;
++			r.len = llen;
++			r.text = dup_n(ls, llen);
++			r.is_match = 1;
++			r.nl = ((size_t)(le - buf) < len);
++			for (k = 0; k < spans.n; k++)
++				rec_add_span(&r, spans.v[k].start, spans.v[k].end);
++			rec_push(f, &r);
++			/* JSON and --count-matches count matches; the default counts lines */
++			f->nmatches += (o.count_matches || o.json) ? spans.n : 1;
++			f->nmatch_lines++;
++			f->had_match = 1;
++			if (f->binary_offset < 0 || (long long)pos < f->binary_offset)
++				f->match_before_nul = 1;
++			after_left = o.ctx_after;
++			if (o.max_count && (long)f->nmatch_lines >= o.max_count)
++				break;
++			if (o.files_with || o.files_without || o.quiet)
++				break;
++		} else if (after_left > 0) {
++			struct rec r;
++
++			memset(&r, 0, sizeof(r));
++			r.line_no = lineno;
++			r.off = (long long)pos;
++			r.len = llen;
++			r.text = dup_n(ls, llen);
++			r.nl = ((size_t)(le - buf) < len);
++			rec_push(f, &r);
++			after_left--;
++		} else if (o.ctx_before) {
++			struct rec r;
++
++			memset(&r, 0, sizeof(r));
++			r.line_no = lineno;
++			r.off = (long long)pos;
++			r.len = llen;
++			r.text = dup_n(ls, llen);
++			r.nl = ((size_t)(le - buf) < len);
++			if (npend >= ARRAY_SIZE(pend)) {
++				free(pend[0].text);
++				memmove(pend, pend + 1, (npend - 1) * sizeof(pend[0]));
++				npend--;
++			}
++			pend[npend++] = r;
++		}
++
++		pos = (size_t)(le - buf);
++		if (pos < len)
++			pos++;
++	}
++	while (npend)
++		free(pend[--npend].text);
++	f->bytes_searchable = len;
++}
++
++/* --------------------------------------------------------------- printing */
++
++/* -z only decompresses names that could be compressed */
++static int seq_has_compressed_suffix(const char *path)
++{
++	static const char *const ext[] = {
++		".gz", ".bz2", ".xz", ".zst", ".lz4", ".lzo", ".Z", NULL
++	};
++	size_t l = strlen(path);
++	unsigned i;
++
++	for (i = 0; ext[i]; i++) {
++		size_t e = strlen(ext[i]);
++
++		if (l > e && strcmp(path + l - e, ext[i]) == 0)
++			return 1;
++	}
++	return 0;
++}
++
++static int printed_blocks;
++
++static int use_color(void)
++{
++	const char *term;
++
++	if (o.json || !o.color)
++		return 0;
++	if (strcmp(o.color, "never") == 0)
++		return 0;
++	if (strcmp(o.color, "always") == 0)
++		return 1;
++	term = getenv("TERM");
++	return isatty(STDOUT_FILENO) && !(term && strcmp(term, "dumb") == 0);
++}
++
++static void print_path_field(const char *path, int with_file, char sep)
++{
++	if (!with_file)
++		return;
++	if (use_color())
++		printf("\033[0m\033[35m%s\033[0m", path);
++	else
++		fputs(path, stdout);
++	putchar(o.null_sep ? '\0' : sep);
++}
++
++/* Print the matched span(s) of a line, honouring -r and colour. */
++static void print_spans(const struct rec *r, unsigned from, unsigned to)
++{
++	unsigned i;
++	size_t cursor = 0;
++
++	if (!use_color() && !o.replace) {
++		fwrite(r->text, 1, r->len, stdout);
++		return;
++	}
++	if (o.replace) {
++		/* Replace every match on the line, keeping the rest of it. */
++		size_t cursor = 0;
++		unsigned i;
++
++		for (i = 0; i < r->nsubs; i++) {
++			char *rep = expand_match(r->text, r->len, r->subs[i]);
++
++			if (r->subs[i].start > cursor)
++				fwrite(r->text + cursor, 1, r->subs[i].start - cursor, stdout);
++			fputs(rep, stdout);
++			free(rep);
++			cursor = r->subs[i].end;
++		}
++		if (cursor < r->len)
++			fwrite(r->text + cursor, 1, r->len - cursor, stdout);
++		return;
++	}
++	for (i = from; i < to && i < r->nsubs; i++) {
++		size_t s = r->subs[i].start, e = r->subs[i].end;
++
++		if (s > r->len || e < s)
++			break;
++		if (e > r->len)
++			e = r->len;
++		if (s < cursor)
++			continue;
++		fwrite(r->text + cursor, 1, s - cursor, stdout);
++		fputs("\033[0m\033[1m\033[31m", stdout);
++		fwrite(r->text + s, 1, e - s, stdout);
++		fputs("\033[0m", stdout);
++		cursor = e;
++	}
++	if (cursor < r->len)
++		fwrite(r->text + cursor, 1, r->len - cursor, stdout);
++}
++
++static void text_print_record(const char *path, int with_file, const struct rec *r)
++{
++	if (!o.heading_mode)
++		print_path_field(path, with_file, r->is_match ? ':' : '-');
++	if (o.line_number) {
++		if (use_color())
++			printf("\033[0m\033[32m%ld\033[0m%c", r->line_no,
++				r->is_match ? ':' : '-');
++		else
++			printf("%ld%c", r->line_no, r->is_match ? ':' : '-');
++	}
++	if (o.column && r->is_match)
++		printf("%u:", r->nsubs ? r->subs[0].start + 1 : 1);
++	if (o.byte_offset && r->is_match)
++		printf("%lld:", r->off + (o.only_matching && r->nsubs ? r->subs[0].start : 0));
++
++	if (o.only_matching && r->is_match && r->nsubs) {
++		unsigned i;
++
++		for (i = 0; i < r->nsubs; i++) {
++			if (i) {
++				putchar('\n');
++				if (!o.heading_mode)
++					print_path_field(path, with_file, r->is_match ? ':' : '-');
++				if (o.line_number)
++					printf("%ld:", r->line_no);
++				if (o.column)
++					printf("%u:", r->subs[i].start + 1);
++			}
++			if (o.replace) {
++				char *rep = expand_match(r->text, r->len, r->subs[i]);
++
++				fputs(rep, stdout);
++				free(rep);
++			} else {
++				fwrite(r->text + r->subs[i].start, 1,
++					r->subs[i].end - r->subs[i].start, stdout);
++			}
++		}
++		putchar('\n');
++		return;
++	}
++	print_spans(r, 0, r->nsubs);
++	putchar('\n');
++}
++
++static void print_found_text(const char *path, int with_file, struct found *f)
++{
++	unsigned i;
++	long prev_line = 0;
++
++	if (o.heading_mode && with_file) {
++		if (use_color())
++			printf("\033[0m\033[35m%s\033[0m\n", path);
++		else
++			printf("%s\n", path);
++	}
++	for (i = 0; i < f->n; i++) {
++		const struct rec *r = &f->rec[i];
++
++		if (!o.heading_mode && (o.ctx_before || o.ctx_after)
++		 && ((i == 0 && printed_blocks) || (prev_line && r->line_no > prev_line + 1)))
++			printf("--\n");
++
++		if (o.max_columns > 0 && r->is_match && (long)r->len >= o.max_columns) {
++			if (!o.heading_mode)
++				print_path_field(path, with_file, ':');
++			if (o.line_number)
++				printf("%ld:", r->line_no);
++			if (o.max_columns_preview) {
++				fwrite(r->text, 1, (size_t)o.max_columns, stdout);
++				printf(" [... omitted end of long line]\n");
++			} else {
++				printf("[Omitted long matching line]\n");
++			}
++		} else {
++			text_print_record(path, with_file && !o.heading_mode, r);
++		}
++		prev_line = r->line_no;
++	}
++}
++
++static void json_end(const char *path, const struct found *f, unsigned long long ns)
++{
++	fputs("{\"type\":\"end\",\"data\":{\"path\":", stdout);
++	json_encoded(stdout, path, strlen(path));
++	fputs(",\"binary_offset\":", stdout);
++	if (f->binary_offset >= 0)
++		printf("%lld", f->binary_offset);
++	else
++		fputs("null", stdout);
++	fputs(",\"stats\":{\"elapsed\":", stdout);
++	json_elapsed(stdout, ns);
++	fprintf(stdout, ",\"searches\":1,\"searches_with_match\":%d"
++		",\"bytes_searched\":%llu,\"bytes_printed\":0"
++		",\"matched_lines\":%lu,\"matches\":%lu}}}\n",
++		f->had_match ? 1 : 0, (unsigned long long)f->bytes_searchable,
++		f->nmatch_lines, f->nmatches);
++}
++
++static void print_found_json(const char *path, struct found *f, unsigned long long ns)
++{
++	unsigned i;
++
++	fputs("{\"type\":\"begin\",\"data\":{\"path\":", stdout);
++	json_encoded(stdout, path, strlen(path));
++	fputs("}}\n", stdout);
++	for (i = 0; i < f->n; i++) {
++		const struct rec *r = &f->rec[i];
++		unsigned k;
++
++		fprintf(stdout, "{\"type\":\"%s\",\"data\":{\"path\":",
++			r->is_match ? "match" : "context");
++		json_encoded(stdout, path, strlen(path));
++		fputs(",\"lines\":", stdout);
++		if (r->nl) {
++			char *t = xmalloc(r->len + 2);
++
++			memcpy(t, r->text, r->len);
++			t[r->len] = '\n';
++			json_encoded(stdout, t, r->len + 1);
++			free(t);
++		} else {
++			json_encoded(stdout, r->text, r->len);
++		}
++		fprintf(stdout, ",\"line_number\":%ld,\"absolute_offset\":%lld"
++			",\"submatches\":[", r->line_no, r->off);
++		for (k = 0; k < r->nsubs; k++) {
++			if (k)
++				fputc(',', stdout);
++			fputs("{\"match\":", stdout);
++			json_encoded(stdout, r->text + r->subs[k].start,
++					r->subs[k].end - r->subs[k].start);
++			fprintf(stdout, ",\"start\":%u,\"end\":%u}",
++				r->subs[k].start, r->subs[k].end);
++		}
++		fputs("]}}\n", stdout);
++	}
++	json_end(path, f, ns);
++}
++
++/* ------------------------------------------------------------ file driver */
++
++static void process_file(const char *path, const struct stat *stp)
++{
++	struct found f;
++	const struct stat *st = stp;
++	struct stat stbuf;
++	size_t len = 0;
++	char *buf;
++	unsigned long long ns;
++
++	memset(&f, 0, sizeof(f));
++	f.binary_offset = -1;
++	if (!st) {
++		if (stat(path, &stbuf) == 0)
++			st = &stbuf;
++	}
++	G.searches++;
++
++	len = INT_MAX - 4096;   /* busybox: *maxsz_p == 0 would read nothing */
++	buf = (o.zip && seq_has_compressed_suffix(path))
++		? xmalloc_open_zipped_read_close(path, &len)
++		: xmalloc_open_read_close(path, &len);
++	if (!buf) {
++		bb_perror_msg("%s", path);
++		return;
++	}
++	if (o.max_filesize > 0 && (long long)len > o.max_filesize) {
++		free(buf);
++		return;
++	}
++	G.bytes_searched += len;
++	if (!o.text) {
++		const char *z = memchr(buf, '\0', len < 65536 ? len : 65536);
++
++		if (z) {
++			f.binary_offset = (long long)(z - buf);
++			/* In a directory walk the search stops at the first NUL;
++			 * an explicitly named file is searched in full. */
++			if (!o.text && !o.binary && !o.single_file)
++				len = (size_t)(z - buf);
++		}
++	}
++	ns = monotonic_ns();
++	scan_buffer(&f, buf, len);
++	ns = monotonic_ns() - ns;
++	G.elapsed_ns += ns;
++	free(buf);
++
++	if (f.had_match)
++		G.searches_with_match++;
++	G.matched_lines += f.nmatch_lines;
++	G.matches += f.nmatches;
++
++	/* A binary file whose every match lies past the first NUL is searched but
++	 * never reported -- unless it was named explicitly or --binary was given.
++	 * It still counts as a match for --files-without-match. */
++	if (f.binary_offset >= 0 && !o.text && !o.binary && !o.single_file) {
++		/* A walk never reports a binary file; naming it on the command line
++		 * does, and so do --text and --binary. */
++		found_free(&f);
++		return;
++	}
++	if (o.quiet) {
++		found_free(&f);
++		fflush_stdout_and_exit(f.had_match ? 0 : 1);
++	}
++	if (o.files_with || o.files_without) {
++		int want = o.files_with ? f.had_match : !f.had_match;
++
++		if (want && o.files_with && f.binary_offset >= 0 && !o.binary
++		 && !f.match_before_nul && !o.single_file)
++			want = 0;
++		if (want) {
++			fputs(path, stdout);
++			putchar(o.null_sep ? '\0' : '\n');
++			G.files_listed++;
++		}
++		found_free(&f);
++		return;
++	}
++	if (o.count || o.count_matches) {
++		unsigned long n = o.count_matches ? f.nmatches : f.nmatch_lines;
++
++		if (n) {
++			if (o.with_filename || !o.single_file)
++				printf("%s%c%lu\n", path, o.null_sep ? '\0' : ':', n);
++			else
++				printf("%lu\n", n);
++		}
++		found_free(&f);
++		return;
++	}
++	if (o.json) {
++		if (f.n)
++			print_found_json(path, &f, ns);
++		found_free(&f);
++		return;
++	}
++	if (!f.had_match) {
++		found_free(&f);
++		return;
++	}
++	if (o.with_filename || !o.single_file)
++		G.files_listed++;
++
++	if (f.binary_offset >= 0 && !o.text) {
++		if (o.with_filename || !o.single_file)
++			printf("%s: ", path);
++		printf("binary file matches (found \"\\0\" byte around offset %lld)\n",
++			f.binary_offset);
++	} else {
++		int wf = !o.no_filename && (o.with_filename || !o.single_file);
++
++		if (o.heading_mode && wf && printed_blocks)
++			putchar('\n');
++		print_found_text(path, wf, &f);
++		printed_blocks++;
++	}
++	found_free(&f);
++}
++
++/* The trailing summary event. Key order matches ripgrep's serde output. */
++static void json_summary(unsigned long long total_ns)
++{
++	fputs("{\"data\":{\"elapsed_total\":{\"human\":\"", stdout);
++	printf("%llu.%06llus\",\"nanos\":%llu,\"secs\":%llu}",
++		total_ns / 1000000000ULL, (total_ns % 1000000000ULL) / 1000,
++		total_ns % 1000000000ULL, total_ns / 1000000000ULL);
++	fputs(",\"stats\":{\"bytes_printed\":0,\"bytes_searched\":", stdout);
++	printf("%llu,\"elapsed\":{\"human\":\"", G.bytes_searched);
++	printf("%llu.%06llus\",\"nanos\":%llu,\"secs\":%llu}",
++		G.elapsed_ns / 1000000000ULL, (G.elapsed_ns % 1000000000ULL) / 1000,
++		G.elapsed_ns % 1000000000ULL, G.elapsed_ns / 1000000000ULL);
++	printf(",\"matched_lines\":%llu,\"matches\":%llu,\"searches\":%llu"
++		",\"searches_with_match\":%llu}},\"type\":\"summary\"}\n",
++		G.matched_lines, G.matches, G.searches, G.searches_with_match);
++}
++
++static void print_stats(unsigned long long total_ns)
++{
++	printf("\n%llu matches\n%llu matched lines\n%llu files contained matches\n"
++		"%llu files searched\n0 bytes printed\n%llu bytes searched\n"
++		"%.6f seconds spent searching\n%.6f seconds total\n",
++		G.matches, G.matched_lines, G.searches_with_match,
++		G.searches, G.bytes_searched,
++		(double)G.elapsed_ns / 1e9, (double)total_ns / 1e9);
++}
++
++/* -------------------------------------------------------------------- walk */
++
++static const char *strip_dot_slash(const char *p)
++{
++	while (p[0] == '.' && p[1] == '/')
++		p += 2;
++	return p;
++}
++
++/* 1 include, 0 exclude, -1 no opinion. The last matching glob decides. */
++static int glob_decision(const struct fw_entry *e)
++{
++	const char *p = strip_dot_slash(e->path);
++	int verdict = -1;
++	unsigned i;
++
++	for (i = 0; i < o.globs.n; i++) {
++		const char *pat = o.globs.v[i];
++		int neg = (*pat == '!');
++
++		if (neg)
++			pat++;
++		{
++			int hit = strchr(pat, '/')
++				? (bb_glob_path(pat, p, 0) || bb_glob_path(pat, e->rel, 0))
++				: bb_glob_path(pat, e->name, 0);
++
++			if (hit)
++				verdict = neg ? 0 : 1;
++		}
++	}
++	if (verdict < 0 && o.has_include_glob)
++		verdict = 0;    /* positive globs exist and none matched */
++	return verdict;
++}
++
++static int type_filters_ok(const struct fw_entry *e)
++{
++	unsigned i;
++
++	if (o.types.n) {
++		int ok = 0;
++
++		for (i = 0; i < o.types.n; i++)
++			if (bb_ftype_match(o.types.v[i], e->name))
++				ok = 1;
++		if (!ok)
++			return 0;
++	}
++	for (i = 0; i < o.types_not.n; i++)
++		if (bb_ftype_match(o.types_not.v[i], e->name))
++			return 0;
++	return 1;
++}
++
++static int file_selected(const struct fw_entry *e)
++{
++	if (e->is_dir || e->is_link || e->is_special)
++		return 0;
++	if (glob_decision(e) == 0)
++		return 0;
++	return type_filters_ok(e);
++}
++
++static void rg_hit(void *ctx UNUSED_PARAM, const struct fw_entry *e)
++{
++	if (!file_selected(e))
++		return;
++	if (o.list_files) {
++		fputs(e->path, stdout);
++		putchar('\n');
++		G.files_listed++;
++		return;
++	}
++	process_file(e->path, e->st);
++}
++
++/* --sort: gather the selection first, then walk it in a stable order. */
++struct sortitem {
++	char *path;
++	time_t mtime;
++};
++
++static struct sortitem *sortv;
++static unsigned sortn, sortcap;
++
++static void sort_hit(void *ctx UNUSED_PARAM, const struct fw_entry *e)
++{
++	if (!file_selected(e))
++		return;
++	if (sortn >= sortcap) {
++		sortcap = sortcap ? sortcap * 2 : 64;
++		sortv = xrealloc(sortv, sortcap * sizeof(sortv[0]));
++	}
++	sortv[sortn].path = xstrdup(e->path);
++	sortv[sortn].mtime = e->st->st_mtime;
++	sortn++;
++}
++
++static int cmp_path(const void *a, const void *b)
++{
++	const struct sortitem *x = a, *y = b;
++
++	return strcmp(x->path, y->path);
++}
++
++static int cmp_mtime(const void *a, const void *b)
++{
++	const struct sortitem *x = a, *y = b;
++
++	if (x->mtime != y->mtime)
++		return x->mtime < y->mtime ? -1 : 1;
++	return strcmp(x->path, y->path);
++}
++
++static int cmp_path_rev(const void *a, const void *b)
++{
++	return -cmp_path(a, b);
++}
++
++static int cmp_mtime_rev(const void *a, const void *b)
++{
++	return -cmp_mtime(a, b);
++}
++
++/* --------------------------------------------------------------- arg parse */
++
++static void rg_version(void)
++{
++	puts(RG_VERSION_STRING);
++	fflush_stdout_and_exit(0);
++}
++
++static long long parse_size_arg(const char *s)
++{
++	char *end;
++	long long n = strtoll(s, &end, 10);
++
++	if (end == s)
++		return 0;
++	if (*end == 'k' || *end == 'K')
++		n *= 1024;
++	else if (*end == 'm' || *end == 'M')
++		n *= 1024 * 1024;
++	else if (*end == 'g' || *end == 'G')
++		n *= 1024 * 1024 * 1024;
++	return n;
++}
++
++static void pats_from_file(const char *path)
++{
++	FILE *fp = fopen(path, "r");
++	char *line;
++
++	if (!fp)
++		bb_perror_msg_and_die("%s", path);
++	while ((line = xmalloc_fgetline(fp)) != NULL) {
++		if (*line)
++			str_push(&o.pats, line);
++		free(line);
++	}
++	fclose(fp);
++}
++
++#define LONGVAL() (val ? val : (argv[1] ? *++argv : NULL))
++
++int rg_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int rg_main(int argc UNUSED_PARAM, char **argv)
++{
++	struct fw_opts wo;
++	struct fw_ops ops;
++	const char *const dot_names[] = { ".gitignore", ".ignore", ".rgignore", NULL };
++	char **pos = xzalloc(sizeof(pos[0]));
++	int npos = 0, no_more_opts = 0, i;
++	int smartcase = 0, case_sensitive = 0, first_path;
++	unsigned long long t0;
++
++	o.color = NULL;
++	o.line_number = isatty(STDOUT_FILENO);
++
++	argv++;
++	for (; *argv; argv++) {
++		char *a = *argv;
++
++		if (!no_more_opts && strcmp(a, "--") == 0) {
++			no_more_opts = 1;
++			continue;
++		}
++		if (!no_more_opts && a[0] == '-' && a[1] == '.' && !a[2]) {
++			o.hidden = 1;
++			continue;
++		}
++		if (!no_more_opts && a[0] == '-' && a[1] == '-' && a[2]) {
++			const char *val, *v;
++			char *name = a + 2;
++			char *eq = strchr(name, '=');
++			char *nm = xstrndup(name, eq ? (size_t)(eq - name) : strlen(name));
++
++			val = eq ? eq + 1 : NULL;
++			if (strcmp(nm, "fixed-strings") == 0) o.fixed = 1;
++			else if (strcmp(nm, "ignore-case") == 0) o.icase = 1;
++			else if (strcmp(nm, "case-sensitive") == 0) case_sensitive = 1;
++			else if (strcmp(nm, "smart-case") == 0) smartcase = 1;
++			else if (strcmp(nm, "word-regexp") == 0) o.word = 1;
++			else if (strcmp(nm, "line-regexp") == 0) o.line_re = 1;
++			else if (strcmp(nm, "invert-match") == 0) o.invert = 1;
++			else if (strcmp(nm, "regexp") == 0) { if ((v = LONGVAL())) str_push(&o.pats, v); }
++			else if (strcmp(nm, "file") == 0) { if ((v = LONGVAL())) pats_from_file(v); }
++			else if (strcmp(nm, "pcre2") == 0) o.pcre = 1;
++			else if (strcmp(nm, "multiline") == 0) o.multiline = 1;
++			else if (strcmp(nm, "multiline-dotall") == 0) { o.multiline = 1; o.dotall = 1; }
++			else if (strcmp(nm, "json") == 0) o.json = 1;
++			else if (strcmp(nm, "line-number") == 0) o.line_number = 1;
++			else if (strcmp(nm, "no-line-number") == 0) o.line_number = 0;
++			else if (strcmp(nm, "column") == 0) {
++				o.column = 1;
++				o.line_number = 1;
++			}
++			else if (strcmp(nm, "byte-offset") == 0) o.byte_offset = 1;
++			else if (strcmp(nm, "with-filename") == 0) o.with_filename = 1;
++			else if (strcmp(nm, "no-filename") == 0) o.no_filename = 1;
++			else if (strcmp(nm, "files-with-matches") == 0) o.files_with = 1;
++			else if (strcmp(nm, "files-without-match") == 0) o.files_without = 1;
++			else if (strcmp(nm, "count") == 0) o.count = 1;
++			else if (strcmp(nm, "count-matches") == 0) o.count_matches = 1;
++			else if (strcmp(nm, "only-matching") == 0) o.only_matching = 1;
++			else if (strcmp(nm, "quiet") == 0) o.quiet = 1;
++			else if (strcmp(nm, "files") == 0) o.list_files = 1;
++			else if (strcmp(nm, "stats") == 0) o.stats = 1;
++			else if (strcmp(nm, "vimgrep") == 0) {
++				o.vimgrep = 1;
++				o.with_filename = 1;
++				o.column = 1;
++				o.line_number = 1;
++			}
++			else if (strcmp(nm, "heading") == 0) o.heading = 1;
++			else if (strcmp(nm, "no-heading") == 0) o.no_heading = 1;
++			else if (strcmp(nm, "color") == 0) { if ((v = LONGVAL())) o.color = v; }
++			else if (strcmp(nm, "null") == 0) o.null_sep = 1;
++			else if (strcmp(nm, "max-columns") == 0) { if ((v = LONGVAL())) o.max_columns = xatoi_positive(v); }
++			else if (strcmp(nm, "max-columns-preview") == 0) o.max_columns_preview = 1;
++			else if (strcmp(nm, "replace") == 0) { if ((v = LONGVAL())) o.replace = v; }
++			else if (strcmp(nm, "after-context") == 0) { if ((v = LONGVAL())) o.ctx_after = xatoi_positive(v); }
++			else if (strcmp(nm, "before-context") == 0) { if ((v = LONGVAL())) o.ctx_before = xatoi_positive(v); }
++			else if (strcmp(nm, "context") == 0) {
++				if ((v = LONGVAL())) o.ctx_before = o.ctx_after = xatoi_positive(v);
++			}
++			else if (strcmp(nm, "max-count") == 0) { if ((v = LONGVAL())) o.max_count = xatoi_positive(v); }
++			else if (strcmp(nm, "glob") == 0) { if ((v = LONGVAL())) str_push(&o.globs, v); }
++			else if (strcmp(nm, "iglob") == 0) {
++				if ((v = LONGVAL())) {
++					char *low = xstrdup(v);
++
++					str_tolower(low);
++					str_push(&o.globs, low);
++					free(low);
++				}
++			}
++			else if (strcmp(nm, "type") == 0) {
++				if ((v = LONGVAL())) {
++					if (!bb_ftype_known(v))
++						bb_error_msg_and_die("unrecognized file type: %s", v);
++					str_push(&o.types, v);
++				}
++			}
++			else if (strcmp(nm, "type-not") == 0) {
++				if ((v = LONGVAL())) {
++					if (!bb_ftype_known(v))
++						bb_error_msg_and_die("unrecognized file type: %s", v);
++					str_push(&o.types_not, v);
++				}
++			}
++			else if (strcmp(nm, "type-add") == 0) {
++				if ((v = LONGVAL()) && !bb_ftype_add(v))
++					bb_error_msg_and_die("invalid --type-add: %s", v);
++			}
++			else if (strcmp(nm, "type-list") == 0) {
++				bb_ftype_list(stdout);
++				fflush_stdout_and_exit(0);
++			}
++			else if (strcmp(nm, "type-clear") == 0) (void)LONGVAL();
++			else if (strcmp(nm, "hidden") == 0) o.hidden = 1;
++			else if (strcmp(nm, "no-hidden") == 0) o.hidden = 0;
++			else if (strcmp(nm, "no-ignore") == 0) o.no_ignore = 1;
++			else if (strcmp(nm, "no-ignore-vcs") == 0) o.no_ignore_vcs = 1;
++			else if (strcmp(nm, "no-ignore-parent") == 0) o.no_ignore_parent = 1;
++			else if (strcmp(nm, "no-ignore-global") == 0) o.no_ignore_global = 1;
++			else if (strcmp(nm, "no-ignore-dot") == 0) o.no_ignore = 1;
++			else if (strcmp(nm, "ignore-file") == 0) { if ((v = LONGVAL())) o.ignore_file = v; }
++			else if (strcmp(nm, "follow") == 0) o.follow = 1;
++			else if (strcmp(nm, "max-depth") == 0) { if ((v = LONGVAL())) o.max_depth = xatoi_positive(v); }
++			else if (strcmp(nm, "max-filesize") == 0) { if ((v = LONGVAL())) o.max_filesize = parse_size_arg(v); }
++			else if (strcmp(nm, "text") == 0) o.text = 1;
++			else if (strcmp(nm, "binary") == 0) o.binary = 1;
++			else if (strcmp(nm, "one-file-system") == 0) o.one_fs = 1;
++			else if (strcmp(nm, "sort") == 0) { if ((v = LONGVAL())) o.sort = v; }
++			else if (strcmp(nm, "sortr") == 0) {
++				if ((v = LONGVAL())) {
++					o.sort = v;
++					o.sort_rev = 1;
++				}
++			}
++			else if (strcmp(nm, "threads") == 0) { if ((v = LONGVAL())) o.threads = xatoi_positive(v); }
++			else if (strcmp(nm, "search-zip") == 0) o.zip = 1;
++			else if (strcmp(nm, "no-config") == 0 || strcmp(nm, "crlf") == 0
++			      || strcmp(nm, "no-messages") == 0) {
++				/* nothing to configure, CRLF is handled by the line splitter */
++			}
++			else if (strcmp(nm, "unrestricted") == 0) {
++				o.u_count++;
++				o.no_ignore = 1;
++				if (o.u_count >= 2)
++					o.hidden = 1;
++				if (o.u_count >= 3)
++					o.binary = 1;
++			}
++			else if (strcmp(nm, "help") == 0) bb_show_usage();
++			else if (strcmp(nm, "version") == 0) rg_version();
++			else if (strcmp(nm, "pre") == 0 || strcmp(nm, "encoding") == 0
++			      || strcmp(nm, "engine") == 0) {
++				bb_error_msg_and_die("--%s is not supported by this build", nm);
++			}
++			else {
++				bb_error_msg_and_die("unknown option '--%s'", name);
++			}
++			free(nm);
++			continue;
++		}
++		if (!no_more_opts && a[0] == '-' && a[1]) {
++			char *c;
++
++			for (c = a + 1; *c; c++) {
++				const char *v;
++
++				switch (*c) {
++				case 'F': o.fixed = 1; break;
++				case 'i': o.icase = 1; break;
++				case 's': case_sensitive = 1; break;
++				case 'S': smartcase = 1; break;
++				case 'w': o.word = 1; break;
++				case 'x': o.line_re = 1; break;
++				case 'v': o.invert = 1; break;
++				case 'P': o.pcre = 1; break;
++				case 'U': o.multiline = 1; break;
++				case 'n': o.line_number = 1; break;
++				case 'N': o.line_number = 0; break;
++				case 'b': o.byte_offset = 1; break;
++				case 'H': o.with_filename = 1; break;
++				case 'I': o.no_filename = 1; break;
++				case 'l': o.files_with = 1; break;
++				case 'c': o.count = 1; break;
++				case 'o': o.only_matching = 1; break;
++				case 'q': o.quiet = 1; break;
++				case 'a': o.text = 1; break;
++				case 'L': o.follow = 1; break;
++				case '0': o.null_sep = 1; break;
++				case 'z': o.zip = 1; break;
++				case 'u':
++					o.u_count++;
++					o.no_ignore = 1;
++					if (o.u_count >= 2)
++						o.hidden = 1;
++					if (o.u_count >= 3)
++						o.binary = 1;
++					break;
++				case 'h': bb_show_usage(); break;
++				case 'V': rg_version(); break;
++				case 'e': case 'f': case 'g': case 't': case 'T':
++				case 'A': case 'B': case 'C': case 'm': case 'j':
++				case 'd': case 'r': case 'M':
++					v = c[1] ? c + 1 : (argv[1] ? *++argv : NULL);
++					if (!v)
++						bb_error_msg_and_die("option -%c needs an argument", *c);
++					switch (*c) {
++					case 'e': str_push(&o.pats, v); break;
++					case 'f': pats_from_file(v); break;
++					case 'g': str_push(&o.globs, v); break;
++					case 't': str_push(&o.types, v); break;
++					case 'T': str_push(&o.types_not, v); break;
++					case 'A': o.ctx_after = xatoi_positive(v); break;
++					case 'B': o.ctx_before = xatoi_positive(v); break;
++					case 'C': o.ctx_before = o.ctx_after = xatoi_positive(v); break;
++					case 'm': o.max_count = xatoi_positive(v); break;
++					case 'j': o.threads = xatoi_positive(v); break;
++					case 'd': o.max_depth = xatoi_positive(v); break;
++					case 'r': o.replace = v; break;
++					case 'M': o.max_columns = xatoi_positive(v); break;
++					}
++					goto next_argv;
++				default:
++					bb_error_msg_and_die("unknown option '-%c'", *c);
++				}
++			}
++ next_argv:
++			continue;
++		}
++		pos = xrealloc(pos, (npos + 2) * sizeof(pos[0]));
++		pos[npos++] = a;
++	}
++#undef LONGVAL
++	pos[npos] = NULL;
++
++	/* Pattern: -e/-f entries win, otherwise the first positional. */
++	first_path = 0;
++	if (o.pats.n == 0 && !o.list_files) {
++		if (npos == 0)
++			bb_error_msg_and_die("no pattern given");
++		str_push(&o.pats, pos[0]);
++		first_path = 1;
++	}
++	M.pats = o.pats.v;
++	M.n = o.pats.n;
++
++	if (case_sensitive)
++		o.icase = 0;
++	else if (smartcase) {
++		int upper = 0;
++
++		for (i = 0; i < (int)M.n; i++)
++			if (strpbrk(M.pats[i], "ABCDEFGHIJKLMNOPQRSTUVWXYZ"))
++				upper = 1;
++		o.icase = !upper;
++	}
++
++	for (i = 0; i < (int)o.globs.n; i++)
++		if (o.globs.v[i][0] != '!')
++			o.has_include_glob = 1;
++	if (!o.color)
++		o.color = "never";
++	o.heading_mode = !o.no_heading && (o.heading || isatty(STDOUT_FILENO));
++	if (o.vimgrep || o.json || o.files_with || o.files_without
++	 || o.count || o.count_matches || o.quiet || o.list_files)
++		o.heading_mode = 0;
++	if (o.files_with || o.files_without || o.count || o.count_matches
++	 || o.list_files || o.quiet)
++		o.json = 0;
++
++	match_init();
++
++	/* Search roots. "-" is stdin, as in every other tool. */
++	{
++		unsigned nroots = (unsigned)(npos - first_path);
++
++		for (i = first_path; i < npos; i++)
++			if (strcmp(pos[i], "-") == 0)
++				o.search_stdin = 1;
++		if (nroots == 0 && !isatty(STDIN_FILENO))
++			o.search_stdin = 1;
++		if (nroots == 1 && !o.search_stdin) {
++			struct stat st;
++
++			if (stat(pos[first_path], &st) == 0 && S_ISREG(st.st_mode))
++				o.single_file = 1;
++		}
++		if (nroots == 0 && !o.search_stdin)
++			o.search_stdin = 1;
++
++		t0 = monotonic_ns();
++		if (o.search_stdin) {
++			struct found f;
++			size_t cap = 65536, len = 0;
++			char *buf = xmalloc(cap);
++
++			for (;;) {
++				ssize_t r = full_read(STDIN_FILENO, buf + len, cap - len);
++
++				if (r <= 0)
++					break;
++				len += (size_t)r;
++				if (len == cap) {
++					cap *= 2;
++					buf = xrealloc(buf, cap);
++				}
++			}
++			memset(&f, 0, sizeof(f));
++			f.binary_offset = -1;
++			if (!o.text && memchr(buf, '\0', len < 65536 ? len : 65536))
++				f.binary_offset = 0;
++			scan_buffer(&f, buf, len);
++			G.searches++;
++			if (f.had_match)
++				G.searches_with_match++;
++			G.matches += f.nmatches;
++			G.matched_lines += f.nmatch_lines;
++			if (o.quiet)
++				fflush_stdout_and_exit(f.had_match ? 0 : 1);
++			if (o.files_with || o.files_without) {
++				int want = o.files_with ? f.had_match : !f.had_match;
++
++				if (want) {
++					puts("<stdin>");
++					G.files_listed++;
++				}
++			} else if (o.count || o.count_matches) {
++				printf("%lu\n", o.count_matches ? f.nmatches : f.nmatch_lines);
++			} else if (o.json) {
++				print_found_json("<stdin>", &f, 0);
++			} else if (f.had_match) {
++				print_found_text("<stdin>", 0, &f);
++			}
++			found_free(&f);
++			free(buf);
++		} else {
++			memset(&wo, 0, sizeof(wo));
++			wo.hidden = o.hidden;
++			wo.follow = o.follow;
++			wo.one_fs = o.one_fs;
++			wo.max_depth = o.max_depth;
++			wo.no_ignore = o.no_ignore;
++			wo.no_ignore_vcs = o.no_ignore_vcs;
++			wo.no_ignore_parent = o.no_ignore_parent;
++			wo.no_ignore_global = o.no_ignore_global;
++			wo.ignore_file = o.ignore_file;
++			/* ripgrep honours .gitignore only inside a repository */
++			wo.require_git = 1;
++			wo.no_ignore_vcs = o.no_ignore_vcs;
++			wo.dot_names = dot_names;
++
++			memset(&ops, 0, sizeof(ops));
++			ops.hit = o.sort ? sort_hit : rg_hit;
++
++			for (i = first_path; i < npos; i++)
++				if (strcmp(pos[i], "-") != 0)
++					bb_fw_walk(pos[i], &wo, &ops, NULL);
++
++			if (o.sort) {
++				unsigned k;
++
++				qsort(sortv, sortn, sizeof(sortv[0]),
++					o.sort_rev
++					? (strcmp(o.sort, "modified") == 0 ? cmp_mtime_rev : cmp_path_rev)
++					: (strcmp(o.sort, "modified") == 0 ? cmp_mtime : cmp_path));
++				for (k = 0; k < sortn; k++) {
++					if (o.list_files) {
++						puts(sortv[k].path);
++						G.files_listed++;
++					} else {
++						process_file(sortv[k].path, NULL);
++					}
++					free(sortv[k].path);
++				}
++				free(sortv);
++			}
++		}
++		t0 = monotonic_ns() - t0;
++	}
++
++	if (o.json)
++		json_summary(t0);
++	if (o.stats)
++		print_stats(t0);
++
++	if (o.list_files)
++		return 0;
++	fflush_stdout_and_exit(G.searches_with_match ? 0 : 1);
++}

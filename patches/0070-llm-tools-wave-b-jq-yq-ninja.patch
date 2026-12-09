@@ -1,0 +1,1028 @@
+diff --git a/miscutils/jq_applet.c b/miscutils/jq_applet.c
+new file mode 100644
+--- /dev/null
++++ b/miscutils/jq_applet.c
+@@ -0,0 +1,47 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * jq - command-line JSON processor backed by embedded libjq 1.7.1 (MIT) + PCRE2.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config JQ
++//config:	bool "jq (command-line JSON processor)"
++//config:	default n
++//config:	help
++//config:	  Full jq 1.7.1 JSON filter engine compiled directly into busybox-static,
++//config:	  using embedded PCRE2 for test/match/sub/gsub/capture/scan.
++
++//applet:IF_JQ(APPLET(jq, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_JQ) += jq_applet.o
++
++//usage:#define jq_trivial_usage
++//usage:       "[OPTIONS] FILTER [FILES...]"
++//usage:#define jq_full_usage "\n\n"
++//usage:       "Command-line JSON processor (libjq 1.7.1 + PCRE2)\n"
++//usage:     "\n	-r		Raw string output"
++//usage:     "\n	-c		Compact output"
++//usage:     "\n	-s		Slurp inputs into an array"
++//usage:     "\n	-n		Null input"
++//usage:     "\n	-e		Set exit status based on output"
++//usage:     "\n	-S		Sort object keys"
++//usage:     "\n	-f FILE		Read filter from FILE"
++//usage:     "\n	--arg K V	Set $K to string V"
++//usage:     "\n	--argjson K V	Set $K to JSON value V"
++
++#include "libbb.h"
++
++#ifdef BB_VENDOR_JQ
++extern int bb_jq_cli_main(int argc, char **argv);
++#endif
++
++int jq_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int jq_main(int argc, char **argv)
++{
++#ifdef BB_VENDOR_JQ
++	return bb_jq_cli_main(argc, argv);
++#else
++	(void)argc; (void)argv;
++	bb_simple_error_msg_and_die("jq requires embedded libjq");
++#endif
++}
+diff --git a/miscutils/yq_applet.c b/miscutils/yq_applet.c
+new file mode 100644
+--- /dev/null
++++ b/miscutils/yq_applet.c
+@@ -0,0 +1,921 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * yq - YAML/JSON/TOML/CSV/TSV processor powered by embedded libyaml + libjq.
++ *
++ * Features:
++ *   - Input (-p): yaml (default), json, toml, csv, tsv
++ *   - Output (-o): yaml (default), json, toml, csv, tsv, props
++ *   - Full libjq filter engine + yq v4 helpers (pick, omit, strenv, env)
++ *   - Comment-preserving -i fast path for simple leaf scalar assignments
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config YQ
++//config:	bool "yq (YAML/JSON/TOML/CSV processor over libyaml + libjq)"
++//config:	default n
++//config:	help
++//config:	  Query and transform YAML, JSON, TOML, CSV, and TSV documents using
++//config:	  full jq expressions + yq helpers, with comment-preserving -i updates.
++
++//applet:IF_YQ(APPLET(yq, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_YQ) += yq_applet.o
++
++//usage:#define yq_trivial_usage
++//usage:       "[-rcnesij] [-p yaml|json|toml|csv|tsv] [-o yaml|json|toml|csv|tsv|props] [eval|eval-all] FILTER [FILE...]"
++//usage:#define yq_full_usage "\n\n"
++//usage:       "Query and transform YAML/JSON/TOML/CSV/TSV documents with jq expressions\n"
++//usage:     "\n	-r		Raw string output"
++//usage:     "\n	-c		Compact JSON output"
++//usage:     "\n	-j, -o json	Output JSON"
++//usage:     "\n	-o FMT		Output format: yaml, json, toml, csv, tsv, props"
++//usage:     "\n	-p FMT		Input format: yaml, json, toml, csv, tsv"
++//usage:     "\n	-i		Edit first file in place (preserves comments for simple leaf edits)"
++//usage:     "\n	-s		Slurp all documents into an array"
++//usage:     "\n	-n		Null input"
++//usage:     "\n	-e		Exit status 1 if result is false/null"
++
++#include "libbb.h"
++#include "json_write.h"
++#include <math.h>
++
++#if defined(BB_VENDOR_JQ) && defined(BB_VENDOR_YAML)
++#include "jv.h"
++#include "jq.h"
++#define YAML_DECLARE_STATIC
++#include "yaml.h"
++
++static const char *const yq_jq_prelude =
++	"def pick($ks): . as $in | reduce $ks[] as $k ({}; if ($in | has($k)) then .[$k] = $in[$k] else . end);"
++	"def omit($ks): reduce $ks[] as $k (.; del(.[$k]));"
++	"def strenv($k): ($ENV[$k] // \"\");";
++
++static jv scalar_str_to_jv(const char *v, size_t n, int force_str)
++{
++	if (force_str) return jv_string_sized(v, (int)n);
++	if (n == 0 || (n == 1 && v[0] == '~') || (n == 4 && (memcmp(v, "null", 4) == 0 || memcmp(v, "Null", 4) == 0 || memcmp(v, "NULL", 4) == 0)))
++		return jv_null();
++	if (n == 4 && (memcmp(v, "true", 4) == 0 || memcmp(v, "True", 4) == 0 || memcmp(v, "TRUE", 4) == 0))
++		return jv_true();
++	if (n == 5 && (memcmp(v, "false", 5) == 0 || memcmp(v, "False", 5) == 0 || memcmp(v, "FALSE", 5) == 0))
++		return jv_false();
++	if (n > 0 && n < 64 && (v[0] == '-' || v[0] == '+' || isdigit((unsigned char)v[0]))) {
++		char tmp[64];
++		memcpy(tmp, v, n);
++		tmp[n] = '\0';
++		int lead_zero_oct = (n > 1 && tmp[0] == '0' && isdigit((unsigned char)tmp[1]));
++		if (!lead_zero_oct) {
++			char *endp = NULL;
++			double d = strtod(tmp, &endp);
++			if (endp && *endp == '\0' && isfinite(d))
++				return jv_number(d);
++		}
++	}
++	return jv_string_sized(v, (int)n);
++}
++
++static jv yaml_node_to_jv(yaml_document_t *doc, int id)
++{
++	yaml_node_t *node = yaml_document_get_node(doc, id);
++	if (!node) return jv_null();
++	if (node->type == YAML_SCALAR_NODE)
++		return scalar_str_to_jv((const char *)node->data.scalar.value, node->data.scalar.length,
++			node->data.scalar.style != YAML_PLAIN_SCALAR_STYLE);
++	if (node->type == YAML_SEQUENCE_NODE) {
++		jv arr = jv_array();
++		for (yaml_node_item_t *it = node->data.sequence.items.start; it < node->data.sequence.items.top; it++)
++			arr = jv_array_append(arr, yaml_node_to_jv(doc, *it));
++		return arr;
++	}
++	jv obj = jv_object();
++	for (yaml_node_pair_t *p = node->data.mapping.pairs.start; p < node->data.mapping.pairs.top; p++) {
++		jv k = yaml_node_to_jv(doc, p->key);
++		jv v = yaml_node_to_jv(doc, p->value);
++		if (jv_get_kind(k) != JV_KIND_STRING)
++			k = jv_dump_string(k, 0);
++		obj = jv_object_set(obj, k, v);
++	}
++	return obj;
++}
++
++static int parse_yaml_docs(const char *buf, size_t len, jv *docs_out)
++{
++	yaml_parser_t parser;
++	if (!yaml_parser_initialize(&parser)) return -1;
++	yaml_parser_set_input_string(&parser, (const unsigned char *)buf, len);
++	jv docs = jv_array();
++	for (;;) {
++		yaml_document_t doc;
++		if (!yaml_parser_load(&parser, &doc)) {
++			bb_error_msg("yq: YAML parse error: %s (line %zu)",
++				parser.problem ? parser.problem : "invalid YAML",
++				parser.problem_mark.line + 1);
++			yaml_parser_delete(&parser);
++			jv_free(docs);
++			return -1;
++		}
++		yaml_node_t *root = yaml_document_get_root_node(&doc);
++		if (!root) { yaml_document_delete(&doc); break; }
++		docs = jv_array_append(docs, yaml_node_to_jv(&doc, 1));
++		yaml_document_delete(&doc);
++	}
++	yaml_parser_delete(&parser);
++	*docs_out = docs;
++	return 0;
++}
++
++static int parse_json_docs(const char *buf, size_t len, jv *docs_out)
++{
++	struct jv_parser *p = jv_parser_new(0);
++	jv_parser_set_buf(p, buf, (int)len, 0);
++	jv docs = jv_array();
++	jv v;
++	while (jv_is_valid(v = jv_parser_next(p)))
++		docs = jv_array_append(docs, v);
++	int err = 0;
++	if (jv_invalid_has_msg(jv_copy(v))) {
++		jv msg = jv_invalid_get_msg(v);
++		bb_error_msg("yq: JSON parse error: %s", jv_string_value(msg));
++		jv_free(msg);
++		err = -1;
++	} else {
++		jv_free(v);
++	}
++	jv_parser_free(p);
++	if (err) { jv_free(docs); return -1; }
++	*docs_out = docs;
++	return 0;
++}
++
++static jv parse_toml_val(const char *s, size_t n)
++{
++	while (n > 0 && (*s == ' ' || *s == '\t')) { s++; n--; }
++	while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r')) n--;
++	if (n >= 2 && s[0] == '"' && s[n - 1] == '"') {
++		jv j = jv_parse_sized(s, (int)n);
++		if (jv_is_valid(j)) return j;
++		jv_free(j);
++	}
++	if (n >= 2 && s[0] == '\'' && s[n - 1] == '\'')
++		return jv_string_sized(s + 1, (int)(n - 2));
++	if (n >= 2 && s[0] == '[' && s[n - 1] == ']') {
++		jv arr = jv_array();
++		const char *p = s + 1, *end = s + n - 1;
++		while (p < end) {
++			while (p < end && (*p == ' ' || *p == '\t' || *p == ',')) p++;
++			if (p >= end) break;
++			const char *st = p;
++			int in_q = 0;
++			while (p < end && (in_q || *p != ',')) {
++				if (*p == '"' || *p == '\'') in_q = (in_q == *p) ? 0 : (in_q ? in_q : *p);
++				p++;
++			}
++			arr = jv_array_append(arr, parse_toml_val(st, (size_t)(p - st)));
++		}
++		return arr;
++	}
++	return scalar_str_to_jv(s, n, 0);
++}
++
++static int parse_toml_docs(const char *buf, size_t len, jv *docs_out)
++{
++	jv root = jv_object();
++	char *section = xstrdup("");
++	size_t pos = 0;
++	while (pos < len) {
++		const char *nl = memchr(buf + pos, '\n', len - pos);
++		size_t ll = nl ? (size_t)(nl - (buf + pos)) : (len - pos);
++		const char *s = buf + pos;
++		pos = nl ? (size_t)(nl - buf) + 1 : len;
++		while (ll > 0 && (*s == ' ' || *s == '\t')) { s++; ll--; }
++		while (ll > 0 && (s[ll - 1] == ' ' || s[ll - 1] == '\t' || s[ll - 1] == '\r')) ll--;
++		if (ll == 0 || s[0] == '#') continue;
++		if (s[0] == '[' && s[ll - 1] == ']') {
++			free(section);
++			section = xstrndup(s + 1, ll - 2);
++			continue;
++		}
++		const char *eq = memchr(s, '=', ll);
++		if (!eq) continue;
++		const char *ke = eq;
++		while (ke > s && (ke[-1] == ' ' || ke[-1] == '\t')) ke--;
++		const char *vs = eq + 1, *ve = s + ll;
++		/* Strip trailing # comment outside quotes */
++		int in_q = 0;
++		for (const char *q = vs; q < ve; q++) {
++			if (*q == '"' || *q == '\'') in_q = (in_q == *q) ? 0 : (in_q ? in_q : *q);
++			else if (*q == '#' && !in_q) { ve = q; break; }
++		}
++		jv val = parse_toml_val(vs, (size_t)(ve - vs));
++		jv path = jv_array();
++		if (section[0]) {
++			char *sdup = xstrdup(section);
++			char *t = strtok(sdup, ".");
++			while (t) { path = jv_array_append(path, jv_string(t)); t = strtok(NULL, "."); }
++			free(sdup);
++		}
++		path = jv_array_append(path, jv_string_sized(s, (int)(ke - s)));
++		root = jv_setpath(root, path, val);
++	}
++	free(section);
++	*docs_out = jv_array_append(jv_array(), root);
++	return 0;
++}
++
++static int parse_delim_docs(const char *buf, size_t len, char sep, jv *docs_out)
++{
++	jv rows = jv_array();
++	char *hdr[64];
++	int nhdr = 0;
++	size_t pos = 0;
++	while (pos < len) {
++		const char *nl = memchr(buf + pos, '\n', len - pos);
++		size_t ll = nl ? (size_t)(nl - (buf + pos)) : (len - pos);
++		if (ll > 0 && buf[pos + ll - 1] == '\r') ll--;
++		const char *line = buf + pos;
++		pos = nl ? (size_t)(nl - buf) + 1 : len;
++		if (ll == 0) continue;
++		char *fs[64];
++		int nf = 0;
++		size_t i = 0;
++		while (i <= ll && nf < 64) {
++			const char *c = memchr(line + i, sep, ll - i);
++			size_t fl = c ? (size_t)(c - (line + i)) : (ll - i);
++			fs[nf++] = xstrndup(line + i, fl);
++			if (!c) break;
++			i += fl + 1;
++		}
++		if (nhdr == 0) {
++			for (int k = 0; k < nf; k++) hdr[k] = fs[k];
++			nhdr = nf;
++		} else {
++			jv obj = jv_object();
++			for (int k = 0; k < nf && k < nhdr; k++) {
++				obj = jv_object_set(obj, jv_string(hdr[k]), scalar_str_to_jv(fs[k], strlen(fs[k]), 0));
++				free(fs[k]);
++			}
++			rows = jv_array_append(rows, obj);
++		}
++	}
++	for (int k = 0; k < nhdr; k++) free(hdr[k]);
++	*docs_out = jv_array_append(jv_array(), rows);
++	return 0;
++}
++
++static int yaml_needs_quotes(const char *s, size_t n)
++{
++	if (n == 0) return 1;
++	if (s[0] == ' ' || s[n - 1] == ' ' || s[0] == '\t' || s[n - 1] == '\t') return 1;
++	if (strcmp(s, "true") == 0 || strcmp(s, "false") == 0 || strcmp(s, "null") == 0 ||
++	    strcmp(s, "True") == 0 || strcmp(s, "False") == 0 || strcmp(s, "Null") == 0 ||
++	    strcmp(s, "TRUE") == 0 || strcmp(s, "FALSE") == 0 || strcmp(s, "NULL") == 0 ||
++	    strcmp(s, "yes") == 0 || strcmp(s, "no") == 0 || strcmp(s, "~") == 0)
++		return 1;
++	if (strchr("-?:,[]{}#&*!|>'\"%@`", s[0])) return 1;
++	char *endp = NULL;
++	(void)strtod(s, &endp);
++	if (endp && *endp == '\0') return 1;
++	for (size_t i = 0; i < n; i++) {
++		unsigned char c = (unsigned char)s[i];
++		if (c < 0x20 || c == 0x7f || c == '\n' || c == '\r' || c == '#') return 1;
++		if (c == ':' && (i + 1 == n || s[i + 1] == ' ')) return 1;
++	}
++	return 0;
++}
++
++static void emit_yaml_str(FILE *fp, const char *s, size_t n)
++{
++	if (!yaml_needs_quotes(s, n)) fwrite(s, 1, n, fp);
++	else bb_json_write_str_n(fp, s, n);
++}
++
++static void emit_yaml_val(FILE *fp, jv v, int indent, int inline_first)
++{
++	jv_kind k = jv_get_kind(v);
++	if (k == JV_KIND_NULL) fputs("null\n", fp);
++	else if (k == JV_KIND_TRUE) fputs("true\n", fp);
++	else if (k == JV_KIND_FALSE) fputs("false\n", fp);
++	else if (k == JV_KIND_NUMBER) {
++		jv d = jv_dump_string(jv_copy(v), 0);
++		fputs(jv_string_value(d), fp); fputc('\n', fp); jv_free(d);
++	} else if (k == JV_KIND_STRING) {
++		emit_yaml_str(fp, jv_string_value(v), (size_t)jv_string_length_bytes(jv_copy(v)));
++		fputc('\n', fp);
++	} else if (k == JV_KIND_ARRAY) {
++		int len = jv_array_length(jv_copy(v));
++		if (len == 0) fputs("[]\n", fp);
++		else {
++			for (int i = 0; i < len; i++) {
++				if (!(i == 0 && inline_first))
++					for (int sp = 0; sp < indent; sp++) fputc(' ', fp);
++				jv el = jv_array_get(jv_copy(v), i);
++				jv_kind ek = jv_get_kind(el);
++				fputs("- ", fp);
++				if ((ek == JV_KIND_OBJECT && jv_object_length(jv_copy(el)) > 0) ||
++				    (ek == JV_KIND_ARRAY && jv_array_length(jv_copy(el)) > 0))
++					emit_yaml_val(fp, el, indent + 2, 1);
++				else
++					emit_yaml_val(fp, el, indent + 2, 0);
++			}
++		}
++	} else if (k == JV_KIND_OBJECT) {
++		int len = jv_object_length(jv_copy(v));
++		if (len == 0) fputs("{}\n", fp);
++		else {
++			int first = 1;
++			jv_object_foreach(v, key, val) {
++				if (!(first && inline_first))
++					for (int sp = 0; sp < indent; sp++) fputc(' ', fp);
++				first = 0;
++				emit_yaml_str(fp, jv_string_value(key), (size_t)jv_string_length_bytes(jv_copy(key)));
++				jv_kind vk = jv_get_kind(val);
++				if ((vk == JV_KIND_OBJECT && jv_object_length(jv_copy(val)) > 0) ||
++				    (vk == JV_KIND_ARRAY && jv_array_length(jv_copy(val)) > 0)) {
++					fputs(":\n", fp);
++					emit_yaml_val(fp, val, indent + 2, 0);
++				} else {
++					fputs(": ", fp);
++					emit_yaml_val(fp, val, indent + 2, 0);
++				}
++				jv_free(key);
++			}
++		}
++	}
++	jv_free(v);
++}
++
++static void emit_toml_val(FILE *fp, jv v, const char *section)
++{
++	if (jv_get_kind(v) != JV_KIND_OBJECT) {
++		jv d = jv_dump_string(v, 0);
++		fputs(jv_string_value(d), fp); fputc('\n', fp); jv_free(d);
++		return;
++	}
++	/* Emit scalar/array keys first, then sub-tables */
++	jv_object_foreach(v, key, val) {
++		if (jv_get_kind(val) != JV_KIND_OBJECT) {
++			jv d = jv_dump_string(val, 0);
++			fprintf(fp, "%s = %s\n", jv_string_value(key), jv_string_value(d));
++			jv_free(d);
++		} else {
++			jv_free(val);
++		}
++		jv_free(key);
++	}
++	jv_object_foreach(v, key, val) {
++		if (jv_get_kind(val) == JV_KIND_OBJECT) {
++			char *ns = section[0] ? xasprintf("%s.%s", section, jv_string_value(key)) : xstrdup(jv_string_value(key));
++			fprintf(fp, "\n[%s]\n", ns);
++			emit_toml_val(fp, val, ns);
++			free(ns);
++		} else {
++			jv_free(val);
++		}
++		jv_free(key);
++	}
++	jv_free(v);
++}
++
++static void emit_csv_val(FILE *fp, jv v, char sep)
++{
++	if (jv_get_kind(v) != JV_KIND_ARRAY) { emit_yaml_val(fp, v, 0, 0); return; }
++	int n = jv_array_length(jv_copy(v));
++	if (n == 0) { jv_free(v); return; }
++	jv first = jv_array_get(jv_copy(v), 0);
++	if (jv_get_kind(first) == JV_KIND_OBJECT) {
++		char *cols[64]; int nc = 0;
++		jv_object_foreach(first, k, val) {
++			if (nc < 64) cols[nc++] = xstrdup(jv_string_value(k));
++			jv_free(k); jv_free(val);
++		}
++		jv_free(first);
++		for (int c = 0; c < nc; c++) { if (c) fputc(sep, fp); fputs(cols[c], fp); }
++		fputc('\n', fp);
++		for (int i = 0; i < n; i++) {
++			jv row = jv_array_get(jv_copy(v), i);
++			for (int c = 0; c < nc; c++) {
++				if (c) fputc(sep, fp);
++				jv cell = jv_object_get(jv_copy(row), jv_string(cols[c]));
++				if (jv_get_kind(cell) == JV_KIND_STRING) fputs(jv_string_value(cell), fp);
++				else if (jv_get_kind(cell) != JV_KIND_NULL) { jv d = jv_dump_string(jv_copy(cell), 0); fputs(jv_string_value(d), fp); jv_free(d); }
++				jv_free(cell);
++			}
++			fputc('\n', fp);
++			jv_free(row);
++		}
++		for (int c = 0; c < nc; c++) free(cols[c]);
++	} else {
++		jv_free(first);
++		for (int i = 0; i < n; i++) {
++			if (i) fputc(sep, fp);
++			jv el = jv_array_get(jv_copy(v), i);
++			if (jv_get_kind(el) == JV_KIND_STRING) fputs(jv_string_value(el), fp);
++			else { jv d = jv_dump_string(jv_copy(el), 0); fputs(jv_string_value(d), fp); jv_free(d); }
++			jv_free(el);
++		}
++		fputc('\n', fp);
++	}
++	jv_free(v);
++}
++
++static void emit_props_val(FILE *fp, jv v, const char *prefix)
++{
++	jv_kind k = jv_get_kind(v);
++	if (k == JV_KIND_OBJECT) {
++		jv_object_foreach(v, key, val) {
++			char *np = prefix[0] ? xasprintf("%s.%s", prefix, jv_string_value(key)) : xstrdup(jv_string_value(key));
++			emit_props_val(fp, val, np);
++			free(np); jv_free(key);
++		}
++		jv_free(v);
++	} else if (k == JV_KIND_ARRAY) {
++		int n = jv_array_length(jv_copy(v));
++		for (int i = 0; i < n; i++) {
++			char *np = prefix[0] ? xasprintf("%s.%d", prefix, i) : xasprintf("%d", i);
++			emit_props_val(fp, jv_array_get(jv_copy(v), i), np);
++			free(np);
++		}
++		jv_free(v);
++	} else {
++		fprintf(fp, "%s = ", prefix);
++		if (k == JV_KIND_STRING) fputs(jv_string_value(v), fp);
++		else { jv d = jv_dump_string(jv_copy(v), 0); fputs(jv_string_value(d), fp); jv_free(d); }
++		fputc('\n', fp);
++		jv_free(v);
++	}
++}
++
++/* Comment-preserving fast path for simple `yq -i '.a.b = scalar' file.yml`.
++ * Returns 1 if applied in place (preserving comments/layout), 0 to fall back. */
++static int try_comment_preserving_update(const char *path, const char *orig, size_t len, const char *filter)
++{
++	/* Match `.k1.k2 = rhs` with simple identifier keys and scalar RHS */
++	const char *p = filter;
++	while (*p == ' ' || *p == '\t') p++;
++	if (*p != '.') return 0;
++	const char *eq = strchr(p, '=');
++	if (!eq || eq[1] == '=' || eq[-1] == '|' || eq[-1] == '+' || eq[-1] == '!') return 0;
++
++	char *keys[8];
++	int nkeys = 0;
++	const char *q = p;
++	while (q < eq && nkeys < 8) {
++		if (*q == '.') q++;
++		const char *ks = q;
++		while (q < eq && (isalnum((unsigned char)*q) || *q == '_' || *q == '-')) q++;
++		if (q == ks) break;
++		keys[nkeys++] = xstrndup(ks, (size_t)(q - ks));
++		while (q < eq && (*q == ' ' || *q == '\t')) q++;
++	}
++	if (nkeys == 0 || q != eq) { for (int k = 0; k < nkeys; k++) free(keys[k]); return 0; }
++
++	const char *rhs = eq + 1;
++	while (*rhs == ' ' || *rhs == '\t') rhs++;
++	jv rval = jv_parse(rhs);
++	if (!jv_is_valid(rval) || jv_get_kind(rval) == JV_KIND_OBJECT || jv_get_kind(rval) == JV_KIND_ARRAY) {
++		jv_free(rval);
++		for (int k = 0; k < nkeys; k++) free(keys[k]);
++		return 0;
++	}
++	char *rendered;
++	if (jv_get_kind(rval) == JV_KIND_STRING) {
++		const char *sv = jv_string_value(rval);
++		size_t sl = (size_t)jv_string_length_bytes(jv_copy(rval));
++		if (!yaml_needs_quotes(sv, sl)) rendered = xstrndup(sv, sl);
++		else { jv d = jv_dump_string(jv_copy(rval), 0); rendered = xstrdup(jv_string_value(d)); jv_free(d); }
++	} else {
++		jv d = jv_dump_string(jv_copy(rval), 0);
++		rendered = xstrdup(jv_string_value(d));
++		jv_free(d);
++	}
++	jv_free(rval);
++
++	/* Scan original YAML lines tracking indentation stack */
++	int ind_stack[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
++	int matched_depth = 0;
++	size_t target_s = 0, target_e = 0;
++	int found = 0;
++	size_t pos = 0;
++	while (pos < len) {
++		const char *nl = memchr(orig + pos, '\n', len - pos);
++		size_t ll = nl ? (size_t)(nl - (orig + pos)) : (len - pos);
++		const char *line = orig + pos;
++		size_t ind = 0;
++		while (ind < ll && line[ind] == ' ') ind++;
++		if (ind < ll && line[ind] != '#' && line[ind] != '-') {
++			while (matched_depth > 0 && (int)ind <= ind_stack[matched_depth - 1])
++				matched_depth--;
++			const char *colon = memchr(line + ind, ':', ll - ind);
++			if (colon && matched_depth < nkeys) {
++				size_t kl = (size_t)(colon - (line + ind));
++				if (strlen(keys[matched_depth]) == kl && memcmp(line + ind, keys[matched_depth], kl) == 0) {
++					if (matched_depth == nkeys - 1) {
++						/* Replace value after ':' while preserving any trailing # comment */
++						size_t vs = (size_t)(colon - orig) + 1;
++						while (vs < pos + ll && orig[vs] == ' ') vs++;
++						size_t ve = pos + ll;
++						if (ve > vs && orig[ve - 1] == '\r') ve--;
++						const char *cmt = memchr(orig + vs, '#', ve - vs);
++						if (cmt) {
++							ve = (size_t)(cmt - orig);
++							while (ve > vs && orig[ve - 1] == ' ') ve--;
++						}
++						target_s = vs; target_e = ve; found = 1;
++						break;
++					} else {
++						ind_stack[matched_depth++] = (int)ind;
++					}
++				}
++			}
++		}
++		pos = nl ? (size_t)(nl - orig) + 1 : len;
++	}
++	for (int k = 0; k < nkeys; k++) free(keys[k]);
++	if (!found) { free(rendered); return 0; }
++
++	char *tmp = xasprintf("%s.yq.XXXXXX", path);
++	int tfd = mkstemp(tmp);
++	if (tfd >= 0) {
++		struct stat st;
++		if (stat(path, &st) == 0) fchmod(tfd, st.st_mode & 07777);
++		full_write(tfd, orig, target_s);
++		full_write(tfd, rendered, strlen(rendered));
++		full_write(tfd, orig + target_e, len - target_e);
++		close(tfd);
++		xrename(tmp, path);
++	}
++	free(tmp);
++	free(rendered);
++	return 1;
++}
++
++static int parse_ini_docs(const char *buf, size_t len, jv *docs_out)
++{
++	return parse_toml_docs(buf, len, docs_out);
++}
++
++static jv xml_unescape_str(const char *s, size_t n)
++{
++	char *out = xmalloc(n + 1);
++	size_t o = 0;
++	for (size_t i = 0; i < n; ) {
++		if (s[i] == '&') {
++			if (i + 5 <= n && memcmp(s + i, "&amp;", 5) == 0) { out[o++] = '&'; i += 5; continue; }
++			if (i + 4 <= n && memcmp(s + i, "&lt;", 4) == 0) { out[o++] = '<'; i += 4; continue; }
++			if (i + 4 <= n && memcmp(s + i, "&gt;", 4) == 0) { out[o++] = '>'; i += 4; continue; }
++			if (i + 6 <= n && memcmp(s + i, "&quot;", 6) == 0) { out[o++] = '"'; i += 6; continue; }
++			if (i + 6 <= n && memcmp(s + i, "&apos;", 6) == 0) { out[o++] = '\''; i += 6; continue; }
++		}
++		out[o++] = s[i++];
++	}
++	out[o] = '\0';
++	jv v = jv_string_sized(out, (int)o);
++	free(out);
++	return v;
++}
++
++static jv parse_xml_elem(const char **pp, const char *end)
++{
++	while (*pp < end && isspace((unsigned char)**pp)) (*pp)++;
++	if (*pp >= end || **pp != '<') return jv_invalid();
++	if (*pp + 1 < end && ((*pp)[1] == '?' || (*pp)[1] == '!')) {
++		const char *gt = memchr(*pp, '>', (size_t)(end - *pp));
++		*pp = gt ? gt + 1 : end;
++		return parse_xml_elem(pp, end);
++	}
++	(*pp)++; /* skip '<' */
++	const char *ts = *pp;
++	while (*pp < end && !isspace((unsigned char)**pp) && **pp != '>' && **pp != '/') (*pp)++;
++	char *tag = xstrndup(ts, (size_t)(*pp - ts));
++	jv body = jv_object();
++	/* Attributes */
++	while (*pp < end && **pp != '>' && **pp != '/') {
++		while (*pp < end && isspace((unsigned char)**pp)) (*pp)++;
++		if (*pp >= end || **pp == '>' || **pp == '/') break;
++		const char *as = *pp;
++		while (*pp < end && **pp != '=' && !isspace((unsigned char)**pp) && **pp != '>') (*pp)++;
++		char *ak = xasprintf("+@%.*s", (int)(*pp - as), as);
++		while (*pp < end && (**pp == '=' || isspace((unsigned char)**pp))) (*pp)++;
++		if (*pp < end && (**pp == '"' || **pp == '\'')) {
++			char q = *(*pp)++;
++			const char *vs = *pp;
++			while (*pp < end && **pp != q) (*pp)++;
++			body = jv_object_set(body, jv_string(ak), jv_string_sized(vs, (int)(*pp - vs)));
++			if (*pp < end) (*pp)++;
++		}
++		free(ak);
++	}
++	int self_close = 0;
++	if (*pp < end && **pp == '/') { self_close = 1; (*pp)++; }
++	if (*pp < end && **pp == '>') (*pp)++;
++	if (!self_close) {
++		int has_child = 0;
++		const char *txt_s = *pp;
++		while (*pp < end) {
++			if (**pp == '<') {
++				if (*pp + 1 < end && (*pp)[1] == '/') {
++					const char *txt_e = *pp;
++					const char *gt = memchr(*pp, '>', (size_t)(end - *pp));
++					*pp = gt ? gt + 1 : end;
++					if (!has_child) {
++						while (txt_s < txt_e && isspace((unsigned char)*txt_s)) txt_s++;
++						while (txt_e > txt_s && isspace((unsigned char)txt_e[-1])) txt_e--;
++						if (jv_object_length(jv_copy(body)) == 0) {
++							jv_free(body);
++							body = xml_unescape_str(txt_s, (size_t)(txt_e - txt_s));
++						} else if (txt_e > txt_s) {
++							body = jv_object_set(body, jv_string("+content"), xml_unescape_str(txt_s, (size_t)(txt_e - txt_s)));
++						}
++					}
++					break;
++				}
++				jv ch = parse_xml_elem(pp, end);
++				if (jv_is_valid(ch)) {
++					has_child = 1;
++					jv_object_foreach(ch, ck, cv) {
++						jv ex = jv_object_get(jv_copy(body), jv_copy(ck));
++						if (jv_get_kind(ex) == JV_KIND_ARRAY) {
++							body = jv_object_set(body, ck, jv_array_append(ex, cv));
++						} else if (jv_is_valid(ex)) {
++							jv arr = jv_array_append(jv_array_append(jv_array(), ex), cv);
++							body = jv_object_set(body, ck, arr);
++						} else {
++							jv_free(ex);
++							body = jv_object_set(body, ck, cv);
++						}
++					}
++					jv_free(ch);
++				}
++			} else (*pp)++;
++		}
++	}
++	jv wrap = jv_object_set(jv_object(), jv_string(tag), body);
++	free(tag);
++	return wrap;
++}
++
++static int parse_xml_docs(const char *buf, size_t len, jv *docs_out)
++{
++	const char *p = buf;
++	jv root = parse_xml_elem(&p, buf + len);
++	if (!jv_is_valid(root)) root = jv_object();
++	*docs_out = jv_array_append(jv_array(), root);
++	return 0;
++}
++
++static void emit_xml_val(FILE *fp, const char *tag, jv v, int indent)
++{
++	for (int s = 0; s < indent; s++) fputc(' ', fp);
++	jv_kind k = jv_get_kind(v);
++	if (k == JV_KIND_OBJECT) {
++		fprintf(fp, "<%s", tag);
++		int has_children = 0;
++		jv content = jv_invalid();
++		jv_object_foreach(v, key, val) {
++			const char *ks = jv_string_value(key);
++			if (ks[0] == '+' && ks[1] == '@') {
++				fprintf(fp, " %s=\"%s\"", ks + 2, jv_get_kind(val) == JV_KIND_STRING ? jv_string_value(val) : "");
++				jv_free(val);
++			} else if (strcmp(ks, "+content") == 0) {
++				jv_free(content);
++				content = val;
++			} else {
++				has_children = 1;
++				jv_free(val);
++			}
++			jv_free(key);
++		}
++		if (!has_children && !jv_is_valid(content)) {
++			fputs("/>\n", fp);
++		} else if (!has_children) {
++			fputc('>', fp);
++			if (jv_get_kind(content) == JV_KIND_STRING) fputs(jv_string_value(content), fp);
++			fprintf(fp, "</%s>\n", tag);
++		} else {
++			fputs(">\n", fp);
++			jv_object_foreach(v, key, val) {
++				const char *ks = jv_string_value(key);
++				if ((ks[0] == '+' && ks[1] == '@') || strcmp(ks, "+content") == 0) {
++					jv_free(val);
++				} else if (jv_get_kind(val) == JV_KIND_ARRAY) {
++					int an = jv_array_length(jv_copy(val));
++					for (int i = 0; i < an; i++)
++						emit_xml_val(fp, ks, jv_array_get(jv_copy(val), i), indent + 2);
++					jv_free(val);
++				} else {
++					emit_xml_val(fp, ks, val, indent + 2);
++				}
++				jv_free(key);
++			}
++			for (int s = 0; s < indent; s++) fputc(' ', fp);
++			fprintf(fp, "</%s>\n", tag);
++		}
++		jv_free(content);
++	} else {
++		fprintf(fp, "<%s>", tag);
++		if (k == JV_KIND_STRING) fputs(jv_string_value(v), fp);
++		else { jv d = jv_dump_string(jv_copy(v), 0); fputs(jv_string_value(d), fp); jv_free(d); }
++		fprintf(fp, "</%s>\n", tag);
++	}
++	jv_free(v);
++}
++
++static int parse_docs_by_fmt(const char *in_fmt, const char *buf, size_t len, jv *docs)
++{
++	if (strcmp(in_fmt, "json") == 0 || strcmp(in_fmt, "j") == 0) return parse_json_docs(buf, len, docs);
++	if (strcmp(in_fmt, "toml") == 0 || strcmp(in_fmt, "t") == 0) return parse_toml_docs(buf, len, docs);
++	if (strcmp(in_fmt, "ini") == 0) return parse_ini_docs(buf, len, docs);
++	if (strcmp(in_fmt, "xml") == 0 || strcmp(in_fmt, "x") == 0) return parse_xml_docs(buf, len, docs);
++	if (strcmp(in_fmt, "csv") == 0) return parse_delim_docs(buf, len, ',', docs);
++	if (strcmp(in_fmt, "tsv") == 0) return parse_delim_docs(buf, len, '\t', docs);
++	return parse_yaml_docs(buf, len, docs);
++}
++
++int yq_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int yq_main(int argc, char **argv)
++{
++	int raw = 0, compact = 0, slurp = 0, null_in = 0, exit_status = 0, inplace = 0;
++	const char *in_fmt = "yaml", *out_fmt = "yaml";
++	int i = 1;
++
++	if (i < argc && (strcmp(argv[i], "eval") == 0 || strcmp(argv[i], "e") == 0)) i++;
++	else if (i < argc && (strcmp(argv[i], "eval-all") == 0 || strcmp(argv[i], "ea") == 0)) { slurp = 1; i++; }
++
++	for (; i < argc; i++) {
++		const char *a = argv[i];
++		if (strcmp(a, "--") == 0) { i++; break; }
++		if (strcmp(a, "-r") == 0 || strcmp(a, "--raw-output") == 0) raw = 1;
++		else if (strcmp(a, "-c") == 0 || strcmp(a, "--compact-output") == 0) { compact = 1; out_fmt = "json"; }
++		else if (strcmp(a, "-j") == 0 || strcmp(a, "--json") == 0) out_fmt = "json";
++		else if (strcmp(a, "-s") == 0 || strcmp(a, "--slurp") == 0) slurp = 1;
++		else if (strcmp(a, "-n") == 0 || strcmp(a, "--null-input") == 0) null_in = 1;
++		else if (strcmp(a, "-e") == 0 || strcmp(a, "--exit-status") == 0) exit_status = 1;
++		else if (strcmp(a, "-i") == 0 || strcmp(a, "--inplace") == 0) inplace = 1;
++		else if (strcmp(a, "-o") == 0 || strcmp(a, "--output-format") == 0) { if (i + 1 < argc) out_fmt = argv[++i]; }
++		else if (strncmp(a, "-o=", 3) == 0) out_fmt = a + 3;
++		else if (strncmp(a, "--output-format=", 16) == 0) out_fmt = a + 16;
++		else if (strcmp(a, "-p") == 0 || strcmp(a, "--input-format") == 0) { if (i + 1 < argc) in_fmt = argv[++i]; }
++		else if (strncmp(a, "-p=", 3) == 0) in_fmt = a + 3;
++		else if (strncmp(a, "--input-format=", 15) == 0) in_fmt = a + 15;
++		else if (strcmp(a, "-P") == 0 || strcmp(a, "--prettyPrint") == 0 || strcmp(a, "-M") == 0 || strcmp(a, "--no-colors") == 0) { }
++		else if (strcmp(a, "-V") == 0 || strcmp(a, "--version") == 0) { puts("yq (busybox-static, libyaml + libjq 1.7.1)"); return 0; }
++		else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) bb_show_usage();
++		else if (a[0] == '-' && a[1] != '\0' && !strchr(a, '.')) {
++			for (const char *f = a + 1; *f; f++) {
++				if (*f == 'r') raw = 1;
++				else if (*f == 'c') { compact = 1; out_fmt = "json"; }
++				else if (*f == 'j') out_fmt = "json";
++				else if (*f == 's') slurp = 1;
++				else if (*f == 'n') null_in = 1;
++				else if (*f == 'e') exit_status = 1;
++				else if (*f == 'i') inplace = 1;
++				else if (*f == 'P' || *f == 'M') { }
++				else bb_error_msg_and_die("yq: unknown option -%c", *f);
++			}
++		} else break;
++	}
++
++	const char *filter = (i < argc) ? argv[i++] : ".";
++	if (i == argc && access(filter, R_OK) == 0 && filter[0] != '.') { i--; filter = "."; }
++
++	/* Fast comment-preserving in-place edit for simple YAML leaf assignments */
++	if (inplace && strcmp(in_fmt, "yaml") == 0 && strcmp(out_fmt, "yaml") == 0 && i < argc && strcmp(argv[i], "-") != 0) {
++		int fd = open(argv[i], O_RDONLY);
++		if (fd >= 0) {
++			size_t flen = 0;
++			char *fbuf = bb_read_fd_all(fd, 16 * 1024 * 1024, &flen);
++			close(fd);
++			if (fbuf) {
++				int done = try_comment_preserving_update(argv[i], fbuf, flen, filter);
++				free(fbuf);
++				if (done) return 0;
++			}
++		}
++	}
++
++	char *full_filter = xasprintf("%s %s", yq_jq_prelude, filter);
++	jq_state *jq = jq_init();
++	if (!jq_compile(jq, full_filter)) { free(full_filter); jq_teardown(&jq); return 3; }
++	free(full_filter);
++
++	jv all_docs = jv_array();
++	const char *first_file = (i < argc) ? argv[i] : NULL;
++	if (null_in) {
++		all_docs = jv_array_append(all_docs, jv_null());
++	} else if (i >= argc) {
++		size_t len = 0;
++		char *buf = bb_read_fd_all(STDIN_FILENO, 64 * 1024 * 1024, &len);
++		if (!buf) { jq_teardown(&jq); jv_free(all_docs); return 1; }
++		jv docs;
++		int pr = parse_docs_by_fmt(in_fmt, buf, len, &docs);
++		free(buf);
++		if (pr != 0) { jq_teardown(&jq); jv_free(all_docs); return 1; }
++		jv_free(all_docs);
++		all_docs = docs;
++	} else {
++		for (; i < argc; i++) {
++			int fd = strcmp(argv[i], "-") == 0 ? STDIN_FILENO : open(argv[i], O_RDONLY);
++			if (fd < 0) { bb_perror_msg("yq: %s", argv[i]); jq_teardown(&jq); jv_free(all_docs); return 1; }
++			size_t len = 0;
++			char *buf = bb_read_fd_all(fd, 64 * 1024 * 1024, &len);
++			if (fd != STDIN_FILENO) close(fd);
++			if (!buf) { jq_teardown(&jq); jv_free(all_docs); return 1; }
++			jv docs;
++			int pr = parse_docs_by_fmt(in_fmt, buf, len, &docs);
++			free(buf);
++			if (pr != 0) { jq_teardown(&jq); jv_free(all_docs); return 1; }
++			int dn = jv_array_length(jv_copy(docs));
++			for (int k = 0; k < dn; k++)
++				all_docs = jv_array_append(all_docs, jv_array_get(jv_copy(docs), k));
++			jv_free(docs);
++		}
++	}
++
++	FILE *outfp = stdout;
++	char *tmp_path = NULL;
++	if (inplace && first_file && strcmp(first_file, "-") != 0) {
++		tmp_path = xasprintf("%s.yq.XXXXXX", first_file);
++		int tfd = mkstemp(tmp_path);
++		if (tfd < 0) bb_perror_msg_and_die("yq: %s", tmp_path);
++		struct stat st;
++		if (stat(first_file, &st) == 0) fchmod(tfd, st.st_mode & 07777);
++		outfp = fdopen(tfd, "wb");
++	}
++
++	int n_inputs = slurp ? 1 : jv_array_length(jv_copy(all_docs));
++	int emitted = 0, last_falsy = 1, rc = 0;
++	for (int idx = 0; idx < n_inputs; idx++) {
++		jv inp = slurp ? jv_copy(all_docs) : jv_array_get(jv_copy(all_docs), idx);
++		jq_start(jq, inp, 0);
++		jv res;
++		while (jv_is_valid(res = jq_next(jq))) {
++			jv_kind rk = jv_get_kind(res);
++			last_falsy = (rk == JV_KIND_NULL || rk == JV_KIND_FALSE);
++			if (strcmp(out_fmt, "json") == 0 || strcmp(out_fmt, "j") == 0) {
++				if (raw && rk == JV_KIND_STRING) {
++					fwrite(jv_string_value(res), 1, (size_t)jv_string_length_bytes(jv_copy(res)), outfp);
++					fputc('\n', outfp);
++				} else {
++					int flags = compact ? 0 : (JV_PRINT_PRETTY | JV_PRINT_SPACE1);
++					jv d = jv_dump_string(jv_copy(res), flags);
++					fputs(jv_string_value(d), outfp); fputc('\n', outfp); jv_free(d);
++				}
++				jv_free(res);
++			} else if (strcmp(out_fmt, "props") == 0 || strcmp(out_fmt, "p") == 0) {
++				emit_props_val(outfp, res, "");
++			} else if (strcmp(out_fmt, "toml") == 0 || strcmp(out_fmt, "t") == 0 || strcmp(out_fmt, "ini") == 0) {
++				emit_toml_val(outfp, res, "");
++			} else if (strcmp(out_fmt, "xml") == 0 || strcmp(out_fmt, "x") == 0) {
++				if (rk == JV_KIND_OBJECT && jv_object_length(jv_copy(res)) == 1) {
++					jv_object_foreach(res, k, v) { emit_xml_val(outfp, jv_string_value(k), v, 0); jv_free(k); }
++					jv_free(res);
++				} else {
++					emit_xml_val(outfp, "root", res, 0);
++				}
++			} else if (strcmp(out_fmt, "csv") == 0) {
++				emit_csv_val(outfp, res, ',');
++			} else if (strcmp(out_fmt, "tsv") == 0) {
++				emit_csv_val(outfp, res, '\t');
++			} else {
++				if (emitted > 0) fputs("---\n", outfp);
++				if (raw && rk == JV_KIND_STRING) {
++					fwrite(jv_string_value(res), 1, (size_t)jv_string_length_bytes(jv_copy(res)), outfp);
++					fputc('\n', outfp);
++					jv_free(res);
++				} else {
++					emit_yaml_val(outfp, res, 0, 0);
++				}
++			}
++			emitted++;
++		}
++		if (jv_invalid_has_msg(jv_copy(res))) {
++			jv msg = jv_invalid_get_msg(res);
++			bb_error_msg("yq: %s", jv_string_value(msg));
++			jv_free(msg);
++			rc = 5;
++		} else {
++			jv_free(res);
++		}
++	}
++
++	jv_free(all_docs);
++	jq_teardown(&jq);
++
++	if (tmp_path) {
++		fclose(outfp);
++		if (rc == 0) xrename(tmp_path, first_file);
++		else unlink(tmp_path);
++		free(tmp_path);
++	}
++
++	if (rc == 0 && exit_status && (emitted == 0 || last_falsy))
++		return 1;
++	return rc;
++}
++#else
++int yq_main(int argc UNUSED_PARAM, char **argv UNUSED_PARAM) MAIN_EXTERNALLY_VISIBLE;
++int yq_main(int argc UNUSED_PARAM, char **argv UNUSED_PARAM)
++{
++	bb_simple_error_msg_and_die("yq requires embedded libjq and libyaml");
++}
++#endif
+diff --git a/miscutils/ninja_applet.c b/miscutils/ninja_applet.c
+new file mode 100644
+--- /dev/null
++++ b/miscutils/ninja_applet.c
+@@ -0,0 +1,45 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * ninja - ninja-compatible build tool backed by embedded samurai 1.2 (ISC/MIT).
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config NINJA
++//config:	bool "ninja (samurai ninja-compatible build tool)"
++//config:	default n
++//config:	help
++//config:	  Ninja-compatible build runner powered by michaelforney/samurai 1.2
++//config:	  (ISC/MIT pure C99). Supports -C, -f, -j, -k, -n, -v, -t, -d, -w.
++
++//applet:IF_NINJA(APPLET(ninja, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_NINJA) += ninja_applet.o
++
++//usage:#define ninja_trivial_usage
++//usage:       "[-C DIR] [-f FILE] [-j N] [-k N] [-nv] [-t TOOL] [TARGETS...]"
++//usage:#define ninja_full_usage "\n\n"
++//usage:       "Ninja-compatible build tool (samurai 1.2)\n"
++//usage:     "\n	-C DIR		Change to DIR before doing anything"
++//usage:     "\n	-f FILE		Specify build file (default: build.ninja)"
++//usage:     "\n	-j N		Run N jobs in parallel"
++//usage:     "\n	-k N		Keep going until N jobs fail"
++//usage:     "\n	-n		Dry run"
++//usage:     "\n	-v		Show all command lines while building"
++//usage:     "\n	-t TOOL		Run a subtool (clean, compdb, commands, deps, graph, query, targets)"
++
++#include "libbb.h"
++
++#ifdef BB_VENDOR_SAMURAI
++extern int bb_samu_main(int argc, char **argv);
++#endif
++
++int ninja_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int ninja_main(int argc, char **argv)
++{
++#ifdef BB_VENDOR_SAMURAI
++	return bb_samu_main(argc, argv);
++#else
++	(void)argc; (void)argv;
++	bb_simple_error_msg_and_die("ninja requires embedded samurai");
++#endif
++}

@@ -137,10 +137,12 @@ cat <<EOF > "$T/reqs.ndjson"
 {"id":4,"code":"return bb.readfile('f.txt')"}
 {"id":5,"code":"error('boom')"}
 not valid json
-{"id":6,"code":"return bb.sha256('abc')"}
+{"id":6,"code":"local t = {}; t.self = t; return t"}
+{"id":7,"code":"local t = {v=1}; for i=1,55 do t = {c=t} end; return #bb.json_encode(t) > 200"}
+{"id":8,"code":"return bb.sha256('abc')"}
 EOF
 "$BB" lua --server < "$T/reqs.ndjson" > "$T/resps.ndjson"
-ck "lua --server returned 7 lines" "7" "$("$BB" wc -l < "$T/resps.ndjson" | "$BB" tr -d ' ')"
+ck "lua --server returned 9 lines" "9" "$("$BB" wc -l < "$T/resps.ndjson" | "$BB" tr -d ' ')"
 L1=$("$BB" sed -n '1p' "$T/resps.ndjson")
 L2=$("$BB" sed -n '2p' "$T/resps.ndjson")
 L3=$("$BB" sed -n '3p' "$T/resps.ndjson")
@@ -148,6 +150,8 @@ L4=$("$BB" sed -n '4p' "$T/resps.ndjson")
 L5=$("$BB" sed -n '5p' "$T/resps.ndjson")
 L6=$("$BB" sed -n '6p' "$T/resps.ndjson")
 L7=$("$BB" sed -n '7p' "$T/resps.ndjson")
+L8=$("$BB" sed -n '8p' "$T/resps.ndjson")
+L9=$("$BB" sed -n '9p' "$T/resps.ndjson")
 ck "req 1 ok + result.a" "true|99" "$(printf '%s' "$L1" | "$BB" json -g .ok)|$(printf '%s' "$L1" | "$BB" json -g .result.a)"
 ck "req 1 stdout captured" "$(printf 'hi\t2')" "$(printf '%s' "$L1" | "$BB" json -g .stdout)"
 ck "req 2 _ENV isolated (x == nil)" "true" "$(printf '%s' "$L2" | "$BB" json -g .result)"
@@ -155,7 +159,9 @@ ck "req 3 cwd override works" "hello_sub" "$(printf '%s' "$L3" | "$BB" json -g .
 ck "req 4 cwd restored (f.txt nil)" "null" "$(printf '%s' "$L4" | "$BB" json -g .result)"
 ck "req 5 runtime error ok=false" "false" "$(printf '%s' "$L5" | "$BB" json -g .ok)"
 ck "req 6 invalid JSON ok=false" "false" "$(printf '%s' "$L6" | "$BB" json -g .ok)"
-ck "req 7 recovers after errors + hw sha256" "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" "$(printf '%s' "$L7" | "$BB" json -g .result)"
+ck "req 7 cyclic table caught cleanly (no crash)" "false" "$(printf '%s' "$L7" | "$BB" json -g .ok)"
+ck "req 8 55-level nested table encodes cleanly" "true" "$(printf '%s' "$L8" | "$BB" json -g .result)"
+ck "req 9 recovers after errors + hw sha256" "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" "$(printf '%s' "$L9" | "$BB" json -g .result)"
 
 echo
 echo "========================================"

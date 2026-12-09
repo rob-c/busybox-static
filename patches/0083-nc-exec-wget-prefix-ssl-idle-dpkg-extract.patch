@@ -1,0 +1,991 @@
+--- a/archival/dpkg.c
++++ b/archival/dpkg.c
+@@ -41,7 +41,7 @@
+ //kbuild:lib-$(CONFIG_DPKG) += dpkg.o
+ 
+ //usage:#define dpkg_trivial_usage
+-//usage:       IF_LONG_OPTS("-i|P|r|--unpack|--configure [--force-OPT]")IF_NOT_LONG_OPTS("-i|P|r|u|C [-F OPT]")" PACKAGE | -l [PATTERN]"
++//usage:       IF_LONG_OPTS("-i|P|r|--unpack|--configure [--force-OPT]")IF_NOT_LONG_OPTS("-i|P|r|u|C [-F OPT]")" PACKAGE | -x|X PACKAGE DIR | -l [PATTERN]"
+ //usage:#define dpkg_full_usage "\n\n"
+ //usage:       "Manage Debian packages\n"
+ //usage:	IF_LONG_OPTS(
+@@ -50,6 +50,8 @@
+ //usage:     "\n	-r,--remove	Remove all but configuration files of PACKAGE"
+ //usage:     "\n	--unpack	Unpack PACKAGE.deb relative to /, don't configure"
+ //usage:     "\n	--configure	Configure unpacked PACKAGE"
++//usage:     "\n	-x,--extract	Extract PACKAGE.deb files into DIR"
++//usage:     "\n	-X,--vextract	Verbose extract of PACKAGE.deb files into DIR"
+ //usage:     "\n	--force-depends	Ignore dependency problems"
+ //usage:     "\n	--force-confnew	Overwrite existing config files when installing"
+ //usage:     "\n	--force-confold	Keep old config files when installing"
+@@ -61,6 +63,8 @@
+ //usage:     "\n	-r		Remove all but configuration files of PACKAGE"
+ //usage:     "\n	-u		Unpack PACKAGE.deb relative to /, don't configure"
+ //usage:     "\n	-C		Configure unpacked PACKAGE"
++//usage:     "\n	-x		Extract PACKAGE.deb files into DIR"
++//usage:     "\n	-X		Verbose extract of PACKAGE.deb files into DIR"
+ //usage:     "\n	-F depends	Ignore dependency problems"
+ //usage:     "\n	-F confnew	Overwrite existing config files when installing"
+ //usage:     "\n	-F confold	Keep old config files when installing"
+@@ -1642,23 +1646,18 @@
+ 
+ static void FAST_FUNC data_extract_all_prefix(archive_handle_t *archive_handle)
+ {
+-	char *name_ptr = archive_handle->file_header->name;
++	const char *name_ptr = skip_unsafe_prefix(archive_handle->file_header->name);
+ 
+-	/* Skip all leading "/" */
+-	while (*name_ptr == '/')
+-		name_ptr++;
+-	/* Skip all leading "./" and "../" */
+-	while (name_ptr[0] == '.') {
+-		if (name_ptr[1] == '.')
+-			name_ptr++;
+-		if (name_ptr[1] != '/')
+-			break;
++	/* Also skip any leading "./" segments */
++	while (name_ptr[0] == '.' && name_ptr[1] == '/')
+ 		name_ptr += 2;
+-	}
+ 
+ 	if (name_ptr[0] != '\0') {
++		unsigned saved_flags = archive_handle->ah_flags;
+ 		archive_handle->file_header->name = xasprintf("%s%s", archive_handle->dpkg__buffer, name_ptr);
++		archive_handle->ah_flags |= ARCHIVE_ALLOW_UNSAFE_NAME;
+ 		data_extract_all(archive_handle);
++		archive_handle->ah_flags = saved_flags;
+ 		if (fnmatch("*.dpkg-new", archive_handle->file_header->name, 0) == 0) {
+ 			/* remove .dpkg-new suffix */
+ 			archive_handle->file_header->name[strlen(archive_handle->file_header->name) - 9] = '\0';
+@@ -1674,12 +1673,14 @@
+ 	OPT_purge                = (1 << 3),
+ 	OPT_remove               = (1 << 4),
+ 	OPT_unpack               = (1 << 5),
+-	OPTMASK_cmd              = (1 << 6) - 1,
++	OPT_extract              = (1 << 6),
++	OPT_vextract             = (1 << 7),
++	OPTMASK_cmd              = (1 << 8) - 1,
+ 	/* Options */
+-	OPT_force                = (1 << 6),
+-	OPT_force_ignore_depends = (1 << 7),
+-	OPT_force_confnew        = (1 << 8),
+-	OPT_force_confold        = (1 << 9),
++	OPT_force                = (1 << 8),
++	OPT_force_ignore_depends = (1 << 9),
++	OPT_force_confnew        = (1 << 10),
++	OPT_force_confold        = (1 << 11),
+ };
+ 
+ static void unpack_package(deb_file_t *deb_file)
+@@ -1812,6 +1813,8 @@
+ 		"purge\0"          No_argument        "P"
+ 		"remove\0"         No_argument        "r"
+ 		"unpack\0"         No_argument        "u"
++		"extract\0"        No_argument        "x"
++		"vextract\0"       No_argument        "X"
+ 		"force-depends\0"  No_argument        "\xff"
+ 		"force-confnew\0"  No_argument        "\xfe"
+ 		"force-confold\0"  No_argument        "\xfd"
+@@ -1842,7 +1845,7 @@
+ 	//"edge_t:%u\ncommon_node_t:%u\nstatus_node_t:%u\ndeb_file_t:%u",
+ 	//sizeof(edge_t), sizeof(common_node_t), sizeof(status_node_t), sizeof(deb_file_t));
+ 
+-	opt = getopt32long(argv, "CilPruF:", dpkg_longopts, &str_f);
++	opt = getopt32long(argv, "CilPruxXF:", dpkg_longopts, &str_f);
+ 	argv += optind;
+ 	//if (opt & OPT_configure) ... // -C
+ 	if (opt & OPT_force) { // -F (--force in official dpkg)
+@@ -1865,6 +1868,25 @@
+ 	 || ((opt & OPTMASK_cmd) & ((opt & OPTMASK_cmd)-1)) /* more than one cmd */
+ 	) {
+ 		bb_show_usage();
++	}
++
++	/* -x / -X: plain extract of data.tar.* into DIR (no /var/lib/dpkg needed) */
++	if (opt & (OPT_extract | OPT_vextract)) {
++		archive_handle_t *ar_handle;
++		if (!argv[0] || !argv[1] || argv[2])
++			bb_show_usage();
++		ar_handle = init_archive_deb_ar(argv[0]);
++		init_archive_deb_data(ar_handle);
++		if (opt & OPT_vextract)
++			ar_handle->dpkg__sub_archive->action_header = header_list;
++		ar_handle->dpkg__sub_archive->action_data = data_extract_all;
++		ar_handle->dpkg__sub_archive->ah_flags |= ARCHIVE_CREATE_LEADING_DIRS;
++		mkdir(argv[1], 0777);
++		xchdir(argv[1]);
++		unpack_ar_archive(ar_handle);
++		if (ENABLE_FEATURE_CLEAN_UP)
++			close(ar_handle->src_fd);
++		return EXIT_SUCCESS;
+ 	}
+ 
+ /*	puts("(Reading database ... xxxxx files and directories installed.)"); */
+--- a/archival/libarchive/data_extract_all.c
++++ b/archival/libarchive/data_extract_all.c
+@@ -4,6 +4,54 @@
+  */
+ #include "libbb.h"
+ #include "bb_archive.h"
++
++/* Refuse to traverse any pre-existing symlink in parent path components
++ * of an archive member (e.g. archive A created `d -> /outside`, archive B
++ * extracts `d/escaped.txt`, or the working tree already has a symlink `d`). */
++static void check_no_symlink_in_parents(const char *path)
++{
++	char *copy;
++	char *p;
++
++	if (!path || !path[0])
++		return;
++	copy = xstrdup(path);
++	p = copy;
++	while ((p = strchr(p, '/')) != NULL) {
++		if (p != copy) {
++			struct stat sb;
++			*p = '\0';
++			if (strcmp(copy, ".") != 0 && lstat(copy, &sb) == 0 && S_ISLNK(sb.st_mode)) {
++				char *bad = xstrdup(copy);
++				free(copy);
++				bb_error_msg_and_die("refusing to extract '%s' through symlink '%s'",
++					path, bad);
++			}
++			*p = '/';
++		}
++		while (*p == '/')
++			p++;
++	}
++	free(copy);
++}
++
++/* Remove an existing filesystem entry before replacing it with a non-directory.
++ * On macOS unlink() on a directory returns EPERM (Linux returns EISDIR); try
++ * rmdir() when the target is a directory so replacing an empty directory works
++ * and replacing a non-empty directory reports ENOTEMPTY cleanly. */
++static int remove_existing_non_dir_target(const char *path)
++{
++	if (unlink(path) == 0 || errno == ENOENT)
++		return 0;
++	if (errno == EISDIR || errno == EPERM) {
++		struct stat sb;
++		if (lstat(path, &sb) == 0 && S_ISDIR(sb.st_mode)) {
++			if (rmdir(path) == 0)
++				return 0;
++		}
++	}
++	return -1;
++}
+ 
+ void FAST_FUNC data_extract_all(archive_handle_t *archive_handle)
+ {
+@@ -66,12 +114,17 @@
+ 	}
+ #endif
+ #if ENABLE_FEATURE_PATH_TRAVERSAL_PROTECTION
+-	/* Skip leading "/" and past last ".." path component */
++	if (!(archive_handle->ah_flags & ARCHIVE_ALLOW_UNSAFE_NAME)) {
++		/* Skip leading "/" and past last ".." path component */
+ # if ENABLE_FEATURE_TAR_LONG_OPTIONS
+-	dst_name = (char *)skip_unsafe_prefix(dst_name);
++		dst_name = (char *)skip_unsafe_prefix(dst_name);
+ # else /* dst_name is file_header->name, which is free()d by e.g. cpio - must copy, can't just advance the ptr */
+-	strip_unsafe_prefix(dst_name);
++		strip_unsafe_prefix(dst_name);
+ # endif
++		check_no_symlink_in_parents(dst_name);
++		if (hard_link)
++			check_no_symlink_in_parents(hard_link);
++	}
+ #endif
+ // ^^^ This may be a problem if some applets do need to extract absolute names.
+ // (Probably will need to invent ARCHIVE_ALLOW_UNSAFE_NAME flag).
+@@ -102,9 +155,7 @@
+ 					goto ret;
+ 			}
+ 			/* Proceed with deleting */
+-			if (unlink(dst_name) == -1
+-			 && errno != ENOENT
+-			) {
++			if (remove_existing_non_dir_target(dst_name) == -1) {
+ 				bb_perror_msg_and_die("can't remove old file %s",
+ 						dst_name);
+ 			}
+@@ -147,9 +198,9 @@
+ 	case S_IFREG: {
+ 		/* Regular file */
+ 		char *dst_nameN;
+-		int flags = O_WRONLY | O_CREAT | O_EXCL;
++		int flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW;
+ 		if (archive_handle->ah_flags & ARCHIVE_O_TRUNC)
+-			flags = O_WRONLY | O_CREAT | O_TRUNC;
++			flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW;
+ 		dst_nameN = dst_name;
+ #ifdef ARCHIVE_REPLACE_VIA_RENAME
+ 		if (archive_handle->ah_flags & ARCHIVE_REPLACE_VIA_RENAME)
+@@ -170,7 +221,21 @@
+ #endif
+ 		break;
+ 	}
+-	case S_IFDIR:
++	case S_IFDIR: {
++		/* Never extract a directory over (or chmod through) an existing symlink */
++		size_t dlen = strlen(dst_name);
++		while (dlen > 1 && dst_name[dlen - 1] == '/')
++			dlen--;
++		{
++			char *dclean = xstrndup(dst_name, dlen);
++			struct stat dsb;
++			if (lstat(dclean, &dsb) == 0 && S_ISLNK(dsb.st_mode)) {
++				free(dclean);
++				bb_error_msg_and_die("refusing to extract directory '%s' through symlink",
++					dst_name);
++			}
++			free(dclean);
++		}
+ //TODO: this causes problems if tarball contains a r-xr-xr-x directory:
+ // we create this directory, and then fail to create files inside it
+ // (if tar xf isn't run as root).
+@@ -183,6 +248,7 @@
+ 			bb_perror_msg("can't make dir %s", dst_name);
+ 		}
+ 		break;
++	}
+ 	case S_IFLNK:
+ 		/* Symlink */
+ //TODO: what if file_header->link_target == NULL (say, corrupted tarball?)
+--- a/include/bb_archive.h
++++ b/include/bb_archive.h
+@@ -139,6 +139,7 @@
+ #if ENABLE_RPM
+ #define ARCHIVE_REPLACE_VIA_RENAME  (1 << 9)
+ #endif
++#define ARCHIVE_ALLOW_UNSAFE_NAME   (1 << 10)
+ 
+ 
+ /* POSIX tar Header Block, from POSIX 1003.1-1990  */
+--- a/include/bb_tls.h
++++ b/include/bb_tls.h
+@@ -30,7 +30,8 @@
+ 	int verify_client;       /* server: 0=none, 1=optional, 2=required (mTLS) */
+ 	int min_version;         /* 0=default(12), 12=TLS1.2, 13=TLS1.3 */
+ 	int max_version;         /* 0=default(13), 12=TLS1.2, 13=TLS1.3 */
+-	int timeout_ms;          /* poll timeout for proxy/IO (0 = default 1000ms) */
++	int timeout_ms;          /* handshake timeout (0 = default 10000ms) */
++	int idle_timeout_ms;     /* proxy loop idle deadline (0 = none) */
+ } bb_tls_opts;
+ 
+ typedef struct bb_tls_conn bb_tls_conn;
+@@ -45,6 +46,9 @@
+ ssize_t      bb_tls_read(bb_tls_conn *c, void *buf, size_t len) FAST_FUNC;
+ ssize_t      bb_tls_write(bb_tls_conn *c, const void *buf, size_t len) FAST_FUNC;
+ int          bb_tls_proxy_loop(bb_tls_conn *c, int local_in_fd, int local_out_fd, int exit_on_local_eof) FAST_FUNC;
++int          bb_tls_proxy_loop_timeout(bb_tls_conn *c, int local_in_fd, int local_out_fd,
++	int exit_on_local_eof, int idle_timeout_ms) FAST_FUNC;
++int          bb_tls_last_mbed_err(void) FAST_FUNC;
+ const mbedtls_x509_crt *bb_tls_peer_cert(bb_tls_conn *c) FAST_FUNC;
+ const char  *bb_tls_version_str(bb_tls_conn *c) FAST_FUNC;
+ const char  *bb_tls_ciphersuite(bb_tls_conn *c) FAST_FUNC;
+--- a/libbb/bb_tls.c
++++ b/libbb/bb_tls.c
+@@ -7,6 +7,10 @@
+  */
+ #include "bb_tls.h"
+ 
++#if defined(__APPLE__)
++#include <dlfcn.h>
++#endif
++
+ #ifdef BB_VENDOR_MBEDTLS
+ #ifdef BB_VENDOR_ZSTD
+ #include "zstd.h"
+@@ -15,8 +19,89 @@
+ #include "cacert_zstd.h"
+ #endif
+ 
++static int g_last_mbed_err;
++
++int FAST_FUNC bb_tls_last_mbed_err(void)
++{
++	return g_last_mbed_err;
++}
++
++#if defined(__APPLE__)
++/* Lazily load macOS SystemRootCertificates via Security.framework without
++ * adding a linked dylib (preserves the 1-dylib libSystem.B.dylib invariant).
++ * Returns the number of DER anchors successfully parsed into ca (0 if
++ * Security.framework is unavailable or blocked by a sandbox). */
++static int load_darwin_system_roots(mbedtls_x509_crt *ca)
++{
++	typedef int32_t (*fn_copy_anchors)(const void **);
++	typedef const void *(*fn_cert_copy_data)(const void *);
++	typedef long (*fn_array_count)(const void *);
++	typedef const void *(*fn_array_val)(const void *, long);
++	typedef long (*fn_data_len)(const void *);
++	typedef const unsigned char *(*fn_data_ptr)(const void *);
++	typedef void (*fn_cf_release)(const void *);
++
++	static void *sec_h, *cf_h;
++	static fn_copy_anchors p_copy_anchors;
++	static fn_cert_copy_data p_cert_copy_data;
++	static fn_array_count p_array_count;
++	static fn_array_val p_array_val;
++	static fn_data_len p_data_len;
++	static fn_data_ptr p_data_ptr;
++	static fn_cf_release p_cf_release;
++	static int resolved;
++
++	const void *anchors = NULL;
++	long i, n;
++	int loaded = 0;
++
++	if (!resolved) {
++		resolved = 1;
++		sec_h = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY);
++		cf_h = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY);
++		if (sec_h && cf_h) {
++			*(void **)&p_copy_anchors = dlsym(sec_h, "SecTrustCopyAnchorCertificates");
++			*(void **)&p_cert_copy_data = dlsym(sec_h, "SecCertificateCopyData");
++			*(void **)&p_array_count = dlsym(cf_h, "CFArrayGetCount");
++			*(void **)&p_array_val = dlsym(cf_h, "CFArrayGetValueAtIndex");
++			*(void **)&p_data_len = dlsym(cf_h, "CFDataGetLength");
++			*(void **)&p_data_ptr = dlsym(cf_h, "CFDataGetBytePtr");
++			*(void **)&p_cf_release = dlsym(cf_h, "CFRelease");
++		}
++	}
++	if (!p_copy_anchors || !p_cert_copy_data || !p_array_count
++	 || !p_array_val || !p_data_len || !p_data_ptr || !p_cf_release)
++		return 0;
++
++	if (p_copy_anchors(&anchors) != 0 || !anchors)
++		return 0;
++
++	n = p_array_count(anchors);
++	for (i = 0; i < n; i++) {
++		const void *cert = p_array_val(anchors, i);
++		const void *data;
++		if (!cert) continue;
++		data = p_cert_copy_data(cert);
++		if (!data) continue;
++		{
++			const unsigned char *ptr = p_data_ptr(data);
++			long len = p_data_len(data);
++			if (ptr && len > 0) {
++				if (mbedtls_x509_crt_parse_der(ca, ptr, (size_t)len) == 0)
++					loaded++;
++			}
++		}
++		p_cf_release(data);
++	}
++	p_cf_release(anchors);
++	return loaded;
++}
++#endif
++
+ struct bb_tls_conn {
+ 	int fd;
++	int idle_timeout_ms;
++	int bio_poll_once;
+ 	mbedtls_ssl_context ssl;
+ 	mbedtls_ssl_config conf;
+ 	mbedtls_x509_crt ca;
+@@ -29,6 +114,7 @@
+ 
+ static void set_err(char *errbuf, size_t errsz, const char *msg, int mbed_rc)
+ {
++	g_last_mbed_err = mbed_rc;
+ 	if (!errbuf || errsz == 0) return;
+ 	if (mbed_rc != 0) {
+ 		char mb[128];
+@@ -73,10 +159,16 @@
+ 	char *errbuf, size_t errsz)
+ {
+ 	static const char *const os_paths[] = {
++#if defined(__APPLE__)
++		"/opt/homebrew/etc/ca-certificates/cert.pem",
++		"/usr/local/etc/ca-certificates/cert.pem",
+ 		"/etc/ssl/cert.pem",
++#else
+ 		"/etc/ssl/certs/ca-certificates.crt",
+ 		"/etc/pki/tls/certs/ca-bundle.crt",
+ 		"/etc/ssl/ca-bundle.pem",
++		"/etc/ssl/cert.pem",
++#endif
+ 	};
+ 	const char *env_file, *env_dir;
+ 	unsigned i;
+@@ -114,7 +206,13 @@
+ 			return 0;
+ 	}
+ 
+-	/* 3. Standard OS CA bundles */
++#if defined(__APPLE__)
++	/* 3a. Live macOS System Trust Store via lazy Security.framework */
++	if (load_darwin_system_roots(ca) > 0)
++		return 0;
++#endif
++
++	/* 3b. Standard OS CA bundles */
+ 	for (i = 0; i < ARRAY_SIZE(os_paths); i++) {
+ 		if (access(os_paths[i], R_OK) == 0 && mbedtls_x509_crt_parse_file(ca, os_paths[i]) >= 0)
+ 			return 0;
+@@ -137,8 +235,8 @@
+ 
+ static int bio_send(void *ctx, const unsigned char *buf, size_t len)
+ {
+-	int fd = *(int *)ctx;
+-	ssize_t n = write(fd, buf, len);
++	bb_tls_conn *c = (bb_tls_conn *)ctx;
++	ssize_t n = write(c->fd, buf, len);
+ 	if (n < 0) {
+ 		if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+ 			return MBEDTLS_ERR_SSL_WANT_WRITE;
+@@ -149,8 +247,16 @@
+ 
+ static int bio_recv(void *ctx, unsigned char *buf, size_t len)
+ {
+-	int fd = *(int *)ctx;
+-	ssize_t n = read(fd, buf, len);
++	bb_tls_conn *c = (bb_tls_conn *)ctx;
++	if (c->bio_poll_once) {
++		struct pollfd pf;
++		pf.fd = c->fd;
++		pf.events = POLLIN;
++		pf.revents = 0;
++		if (poll(&pf, 1, 0) == 0)
++			return MBEDTLS_ERR_SSL_WANT_READ;
++	}
++	ssize_t n = read(c->fd, buf, len);
+ 	if (n < 0) {
+ 		if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+ 			return MBEDTLS_ERR_SSL_WANT_READ;
+@@ -190,18 +296,36 @@
+ static int run_handshake(bb_tls_conn *c, int timeout_ms, char *errbuf, size_t errsz)
+ {
+ 	int r;
++	unsigned long long deadline = monotonic_ms() + (unsigned long long)(timeout_ms > 0 ? timeout_ms : 10000);
++	c->bio_poll_once = 1;
+ 	while ((r = mbedtls_ssl_handshake(&c->ssl)) == MBEDTLS_ERR_SSL_WANT_READ ||
+ 	       r == MBEDTLS_ERR_SSL_WANT_WRITE) {
+ 		struct pollfd pf;
++		unsigned long long now = monotonic_ms();
++		int rem;
++		if (now >= deadline) {
++			c->bio_poll_once = 0;
++			set_err(errbuf, errsz, "TLS handshake timeout", 0);
++			return -1;
++		}
++		rem = (int)(deadline - now);
+ 		pf.fd = c->fd;
+ 		pf.events = (r == MBEDTLS_ERR_SSL_WANT_WRITE) ? POLLOUT : POLLIN;
+ 		pf.revents = 0;
+-		if (poll(&pf, 1, timeout_ms > 0 ? timeout_ms : 10000) <= 0) {
++		r = poll(&pf, 1, rem);
++		if (r < 0) {
+ 			if (errno == EINTR) continue;
++			c->bio_poll_once = 0;
++			set_err(errbuf, errsz, "TLS handshake poll error", 0);
++			return -1;
++		}
++		if (r == 0) {
++			c->bio_poll_once = 0;
+ 			set_err(errbuf, errsz, "TLS handshake timeout", 0);
+ 			return -1;
+ 		}
+ 	}
++	c->bio_poll_once = 0;
+ 	if (r != 0) {
+ 		set_err(errbuf, errsz, "TLS handshake failed", r);
+ 		return -1;
+@@ -263,7 +387,8 @@
+ 	if (opts && opts->host && opts->host[0])
+ 		mbedtls_ssl_set_hostname(&c->ssl, opts->host);
+ 
+-	mbedtls_ssl_set_bio(&c->ssl, &c->fd, bio_send, bio_recv, NULL);
++	c->idle_timeout_ms = (opts && opts->idle_timeout_ms > 0) ? opts->idle_timeout_ms : 0;
++	mbedtls_ssl_set_bio(&c->ssl, c, bio_send, bio_recv, NULL);
+ 	if (run_handshake(c, opts ? opts->timeout_ms : 0, errbuf, errsz) != 0)
+ 		goto fail;
+ 	return c;
+@@ -318,7 +443,8 @@
+ 	r = mbedtls_ssl_setup(&c->ssl, &c->conf);
+ 	if (r != 0) { set_err(errbuf, errsz, "ssl server setup failed", r); goto fail; }
+ 
+-	mbedtls_ssl_set_bio(&c->ssl, &c->fd, bio_send, bio_recv, NULL);
++	c->idle_timeout_ms = (opts && opts->idle_timeout_ms > 0) ? opts->idle_timeout_ms : 0;
++	mbedtls_ssl_set_bio(&c->ssl, c, bio_send, bio_recv, NULL);
+ 	if (run_handshake(c, opts->timeout_ms, errbuf, errsz) != 0)
+ 		goto fail;
+ 	return c;
+@@ -350,17 +476,23 @@
+ 	return (ssize_t)off;
+ }
+ 
+-int FAST_FUNC bb_tls_proxy_loop(bb_tls_conn *c, int local_in_fd, int local_out_fd, int exit_on_local_eof)
++int FAST_FUNC bb_tls_proxy_loop_timeout(bb_tls_conn *c, int local_in_fd, int local_out_fd,
++	int exit_on_local_eof, int idle_timeout_ms)
+ {
+ 	struct pollfd pf[2];
+ 	unsigned char buf[16384];
+ 	int local_eof = 0;
++	unsigned long long last_io_ms = monotonic_us() / 1000ULL;
+ 
+ 	for (;;) {
++		int pto = 1000;
++		int pr;
++
+ 		/* Drain any already-buffered TLS plaintext before polling socket */
+ 		while (mbedtls_ssl_get_bytes_avail(&c->ssl) > 0) {
+ 			int r = mbedtls_ssl_read(&c->ssl, buf, sizeof(buf));
+ 			if (r > 0) {
++				last_io_ms = monotonic_us() / 1000ULL;
+ 				if (full_write(local_out_fd, buf, (size_t)r) != r)
+ 					return 0;
+ 			} else {
+@@ -368,6 +500,17 @@
+ 			}
+ 		}
+ 
++		if (idle_timeout_ms > 0) {
++			unsigned long long now_ms = monotonic_us() / 1000ULL;
++			if (now_ms >= last_io_ms + (unsigned long long)idle_timeout_ms)
++				return -1;
++			{
++				unsigned long long rem = (last_io_ms + (unsigned long long)idle_timeout_ms) - now_ms;
++				if (rem < (unsigned long long)pto)
++					pto = (int)rem;
++			}
++		}
++
+ 		pf[0].fd = local_eof ? -1 : local_in_fd;
+ 		pf[0].events = POLLIN;
+ 		pf[0].revents = 0;
+@@ -375,22 +518,31 @@
+ 		pf[1].events = POLLIN;
+ 		pf[1].revents = 0;
+ 
+-		if (poll(pf, 2, 1000) < 0) {
++		pr = poll(pf, 2, pto);
++		if (pr < 0) {
+ 			if (errno == EINTR) continue;
+ 			break;
+ 		}
++		if (pr == 0)
++			continue;
+ 		if (pf[0].fd >= 0 && (pf[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+ 			ssize_t r = read(local_in_fd, buf, sizeof(buf));
+ 			if (r <= 0) {
+ 				local_eof = 1;
+ 				if (exit_on_local_eof) break;
+-			} else if (bb_tls_write(c, buf, (size_t)r) < 0) {
+-				break;
++			} else {
++				last_io_ms = monotonic_us() / 1000ULL;
++				if (bb_tls_write(c, buf, (size_t)r) < 0)
++					break;
+ 			}
+ 		}
+ 		if (pf[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+-			int r = mbedtls_ssl_read(&c->ssl, buf, sizeof(buf));
++			int r;
++			c->bio_poll_once = 1;
++			r = mbedtls_ssl_read(&c->ssl, buf, sizeof(buf));
++			c->bio_poll_once = 0;
+ 			if (r > 0) {
++				last_io_ms = monotonic_us() / 1000ULL;
+ 				if (full_write(local_out_fd, buf, (size_t)r) != r)
+ 					break;
+ 			} else if (r != MBEDTLS_ERR_SSL_WANT_READ && r != MBEDTLS_ERR_SSL_WANT_WRITE) {
+@@ -401,6 +553,11 @@
+ 	return 0;
+ }
+ 
++int FAST_FUNC bb_tls_proxy_loop(bb_tls_conn *c, int local_in_fd, int local_out_fd, int exit_on_local_eof)
++{
++	return bb_tls_proxy_loop_timeout(c, local_in_fd, local_out_fd, exit_on_local_eof, c->idle_timeout_ms);
++}
++
+ const mbedtls_x509_crt * FAST_FUNC bb_tls_peer_cert(bb_tls_conn *c)
+ {
+ 	return c ? mbedtls_ssl_get_peer_cert(&c->ssl) : NULL;
+--- a/networking/nc.c
++++ b/networking/nc.c
+@@ -28,14 +28,22 @@
+ //config:	Allow netcat to act as a server.
+ //config:
+ //config:config NC_EXTRA
+-//config:	bool "Netcat extensions (-eiw and -f FILE)"
++//config:	bool "Netcat extensions (-iw and -f FILE)"
+ //config:	default y
+ //config:	depends on NC || NETCAT
+ //config:	help
+-//config:	Add -e (support for executing the rest of the command line after
+-//config:	making or receiving a successful connection), -i (delay interval for
+-//config:	lines sent), -w (timeout for initial connection).
++//config:	Add -i (delay interval for lines sent), -w (timeout for initial
++//config:	connection), -o (hex dump), and -z (zero-I/O scanning).
+ //config:
++//config:config NC_EXEC
++//config:	bool "Netcat command execution (-e PROG, -lk -e)"
++//config:	default n
++//config:	depends on NC || NETCAT
++//config:	help
++//config:	Allow -e PROG (and persistent -lk -e server). Disabled by default
++//config:	so a static binary dropped into containers does not ship a ready-made
++//config:	bind/reverse shell backdoor (nc -lk -e /bin/sh).
++//config:
+ //config:config NC_110_COMPAT
+ //config:	bool "Netcat 1.10 compatibility (+2.5k)"
+ //config:	default y
+@@ -70,13 +78,13 @@
+ //usage:
+ //usage:#define nc_trivial_usage
+ //usage:	IF_NC_EXTRA("[-iN] [-wN] ")IF_NC_SERVER("[-l] [-p PORT] ")
+-//usage:       "["IF_NC_EXTRA("-f FILE|")"IPADDR PORT]"IF_NC_EXTRA(" [-e PROG]")
++//usage:       "["IF_NC_EXTRA("-f FILE|")"IPADDR PORT]"IF_NC_EXEC(" [-e PROG]")
+ //usage:#define nc_full_usage "\n\n"
+ //usage:       "Open a pipe to IP:PORT" IF_NC_EXTRA(" or FILE")
+ //usage:	NC_OPTIONS_STR
+ //usage:	IF_NC_SERVER(
+ //usage:     "\n	-l	Listen mode, for inbound connects"
+-//usage:	IF_NC_EXTRA(
++//usage:	IF_NC_EXEC(
+ //usage:     "\n		(use -ll with -e for persistent server)"
+ //usage:	)
+ //usage:     "\n	-p PORT	Local port"
+@@ -85,6 +93,8 @@
+ //usage:     "\n	-w SEC	Connect timeout"
+ //usage:     "\n	-i SEC	Delay interval for lines sent"
+ //usage:     "\n	-f FILE	Use file (ala /dev/ttyS0) instead of network"
++//usage:	)
++//usage:	IF_NC_EXEC(
+ //usage:     "\n	-e PROG	Run PROG after connect"
+ //usage:	)
+ //usage:
+@@ -126,16 +136,16 @@
+ 	IF_NOT_NC_SERVER(const) unsigned do_listen = 0;
+ 	IF_NOT_NC_EXTRA (const) unsigned wsecs = 0;
+ 	IF_NOT_NC_EXTRA (const) unsigned delay = 0;
+-	IF_NOT_NC_EXTRA (const int execparam = 0;)
+-	IF_NC_EXTRA     (char **execparam = NULL;)
++	IF_NOT_NC_EXEC (const int execparam = 0;)
++	IF_NC_EXEC     (char **execparam = NULL;)
+ 	struct pollfd pfds[2];
+ 	int opt; /* must be signed (getopt returns -1) */
+ 
+-	if (ENABLE_NC_SERVER || ENABLE_NC_EXTRA) {
++	if (ENABLE_NC_SERVER || ENABLE_NC_EXTRA || ENABLE_NC_EXEC) {
+ 		/* getopt32 is _almost_ usable:
+ 		** it cannot handle "... -e PROG -prog-opt" */
+ 		while ((opt = getopt(argc, argv,
+-			"" IF_NC_SERVER("lp:") IF_NC_EXTRA("w:i:f:e:") )) > 0
++			"" IF_NC_SERVER("lp:") IF_NC_EXTRA("w:i:f:") IF_NC_EXEC("e:") )) > 0
+ 		) {
+ 			if (ENABLE_NC_SERVER && opt == 'l')
+ 				IF_NC_SERVER(do_listen++);
+@@ -147,12 +157,12 @@
+ 				IF_NC_EXTRA( delay = xatou(optarg));
+ 			else if (ENABLE_NC_EXTRA && opt == 'f')
+ 				IF_NC_EXTRA( cfd = xopen(optarg, O_RDWR));
+-			else if (ENABLE_NC_EXTRA && opt == 'e' && optind <= argc) {
++			else if (ENABLE_NC_EXEC && opt == 'e' && optind <= argc) {
+ 				/* We cannot just 'break'. We should let getopt finish.
+ 				** Or else we won't be able to find where
+ 				** 'host' and 'port' params are
+ 				** (think "nc -w 60 host port -e PROG"). */
+-				IF_NC_EXTRA(
++				IF_NC_EXEC(
+ 					char **p;
+ 					// +2: one for progname (optarg) and one for NULL
+ 					execparam = xzalloc(sizeof(char*) * (argc - optind + 2));
+@@ -242,8 +252,8 @@
+ 		xmove_fd(cfd, 0);
+ 		xdup2(0, 1);
+ 		/*xdup2(0, 2); - original nc 1.10 does this, we don't */
+-		IF_NC_EXTRA(BB_EXECVP(execparam[0], execparam);)
+-		IF_NC_EXTRA(bb_perror_msg_and_die("can't execute '%s'", execparam[0]);)
++		IF_NC_EXEC(BB_EXECVP(execparam[0], execparam);)
++		IF_NC_EXEC(bb_perror_msg_and_die("can't execute '%s'", execparam[0]);)
+ 	}
+ 
+ 	/* loop copying stdin to cfd, and cfd to stdout */
+--- a/networking/nc_bloaty.c
++++ b/networking/nc_bloaty.c
+@@ -67,10 +67,14 @@
+ //usage:       "nc [OPTIONS] -l -p PORT [HOST] [PORT]  - listen"
+ //usage:	)
+ //usage:#define nc_full_usage "\n\n"
+-//usage:       "	-e PROG	Run PROG after connect (must be last)"
++//usage:	IF_NC_EXEC(
++//usage:       "	-e PROG	Run PROG after connect (must be last)\n"
++//usage:	)
+ //usage:	IF_NC_SERVER(
+-//usage:     "\n	-l	Listen mode, for inbound connects"
++//usage:       "	-l	Listen mode, for inbound connects"
++//usage:	IF_NC_EXEC(
+ //usage:     "\n	-lk	With -e, provides persistent server"
++//usage:	)
+ /* -ll does the same as -lk, but its our extension, while -k is BSD'd,
+  * presumably more widely known. Therefore we advertise it, not -ll.
+  * I would like to drop -ll support, but our "small" nc supports it,
+@@ -129,7 +133,9 @@
+ 	unsigned wrote_out;          /* total stdout bytes */
+ 	unsigned wrote_net;          /* total net bytes */
+ #endif
++#if ENABLE_NC_EXEC
+ 	char *proggie0saved;
++#endif
+ 	/* ouraddr is never NULL and goes through three states as we progress:
+ 	 1 - local address before bind (IP/port possibly zero)
+ 	 2 - local address after bind (port is nonzero)
+@@ -267,6 +273,7 @@
+  that would be security-critical, which is why it's ifdefed out by default.
+  Use at your own hairy risk; if you leave shells lying around behind open
+  listening ports you deserve to lose!! */
++#if ENABLE_NC_EXEC
+ static int doexec(char **proggie) NORETURN;
+ static int doexec(char **proggie)
+ {
+@@ -278,6 +285,7 @@
+ 	 * exec'ed prog can do it yourself, if needed */
+ 	BB_EXECVP_or_die(proggie);
+ }
++#endif
+ 
+ /* connect_w_timeout:
+  return an fd for one of
+@@ -306,7 +314,7 @@
+  incoming and returns an open connection *from* someplace.  If we were
+  given host/port args, any connections from elsewhere are rejected.  This
+  in conjunction with local-address binding should limit things nicely... */
+-static void dolisten(int is_persistent, char **proggie)
++static void dolisten(int is_persistent UNUSED_PARAM, char **proggie UNUSED_PARAM)
+ {
+ 	int rr;
+ 
+@@ -379,7 +387,9 @@
+ 			xconnect(netfd, &remend.u.sa, ouraddr->len);
+ 	} else {
+ 		/* TCP */
++#if ENABLE_NC_EXEC
+  another:
++#endif
+ 		arm(o_wait); /* wrap this in a timer, too; 0 = forever */
+ 		if (setjmp(jbuf) == 0) {
+  again:
+@@ -415,6 +425,7 @@
+ 		} else
+ 			bb_simple_error_msg_and_die("timeout");
+ 
++#if ENABLE_NC_EXEC
+ 		if (is_persistent && proggie) {
+ 			/* -l -k -e PROG */
+ 			signal(SIGCHLD, SIG_IGN); /* no zombies please */
+@@ -426,6 +437,7 @@
+ 			/* child */
+ 			signal(SIGCHLD, SIG_DFL);
+ 		}
++#endif
+ 
+ 		xmove_fd(rr, netfd); /* dump the old socket, here's our new one */
+ 		/* find out what address the connection was *to* on our end, in case we're
+@@ -477,8 +489,10 @@
+ 			free(remhostname);
+ 	}
+ 
++#if ENABLE_NC_EXEC
+ 	if (proggie)
+ 		doexec(proggie);
++#endif
+ }
+ 
+ /* udptest:
+@@ -744,7 +758,7 @@
+ 	char *str_p, *str_s;
+ 	IF_NC_EXTRA(char *str_i, *str_o;)
+ 	char *themdotted = themdotted; /* for compiler */
+-	char **proggie;
++	char **proggie = NULL;
+ 	int x;
+ 	unsigned cnt_l = 0;
+ 	unsigned o_lport = 0;
+@@ -774,6 +788,7 @@
+ 		+ (1 << SIGPIPE) /* important! */
+ 		, SIG_IGN);
+ 
++#if ENABLE_NC_EXEC
+ 	proggie = argv;
+ 	while (*++proggie) {
+ 		if (strcmp(*proggie, "-e") == 0) {
+@@ -798,6 +813,7 @@
+ 	}
+ 	proggie = NULL;
+  e_found:
++#endif
+ 
+ #ifdef BB_VENDOR_MBEDTLS
+ 	{
+@@ -902,10 +918,12 @@
+ 	}
+ #endif
+ 
++#if ENABLE_NC_EXEC
+ 	if (proggie) {
+ 		close(STDIN_FILENO); /* won't need stdin */
+ 		option_mask32 &= ~OPT_o; /* -o with -e is meaningless! */
+ 	}
++#endif
+ #if ENABLE_NC_EXTRA
+ 	if (o_ofile)
+ 		xmove_fd(xopen(str_o, O_WRONLY|O_CREAT|O_TRUNC), ofd);
+@@ -941,17 +959,24 @@
+ 				topts.cert_file = opt_ssl_cert;
+ 				topts.key_file = opt_ssl_key;
+ 				topts.insecure = opt_ssl_verify ? 0 : 1;
++				if (o_wait) {
++					int ms = (o_wait < INT_MAX / 1000) ? (int)(o_wait * 1000) : INT_MAX;
++					topts.timeout_ms = ms;
++					topts.idle_timeout_ms = ms;
++				}
+ 				conn = bb_tls_client_handshake(netfd, &topts, errbuf, sizeof(errbuf));
+ 				if (!conn)
+-					bb_error_msg_and_die("nc --ssl: %s", errbuf[0] ? errbuf : "handshake failed");
++					bb_error_msg_and_die("--ssl: %s", errbuf[0] ? errbuf : "handshake failed");
+ 				if (!o_zero)
+ 					bb_tls_proxy_loop(conn, STDIN_FILENO, STDOUT_FILENO, 0);
+ 				bb_tls_close(conn);
+ 				return 0;
+ 			}
+ #endif
++#if ENABLE_NC_EXEC
+ 			if (proggie)                        /* exec is valid for outbound, too */
+ 				doexec(proggie);
++#endif
+ 			if (!o_zero)
+ 				x = readwrite();
+ 		} else { /* connect or udptest wasn't successful */
+--- a/networking/ssl_client.c
++++ b/networking/ssl_client.c
+@@ -16,10 +16,11 @@
+ //kbuild:lib-$(CONFIG_SSL_CLIENT) += ssl_client.o
+ 
+ //usage:#define ssl_client_trivial_usage
+-//usage:       "[-k] [-n SNI] [-C CAFILE] [-c CERT] [-K KEY] { -s FD [-r FD] | HOST[:PORT] | -e PROG ARGS }"
++//usage:       "[-k] [-w SEC] [-n SNI] [-C CAFILE] [-c CERT] [-K KEY] { -s FD [-r FD] | HOST[:PORT] | -e PROG ARGS }"
+ //usage:#define ssl_client_full_usage "\n\n"
+ //usage:       "TLS 1.2/1.3 client tunnel backed by embedded Mbed TLS 3.6\n"
+ //usage:     "\n	-k		Skip peer certificate verification"
++//usage:     "\n	-w SEC		Idle/handshake timeout in seconds (default: 30, 0=none)"
+ //usage:     "\n	-n SNI		Server Name Indication / hostname to verify"
+ //usage:     "\n	-C CAFILE	CA certificate PEM bundle"
+ //usage:     "\n	-c CERT		Client certificate PEM (mTLS)"
+@@ -36,6 +37,7 @@
+ {
+ 	int exit_if_stdin_closed = 0;
+ 	int sfd = -1, rfd = -1;
++	int idle_sec = 30;
+ 	const char *sni = NULL, *ca_file = NULL, *cert_file = NULL, *key_file = NULL;
+ 	int opt;
+ 	enum {
+@@ -47,11 +49,12 @@
+ 		OPT_C = (1 << 5),
+ 		OPT_c = (1 << 6),
+ 		OPT_K = (1 << 7),
++		OPT_w = (1 << 8),
+ 	};
+ 
+-	opt = getopt32(argv, "^+" "s:+r:+n:ekC:c:K:" "\0"
++	opt = getopt32(argv, "^+" "s:+r:+n:ekC:c:K:w:+" "\0"
+ 		"e--s:e--r:s--e:r--e",
+-		&sfd, &rfd, &sni, &ca_file, &cert_file, &key_file
++		&sfd, &rfd, &sni, &ca_file, &cert_file, &key_file, &idle_sec
+ 	);
+ 	argv += optind;
+ 
+@@ -104,6 +107,11 @@
+ 		topts.key_file = key_file;
+ 		/* If invoked with -e (local pipe to ssl_server) without -C, keep -k ergonomics unless -C was given */
+ 		topts.insecure = (opt & OPT_k) ? 1 : ((opt & OPT_e) && !ca_file ? 1 : 0);
++		if (idle_sec > 0) {
++			int ms = (idle_sec < INT_MAX / 1000) ? idle_sec * 1000 : INT_MAX;
++			topts.timeout_ms = ms;
++			topts.idle_timeout_ms = ms;
++		}
+ 		if (sfd != rfd) {
+ 			/* Pipe mode (-e or split -s/-r): bridge via socketpair so bb_tls gets one bidirectional fd */
+ 			int sp[2];
+@@ -137,8 +145,11 @@
+ 		}
+ 		conn = bb_tls_client_handshake(sfd, &topts, errbuf, sizeof(errbuf));
+ 		if (!conn)
+-			bb_error_msg_and_die("ssl_client: %s", errbuf[0] ? errbuf : "handshake failed");
+-		bb_tls_proxy_loop(conn, STDIN_FILENO, STDOUT_FILENO, exit_if_stdin_closed);
++			bb_simple_error_msg_and_die(errbuf[0] ? errbuf : "handshake failed");
++		if (bb_tls_proxy_loop(conn, STDIN_FILENO, STDOUT_FILENO, exit_if_stdin_closed) < 0) {
++			bb_tls_close(conn);
++			bb_simple_error_msg_and_die("idle timeout");
++		}
+ 		bb_tls_close(conn);
+ 		return EXIT_SUCCESS;
+ 	}
+--- a/networking/ssl_server.c
++++ b/networking/ssl_server.c
+@@ -62,7 +62,7 @@
+ 
+ 		conn = bb_tls_server_handshake(net_fd, &topts, errbuf, sizeof(errbuf));
+ 		if (!conn)
+-			bb_error_msg_and_die("ssl_server: %s", errbuf[0] ? errbuf : "handshake failed");
++			bb_simple_error_msg_and_die(errbuf[0] ? errbuf : "handshake failed");
+ 
+ 		if (opt & 1) {
+ 			fprintf(stderr, "ssl_server: %s %s\n",
+--- a/networking/wget.c
++++ b/networking/wget.c
+@@ -140,7 +140,7 @@
+ /* Since we ignore these opts, we don't show them in --help */
+ /* //usage:    "	[--no-cache] [--passive-ftp]" */
+ /* //usage:    "	[-nv] [-nc] [-nH] [-np]" */
+-//usage:       "	"IF_FEATURE_WGET_OPENSSL("[--no-check-certificate] ")"[-P DIR] "IF_FEATURE_WGET_TIMEOUT("[-T SEC] ")"[-t TRIES] URL..."
++//usage:       "	"IF_FEATURE_WGET_HTTPS("[--no-check-certificate] [--ca-certificate FILE] ")"[-P DIR] "IF_FEATURE_WGET_TIMEOUT("[-T SEC] ")"[-t TRIES] URL..."
+ //usage:	)
+ //usage:	IF_NOT_FEATURE_WGET_LONG_OPTIONS(
+ //usage:       "[-cqS] [-O FILE] [-o LOGFILE] [-P DIR] [-U AGENT] [-Y on/off]\n"
+@@ -157,8 +157,11 @@
+ //usage:	IF_FEATURE_WGET_LONG_OPTIONS(
+ //usage:     "\n	--post-data STR	Send STR using POST method"
+ //usage:     "\n	--post-file FILE	Send FILE using POST method"
+-//usage:	IF_FEATURE_WGET_OPENSSL(
++//usage:	IF_FEATURE_WGET_HTTPS(
+ //usage:     "\n	--no-check-certificate	Don't validate the server's certificate"
++//usage:     "\n	--ca-certificate FILE	CA certificate PEM bundle (or SSL_CERT_FILE)"
++//usage:     "\n	--certificate FILE	Client certificate PEM (mTLS)"
++//usage:     "\n	--private-key FILE	Client private key PEM (mTLS)"
+ //usage:	)
+ //usage:	)
+ //usage:     "\n	-c		Continue retrieval of partial download"
+@@ -819,7 +822,7 @@
+ 			topts.insecure = (option_mask32 & WGET_OPT_NO_CHECK_CERT) ? 1 : 0;
+ 			conn = bb_tls_client_handshake(network_fd, &topts, errbuf, sizeof(errbuf));
+ 			if (!conn)
+-				bb_error_msg_and_die("wget: %s", errbuf[0] ? errbuf : "TLS handshake failed");
++				bb_simple_error_msg_and_die(errbuf[0] ? errbuf : "TLS handshake failed");
+ 			bb_tls_proxy_loop(conn, sp[1], sp[1], (flags & TLSLOOP_EXIT_ON_LOCAL_EOF) ? 1 : 0);
+ 			bb_tls_close(conn);
+ 			_exit(0);
+@@ -1601,12 +1604,16 @@
+ 	G.proxy_flag = "on";   /* use proxies if env vars are set */
+ 	G.user_agent = "Wget"; /* "User-Agent" header field */
+ 
+-	/* Pre-parse TLS options (--ca-certificate, --certificate, --private-key) */
++	/* Pre-parse TLS options (--ca-certificate/--ca-bundle/--cacert, --certificate, --private-key) */
+ 	{
+ 		int i, j = 1;
+ 		for (i = 1; argv[i]; i++) {
+ 			if (strncmp(argv[i], "--ca-certificate=", 17) == 0) { wget_ca_file = argv[i] + 17; continue; }
+ 			if (strcmp(argv[i], "--ca-certificate") == 0 && argv[i + 1]) { wget_ca_file = argv[++i]; continue; }
++			if (strncmp(argv[i], "--ca-bundle=", 12) == 0) { wget_ca_file = argv[i] + 12; continue; }
++			if (strcmp(argv[i], "--ca-bundle") == 0 && argv[i + 1]) { wget_ca_file = argv[++i]; continue; }
++			if (strncmp(argv[i], "--cacert=", 9) == 0) { wget_ca_file = argv[i] + 9; continue; }
++			if (strcmp(argv[i], "--cacert") == 0 && argv[i + 1]) { wget_ca_file = argv[++i]; continue; }
+ 			if (strncmp(argv[i], "--certificate=", 14) == 0) { wget_cert_file = argv[i] + 14; continue; }
+ 			if (strcmp(argv[i], "--certificate") == 0 && argv[i + 1]) { wget_cert_file = argv[++i]; continue; }
+ 			if (strncmp(argv[i], "--private-key=", 14) == 0) { wget_key_file = argv[i] + 14; continue; }

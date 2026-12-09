@@ -1,0 +1,2108 @@
+diff --git a/miscutils/gron_applet.c b/miscutils/gron_applet.c
+new file mode 100644
+--- /dev/null
++++ b/miscutils/gron_applet.c
+@@ -0,0 +1,380 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * gron - make JSON greppable (and ungron it back).
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config GRON
++//config:	bool "gron (make JSON greppable)"
++//config:	default n
++//config:	help
++//config:	  Flatten JSON into discrete path = value assignments so it can be
++//config:	  searched with grep/rg and reconstructed with gron -u.
++
++//applet:IF_GRON(APPLET(gron, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_GRON) += gron_applet.o
++
++//usage:#define gron_trivial_usage
++//usage:       "[-u] [-m|-c] [-s] [-v] [-j] [FILE]"
++//usage:#define gron_full_usage "\n\n"
++//usage:       "Transform JSON to/from discrete greppable assignments\n"
++//usage:     "\n	-u, --ungron		Reverse: turn gron output back into JSON"
++//usage:     "\n	-m, --monochrome	Disable color output"
++//usage:     "\n	-c, --colorize		Enable color output"
++//usage:     "\n	-s, --stream		Treat each line as a separate JSON value"
++//usage:     "\n	-v, --values		Print values only"
++//usage:     "\n	-j, --json		Represent gron output as JSON stream"
++
++#include "libbb.h"
++#include "json_write.h"
++#include <spawn.h>
++#include <sys/wait.h>
++extern char **environ;
++
++#ifdef BB_VENDOR_JQ
++#include "jv.h"
++
++struct gron_opts {
++	int ungron;
++	int stream;
++	int values_only;
++	int as_json;
++	int color;
++};
++
++static int is_js_ident(const char *s, size_t n)
++{
++	if (n == 0) return 0;
++	if (!((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z') || s[0] == '_' || s[0] == '$'))
++		return 0;
++	for (size_t i = 1; i < n; i++) {
++		unsigned char c = (unsigned char)s[i];
++		if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '$'))
++			return 0;
++	}
++	return 1;
++}
++
++static int cmp_cstr_ptr(const void *a, const void *b)
++{
++	return strcmp(*(const char *const *)a, *(const char *const *)b);
++}
++
++static void gron_emit_leaf(const char *path, jv val, const struct gron_opts *o)
++{
++	jv dumped = jv_dump_string(jv_copy(val), 0);
++	const char *vs = jv_string_value(dumped);
++	if (o->as_json) {
++		fputs("[", stdout);
++		bb_json_write_str(stdout, path);
++		fputs(",", stdout);
++		fputs(vs, stdout);
++		fputs("]\n", stdout);
++	} else if (o->values_only) {
++		if (jv_get_kind(val) == JV_KIND_STRING)
++			printf("%s\n", jv_string_value(val));
++		else
++			printf("%s\n", vs);
++	} else if (o->color) {
++		printf("\033[1;34m%s\033[0m = \033[0;32m%s\033[0m;\n", path, vs);
++	} else {
++		printf("%s = %s;\n", path, vs);
++	}
++	jv_free(dumped);
++}
++
++static void gron_walk(jv val, const char *path, const struct gron_opts *o)
++{
++	jv_kind k = jv_get_kind(val);
++	if (k == JV_KIND_OBJECT) {
++		if (!o->values_only) {
++			if (o->as_json) {
++				fputs("[", stdout); bb_json_write_str(stdout, path); fputs(",{}]\n", stdout);
++			} else if (o->color) {
++				printf("\033[1;34m%s\033[0m = {};\n", path);
++			} else {
++				printf("%s = {};\n", path);
++			}
++		}
++		int len = jv_object_length(jv_copy(val));
++		if (len > 0) {
++			char **keys = xmalloc((size_t)len * sizeof(char *));
++			int n = 0;
++			jv_object_foreach(val, key, v) {
++				keys[n++] = xstrdup(jv_string_value(key));
++				jv_free(key);
++				jv_free(v);
++			}
++			qsort(keys, (size_t)n, sizeof(char *), cmp_cstr_ptr);
++			for (int i = 0; i < n; i++) {
++				size_t kl = strlen(keys[i]);
++				char *child;
++				if (is_js_ident(keys[i], kl)) {
++					child = xasprintf("%s.%s", path, keys[i]);
++				} else {
++					jv ks = jv_dump_string(jv_string_sized(keys[i], (int)kl), 0);
++					child = xasprintf("%s[%s]", path, jv_string_value(ks));
++					jv_free(ks);
++				}
++				jv cv = jv_object_get(jv_copy(val), jv_string_sized(keys[i], (int)kl));
++				gron_walk(cv, child, o);
++				free(child);
++				free(keys[i]);
++			}
++			free(keys);
++		}
++		jv_free(val);
++	} else if (k == JV_KIND_ARRAY) {
++		if (!o->values_only) {
++			if (o->as_json) {
++				fputs("[", stdout); bb_json_write_str(stdout, path); fputs(",[]]\n", stdout);
++			} else if (o->color) {
++				printf("\033[1;34m%s\033[0m = [];\n", path);
++			} else {
++				printf("%s = [];\n", path);
++			}
++		}
++		int n = jv_array_length(jv_copy(val));
++		for (int i = 0; i < n; i++) {
++			char *child = xasprintf("%s[%d]", path, i);
++			gron_walk(jv_array_get(jv_copy(val), i), child, o);
++			free(child);
++		}
++		jv_free(val);
++	} else {
++		gron_emit_leaf(path, val, o);
++		jv_free(val);
++	}
++}
++
++static jv parse_gron_path(const char *s, size_t len)
++{
++	jv path = jv_array();
++	size_t i = 0;
++	/* Skip leading root identifier ("json" or arbitrary root) */
++	while (i < len && s[i] != '.' && s[i] != '[') i++;
++	while (i < len) {
++		if (s[i] == '.') {
++			i++;
++			size_t start = i;
++			while (i < len && s[i] != '.' && s[i] != '[') i++;
++			path = jv_array_append(path, jv_string_sized(s + start, (int)(i - start)));
++		} else if (s[i] == '[') {
++			i++;
++			if (i < len && s[i] == '"') {
++				size_t start = i;
++				i++;
++				while (i < len) {
++					if (s[i] == '\\' && i + 1 < len) { i += 2; continue; }
++					if (s[i] == '"') { i++; break; }
++					i++;
++				}
++				jv k = jv_parse_sized(s + start, (int)(i - start));
++				if (jv_is_valid(k))
++					path = jv_array_append(path, k);
++				else
++					jv_free(k);
++				if (i < len && s[i] == ']') i++;
++			} else {
++				char *endp = NULL;
++				long idx = strtol(s + i, &endp, 10);
++				path = jv_array_append(path, jv_number((double)idx));
++				if (endp && *endp == ']') endp++;
++				i = endp ? (size_t)(endp - s) : len;
++			}
++		} else {
++			break;
++		}
++	}
++	return path;
++}
++
++static int run_ungron_jv(const char *buf, size_t len)
++{
++	jv root = jv_invalid();
++	const char *p = buf, *end = buf + len;
++	while (p < end) {
++		const char *nl = memchr(p, '\n', (size_t)(end - p));
++		const char *lend = nl ? nl : end;
++		const char *s = p;
++		while (s < lend && (*s == ' ' || *s == '\t' || *s == '\r')) s++;
++		const char *e = lend;
++		while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r')) e--;
++		p = nl ? nl + 1 : end;
++		if (s >= e) continue;
++
++		/* Find '=' outside quotes */
++		const char *eq = NULL;
++		int in_q = 0;
++		for (const char *q = s; q < e; q++) {
++			if (in_q) {
++				if (*q == '\\' && q + 1 < e) { q++; continue; }
++				if (*q == '"') in_q = 0;
++			} else {
++				if (*q == '"') in_q = 1;
++				else if (*q == '=') { eq = q; break; }
++			}
++		}
++		if (!eq) continue;
++
++		const char *pe = eq;
++		while (pe > s && (pe[-1] == ' ' || pe[-1] == '\t')) pe--;
++		const char *vs = eq + 1;
++		while (vs < e && (*vs == ' ' || *vs == '\t')) vs++;
++		const char *ve = e;
++		if (ve > vs && ve[-1] == ';') ve--;
++		while (ve > vs && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
++
++		jv val = jv_parse_sized(vs, (int)(ve - vs));
++		if (!jv_is_valid(val)) {
++			jv_free(val);
++			jv_free(root);
++			bb_simple_error_msg("ungron: invalid JSON value");
++			return 1;
++		}
++		jv path = parse_gron_path(s, (size_t)(pe - s));
++		if (jv_array_length(jv_copy(path)) == 0) {
++			jv_free(root);
++			root = val;
++			jv_free(path);
++		} else {
++			if (!jv_is_valid(root)) {
++				jv first = jv_array_get(jv_copy(path), 0);
++				root = (jv_get_kind(first) == JV_KIND_NUMBER) ? jv_array() : jv_object();
++				jv_free(first);
++			}
++			root = jv_setpath(root, path, val);
++		}
++	}
++	if (!jv_is_valid(root))
++		root = jv_object();
++	jv dumped = jv_dump_string(root, JV_PRINT_PRETTY | JV_PRINT_SPACE1);
++	fputs(jv_string_value(dumped), stdout);
++	fputc('\n', stdout);
++	jv_free(dumped);
++	return 0;
++}
++
++int gron_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int gron_main(int argc, char **argv)
++{
++	struct gron_opts o;
++	memset(&o, 0, sizeof(o));
++	o.color = isatty(STDOUT_FILENO) ? 1 : 0;
++	const char *file = NULL;
++
++	for (int i = 1; i < argc; i++) {
++		const char *a = argv[i];
++		if (strcmp(a, "--") == 0) {
++			if (i + 1 < argc) file = argv[i + 1];
++			break;
++		} else if (strcmp(a, "-u") == 0 || strcmp(a, "--ungron") == 0) {
++			o.ungron = 1;
++		} else if (strcmp(a, "-m") == 0 || strcmp(a, "--monochrome") == 0) {
++			o.color = 0;
++		} else if (strcmp(a, "-c") == 0 || strcmp(a, "--colorize") == 0) {
++			o.color = 1;
++		} else if (strcmp(a, "-s") == 0 || strcmp(a, "--stream") == 0) {
++			o.stream = 1;
++		} else if (strcmp(a, "-v") == 0 || strcmp(a, "--values") == 0) {
++			o.values_only = 1;
++		} else if (strcmp(a, "-j") == 0 || strcmp(a, "--json") == 0) {
++			o.as_json = 1;
++		} else if (strcmp(a, "-V") == 0 || strcmp(a, "--version") == 0) {
++			puts("gron (busybox-static)");
++			return 0;
++		} else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
++			bb_show_usage();
++		} else if (a[0] == '-' && a[1] != '\0') {
++			/* handle combined short flags like -mu */
++			for (const char *f = a + 1; *f; f++) {
++				switch (*f) {
++				case 'u': o.ungron = 1; break;
++				case 'm': o.color = 0; break;
++				case 'c': o.color = 1; break;
++				case 's': o.stream = 1; break;
++				case 'v': o.values_only = 1; break;
++				case 'j': o.as_json = 1; break;
++				default:
++					bb_error_msg_and_die("gron: unknown option -%c", *f);
++				}
++			}
++		} else {
++			file = a;
++		}
++	}
++
++	size_t len = 0;
++	char *buf = NULL;
++	if (file && (strncmp(file, "http://", 7) == 0 || strncmp(file, "https://", 8) == 0)) {
++		int pfd[2];
++		if (pipe(pfd) != 0) bb_simple_perror_msg_and_die("gron: pipe");
++		posix_spawn_file_actions_t fa;
++		posix_spawn_file_actions_init(&fa);
++		posix_spawn_file_actions_addclose(&fa, pfd[0]);
++		posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
++		posix_spawn_file_actions_addclose(&fa, pfd[1]);
++		char *hargv[] = { (char *)"busybox", (char *)"http", (char *)"get", (char *)file, NULL };
++		pid_t pid = -1;
++		int sp = posix_spawnp(&pid, "busybox", &fa, NULL, hargv, environ);
++		posix_spawn_file_actions_destroy(&fa);
++		close(pfd[1]);
++		buf = bb_read_fd_all(pfd[0], 64 * 1024 * 1024, &len);
++		close(pfd[0]);
++		int st = 0;
++		if (sp == 0 && pid > 0) waitpid(pid, &st, 0);
++		if (sp != 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
++			free(buf);
++			bb_error_msg_and_die("gron: failed to fetch %s", file);
++		}
++	} else {
++		int fd = STDIN_FILENO;
++		if (file && strcmp(file, "-") != 0) {
++			fd = open(file, O_RDONLY);
++			if (fd < 0) bb_perror_msg_and_die("gron: %s", file);
++		}
++		buf = bb_read_fd_all(fd, 64 * 1024 * 1024, &len);
++		if (fd != STDIN_FILENO) close(fd);
++	}
++	if (!buf) bb_simple_error_msg_and_die("gron: failed to read input");
++
++	int rc = 0;
++	if (o.ungron) {
++		rc = run_ungron_jv(buf, len);
++	} else {
++		struct jv_parser *parser = jv_parser_new(0);
++		jv_parser_set_buf(parser, buf, (int)len, 0);
++		int idx = 0;
++		if (o.stream && !o.values_only && !o.as_json)
++			puts("json = [];");
++		jv v;
++		while (jv_is_valid(v = jv_parser_next(parser))) {
++			char root[32];
++			if (o.stream)
++				snprintf(root, sizeof(root), "json[%d]", idx++);
++			else
++				strcpy(root, "json");
++			gron_walk(v, root, &o);
++		}
++		if (jv_invalid_has_msg(jv_copy(v))) {
++			jv msg = jv_invalid_get_msg(v);
++			bb_error_msg("gron: %s", jv_string_value(msg));
++			jv_free(msg);
++			rc = 1;
++		} else {
++			jv_free(v);
++		}
++		jv_parser_free(parser);
++	}
++
++	free(buf);
++	return rc;
++}
++#else
++int gron_main(int argc UNUSED_PARAM, char **argv UNUSED_PARAM) MAIN_EXTERNALLY_VISIBLE;
++int gron_main(int argc UNUSED_PARAM, char **argv UNUSED_PARAM)
++{
++	bb_simple_error_msg_and_die("gron requires embedded jq/jv support");
++}
++#endif
+diff --git a/miscutils/sd_applet.c b/miscutils/sd_applet.c
+new file mode 100644
+--- /dev/null
++++ b/miscutils/sd_applet.c
+@@ -0,0 +1,351 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * sd - intuitive find & replace CLI (PCRE2 + SIMD literal fast path).
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config SD
++//config:	bool "sd (intuitive find and replace)"
++//config:	default n
++//config:	help
++//config:	  Fast find & replace on stdin or files (in-place atomic write)
++//config:	  supporting literal (-F) and PCRE2 regex modes plus preview (-p).
++
++//applet:IF_SD(APPLET(sd, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_SD) += sd_applet.o
++
++//usage:#define sd_trivial_usage
++//usage:       "[-p] [-F] [-f FLAGS] [-n N] FIND REPLACE [FILES...]"
++//usage:#define sd_full_usage "\n\n"
++//usage:       "Intuitive find & replace\n"
++//usage:     "\n	-p, --preview		Print result to stdout without modifying files"
++//usage:     "\n	-F, --fixed-strings	Treat FIND and REPLACE as literal strings"
++//usage:     "\n	-f, --flags FLAGS	Regex flags: c(case) i(icase) m(multiline) s(dotall) w(word) e(no-ml)"
++//usage:     "\n	-n, --max-replacements N	Limit replacements per file"
++
++#include "libbb.h"
++#include "json_write.h"
++#include "simd_search.h"
++
++#ifdef BB_VENDOR_PCRE2
++#define PCRE2_CODE_UNIT_WIDTH 8
++#define PCRE2_STATIC
++#include "pcre2.h"
++#endif
++
++struct sd_buf {
++	char *data;
++	size_t len;
++	size_t cap;
++};
++
++static void sb_append(struct sd_buf *b, const char *s, size_t n)
++{
++	if (n == 0) return;
++	if (b->len + n + 1 > b->cap) {
++		size_t nc = b->cap ? b->cap : 4096;
++		while (nc < b->len + n + 1) nc *= 2;
++		b->data = xrealloc(b->data, nc);
++		b->cap = nc;
++	}
++	memcpy(b->data + b->len, s, n);
++	b->len += n;
++	b->data[b->len] = '\0';
++}
++
++static size_t sd_replace_literal(const char *src, size_t slen,
++	const char *find, size_t flen, const char *repl, size_t rlen,
++	int icase, size_t max_rep, struct sd_buf *out)
++{
++	if (flen == 0) {
++		sb_append(out, src, slen);
++		return 0;
++	}
++	size_t pos = 0, count = 0;
++	while (pos <= slen) {
++		if (max_rep && count >= max_rep) break;
++		const char *hit = icase
++			? bb_memmem_ci_simd(src + pos, slen - pos, find, flen)
++			: bb_memmem_simd(src + pos, slen - pos, find, flen);
++		if (!hit) break;
++		size_t off = (size_t)(hit - src);
++		sb_append(out, src + pos, off - pos);
++		sb_append(out, repl, rlen);
++		pos = off + flen;
++		count++;
++	}
++	sb_append(out, src + pos, slen - pos);
++	return count;
++}
++
++#ifdef BB_VENDOR_PCRE2
++static void expand_repl(const char *repl, size_t rlen, const char *src,
++	pcre2_code *re, pcre2_match_data *mdata, int rc, struct sd_buf *out)
++{
++	PCRE2_SIZE *ov = pcre2_get_ovector_pointer(mdata);
++	for (size_t i = 0; i < rlen; i++) {
++		if (repl[i] != '$' || i + 1 >= rlen) {
++			sb_append(out, repl + i, 1);
++			continue;
++		}
++		char c = repl[i + 1];
++		if (c == '$') {
++			sb_append(out, "$", 1);
++			i++;
++			continue;
++		}
++		if (c == '{') {
++			const char *close = memchr(repl + i + 2, '}', rlen - (i + 2));
++			if (close) {
++				size_t nlen = (size_t)(close - (repl + i + 2));
++				char name[128];
++				if (nlen < sizeof(name)) {
++					memcpy(name, repl + i + 2, nlen);
++					name[nlen] = '\0';
++					char *endp = NULL;
++					long g = strtol(name, &endp, 10);
++					int idx = (endp && *endp == '\0' && nlen > 0)
++						? (int)g
++						: pcre2_substring_number_from_name(re, (PCRE2_SPTR)name);
++					if (idx >= 0 && idx < rc && ov[2 * idx] != PCRE2_UNSET) {
++						sb_append(out, src + ov[2 * idx], ov[2 * idx + 1] - ov[2 * idx]);
++					}
++					i = (size_t)(close - repl);
++					continue;
++				}
++			}
++		} else if (isdigit((unsigned char)c)) {
++			size_t j = i + 1;
++			int idx = 0;
++			while (j < rlen && isdigit((unsigned char)repl[j])) {
++				idx = idx * 10 + (repl[j] - '0');
++				j++;
++			}
++			if (idx >= 0 && idx < rc && ov[2 * idx] != PCRE2_UNSET) {
++				sb_append(out, src + ov[2 * idx], ov[2 * idx + 1] - ov[2 * idx]);
++			}
++			i = j - 1;
++			continue;
++		} else if (isalpha((unsigned char)c) || c == '_') {
++			size_t j = i + 1;
++			while (j < rlen && (isalnum((unsigned char)repl[j]) || repl[j] == '_')) j++;
++			size_t nlen = j - (i + 1);
++			char name[128];
++			if (nlen < sizeof(name)) {
++				memcpy(name, repl + i + 1, nlen);
++				name[nlen] = '\0';
++				int idx = pcre2_substring_number_from_name(re, (PCRE2_SPTR)name);
++				if (idx >= 0 && idx < rc && ov[2 * idx] != PCRE2_UNSET) {
++					sb_append(out, src + ov[2 * idx], ov[2 * idx + 1] - ov[2 * idx]);
++					i = j - 1;
++					continue;
++				}
++			}
++		}
++		sb_append(out, "$", 1);
++	}
++}
++
++static size_t sd_replace_regex(const char *src, size_t slen,
++	pcre2_code *re, const char *repl, size_t rlen, size_t max_rep, struct sd_buf *out)
++{
++	pcre2_match_data *mdata = pcre2_match_data_create_from_pattern(re, NULL);
++	size_t pos = 0, count = 0;
++	while (pos <= slen) {
++		if (max_rep && count >= max_rep) break;
++		int rc = pcre2_match(re, (PCRE2_SPTR)src, slen, pos, 0, mdata, NULL);
++		if (rc < 0) break;
++		PCRE2_SIZE *ov = pcre2_get_ovector_pointer(mdata);
++		size_t b = ov[0], e = ov[1];
++		sb_append(out, src + pos, b - pos);
++		expand_repl(repl, rlen, src, re, mdata, rc, out);
++		count++;
++		if (e == b) {
++			if (e < slen) {
++				sb_append(out, src + e, 1);
++				pos = e + 1;
++			} else {
++				pos = slen + 1;
++				break;
++			}
++		} else {
++			pos = e;
++		}
++	}
++	if (pos <= slen)
++		sb_append(out, src + pos, slen - pos);
++	pcre2_match_data_free(mdata);
++	return count;
++}
++#endif
++
++static int write_atomic(const char *path, const char *data, size_t len)
++{
++	struct stat st;
++	mode_t mode = 0644;
++	if (stat(path, &st) == 0) mode = st.st_mode & 07777;
++	char *tmp = xasprintf("%s.sd.XXXXXX", path);
++	int fd = mkstemp(tmp);
++	if (fd < 0) {
++		free(tmp);
++		return -1;
++	}
++	fchmod(fd, mode);
++	ssize_t w = full_write(fd, data, len);
++	int err = (w < 0 || (size_t)w != len) ? -1 : 0;
++	if (close(fd) != 0) err = -1;
++	if (err == 0 && rename(tmp, path) != 0) err = -1;
++	if (err != 0) unlink(tmp);
++	free(tmp);
++	return err;
++}
++
++static int sd_print_diff(const char *path, const char *old_s, size_t old_l, const char *new_s, size_t new_l)
++{
++	printf("--- %s\n+++ %s\n", path, path);
++	size_t p1 = 0, p2 = 0, ln = 1;
++	while (p1 < old_l || p2 < new_l) {
++		const char *n1 = (p1 < old_l) ? memchr(old_s + p1, '\n', old_l - p1) : NULL;
++		const char *n2 = (p2 < new_l) ? memchr(new_s + p2, '\n', new_l - p2) : NULL;
++		size_t l1 = (p1 < old_l) ? (n1 ? (size_t)(n1 - (old_s + p1)) : (old_l - p1)) : 0;
++		size_t l2 = (p2 < new_l) ? (n2 ? (size_t)(n2 - (new_s + p2)) : (new_l - p2)) : 0;
++		if (l1 != l2 || (l1 > 0 && memcmp(old_s + p1, new_s + p2, l1) != 0)) {
++			printf("@@ -%zu +%zu @@\n", ln, ln);
++			if (p1 < old_l) { fputs("-", stdout); fwrite(old_s + p1, 1, l1, stdout); putchar('\n'); }
++			if (p2 < new_l) { fputs("+", stdout); fwrite(new_s + p2, 1, l2, stdout); putchar('\n'); }
++		}
++		p1 = (p1 < old_l) ? (n1 ? (size_t)(n1 - old_s) + 1 : old_l) : old_l;
++		p2 = (p2 < new_l) ? (n2 ? (size_t)(n2 - new_s) + 1 : new_l) : new_l;
++		ln++;
++	}
++	return 0;
++}
++
++int sd_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int sd_main(int argc, char **argv)
++{
++	int preview = 0, fixed = 0, show_diff = 0;
++	size_t max_rep = 0;
++	const char *flags = "";
++	int i = 1;
++	for (; i < argc; i++) {
++		const char *a = argv[i];
++		if (strcmp(a, "--") == 0) { i++; break; }
++		if (strcmp(a, "-p") == 0 || strcmp(a, "--preview") == 0) preview = 1;
++		else if (strcmp(a, "--diff") == 0) { preview = 1; show_diff = 1; }
++		else if (strcmp(a, "-F") == 0 || strcmp(a, "--fixed-strings") == 0 || strcmp(a, "-s") == 0 || strcmp(a, "--string-mode") == 0) fixed = 1;
++		else if (strcmp(a, "-f") == 0 || strcmp(a, "--flags") == 0) {
++			if (i + 1 >= argc) bb_show_usage();
++			flags = argv[++i];
++		} else if (strncmp(a, "--flags=", 8) == 0) {
++			flags = a + 8;
++		} else if (strcmp(a, "-n") == 0 || strcmp(a, "--max-replacements") == 0) {
++			if (i + 1 >= argc) bb_show_usage();
++			max_rep = (size_t)strtoull(argv[++i], NULL, 10);
++		} else if (strncmp(a, "--max-replacements=", 19) == 0) {
++			max_rep = (size_t)strtoull(a + 19, NULL, 10);
++		} else if (strcmp(a, "-V") == 0 || strcmp(a, "--version") == 0) {
++			puts("sd (busybox-static)");
++			return 0;
++		} else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
++			bb_show_usage();
++		} else if (a[0] == '-' && a[1] != '\0') {
++			bb_error_msg_and_die("sd: unknown option %s", a);
++		} else {
++			break;
++		}
++	}
++	if (i + 2 > argc) bb_show_usage();
++	const char *find = argv[i++];
++	const char *repl = argv[i++];
++	size_t flen = strlen(find), rlen = strlen(repl);
++
++	int icase = 0, multiline = 1, dotall = 0, word = 0;
++	for (const char *fp = flags; *fp; fp++) {
++		switch (*fp) {
++		case 'c': icase = 0; break;
++		case 'i': icase = 1; break;
++		case 'm': multiline = 1; break;
++		case 'e': multiline = 0; break;
++		case 's': dotall = 1; break;
++		case 'w': word = 1; break;
++		default: bb_error_msg_and_die("sd: invalid flag '%c'", *fp);
++		}
++	}
++
++#ifdef BB_VENDOR_PCRE2
++	pcre2_code *re = NULL;
++	if (!fixed) {
++		uint32_t opts = PCRE2_UTF | PCRE2_UCP;
++		if (icase) opts |= PCRE2_CASELESS;
++		if (multiline) opts |= PCRE2_MULTILINE;
++		if (dotall) opts |= PCRE2_DOTALL;
++		char *wpat = word ? xasprintf("\\b(?:%s)\\b", find) : NULL;
++		const char *pat = wpat ? wpat : find;
++		int errcode = 0;
++		PCRE2_SIZE erroff = 0;
++		re = pcre2_compile((PCRE2_SPTR)pat, strlen(pat), opts, &errcode, &erroff, NULL);
++		free(wpat);
++		if (!re) {
++			PCRE2_UCHAR ebuf[256];
++			pcre2_get_error_message(errcode, ebuf, sizeof(ebuf));
++			bb_error_msg_and_die("sd: regex error at %zu: %s", (size_t)erroff, (const char *)ebuf);
++		}
++		pcre2_jit_compile(re, PCRE2_JIT_COMPLETE);
++	}
++#else
++	if (!fixed) bb_simple_error_msg_and_die("sd: regex mode requires PCRE2");
++#endif
++
++	int rc = 0;
++	if (i >= argc) {
++		size_t slen = 0;
++		char *src = bb_read_fd_all(STDIN_FILENO, 128 * 1024 * 1024, &slen);
++		if (!src) bb_simple_error_msg_and_die("sd: read stdin failed");
++		struct sd_buf out = {0};
++		if (fixed) sd_replace_literal(src, slen, find, flen, repl, rlen, icase, max_rep, &out);
++#ifdef BB_VENDOR_PCRE2
++		else sd_replace_regex(src, slen, re, repl, rlen, max_rep, &out);
++#endif
++		if (out.len > 0) full_write(STDOUT_FILENO, out.data, out.len);
++		free(out.data);
++		free(src);
++	} else {
++		for (; i < argc; i++) {
++			const char *path = argv[i];
++			int fd = open(path, O_RDONLY);
++			if (fd < 0) {
++				bb_perror_msg("sd: %s", path);
++				rc = 1;
++				continue;
++			}
++			size_t slen = 0;
++			char *src = bb_read_fd_all(fd, 128 * 1024 * 1024, &slen);
++			close(fd);
++			if (!src) { rc = 1; continue; }
++			struct sd_buf out = {0};
++			size_t reps = 0;
++			if (fixed) reps = sd_replace_literal(src, slen, find, flen, repl, rlen, icase, max_rep, &out);
++#ifdef BB_VENDOR_PCRE2
++			else reps = sd_replace_regex(src, slen, re, repl, rlen, max_rep, &out);
++#endif
++			if (preview) {
++				if (show_diff && reps > 0) sd_print_diff(path, src, slen, out.data ? out.data : "", out.len);
++				else if (out.len > 0) full_write(STDOUT_FILENO, out.data, out.len);
++			} else if (reps > 0) {
++				if (write_atomic(path, out.data ? out.data : "", out.len) != 0) {
++					bb_perror_msg("sd: write %s", path);
++					rc = 1;
++				}
++			}
++			free(out.data);
++			free(src);
++		}
++	}
++
++#ifdef BB_VENDOR_PCRE2
++	if (re) pcre2_code_free(re);
++#endif
++	return rc;
++}
+diff --git a/miscutils/bat_applet.c b/miscutils/bat_applet.c
+new file mode 100644
+--- /dev/null
++++ b/miscutils/bat_applet.c
+@@ -0,0 +1,408 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * bat - cat clone with line ranges, styles, git diff gutter (--style=changes),
++ * line wrapping (--wrap=character --terminal-width N), and tree-sitter ANSI colors.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config BAT
++//config:	bool "bat (cat with line numbers, ranges, git gutter, and highlighting)"
++//config:	default n
++//config:	help
++//config:	  Non-interactive bat-compatible file viewer supporting --paging=never,
++//config:	  -p/--plain, -n/--number, -r/--line-range, -A/--show-all, --style
++//config:	  (incl. changes git gutter), --wrap=character, -H, and tree-sitter colors.
++
++//applet:IF_BAT(APPLET(bat, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_BAT) += bat_applet.o
++
++//usage:#define bat_trivial_usage
++//usage:       "[-pnA] [-r A:B] [-H N] [-l LANG] [--style=S] [--wrap=character] [--terminal-width N] [--color=WHEN] [FILE...]"
++//usage:#define bat_full_usage "\n\n"
++//usage:       "Display files with line numbers, headers, ranges, git gutter, and syntax color\n"
++//usage:     "\n	-p, --plain		Show plain style (repeat -pp for raw)"
++//usage:     "\n	-n, --number		Show line numbers only"
++//usage:     "\n	-A, --show-all		Show non-printable characters"
++//usage:     "\n	-r, --line-range N:M	Only print lines N through M (repeatable)"
++//usage:     "\n	-H, --highlight-line N	Highlight line N (or N:M)"
++//usage:     "\n	-l, --language LANG	Override syntax language"
++//usage:     "\n	--style=STYLE		plain, numbers, header, grid, changes, full, auto"
++//usage:     "\n	--wrap=MODE		never, auto, character"
++//usage:     "\n	--terminal-width N	Wrap width (default 80 when --wrap=character)"
++//usage:     "\n	--color=WHEN		never, always, auto"
++
++#include "libbb.h"
++#include "json_write.h"
++#include <spawn.h>
++#include <sys/wait.h>
++extern char **environ;
++
++#ifdef BB_VENDOR_TREESITTER
++#include "ts_langs.h"
++#endif
++
++struct line_range { size_t start, end; };
++#define MAX_RANGES 32
++
++struct bat_opts {
++	int style_numbers;
++	int style_header;
++	int style_grid;
++	int style_changes;
++	int style_explicit;
++	int show_all;
++	int color_mode; /* 0=auto, 1=always, 2=never */
++	int tabs;
++	int wrap_char;
++	int term_width;
++	int diff_only;
++	int diff_ctx;
++	const char *lang;
++	const char *file_name;
++	struct line_range ranges[MAX_RANGES];
++	int nranges;
++	struct line_range hl[MAX_RANGES];
++	int nhl;
++};
++
++static int parse_range(const char *s, struct line_range *r)
++{
++	r->start = r->end = 0;
++	const char *colon = strchr(s, ':');
++	if (!colon) { r->start = r->end = (size_t)strtoull(s, NULL, 10); return 1; }
++	if (colon > s) r->start = (size_t)strtoull(s, NULL, 10);
++	if (colon[1] == '+') r->end = (r->start ? r->start : 1) + (size_t)strtoull(colon + 2, NULL, 10);
++	else if (colon[1] != '\0') r->end = (size_t)strtoull(colon + 1, NULL, 10);
++	return 1;
++}
++
++static int in_ranges(size_t lineno, const struct line_range *rs, int n)
++{
++	if (n == 0) return 1;
++	for (int i = 0; i < n; i++) {
++		size_t s = rs[i].start ? rs[i].start : 1;
++		size_t e = rs[i].end ? rs[i].end : (size_t)-1;
++		if (lineno >= s && lineno <= e) return 1;
++	}
++	return 0;
++}
++
++static void apply_style(struct bat_opts *o, const char *s)
++{
++	o->style_explicit = 1;
++	if (strcmp(s, "plain") == 0) {
++		o->style_numbers = o->style_header = o->style_grid = o->style_changes = 0;
++		return;
++	}
++	if (strcmp(s, "full") == 0 || strcmp(s, "default") == 0 || strcmp(s, "auto") == 0) {
++		o->style_numbers = o->style_header = o->style_grid = 1;
++		return;
++	}
++	o->style_numbers = o->style_header = o->style_grid = o->style_changes = 0;
++	char *dup = xstrdup(s);
++	char *tok = strtok(dup, ",");
++	while (tok) {
++		if (strcmp(tok, "numbers") == 0) o->style_numbers = 1;
++		else if (strcmp(tok, "header") == 0 || strcmp(tok, "header-filename") == 0) o->style_header = 1;
++		else if (strcmp(tok, "grid") == 0 || strcmp(tok, "rule") == 0) o->style_grid = 1;
++		else if (strcmp(tok, "changes") == 0) o->style_changes = 1;
++		tok = strtok(NULL, ",");
++	}
++	free(dup);
++}
++
++/* Query git diff -U0 to build a per-line change marker array (' ', '+', '~', '_'). */
++static char *load_git_changes(const char *path, size_t nlines)
++{
++	char *marks = xmalloc(nlines + 2);
++	memset(marks, ' ', nlines + 2);
++	int pfd[2];
++	if (pipe(pfd) != 0) return marks;
++	posix_spawn_file_actions_t fa;
++	posix_spawn_file_actions_init(&fa);
++	posix_spawn_file_actions_addclose(&fa, pfd[0]);
++	posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
++	posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
++	posix_spawn_file_actions_addclose(&fa, pfd[1]);
++	char *gargv[] = { (char *)"git", (char *)"diff", (char *)"--no-color", (char *)"-U0", (char *)"--", (char *)path, NULL };
++	pid_t pid = -1;
++	int sp = posix_spawnp(&pid, "git", &fa, NULL, gargv, environ);
++	posix_spawn_file_actions_destroy(&fa);
++	close(pfd[1]);
++	size_t dlen = 0;
++	char *dbuf = bb_read_fd_all(pfd[0], 1024 * 1024, &dlen);
++	close(pfd[0]);
++	int st = 0;
++	if (sp == 0 && pid > 0) waitpid(pid, &st, 0);
++	if (dbuf) {
++		size_t pos = 0;
++		while (pos < dlen) {
++			const char *nl = memchr(dbuf + pos, '\n', dlen - pos);
++			size_t ll = nl ? (size_t)(nl - (dbuf + pos)) : (dlen - pos);
++			const char *line = dbuf + pos;
++			pos = nl ? (size_t)(nl - dbuf) + 1 : dlen;
++			if (ll > 5 && memcmp(line, "@@ -", 4) == 0) {
++				unsigned long old_c = 1, new_s = 0, new_c = 1;
++				const char *comma1 = memchr(line + 4, ',', ll - 4);
++				const char *plus = memchr(line + 4, '+', ll - 4);
++				if (comma1 && plus && comma1 < plus) old_c = strtoul(comma1 + 1, NULL, 10);
++				if (plus) {
++					char *ep = NULL;
++					new_s = strtoul(plus + 1, &ep, 10);
++					if (ep && *ep == ',') new_c = strtoul(ep + 1, NULL, 10);
++					if (new_c == 0) {
++						size_t idx = (new_s <= nlines) ? new_s : nlines;
++						marks[idx] = '_';
++					} else {
++						char m = (old_c == 0) ? '+' : '~';
++						for (unsigned long k = 0; k < new_c && new_s + k <= nlines; k++)
++							marks[new_s + k] = m;
++					}
++				}
++			}
++		}
++		free(dbuf);
++	}
++	return marks;
++}
++
++#ifdef BB_VENDOR_TREESITTER
++static const TSLanguage *bat_ts_lang(const char *lang, const char *path)
++{
++	const struct bb_ts_lang *l = lang ? bb_ts_lang_by_name(lang) : bb_ts_lang_by_path(path);
++	return l ? l->fn() : NULL;
++}
++
++static uint8_t classify_ts_type(const char *t)
++{
++	if (strstr(t, "comment")) return 1;
++	if (strstr(t, "string") || strstr(t, "char_literal")) return 2;
++	if (strstr(t, "number") || strstr(t, "integer") || strstr(t, "float") || strcmp(t, "true") == 0 || strcmp(t, "false") == 0 || strcmp(t, "null") == 0) return 3;
++	if (strstr(t, "type_identifier") || strstr(t, "primitive_type")) return 4;
++	if (strstr(t, "preproc") || t[0] == '#') return 5;
++	return 0;
++}
++
++static void color_paint_tree(TSNode node, uint8_t *cmap, size_t len)
++{
++	uint32_t nc = ts_node_child_count(node);
++	uint8_t cls = classify_ts_type(ts_node_type(node));
++	if (cls != 0 || nc == 0) {
++		if (cls == 0 && !ts_node_is_named(node)) {
++			const char *t = ts_node_type(node);
++			if (isalpha((unsigned char)t[0])) cls = 5;
++		}
++		if (cls != 0) {
++			uint32_t s = ts_node_start_byte(node), e = ts_node_end_byte(node);
++			if (e > len) e = (uint32_t)len;
++			if (s < e) memset(cmap + s, cls, e - s);
++		}
++		if (cls == 1 || cls == 2 || nc == 0) return;
++	}
++	for (uint32_t i = 0; i < nc; i++)
++		color_paint_tree(ts_node_child(node, i), cmap, len);
++}
++#endif
++
++static void emit_line_body(const char *line, size_t len, const uint8_t *cmap, int show_all, int tabs, int wrap_w)
++{
++	static const char *const ansi[] = { "\033[0m", "\033[90m", "\033[32m", "\033[33m", "\033[36m", "\033[35m" };
++	uint8_t cur = 0;
++	int col = 0;
++	for (size_t i = 0; i < len; i++) {
++		unsigned char c = (unsigned char)line[i];
++		if (wrap_w > 0 && col >= wrap_w) {
++			if (cur != 0) fputs("\033[0m", stdout);
++			fputc('\n', stdout);
++			if (cur != 0) fputs(ansi[cur < 6 ? cur : 0], stdout);
++			col = 0;
++		}
++		if (cmap) {
++			uint8_t next = cmap[i];
++			if (next != cur) { fputs(ansi[next < 6 ? next : 0], stdout); cur = next; }
++		}
++		if (show_all) {
++			if (c == '\t') fputs("→   ", stdout);
++			else if (c == ' ') fputs("·", stdout);
++			else if (c == '\r') fputs("␍", stdout);
++			else if (c < 0x20 || c == 0x7f) printf("^%c", c == 0x7f ? '?' : (c + '@'));
++			else fputc(c, stdout);
++			col++;
++		} else if (c == '\t' && tabs > 0) {
++			for (int t = 0; t < tabs; t++) { fputc(' ', stdout); col++; }
++		} else {
++			fputc(c, stdout);
++			col++;
++		}
++	}
++	if (cur != 0) fputs("\033[0m", stdout);
++	if (show_all) fputs("␊", stdout);
++	fputc('\n', stdout);
++}
++
++static int bat_one(const char *path, const struct bat_opts *o, int use_color)
++{
++	int fd = STDIN_FILENO;
++	const char *label = o->file_name ? o->file_name : (path ? path : "STDIN");
++	if (path && strcmp(path, "-") != 0) {
++		fd = open(path, O_RDONLY);
++		if (fd < 0) { bb_perror_msg("bat: %s", path); return 1; }
++	}
++	size_t len = 0;
++	char *buf = bb_read_fd_all(fd, 64 * 1024 * 1024, &len);
++	if (fd != STDIN_FILENO) close(fd);
++	if (!buf) return 1;
++
++	if (!o->style_numbers && !o->style_header && !o->style_grid && !o->style_changes && !o->diff_only &&
++	    o->nranges == 0 && !o->show_all && !use_color && o->tabs == 0 && !o->wrap_char) {
++		if (len > 0) full_write(STDOUT_FILENO, buf, len);
++		free(buf);
++		return 0;
++	}
++
++	size_t total_lines = 1;
++	for (size_t k = 0; k < len; k++) if (buf[k] == '\n') total_lines++;
++	char *git_marks = ((o->style_changes || o->diff_only) && path && strcmp(path, "-") != 0) ? load_git_changes(path, total_lines) : NULL;
++
++	uint8_t *cmap = NULL;
++#ifdef BB_VENDOR_TREESITTER
++	if (use_color && len > 0 && len <= 1024 * 1024) {
++		const TSLanguage *tsl = bat_ts_lang(o->lang, label);
++		if (tsl) {
++			TSParser *p = ts_parser_new();
++			ts_parser_set_language(p, tsl);
++			TSTree *tr = ts_parser_parse_string(p, NULL, buf, (uint32_t)len);
++			if (tr) {
++				cmap = xzalloc(len);
++				color_paint_tree(ts_tree_root_node(tr), cmap, len);
++				ts_tree_delete(tr);
++			}
++			ts_parser_delete(p);
++		}
++	}
++#endif
++
++	if (o->style_header) {
++		if (o->style_grid) puts("───────┬────────────────────────────────────────────────────────────────────────");
++		printf("%sFile: %s\n", o->style_grid ? "       │ " : "", label);
++		if (o->style_grid) puts("───────┼────────────────────────────────────────────────────────────────────────");
++	}
++
++	int wrap_w = o->wrap_char ? (o->term_width > 0 ? o->term_width : 80) : 0;
++	size_t lineno = 0, pos = 0;
++	while (pos < len) {
++		lineno++;
++		const char *nl = memchr(buf + pos, '\n', len - pos);
++		size_t llen = nl ? (size_t)(nl - (buf + pos)) : (len - pos);
++		int show = in_ranges(lineno, o->ranges, o->nranges);
++		if (show && o->diff_only && git_marks) {
++			size_t ctx = o->diff_ctx > 0 ? (size_t)o->diff_ctx : 3;
++			size_t lo = lineno > ctx ? lineno - ctx : 1;
++			size_t hi = (lineno + ctx <= total_lines) ? (lineno + ctx) : total_lines;
++			show = 0;
++			for (size_t k = lo; k <= hi; k++) if (git_marks[k] != ' ') { show = 1; break; }
++		}
++		if (show) {
++			int hi = o->nhl > 0 && in_ranges(lineno, o->hl, o->nhl);
++			if (o->style_numbers) {
++				if (use_color)
++					printf("%s%4zu%s ", hi ? "\033[1;33m" : "\033[90m", lineno, "\033[0m");
++				else
++					printf("%4zu ", lineno);
++			}
++			if (git_marks) printf("%c ", git_marks[lineno]);
++			if (o->style_grid) fputs("│ ", stdout);
++			else if (o->style_numbers) fputs("  ", stdout);
++			emit_line_body(buf + pos, llen, cmap ? cmap + pos : NULL, o->show_all, o->tabs, wrap_w);
++		}
++		pos = nl ? (size_t)(nl - buf) + 1 : len;
++	}
++
++	if (o->style_header && o->style_grid)
++		puts("───────┴────────────────────────────────────────────────────────────────────────");
++
++	free(git_marks);
++	free(cmap);
++	free(buf);
++	return 0;
++}
++
++int bat_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int bat_main(int argc, char **argv)
++{
++	struct bat_opts o;
++	memset(&o, 0, sizeof(o));
++	int is_tty = isatty(STDOUT_FILENO);
++	if (is_tty) o.style_numbers = o.style_header = o.style_grid = 1;
++
++	int i = 1;
++	for (; i < argc; i++) {
++		const char *a = argv[i];
++		if (strcmp(a, "--") == 0) { i++; break; }
++		if (strcmp(a, "-p") == 0 || strcmp(a, "--plain") == 0 || strcmp(a, "-pp") == 0) {
++			o.style_explicit = 1;
++			o.style_numbers = o.style_header = o.style_grid = o.style_changes = 0;
++		} else if (strcmp(a, "-n") == 0 || strcmp(a, "--number") == 0) {
++			o.style_explicit = 1;
++			o.style_numbers = 1; o.style_header = o.style_grid = o.style_changes = 0;
++		} else if (strcmp(a, "-A") == 0 || strcmp(a, "--show-all") == 0) o.show_all = 1;
++		else if ((strcmp(a, "-r") == 0 || strcmp(a, "--line-range") == 0) && i + 1 < argc && o.nranges < MAX_RANGES)
++			parse_range(argv[++i], &o.ranges[o.nranges++]);
++		else if (strncmp(a, "--line-range=", 13) == 0 && o.nranges < MAX_RANGES)
++			parse_range(a + 13, &o.ranges[o.nranges++]);
++		else if ((strcmp(a, "-H") == 0 || strcmp(a, "--highlight-line") == 0) && i + 1 < argc && o.nhl < MAX_RANGES)
++			parse_range(argv[++i], &o.hl[o.nhl++]);
++		else if (strncmp(a, "--highlight-line=", 17) == 0 && o.nhl < MAX_RANGES)
++			parse_range(a + 17, &o.hl[o.nhl++]);
++		else if ((strcmp(a, "-l") == 0 || strcmp(a, "--language") == 0) && i + 1 < argc) o.lang = argv[++i];
++		else if (strncmp(a, "--language=", 11) == 0) o.lang = a + 11;
++		else if (strcmp(a, "--file-name") == 0 && i + 1 < argc) o.file_name = argv[++i];
++		else if (strncmp(a, "--file-name=", 12) == 0) o.file_name = a + 12;
++		else if (strcmp(a, "--style") == 0 && i + 1 < argc) apply_style(&o, argv[++i]);
++		else if (strncmp(a, "--style=", 8) == 0) apply_style(&o, a + 8);
++		else if (strcmp(a, "--wrap") == 0 && i + 1 < argc) o.wrap_char = (strcmp(argv[++i], "character") == 0);
++		else if (strncmp(a, "--wrap=", 7) == 0) o.wrap_char = (strcmp(a + 7, "character") == 0);
++		else if (strcmp(a, "--terminal-width") == 0 && i + 1 < argc) o.term_width = atoi(argv[++i]);
++		else if (strncmp(a, "--terminal-width=", 17) == 0) o.term_width = atoi(a + 17);
++		else if (strcmp(a, "--color") == 0 && i + 1 < argc) {
++			const char *v = argv[++i];
++			o.color_mode = (strcmp(v, "always") == 0) ? 1 : (strcmp(v, "never") == 0 ? 2 : 0);
++		} else if (strncmp(a, "--color=", 8) == 0) {
++			const char *v = a + 8;
++			o.color_mode = (strcmp(v, "always") == 0) ? 1 : (strcmp(v, "never") == 0 ? 2 : 0);
++		} else if (strcmp(a, "--paging") == 0 || strcmp(a, "--theme") == 0 || strcmp(a, "--pager") == 0 || strcmp(a, "--decorations") == 0) {
++			if (i + 1 < argc) i++;
++		} else if (strncmp(a, "--paging=", 9) == 0 || strncmp(a, "--theme=", 8) == 0 ||
++		           strncmp(a, "--decorations=", 14) == 0 || strcmp(a, "--no-paging") == 0 || strcmp(a, "-P") == 0) {
++		} else if (strcmp(a, "--tabs") == 0 && i + 1 < argc) o.tabs = atoi(argv[++i]);
++		else if (strncmp(a, "--tabs=", 7) == 0) o.tabs = atoi(a + 7);
++		else if (strcmp(a, "-d") == 0 || strcmp(a, "--diff") == 0) { o.diff_only = 1; o.style_changes = 1; }
++		else if (strcmp(a, "--diff-context") == 0 && i + 1 < argc) o.diff_ctx = atoi(argv[++i]);
++		else if (strncmp(a, "--diff-context=", 15) == 0) o.diff_ctx = atoi(a + 15);
++		else if (strcmp(a, "--list-languages") == 0) {
++#ifdef BB_VENDOR_TREESITTER
++			for (int k = 0; k < bb_ts_lang_count(); k++) {
++				const struct bb_ts_lang *l = bb_ts_lang_at(k);
++				printf("%s:%s\n", l->display, l->exts);
++			}
++#endif
++			return 0;
++		} else if (strcmp(a, "-V") == 0 || strcmp(a, "--version") == 0) { puts("bat (busybox-static)"); return 0; }
++		else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) bb_show_usage();
++		else if (a[0] == '-' && a[1] != '\0') {
++			for (const char *f = a + 1; *f; f++) {
++				if (*f == 'p') { o.style_explicit = 1; o.style_numbers = o.style_header = o.style_grid = o.style_changes = 0; }
++				else if (*f == 'n') { o.style_explicit = 1; o.style_numbers = 1; }
++				else if (*f == 'A') o.show_all = 1;
++				else if (*f == 'P') { }
++				else bb_error_msg_and_die("bat: unknown option -%c", *f);
++			}
++		} else break;
++	}
++	int use_color = (o.color_mode == 1) || (o.color_mode == 0 && is_tty);
++	if (i >= argc) return bat_one(NULL, &o, use_color);
++	int rc = 0;
++	for (; i < argc; i++) rc |= bat_one(argv[i], &o, use_color);
++	return rc;
++}
+diff --git a/miscutils/fzf_applet.c b/miscutils/fzf_applet.c
+new file mode 100644
+--- /dev/null
++++ b/miscutils/fzf_applet.c
+@@ -0,0 +1,453 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * fzf - non-interactive fuzzy filter (--filter / -f) with fzf V2 scoring,
++ * -d/--delimiter, --nth, --with-nth field slicing, and --ansi stripping.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config FZF
++//config:	bool "fzf (non-interactive fuzzy filter)"
++//config:	default n
++//config:	help
++//config:	  Fuzzy-match and rank newline/NUL-delimited items from stdin using
++//config:	  fzf's V2 Smith-Waterman scoring, extended query syntax, -d/--nth/
++//config:	  --with-nth field slicing, and --ansi escape stripping.
++
++//applet:IF_FZF(APPLET(fzf, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_FZF) += fzf_applet.o
++
++//usage:#define fzf_trivial_usage
++//usage:       "-f QUERY [-e] [-i|+i] [-d DELIM] [--nth N] [--with-nth N] [--ansi] [--tac] [--no-sort] [--read0] [--print0]"
++//usage:#define fzf_full_usage "\n\n"
++//usage:       "Fuzzy filter lines from stdin (batch/LLM mode)\n"
++//usage:     "\n	-f, --filter=STR	Filter mode (prints ranked matches)"
++//usage:     "\n	-e, --exact		Enable exact-match mode"
++//usage:     "\n	-i / +i			Case-insensitive / case-sensitive (default: smart-case)"
++//usage:     "\n	-d, --delimiter=STR	Field delimiter (default: whitespace)"
++//usage:     "\n	--nth=RANGE		Limit search scope to selected fields (e.g. 2, 1..2, -1)"
++//usage:     "\n	--with-nth=RANGE	Transform displayed output to selected fields"
++//usage:     "\n	--ansi			Strip ANSI color codes while matching"
++//usage:     "\n	--tac / --no-sort	Reverse input / keep original order"
++//usage:     "\n	--read0 / --print0	NUL-delimited input / output"
++//usage:     "\n	--scheme=SCHEME		default, path, or history"
++//usage:     "\n	--tiebreak=CRI		length, begin, index"
++
++#include "libbb.h"
++#include "json_write.h"
++
++struct fzf_item {
++	const char *text;
++	size_t len;
++	char *display; /* non-NULL if --with-nth transformed */
++	size_t orig_idx;
++	int score;
++	int match_begin;
++};
++
++static int char_class(unsigned char c, int path_scheme)
++{
++	if (c == '/' || c == '\\') return 0;
++	if (c == ' ' || c == '\t' || c == '_' || c == '-' || c == '.' || c == ':' || c == ';') return 1;
++	if (c >= 'a' && c <= 'z') return 2;
++	if (c >= 'A' && c <= 'Z') return 3;
++	if (c >= '0' && c <= '9') return 4;
++	return path_scheme ? 1 : 2;
++}
++
++static int boundary_bonus(unsigned char prev, unsigned char cur, int path_scheme)
++{
++	if (prev == 0) return 8;
++	if (prev == '/' || prev == '\\') return path_scheme ? 10 : 8;
++	int pc = char_class(prev, path_scheme);
++	int cc = char_class(cur, path_scheme);
++	if (pc <= 1 && cc >= 2) return 7;
++	if (pc == 2 && cc == 3) return 6;
++	if (pc != 4 && cc == 4) return 5;
++	return 0;
++}
++
++static unsigned char fold_ch(unsigned char c, int icase)
++{
++	return (icase && c >= 'A' && c <= 'Z') ? (unsigned char)(c + 32) : c;
++}
++
++static char *strip_ansi(const char *s, size_t len, size_t *out_len)
++{
++	char *out = xmalloc(len + 1);
++	size_t o = 0;
++	for (size_t i = 0; i < len; ) {
++		if (s[i] == '\033' && i + 1 < len && s[i + 1] == '[') {
++			i += 2;
++			while (i < len && !((s[i] >= '@' && s[i] <= '~'))) i++;
++			if (i < len) i++;
++		} else {
++			out[o++] = s[i++];
++		}
++	}
++	out[o] = '\0';
++	*out_len = o;
++	return out;
++}
++
++/* Extract fields specified by spec (e.g. "2", "1..2", "2,4", "-1") using delim (NULL = whitespace). */
++static char *extract_fields(const char *s, size_t len, const char *delim, const char *spec, size_t *out_len)
++{
++	const char *fstart[128];
++	size_t flen[128];
++	int nf = 0;
++	size_t dlen = delim ? strlen(delim) : 0;
++
++	if (!delim || dlen == 0) {
++		size_t i = 0;
++		while (i < len && nf < 128) {
++			while (i < len && (s[i] == ' ' || s[i] == '\t')) i++;
++			if (i >= len) break;
++			size_t st = i;
++			while (i < len && s[i] != ' ' && s[i] != '\t') i++;
++			fstart[nf] = s + st; flen[nf] = i - st; nf++;
++		}
++	} else {
++		size_t i = 0;
++		while (i <= len && nf < 128) {
++			const char *hit = memmem(s + i, len - i, delim, dlen);
++			if (hit) {
++				fstart[nf] = s + i; flen[nf] = (size_t)(hit - (s + i)); nf++;
++				i = (size_t)(hit - s) + dlen;
++			} else {
++				fstart[nf] = s + i; flen[nf] = len - i; nf++;
++				break;
++			}
++		}
++	}
++
++	size_t cap = len + 16, o = 0;
++	char *out = xmalloc(cap);
++	char *dup = xstrdup(spec);
++	char *tok = strtok(dup, ",");
++	int first = 1;
++	while (tok) {
++		int a = 1, b = nf;
++		char *dots = strstr(tok, "..");
++		if (dots) {
++			*dots = '\0';
++			a = tok[0] ? atoi(tok) : 1;
++			b = dots[2] ? atoi(dots + 2) : nf;
++		} else {
++			a = b = atoi(tok);
++		}
++		if (a < 0) a = nf + 1 + a;
++		if (b < 0) b = nf + 1 + b;
++		if (a < 1) a = 1;
++		if (b > nf) b = nf;
++		for (int idx = a; idx <= b; idx++) {
++			const char *sep = delim ? delim : " ";
++			size_t sl = strlen(sep);
++			if (!first) {
++				while (o + sl + 1 > cap) { cap *= 2; out = xrealloc(out, cap); }
++				memcpy(out + o, sep, sl); o += sl;
++			}
++			first = 0;
++			while (o + flen[idx - 1] + 1 > cap) { cap *= 2; out = xrealloc(out, cap); }
++			memcpy(out + o, fstart[idx - 1], flen[idx - 1]);
++			o += flen[idx - 1];
++		}
++		tok = strtok(NULL, ",");
++	}
++	free(dup);
++	out[o] = '\0';
++	*out_len = o;
++	return out;
++}
++
++static int fuzzy_score(const char *text, size_t tlen, const char *pat, size_t plen,
++	int icase, int path_scheme, int *out_begin)
++{
++	if (plen == 0) { *out_begin = 0; return 1; }
++	if (plen > tlen) return -1;
++
++	size_t ti = 0, pi = 0, first_pos = 0;
++	for (; ti < tlen && pi < plen; ti++) {
++		if (fold_ch((unsigned char)text[ti], icase) == fold_ch((unsigned char)pat[pi], icase)) {
++			if (pi == 0) first_pos = ti;
++			pi++;
++		}
++	}
++	if (pi < plen) return -1;
++
++	size_t last_pos = ti - 1;
++	if (tlen > 1024 || plen > 128) {
++		*out_begin = (int)first_pos;
++		return (int)(16 * plen - (last_pos - first_pos));
++	}
++
++	int *prev_h = xzalloc((tlen + 1) * sizeof(int));
++	int *cur_h = xmalloc((tlen + 1) * sizeof(int));
++	int *prev_c = xzalloc((tlen + 1) * sizeof(int));
++	int *cur_c = xmalloc((tlen + 1) * sizeof(int));
++
++	int best_score = -1000000;
++	int best_begin = (int)first_pos;
++	for (size_t i = 0; i < plen; i++) {
++		unsigned char pc = fold_ch((unsigned char)pat[i], icase);
++		int row_best = -1000000;
++		for (size_t j = 0; j <= tlen; j++) { cur_h[j] = -1000000; cur_c[j] = 0; }
++		for (size_t j = i; j < tlen; j++) {
++			unsigned char tc = fold_ch((unsigned char)text[j], icase);
++			if (tc == pc) {
++				int b = boundary_bonus(j ? (unsigned char)text[j - 1] : 0, (unsigned char)text[j], path_scheme);
++				int s = 16 + b + ((unsigned char)text[j] == (unsigned char)pat[i] ? 1 : 0);
++				int from_diag = (i == 0) ? s : (prev_h[j] > -500000 ? prev_h[j] + s + (prev_c[j] > 0 ? 4 + (prev_c[j] < 8 ? prev_c[j] : 8) : 0) : -1000000);
++				int from_gap = (i == 0) ? s : (row_best > -500000 ? row_best + s - 3 : -1000000);
++				if (from_diag >= from_gap) {
++					cur_h[j + 1] = from_diag;
++					cur_c[j + 1] = (i == 0) ? 1 : prev_c[j] + 1;
++				} else {
++					cur_h[j + 1] = from_gap;
++					cur_c[j + 1] = 1;
++				}
++				if (i == plen - 1 && cur_h[j + 1] > best_score) {
++					best_score = cur_h[j + 1];
++					best_begin = (int)(j + 1 >= plen ? j + 1 - plen : 0);
++				}
++			}
++			if (prev_h[j + 1] > row_best) row_best = prev_h[j + 1];
++			else if (row_best > -500000) row_best -= 1;
++		}
++		int *tmp = prev_h; prev_h = cur_h; cur_h = tmp;
++		tmp = prev_c; prev_c = cur_c; cur_c = tmp;
++	}
++	free(prev_h); free(cur_h); free(prev_c); free(cur_c);
++	*out_begin = best_begin;
++	return best_score > -500000 ? best_score : 1;
++}
++
++static int match_atom(const char *text, size_t tlen, const char *tok, size_t toklen,
++	int exact_default, int icase, int path_scheme, int *out_begin)
++{
++	int neg = 0, exact = exact_default, prefix = 0, suffix = 0;
++	if (toklen > 0 && tok[0] == '!') { neg = 1; tok++; toklen--; exact = 1; }
++	if (toklen > 0 && tok[0] == '\'') { exact = !exact_default; tok++; toklen--; }
++	if (toklen > 0 && tok[0] == '^') { prefix = 1; exact = 1; tok++; toklen--; }
++	if (toklen > 0 && tok[toklen - 1] == '$') { suffix = 1; exact = 1; toklen--; }
++
++	int score = -1, beg = 0;
++	if (toklen == 0) {
++		score = 1;
++	} else if (prefix && suffix) {
++		if (tlen == toklen) {
++			int ok = 1;
++			for (size_t i = 0; i < toklen; i++)
++				if (fold_ch((unsigned char)text[i], icase) != fold_ch((unsigned char)tok[i], icase)) { ok = 0; break; }
++			if (ok) score = 32 + (int)toklen * 16;
++		}
++	} else if (prefix) {
++		if (tlen >= toklen) {
++			int ok = 1;
++			for (size_t i = 0; i < toklen; i++)
++				if (fold_ch((unsigned char)text[i], icase) != fold_ch((unsigned char)tok[i], icase)) { ok = 0; break; }
++			if (ok) score = 24 + (int)toklen * 16;
++		}
++	} else if (suffix) {
++		if (tlen >= toklen) {
++			size_t off = tlen - toklen;
++			int ok = 1;
++			for (size_t i = 0; i < toklen; i++)
++				if (fold_ch((unsigned char)text[off + i], icase) != fold_ch((unsigned char)tok[i], icase)) { ok = 0; break; }
++			if (ok) { score = 20 + (int)toklen * 16; beg = (int)off; }
++		}
++	} else if (exact) {
++		for (size_t i = 0; i + toklen <= tlen; i++) {
++			size_t j = 0;
++			for (; j < toklen; j++)
++				if (fold_ch((unsigned char)text[i + j], icase) != fold_ch((unsigned char)tok[j], icase)) break;
++			if (j == toklen) {
++				score = 16 * (int)toklen + boundary_bonus(i ? (unsigned char)text[i - 1] : 0, (unsigned char)text[i], path_scheme);
++				beg = (int)i;
++				break;
++			}
++		}
++	} else {
++		score = fuzzy_score(text, tlen, tok, toklen, icase, path_scheme, &beg);
++	}
++
++	if (neg) { *out_begin = 0; return (score < 0) ? 1 : -1; }
++	*out_begin = beg;
++	return score;
++}
++
++static int eval_query(const char *text, size_t tlen, const char *query,
++	int exact_default, int icase, int path_scheme, int *out_begin)
++{
++	if (!query || !*query) { *out_begin = 0; return 1; }
++	int total = 0, first_beg = -1;
++	const char *p = query;
++	while (*p) {
++		while (*p == ' ' || *p == '\t') p++;
++		if (!*p) break;
++		int group_best = -1, group_beg = 0;
++		for (;;) {
++			const char *s = p;
++			while (*p && *p != ' ' && *p != '\t') p++;
++			int b = 0;
++			int sc = match_atom(text, tlen, s, (size_t)(p - s), exact_default, icase, path_scheme, &b);
++			if (sc > group_best) { group_best = sc; group_beg = b; }
++			const char *q = p;
++			while (*q == ' ' || *q == '\t') q++;
++			if (*q == '|' && (q[1] == ' ' || q[1] == '\t' || q[1] == '\0')) {
++				p = q + 1;
++				while (*p == ' ' || *p == '\t') p++;
++				if (*p) continue;
++			}
++			break;
++		}
++		if (group_best < 0) return -1;
++		total += group_best;
++		if (first_beg < 0) first_beg = group_beg;
++	}
++	*out_begin = first_beg < 0 ? 0 : first_beg;
++	return total;
++}
++
++static int g_tiebreak = 0;
++
++static int cmp_fzf_items(const void *pa, const void *pb)
++{
++	const struct fzf_item *a = (const struct fzf_item *)pa;
++	const struct fzf_item *b = (const struct fzf_item *)pb;
++	if (a->score != b->score) return (b->score > a->score) ? 1 : -1;
++	if (g_tiebreak == 0 && a->len != b->len) return (a->len < b->len) ? -1 : 1;
++	if (g_tiebreak == 1 && a->match_begin != b->match_begin) return (a->match_begin < b->match_begin) ? -1 : 1;
++	return (a->orig_idx < b->orig_idx) ? -1 : (a->orig_idx > b->orig_idx ? 1 : 0);
++}
++
++int fzf_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int fzf_main(int argc, char **argv)
++{
++	const char *filter = NULL;
++	const char *delim = NULL;
++	const char *nth = NULL;
++	const char *with_nth = NULL;
++	int exact = 0, case_mode = 0, ansi = 0;
++	int tac = 0, no_sort = 0, read0 = 0, print0 = 0, path_scheme = 0;
++	int select1 = 0, exit0 = 0;
++	g_tiebreak = 0;
++
++	for (int i = 1; i < argc; i++) {
++		const char *a = argv[i];
++		if (strcmp(a, "-f") == 0 || strcmp(a, "--filter") == 0) {
++			if (i + 1 >= argc) bb_show_usage();
++			filter = argv[++i];
++		} else if (strncmp(a, "--filter=", 9) == 0) filter = a + 9;
++		else if (strncmp(a, "-f", 2) == 0 && a[2] != '\0') filter = a + 2;
++		else if (strcmp(a, "-q") == 0 || strcmp(a, "--query") == 0) { if (i + 1 < argc && !filter) filter = argv[++i]; }
++		else if (strncmp(a, "--query=", 8) == 0) { if (!filter) filter = a + 8; }
++		else if (strcmp(a, "-d") == 0 || strcmp(a, "--delimiter") == 0) { if (i + 1 < argc) delim = argv[++i]; }
++		else if (strncmp(a, "--delimiter=", 12) == 0) delim = a + 12;
++		else if (strcmp(a, "--nth") == 0 && i + 1 < argc) nth = argv[++i];
++		else if (strncmp(a, "--nth=", 6) == 0) nth = a + 6;
++		else if (strcmp(a, "--with-nth") == 0 && i + 1 < argc) with_nth = argv[++i];
++		else if (strncmp(a, "--with-nth=", 11) == 0) with_nth = a + 11;
++		else if (strcmp(a, "--ansi") == 0) ansi = 1;
++		else if (strcmp(a, "-e") == 0 || strcmp(a, "--exact") == 0) exact = 1;
++		else if (strcmp(a, "-i") == 0) case_mode = 1;
++		else if (strcmp(a, "+i") == 0) case_mode = 2;
++		else if (strcmp(a, "--tac") == 0) tac = 1;
++		else if (strcmp(a, "--no-sort") == 0 || strcmp(a, "+s") == 0) no_sort = 1;
++		else if (strcmp(a, "--read0") == 0) read0 = 1;
++		else if (strcmp(a, "--print0") == 0) print0 = 1;
++		else if (strcmp(a, "-1") == 0 || strcmp(a, "--select-1") == 0) select1 = 1;
++		else if (strcmp(a, "-0") == 0 || strcmp(a, "--exit-0") == 0) exit0 = 1;
++		else if (strncmp(a, "--scheme=", 9) == 0) path_scheme = (strcmp(a + 9, "path") == 0);
++		else if (strcmp(a, "--scheme") == 0 && i + 1 < argc) path_scheme = (strcmp(argv[++i], "path") == 0);
++		else if (strncmp(a, "--tiebreak=", 11) == 0) {
++			if (strncmp(a + 11, "begin", 5) == 0) g_tiebreak = 1;
++			else if (strncmp(a + 11, "index", 5) == 0) g_tiebreak = 2;
++			else g_tiebreak = 0;
++		} else if (strcmp(a, "--version") == 0) {
++			puts("fzf (busybox-static)");
++			return 0;
++		} else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
++			bb_show_usage();
++		}
++	}
++
++	if (!filter && !select1 && !exit0) {
++		bb_simple_error_msg("fzf: interactive TUI mode is not enabled in busybox-static; pass -f/--filter QUERY");
++		return 2;
++	}
++	if (!filter) filter = "";
++
++	int icase = 1;
++	if (case_mode == 2) icase = 0;
++	else if (case_mode == 0) {
++		for (const char *q = filter; *q; q++)
++			if (*q >= 'A' && *q <= 'Z') { icase = 0; break; }
++	}
++
++	size_t len = 0;
++	char *buf = bb_read_fd_all(STDIN_FILENO, 64 * 1024 * 1024, &len);
++	if (!buf) return 1;
++
++	size_t cap = 256, n = 0;
++	struct fzf_item *items = xmalloc(cap * sizeof(*items));
++	char sep = read0 ? '\0' : '\n';
++	size_t pos = 0, idx = 0;
++	while (pos < len) {
++		const char *end = memchr(buf + pos, sep, len - pos);
++		size_t ilen = end ? (size_t)(end - (buf + pos)) : (len - pos);
++		if (!read0 && ilen > 0 && buf[pos + ilen - 1] == '\r') ilen--;
++
++		const char *mstr = buf + pos;
++		size_t mlen = ilen;
++		char *stripped = NULL, *scoped = NULL;
++		if (ansi) { stripped = strip_ansi(mstr, mlen, &mlen); mstr = stripped; }
++		if (nth) { scoped = extract_fields(mstr, mlen, delim, nth, &mlen); mstr = scoped; }
++
++		int beg = 0;
++		int sc = eval_query(mstr, mlen, filter, exact, icase, path_scheme, &beg);
++		if (sc >= 0) {
++			if (n == cap) { cap *= 2; items = xrealloc(items, cap * sizeof(*items)); }
++			items[n].display = NULL;
++			if (with_nth) {
++				size_t dlen = 0;
++				items[n].display = extract_fields(buf + pos, ilen, delim, with_nth, &dlen);
++				items[n].text = items[n].display;
++				items[n].len = dlen;
++			} else {
++				items[n].text = buf + pos;
++				items[n].len = ilen;
++			}
++			items[n].orig_idx = idx;
++			items[n].score = sc;
++			items[n].match_begin = beg;
++			n++;
++		}
++		free(stripped);
++		free(scoped);
++		idx++;
++		pos = end ? (size_t)(end - buf) + 1 : len;
++	}
++
++	if (tac && n > 1) {
++		for (size_t i = 0; i < n / 2; i++) {
++			struct fzf_item t = items[i];
++			items[i] = items[n - 1 - i];
++			items[n - 1 - i] = t;
++		}
++		for (size_t i = 0; i < n; i++) items[i].orig_idx = i;
++	}
++	if (!no_sort && n > 1)
++		qsort(items, n, sizeof(*items), cmp_fzf_items);
++
++	char osep = print0 ? '\0' : '\n';
++	for (size_t i = 0; i < n; i++) {
++		if (items[i].len > 0) fwrite(items[i].text, 1, items[i].len, stdout);
++		fputc(osep, stdout);
++		free(items[i].display);
++	}
++
++	free(items);
++	free(buf);
++	return n > 0 ? 0 : 1;
++}
+diff --git a/miscutils/scc_applet.c b/miscutils/scc_applet.c
+new file mode 100644
+--- /dev/null
++++ b/miscutils/scc_applet.c
+@@ -0,0 +1,491 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * scc - fast code, comment, blank, complexity, duplicate-detection, and COCOMO
++ * counter across 62+ languages over fastwalk.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config SCC
++//config:	bool "scc (succinct code counter with complexity, dedup & COCOMO)"
++//config:	default n
++//config:	help
++//config:	  Count files, lines, blanks, comments, code, bytes, and cyclomatic
++//config:	  complexity across 62+ languages with duplicate detection & COCOMO.
++
++//applet:IF_SCC(APPLET(scc, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_SCC) += scc_applet.o
++
++//usage:#define scc_trivial_usage
++//usage:       "[-f tabular|wide|json|csv] [--by-file] [--no-gitignore] [--no-cocomo] [--no-duplicates] [-i EXT] [-M DIR] [PATH...]"
++//usage:#define scc_full_usage "\n\n"
++//usage:       "Count lines of code, comments, blanks, complexity & COCOMO by language\n"
++//usage:     "\n	-f, --format FMT	tabular (default), wide, json, csv"
++//usage:     "\n	--by-file		Include per-file breakdown"
++//usage:     "\n	--no-gitignore		Do not apply .gitignore rules"
++//usage:     "\n	--no-complexity		Skip complexity calculation"
++//usage:     "\n	--no-cocomo		Omit COCOMO cost/schedule estimate"
++//usage:     "\n	--no-duplicates		Skip SHA-256 duplicate file detection"
++//usage:     "\n	-i, --include-ext EXT	Comma-separated extension whitelist"
++//usage:     "\n	-M, --exclude-dir DIR	Exclude directory name"
++//usage:     "\n	-s, --sort KEY		files, lines, blanks, comments, code, complexity, name"
++
++#include "libbb.h"
++#include "json_write.h"
++#include "fastwalk.h"
++#include <math.h>
++
++struct scc_lang {
++	const char *name;
++	const char *exts;
++	const char *lc;
++	const char *bcs;
++	const char *bce;
++};
++
++static const struct scc_lang scc_langs[] = {
++	{ "C",          ".c",                          "//", "/*", "*/" },
++	{ "C Header",   ".h",                          "//", "/*", "*/" },
++	{ "C++",        ".cpp,.cc,.cxx,.hpp,.hh,.hxx", "//", "/*", "*/" },
++	{ "Objective-C",".m,.mm",                      "//", "/*", "*/" },
++	{ "Go",         ".go",                         "//", "/*", "*/" },
++	{ "Rust",       ".rs",                         "//", "/*", "*/" },
++	{ "Java",       ".java",                       "//", "/*", "*/" },
++	{ "JavaScript", ".js,.mjs,.cjs",               "//", "/*", "*/" },
++	{ "JSX",        ".jsx",                        "//", "/*", "*/" },
++	{ "TypeScript", ".ts,.mts,.cts",               "//", "/*", "*/" },
++	{ "TSX",        ".tsx",                        "//", "/*", "*/" },
++	{ "Swift",      ".swift",                      "//", "/*", "*/" },
++	{ "Kotlin",     ".kt,.kts",                    "//", "/*", "*/" },
++	{ "Scala",      ".scala,.sc",                  "//", "/*", "*/" },
++	{ "Dart",       ".dart",                       "//", "/*", "*/" },
++	{ "Groovy",     ".groovy,.gradle",             "//", "/*", "*/" },
++	{ "C#",         ".cs",                         "//", "/*", "*/" },
++	{ "PHP",        ".php",                        "//", "/*", "*/" },
++	{ "Solidity",   ".sol",                        "//", "/*", "*/" },
++	{ "GLSL",       ".glsl,.vert,.frag",           "//", "/*", "*/" },
++	{ "WGSL",       ".wgsl",                       "//", "/*", "*/" },
++	{ "Protobuf",   ".proto",                      "//", "/*", "*/" },
++	{ "Prisma",     ".prisma",                     "//", NULL, NULL },
++	{ "Zig",        ".zig",                        "//", NULL, NULL },
++	{ "Python",     ".py,.pyi",                    "#",  NULL, NULL },
++	{ "Shell",      ".sh,.bash,.zsh,.ksh,.fish",   "#",  NULL, NULL },
++	{ "Ruby",       ".rb,.rake",                   "#",  NULL, NULL },
++	{ "Perl",       ".pl,.pm",                     "#",  NULL, NULL },
++	{ "R",          ".r",                          "#",  NULL, NULL },
++	{ "Julia",      ".jl",                         "#",  "#=", "=#" },
++	{ "Elixir",     ".ex,.exs",                    "#",  NULL, NULL },
++	{ "Nix",        ".nix",                        "#",  "/*", "*/" },
++	{ "Terraform",  ".tf,.tfvars,.hcl",            "#",  "/*", "*/" },
++	{ "GraphQL",    ".graphql,.gql",               "#",  NULL, NULL },
++	{ "CMake",      ".cmake",                      "#",  NULL, NULL },
++	{ "Meson",      ".meson",                      "#",  NULL, NULL },
++	{ "Ninja",      ".ninja",                      "#",  NULL, NULL },
++	{ "Justfile",   ".just",                       "#",  NULL, NULL },
++	{ "Makefile",   ".mk",                         "#",  NULL, NULL },
++	{ "PowerShell", ".ps1,.psm1",                  "#",  "<#", "#>" },
++	{ "YAML",       ".yml,.yaml",                  "#",  NULL, NULL },
++	{ "TOML",       ".toml",                       "#",  NULL, NULL },
++	{ "INI",        ".ini,.cfg,.conf",             "#",  NULL, NULL },
++	{ "Properties", ".properties",                 "#",  NULL, NULL },
++	{ "Dockerfile", ".dockerfile",                 "#",  NULL, NULL },
++	{ "Lua",        ".lua",                        "--", "--[[", "]]" },
++	{ "Haskell",    ".hs,.lhs",                    "--", "{-", "-}" },
++	{ "SQL",        ".sql",                        "--", "/*", "*/" },
++	{ "OCaml",      ".ml,.mli",                    NULL, "(*", "*)" },
++	{ "Erlang",     ".erl,.hrl",                   "%",  NULL, NULL },
++	{ "LaTeX",      ".tex,.sty",                   "%",  NULL, NULL },
++	{ "Lisp",       ".lisp,.el,.clj,.cljs,.scm",   ";",  NULL, NULL },
++	{ "Assembly",   ".s,.asm",                     ";",  "/*", "*/" },
++	{ "Vim Script", ".vim",                        "\"", NULL, NULL },
++	{ "Batch",      ".bat,.cmd",                   "REM",NULL, NULL },
++	{ "HTML",       ".html,.htm",                  NULL, "<!--", "-->" },
++	{ "XML",        ".xml,.svg,.plist",            NULL, "<!--", "-->" },
++	{ "Vue",        ".vue",                        "//", "<!--", "-->" },
++	{ "Svelte",     ".svelte",                     "//", "<!--", "-->" },
++	{ "Astro",      ".astro",                      "//", "<!--", "-->" },
++	{ "CSS",        ".css,.scss,.sass,.less",      "//", "/*", "*/" },
++	{ "JSON",       ".json,.jsonc,.jsonl",         NULL, NULL, NULL },
++	{ "Markdown",   ".md,.markdown,.mdx",          NULL, NULL, NULL },
++	{ "RST",        ".rst",                        NULL, NULL, NULL },
++	{ "AsciiDoc",   ".adoc,.asciidoc",             "//", NULL, NULL },
++	{ "CSV",        ".csv,.tsv",                   NULL, NULL, NULL },
++	{ "Patch",      ".patch,.diff",                NULL, NULL, NULL },
++	{ "Plain Text", ".txt",                        NULL, NULL, NULL },
++};
++
++#define SCC_NLANGS ((int)(sizeof(scc_langs) / sizeof(scc_langs[0])))
++
++struct scc_stat {
++	int lang_idx;
++	uint64_t files, bytes, lines, blanks, comments, code, complexity;
++};
++
++struct scc_file_rec {
++	char *path;
++	int lang_idx;
++	uint64_t bytes, lines, blanks, comments, code, complexity;
++};
++
++struct scc_ctx {
++	struct scc_stat stats[SCC_NLANGS];
++	struct scc_file_rec *files;
++	size_t nfiles, cap_files;
++	char (*seen_hashes)[65];
++	size_t nseen, cap_seen;
++	int by_file;
++	int no_complexity;
++	int no_cocomo;
++	int no_dups;
++	const char *include_ext;
++	const char *exclude_ext;
++	const char *exclude_dirs[32];
++	int nexclude_dirs;
++};
++
++static int match_ext_list(const char *exts, const char *ext)
++{
++	if (!ext || !*ext) return 0;
++	size_t elen = strlen(ext);
++	const char *p = exts;
++	while (*p) {
++		const char *c = strchr(p, ',');
++		size_t n = c ? (size_t)(c - p) : strlen(p);
++		if (n == elen && strncasecmp(p, ext, n) == 0) return 1;
++		if (!c) break;
++		p = c + 1;
++	}
++	return 0;
++}
++
++static int find_lang_by_name(const char *name)
++{
++	int found = -1;
++	for (int i = 0; i < SCC_NLANGS; i++)
++		if (strcmp(scc_langs[i].name, name) == 0) { found = i; break; }
++	return found;
++}
++
++static int detect_lang(const char *name)
++{
++	if (strcmp(name, "Makefile") == 0 || strcmp(name, "GNUmakefile") == 0) return find_lang_by_name("Makefile");
++	if (strcmp(name, "Dockerfile") == 0) return find_lang_by_name("Dockerfile");
++	if (strcmp(name, "CMakeLists.txt") == 0) return find_lang_by_name("CMake");
++	if (strcasecmp(name, "justfile") == 0) return find_lang_by_name("Justfile");
++	const char *dot = strrchr(name, '.');
++	if (!dot) return -1;
++	for (int i = 0; i < SCC_NLANGS; i++)
++		if (match_ext_list(scc_langs[i].exts, dot)) return i;
++	return -1;
++}
++
++static uint64_t line_complexity(const char *s, size_t n)
++{
++	static const char *const kws[] = {
++		"if", "else", "for", "while", "case", "catch", "elif", "except", "switch", "match"
++	};
++	uint64_t c = 0;
++	for (size_t i = 0; i < n; i++) {
++		if (i + 1 < n && ((s[i] == '&' && s[i + 1] == '&') || (s[i] == '|' && s[i + 1] == '|'))) { c++; i++; continue; }
++		if (s[i] == '?') { c++; continue; }
++		if (isalpha((unsigned char)s[i]) && (i == 0 || (!isalnum((unsigned char)s[i - 1]) && s[i - 1] != '_'))) {
++			size_t j = i;
++			while (j < n && (isalnum((unsigned char)s[j]) || s[j] == '_')) j++;
++			size_t wl = j - i;
++			for (size_t k = 0; k < sizeof(kws) / sizeof(kws[0]); k++) {
++				if (strlen(kws[k]) == wl && memcmp(s + i, kws[k], wl) == 0) { c++; break; }
++			}
++			i = j - 1;
++		}
++	}
++	return c;
++}
++
++static int scc_is_dup(struct scc_ctx *ctx, const char *buf, size_t len)
++{
++	char hex[65];
++	bb_sha256_hex(buf, len, hex);
++	for (size_t i = 0; i < ctx->nseen; i++)
++		if (memcmp(ctx->seen_hashes[i], hex, 64) == 0) return 1;
++	if (ctx->nseen == ctx->cap_seen) {
++		ctx->cap_seen = ctx->cap_seen ? ctx->cap_seen * 2 : 128;
++		ctx->seen_hashes = xrealloc(ctx->seen_hashes, ctx->cap_seen * sizeof(*ctx->seen_hashes));
++	}
++	memcpy(ctx->seen_hashes[ctx->nseen++], hex, 65);
++	return 0;
++}
++
++static int scc_dir_ok(void *vctx, const struct fw_entry *e)
++{
++	struct scc_ctx *ctx = (struct scc_ctx *)vctx;
++	for (int i = 0; i < ctx->nexclude_dirs; i++)
++		if (strcmp(e->name, ctx->exclude_dirs[i]) == 0) return 0;
++	return 1;
++}
++
++static void scc_hit(void *vctx, const struct fw_entry *e)
++{
++	struct scc_ctx *ctx = (struct scc_ctx *)vctx;
++	if (ctx->include_ext || ctx->exclude_ext) {
++		const char *dot = strrchr(e->name, '.');
++		if (ctx->include_ext && (!dot || !match_ext_list(ctx->include_ext, dot + 1))) return;
++		if (ctx->exclude_ext && dot && match_ext_list(ctx->exclude_ext, dot + 1)) return;
++	}
++	int li = detect_lang(e->name);
++	if (li < 0) return;
++
++	int fd = open(e->path, O_RDONLY);
++	if (fd < 0) return;
++	size_t len = 0;
++	char *buf = bb_read_fd_all(fd, 16 * 1024 * 1024, &len);
++	close(fd);
++	if (!buf) return;
++
++	size_t probe = len < 4096 ? len : 4096;
++	if (memchr(buf, '\0', probe)) { free(buf); return; }
++	if (!ctx->no_dups && scc_is_dup(ctx, buf, len)) { free(buf); return; }
++
++	const struct scc_lang *sp = &scc_langs[li];
++	size_t lcl = sp->lc ? strlen(sp->lc) : 0;
++	size_t bcsl = sp->bcs ? strlen(sp->bcs) : 0;
++	size_t bcel = sp->bce ? strlen(sp->bce) : 0;
++	int in_blk = 0;
++	uint64_t lines = 0, blanks = 0, comments = 0, code = 0, comp = 0;
++
++	size_t pos = 0;
++	while (pos < len) {
++		lines++;
++		const char *nl = memchr(buf + pos, '\n', len - pos);
++		size_t llen = nl ? (size_t)(nl - (buf + pos)) : (len - pos);
++		const char *s = buf + pos;
++		size_t i = 0;
++		while (i < llen && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r')) i++;
++		if (i >= llen) blanks++;
++		else if (in_blk) {
++			comments++;
++			if (bcel && memmem(s + i, llen - i, sp->bce, bcel)) in_blk = 0;
++		} else if (lcl && llen - i >= lcl && memcmp(s + i, sp->lc, lcl) == 0) {
++			comments++;
++		} else if (bcsl && llen - i >= bcsl && memcmp(s + i, sp->bcs, bcsl) == 0) {
++			comments++;
++			if (!bcel || !memmem(s + i + bcsl, llen - i - bcsl, sp->bce, bcel)) in_blk = 1;
++		} else {
++			code++;
++			if (!ctx->no_complexity) comp += line_complexity(s + i, llen - i);
++			if (bcsl) {
++				const char *bs = memmem(s + i, llen - i, sp->bcs, bcsl);
++				if (bs && (!bcel || !memmem(bs + bcsl, (size_t)((s + llen) - (bs + bcsl)), sp->bce, bcel)))
++					in_blk = 1;
++			}
++		}
++		pos = nl ? (size_t)(nl - buf) + 1 : len;
++	}
++	free(buf);
++
++	struct scc_stat *st = &ctx->stats[li];
++	st->lang_idx = li; st->files++; st->bytes += len; st->lines += lines;
++	st->blanks += blanks; st->comments += comments; st->code += code; st->complexity += comp;
++
++	if (ctx->by_file) {
++		if (ctx->nfiles == ctx->cap_files) {
++			ctx->cap_files = ctx->cap_files ? ctx->cap_files * 2 : 128;
++			ctx->files = xrealloc(ctx->files, ctx->cap_files * sizeof(*ctx->files));
++		}
++		struct scc_file_rec *fr = &ctx->files[ctx->nfiles++];
++		fr->path = xstrdup(e->path); fr->lang_idx = li; fr->bytes = len;
++		fr->lines = lines; fr->blanks = blanks; fr->comments = comments;
++		fr->code = code; fr->complexity = comp;
++	}
++}
++
++static int g_scc_sort = 0;
++
++static int cmp_scc_stat(const void *pa, const void *pb)
++{
++	const struct scc_stat *a = (const struct scc_stat *)pa;
++	const struct scc_stat *b = (const struct scc_stat *)pb;
++	uint64_t va = a->files, vb = b->files;
++	switch (g_scc_sort) {
++	case 1: va = a->lines; vb = b->lines; break;
++	case 2: va = a->blanks; vb = b->blanks; break;
++	case 3: va = a->comments; vb = b->comments; break;
++	case 4: va = a->code; vb = b->code; break;
++	case 5: va = a->complexity; vb = b->complexity; break;
++	case 6: return strcmp(scc_langs[a->lang_idx].name, scc_langs[b->lang_idx].name);
++	}
++	if (va != vb) return (vb > va) ? 1 : -1;
++	return (b->code > a->code) ? 1 : (b->code < a->code ? -1 : 0);
++}
++
++int scc_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int scc_main(int argc, char **argv)
++{
++	struct scc_ctx ctx;
++	memset(&ctx, 0, sizeof(ctx));
++	for (int i = 0; i < SCC_NLANGS; i++) ctx.stats[i].lang_idx = i;
++
++	struct fw_opts fwo;
++	memset(&fwo, 0, sizeof(fwo));
++	static const char *const dots[] = { ".gitignore", ".ignore", NULL };
++	fwo.dot_names = dots;
++	fwo.require_git = 0;
++
++	const char *fmt = "tabular";
++	g_scc_sort = 0;
++	int i = 1;
++	for (; i < argc; i++) {
++		const char *a = argv[i];
++		if (strcmp(a, "--") == 0) { i++; break; }
++		if ((strcmp(a, "-f") == 0 || strcmp(a, "--format") == 0) && i + 1 < argc) fmt = argv[++i];
++		else if (strncmp(a, "--format=", 9) == 0) fmt = a + 9;
++		else if (strcmp(a, "--by-file") == 0) ctx.by_file = 1;
++		else if (strcmp(a, "--no-gitignore") == 0 || strcmp(a, "--no-ignore") == 0) fwo.no_ignore = 1;
++		else if (strcmp(a, "--no-complexity") == 0 || strcmp(a, "-c") == 0) ctx.no_complexity = 1;
++		else if (strcmp(a, "--no-cocomo") == 0) ctx.no_cocomo = 1;
++		else if (strcmp(a, "--no-duplicates") == 0) ctx.no_dups = 1;
++		else if (strcmp(a, "--no-size") == 0) { }
++		else if (strcmp(a, "--hidden") == 0) fwo.hidden = 1;
++		else if ((strcmp(a, "-i") == 0 || strcmp(a, "--include-ext") == 0) && i + 1 < argc) ctx.include_ext = argv[++i];
++		else if (strncmp(a, "--include-ext=", 14) == 0) ctx.include_ext = a + 14;
++		else if ((strcmp(a, "-x") == 0 || strcmp(a, "--exclude-ext") == 0) && i + 1 < argc) ctx.exclude_ext = argv[++i];
++		else if (strncmp(a, "--exclude-ext=", 14) == 0) ctx.exclude_ext = a + 14;
++		else if ((strcmp(a, "-M") == 0 || strcmp(a, "--exclude-dir") == 0) && i + 1 < argc && ctx.nexclude_dirs < 32)
++			ctx.exclude_dirs[ctx.nexclude_dirs++] = argv[++i];
++		else if (strncmp(a, "--exclude-dir=", 14) == 0 && ctx.nexclude_dirs < 32)
++			ctx.exclude_dirs[ctx.nexclude_dirs++] = a + 14;
++		else if ((strcmp(a, "-s") == 0 || strcmp(a, "--sort") == 0) && i + 1 < argc) {
++			const char *sk = argv[++i];
++			if (strcmp(sk, "lines") == 0) g_scc_sort = 1;
++			else if (strcmp(sk, "blanks") == 0) g_scc_sort = 2;
++			else if (strcmp(sk, "comments") == 0) g_scc_sort = 3;
++			else if (strcmp(sk, "code") == 0) g_scc_sort = 4;
++			else if (strcmp(sk, "complexity") == 0) g_scc_sort = 5;
++			else if (strcmp(sk, "name") == 0) g_scc_sort = 6;
++			else g_scc_sort = 0;
++		} else if (strcmp(a, "-V") == 0 || strcmp(a, "--version") == 0) { puts("scc (busybox-static)"); return 0; }
++		else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) bb_show_usage();
++		else if (a[0] == '-' && a[1] != '\0') bb_error_msg_and_die("scc: unknown option %s", a);
++		else break;
++	}
++
++	struct fw_ops ops;
++	memset(&ops, 0, sizeof(ops));
++	ops.dir_ok = scc_dir_ok;
++	ops.hit = scc_hit;
++
++	if (i >= argc) bb_fw_walk(".", &fwo, &ops, &ctx);
++	else for (; i < argc; i++) bb_fw_walk(argv[i], &fwo, &ops, &ctx);
++
++	struct scc_stat active[SCC_NLANGS];
++	int nactive = 0;
++	struct scc_stat tot;
++	memset(&tot, 0, sizeof(tot));
++	for (int k = 0; k < SCC_NLANGS; k++) {
++		if (ctx.stats[k].files > 0) {
++			active[nactive++] = ctx.stats[k];
++			tot.files += ctx.stats[k].files; tot.bytes += ctx.stats[k].bytes;
++			tot.lines += ctx.stats[k].lines; tot.blanks += ctx.stats[k].blanks;
++			tot.comments += ctx.stats[k].comments; tot.code += ctx.stats[k].code;
++			tot.complexity += ctx.stats[k].complexity;
++		}
++	}
++	qsort(active, (size_t)nactive, sizeof(active[0]), cmp_scc_stat);
++
++	if (strcmp(fmt, "json") == 0) {
++		putchar('[');
++		for (int k = 0; k < nactive; k++) {
++			if (k > 0) putchar(',');
++			fputs("{\"Name\":", stdout);
++			bb_json_write_str(stdout, scc_langs[active[k].lang_idx].name);
++			printf(",\"Bytes\":%llu,\"Lines\":%llu,\"Code\":%llu,\"Comment\":%llu,\"Blank\":%llu,\"Complexity\":%llu,\"Count\":%llu}",
++				(unsigned long long)active[k].bytes, (unsigned long long)active[k].lines,
++				(unsigned long long)active[k].code, (unsigned long long)active[k].comments,
++				(unsigned long long)active[k].blanks, (unsigned long long)active[k].complexity,
++				(unsigned long long)active[k].files);
++		}
++		puts("]");
++	} else if (strcmp(fmt, "csv") == 0) {
++		puts("Language,Files,Lines,Blanks,Comments,Code,Complexity,Bytes");
++		for (int k = 0; k < nactive; k++) {
++			printf("%s,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
++				scc_langs[active[k].lang_idx].name,
++				(unsigned long long)active[k].files, (unsigned long long)active[k].lines,
++				(unsigned long long)active[k].blanks, (unsigned long long)active[k].comments,
++				(unsigned long long)active[k].code, (unsigned long long)active[k].complexity,
++				(unsigned long long)active[k].bytes);
++		}
++	} else if (strcmp(fmt, "sql") == 0) {
++		puts("create table t (language text, files int, lines int, blanks int, comments int, code int, complexity int, bytes int);");
++		for (int k = 0; k < nactive; k++) {
++			printf("insert into t values('%s',%llu,%llu,%llu,%llu,%llu,%llu,%llu);\n",
++				scc_langs[active[k].lang_idx].name,
++				(unsigned long long)active[k].files, (unsigned long long)active[k].lines,
++				(unsigned long long)active[k].blanks, (unsigned long long)active[k].comments,
++				(unsigned long long)active[k].code, (unsigned long long)active[k].complexity,
++				(unsigned long long)active[k].bytes);
++		}
++	} else if (strcmp(fmt, "html") == 0) {
++		puts("<table><thead><tr><th>Language</th><th>Files</th><th>Lines</th><th>Blanks</th><th>Comments</th><th>Code</th><th>Complexity</th></tr></thead><tbody>");
++		for (int k = 0; k < nactive; k++) {
++			printf("<tr><td>%s</td><td>%llu</td><td>%llu</td><td>%llu</td><td>%llu</td><td>%llu</td><td>%llu</td></tr>\n",
++				scc_langs[active[k].lang_idx].name,
++				(unsigned long long)active[k].files, (unsigned long long)active[k].lines,
++				(unsigned long long)active[k].blanks, (unsigned long long)active[k].comments,
++				(unsigned long long)active[k].code, (unsigned long long)active[k].complexity);
++		}
++		puts("</tbody></table>");
++	} else {
++		int wide = (strcmp(fmt, "wide") == 0);
++		puts("───────────────────────────────────────────────────────────────────────────────");
++		if (wide)
++			printf("%-20s %8s %9s %8s %9s %9s %10s %10s\n", "Language", "Files", "Lines", "Blanks", "Comments", "Code", "Complexity", "Bytes");
++		else
++			printf("%-20s %8s %9s %8s %9s %9s %10s\n", "Language", "Files", "Lines", "Blanks", "Comments", "Code", "Complexity");
++		puts("───────────────────────────────────────────────────────────────────────────────");
++		for (int k = 0; k < nactive; k++) {
++			if (wide)
++				printf("%-20s %8llu %9llu %8llu %9llu %9llu %10llu %10llu\n",
++					scc_langs[active[k].lang_idx].name,
++					(unsigned long long)active[k].files, (unsigned long long)active[k].lines,
++					(unsigned long long)active[k].blanks, (unsigned long long)active[k].comments,
++					(unsigned long long)active[k].code, (unsigned long long)active[k].complexity,
++					(unsigned long long)active[k].bytes);
++			else
++				printf("%-20s %8llu %9llu %8llu %9llu %9llu %10llu\n",
++					scc_langs[active[k].lang_idx].name,
++					(unsigned long long)active[k].files, (unsigned long long)active[k].lines,
++					(unsigned long long)active[k].blanks, (unsigned long long)active[k].comments,
++					(unsigned long long)active[k].code, (unsigned long long)active[k].complexity);
++			if (ctx.by_file) {
++				for (size_t f = 0; f < ctx.nfiles; f++) {
++					if (ctx.files[f].lang_idx != active[k].lang_idx) continue;
++					printf("  %-26s %9llu %8llu %9llu %9llu %10llu\n",
++						ctx.files[f].path, (unsigned long long)ctx.files[f].lines,
++						(unsigned long long)ctx.files[f].blanks, (unsigned long long)ctx.files[f].comments,
++						(unsigned long long)ctx.files[f].code, (unsigned long long)ctx.files[f].complexity);
++				}
++			}
++		}
++		puts("───────────────────────────────────────────────────────────────────────────────");
++		printf("%-20s %8llu %9llu %8llu %9llu %9llu %10llu\n", "Total",
++			(unsigned long long)tot.files, (unsigned long long)tot.lines,
++			(unsigned long long)tot.blanks, (unsigned long long)tot.comments,
++			(unsigned long long)tot.code, (unsigned long long)tot.complexity);
++		puts("───────────────────────────────────────────────────────────────────────────────");
++		if (!ctx.no_cocomo && tot.code > 0) {
++			double kloc = (double)tot.code / 1000.0;
++			double effort = 3.2 * pow(kloc, 1.05);
++			double months = 2.5 * pow(effort, 0.38);
++			double people = months > 0 ? (effort / months) : 0;
++			double cost = effort * (56286.0 / 12.0) * 2.4;
++			printf("Estimated Cost to Develop (organic) $%.0f\n", cost);
++			printf("Estimated Schedule Effort (organic) %.2f months\n", months);
++			printf("Estimated People Required (organic) %.2f\n", people);
++		}
++	}
++
++	for (size_t f = 0; f < ctx.nfiles; f++) free(ctx.files[f].path);
++	free(ctx.files);
++	free(ctx.seen_hashes);
++	return 0;
++}

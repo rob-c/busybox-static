@@ -1,0 +1,80 @@
+From: Antigravity <dev@busybox-static>
+Subject: [PATCH 0059] lua: grow Lua C stack in recursive JSON encode/decode
+
+encode_val() and push_jval() in miscutils/lua_applet.c recursed up to 64+
+levels without calling lua_checkstack(), overflowing Lua's 20-slot default
+C stack and corrupting memory (SIGSEGV on GC/close after cyclic tables or
+deeply nested JSON). Call lua_checkstack(L, 8) in encode_val() and
+lua_checkstack(L, 4) in push_jval() (freeing json_value_t on failure).
+
+--- a/miscutils/lua_applet.c
++++ b/miscutils/lua_applet.c
+@@ -153,15 +153,17 @@
+ static int bb_null_marker;
+ #define BB_NULL_PTR ((void *)&bb_null_marker)
+ 
+-static void push_jval(lua_State *L, const json_value_t *v, int null_in_obj, int null_in_arr, int in_arr)
++static int push_jval(lua_State *L, const json_value_t *v, int null_in_obj, int null_in_arr, int in_arr)
+ {
+ 	const json_value_t *ch;
+ 	lua_Integer idx;
+ 
+ 	if (!v) {
+ 		lua_pushnil(L);
+-		return;
++		return 0;
+ 	}
++	if (!lua_checkstack(L, 4))
++		return -1;
+ 	switch (v->type) {
+ 	case JSON_NULL:
+ 		if (in_arr ? null_in_arr : null_in_obj)
+@@ -188,7 +190,8 @@
+ 		lua_newtable(L);
+ 		idx = 1;
+ 		for (ch = v->child; ch; ch = ch->next) {
+-			push_jval(L, ch, null_in_obj, null_in_arr, 1);
++			if (push_jval(L, ch, null_in_obj, null_in_arr, 1) != 0)
++				return -1;
+ 			lua_rawseti(L, -2, idx++);
+ 		}
+ 		break;
+@@ -197,12 +200,14 @@
+ 		for (ch = v->child; ch; ch = ch->next) {
+ 			if (ch->key) {
+ 				lua_pushstring(L, ch->key);
+-				push_jval(L, ch, null_in_obj, null_in_arr, 0);
++				if (push_jval(L, ch, null_in_obj, null_in_arr, 0) != 0)
++					return -1;
+ 				lua_rawset(L, -3);
+ 			}
+ 		}
+ 		break;
+ 	}
++	return 0;
+ }
+ 
+ static int l_bb_json_decode(lua_State *L)
+@@ -237,7 +242,12 @@
+ 		free(err);
+ 		return 2;
+ 	}
+-	push_jval(L, v, null_in_obj, null_in_arr, 0);
++	if (push_jval(L, v, null_in_obj, null_in_arr, 0) != 0) {
++		json_free(v);
++		lua_pushnil(L);
++		lua_pushstring(L, "json_decode: stack overflow");
++		return 2;
++	}
+ 	json_free(v);
+ 	return 1;
+ }
+@@ -277,6 +287,8 @@
+ 
+ 	if (depth > 64)
+ 		return luaL_error(L, "json_encode: nesting too deep");
++	if (!lua_checkstack(L, 8))
++		return luaL_error(L, "json_encode: stack overflow");
+ 	idx = lua_absindex(L, idx);
+ 	t = lua_type(L, idx);
+ 	switch (t) {

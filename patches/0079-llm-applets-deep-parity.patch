@@ -1,0 +1,1265 @@
+diff --git a/miscutils/just_applet.c b/miscutils/just_applet.c
+--- a/miscutils/just_applet.c
++++ b/miscutils/just_applet.c
+@@ -102,6 +102,8 @@
+ 	char *shell_bin;
+ 	char *shell_arg;
+ 	int dotenv_load;
++	int dotenv_required;
++	char *dotenv_file;
+ 	int export_all;
+ 	int pos_args_all;
+ 	int quiet_all;
+@@ -433,10 +435,15 @@
+ 
+ static void load_dotenv_file(struct just_state *st, const char *dir)
+ {
+-	char *path = xasprintf("%s/.env", dir ? dir : ".");
++	const char *fname = st->dotenv_file ? st->dotenv_file : ".env";
++	char *path = (fname[0] == '/') ? xstrdup(fname) : xasprintf("%s/%s", dir ? dir : ".", fname);
+ 	int fd = open(path, O_RDONLY);
++	if (fd < 0) {
++		if (st->dotenv_required) bb_perror_msg_and_die("just: dotenv %s", path);
++		free(path);
++		return;
++	}
+ 	free(path);
+-	if (fd < 0) return;
+ 	size_t len = 0;
+ 	char *buf = bb_read_fd_all(fd, 1024 * 1024, &len);
+ 	close(fd);
+@@ -613,6 +620,15 @@
+ 		if (strncmp(t, "set ", 4) == 0) {
+ 			const char *s = t + 4;
+ 			if (strncmp(s, "dotenv-load", 11) == 0) st->dotenv_load = 1;
++			else if (strncmp(s, "dotenv-required", 15) == 0) { st->dotenv_load = 1; st->dotenv_required = 1; }
++			else if (strncmp(s, "dotenv-filename", 15) == 0) {
++				const char *q1 = strchr(s, '"');
++				if (!q1) q1 = strchr(s, '\'');
++				if (q1) {
++					const char *q2 = strchr(q1 + 1, *q1);
++					if (q2) { free(st->dotenv_file); st->dotenv_file = xstrndup(q1 + 1, (size_t)(q2 - q1 - 1)); st->dotenv_load = 1; }
++				}
++			}
+ 			else if (strncmp(s, "export", 6) == 0) st->export_all = 1;
+ 			else if (strncmp(s, "positional-arguments", 20) == 0) st->pos_args_all = 1;
+ 			else if (strncmp(s, "quiet", 5) == 0) st->quiet_all = 1;
+diff --git a/miscutils/ast_grep_applet.c b/miscutils/ast_grep_applet.c
+--- a/miscutils/ast_grep_applet.c
++++ b/miscutils/ast_grep_applet.c
+@@ -73,17 +73,32 @@
+ 	size_t prefilter_len;
+ };
+ 
++struct ag_pred {
++	char *kind;
++	char *regex_pat;
++	struct ag_pattern pat; int has_pat;
++	struct ag_pred *inside;   int inside_neighbor;
++	struct ag_pred *has_c;    int has_neighbor;
++	struct ag_pred *follows;  int follows_neighbor;
++	struct ag_pred *precedes; int precedes_neighbor;
++	struct ag_pred *not_p;
++	struct ag_pred **any_list; int nany;
++	struct ag_pred **all_list; int nall;
++};
++
+ struct ag_rule {
+ 	const struct bb_ts_lang *lang;
+ 	char *id, *message, *severity, *fix, *kind, *regex_pat;
+ 	struct ag_pattern pat;      int has_pat;
+-	struct ag_pattern inside_p; int has_inside;
+-	struct ag_pattern has_p;    int has_child;
++	struct ag_pattern inside_p; int has_inside; int inside_stop_neighbor;
++	struct ag_pattern has_p;    int has_child;  int has_stop_neighbor;
+ 	struct ag_pattern not_p;    int has_not;
+-	struct ag_pattern follows_p;  int has_follows;
+-	struct ag_pattern precedes_p; int has_precedes;
++	struct ag_pattern not_inside_p; int has_not_inside;
++	struct ag_pattern follows_p;  int has_follows;  int follows_stop_neighbor;
++	struct ag_pattern precedes_p; int has_precedes; int precedes_stop_neighbor;
+ 	struct ag_pattern any_pats[MAX_SUBRULES]; int nany;
+ 	struct ag_pattern all_pats[MAX_SUBRULES]; int nall;
++	struct ag_pred *pred_tree;
+ };
+ 
+ static int find_or_add_mv(struct ag_pattern *pat, const char *name, size_t nlen, int variadic)
+@@ -284,28 +299,36 @@
+ 	return ci == cnc;
+ }
+ 
+-static int subtree_contains_pat(const struct ag_pattern *pat, const char *src, TSNode node)
++static int subtree_contains_pat(const struct ag_pattern *pat, const char *src, TSNode node, int neighbor_only)
+ {
+ 	struct mv_bind b[MAX_MV]; memset(b, 0, sizeof(b));
+ 	if (match_nodes(pat, pat->root, src, node, b)) return 1;
+ 	uint32_t nc = ts_node_child_count(node);
+-	for (uint32_t i = 0; i < nc; i++)
+-		if (subtree_contains_pat(pat, src, ts_node_child(node, i))) return 1;
++	for (uint32_t i = 0; i < nc; i++) {
++		TSNode ch = ts_node_child(node, i);
++		if (neighbor_only) {
++			memset(b, 0, sizeof(b));
++			if (match_nodes(pat, pat->root, src, ch, b)) return 1;
++		} else if (subtree_contains_pat(pat, src, ch, 0)) {
++			return 1;
++		}
++	}
+ 	return 0;
+ }
+ 
+-static int ancestor_matches_pat(const struct ag_pattern *pat, const char *src, TSNode node)
++static int ancestor_matches_pat(const struct ag_pattern *pat, const char *src, TSNode node, int neighbor_only)
+ {
+ 	TSNode cur = ts_node_parent(node);
+ 	while (!ts_node_is_null(cur)) {
+ 		struct mv_bind b[MAX_MV]; memset(b, 0, sizeof(b));
+ 		if (match_nodes(pat, pat->root, src, cur, b)) return 1;
++		if (neighbor_only) break;
+ 		cur = ts_node_parent(cur);
+ 	}
+ 	return 0;
+ }
+ 
+-static int sibling_matches_pat(const struct ag_pattern *pat, const char *src, TSNode node, int dir)
++static int sibling_matches_pat(const struct ag_pattern *pat, const char *src, TSNode node, int dir, int neighbor_only)
+ {
+ 	TSNode base = node;
+ 	TSNode p = ts_node_parent(base);
+@@ -313,7 +336,8 @@
+ 		base = p;
+ 	TSNode cur = (dir < 0) ? ts_node_prev_named_sibling(base) : ts_node_next_named_sibling(base);
+ 	while (!ts_node_is_null(cur)) {
+-		if (subtree_contains_pat(pat, src, cur)) return 1;
++		if (subtree_contains_pat(pat, src, cur, 0)) return 1;
++		if (neighbor_only) break;
+ 		cur = (dir < 0) ? ts_node_prev_named_sibling(cur) : ts_node_next_named_sibling(cur);
+ 	}
+ 	return 0;
+@@ -333,6 +357,78 @@
+ #else
+ 	return memmem(src + s, e - s, pat, strlen(pat)) != NULL;
+ #endif
++}
++
++static void free_ag_pred(struct ag_pred *pr)
++{
++	if (!pr) return;
++	free(pr->kind); free(pr->regex_pat);
++	if (pr->has_pat) free_ag_pattern(&pr->pat);
++	free_ag_pred(pr->inside); free_ag_pred(pr->has_c);
++	free_ag_pred(pr->follows); free_ag_pred(pr->precedes); free_ag_pred(pr->not_p);
++	for (int i = 0; i < pr->nany; i++) free_ag_pred(pr->any_list[i]);
++	for (int i = 0; i < pr->nall; i++) free_ag_pred(pr->all_list[i]);
++	free(pr->any_list); free(pr->all_list); free(pr);
++}
++
++static int eval_ag_pred(const struct ag_pred *pr, const char *src, TSNode node);
++
++static int pred_subtree_has(const struct ag_pred *pr, const char *src, TSNode node, int nb)
++{
++	if (eval_ag_pred(pr, src, node)) return 1;
++	uint32_t nc = ts_node_child_count(node);
++	for (uint32_t i = 0; i < nc; i++) {
++		TSNode ch = ts_node_child(node, i);
++		if (nb ? eval_ag_pred(pr, src, ch) : pred_subtree_has(pr, src, ch, 0)) return 1;
++	}
++	return 0;
++}
++
++static int eval_ag_pred(const struct ag_pred *pr, const char *src, TSNode node)
++{
++	if (pr->kind && strcmp(ts_node_type(node), pr->kind) != 0) return 0;
++	if (pr->has_pat) {
++		struct mv_bind b[MAX_MV]; memset(b, 0, sizeof(b));
++		if (!match_nodes(&pr->pat, pr->pat.root, src, node, b)) return 0;
++	}
++	if (pr->regex_pat && !node_matches_regex(src, node, pr->regex_pat)) return 0;
++	if (pr->not_p && eval_ag_pred(pr->not_p, src, node)) return 0;
++	if (pr->inside) {
++		int ok = 0;
++		for (TSNode cur = ts_node_parent(node); !ts_node_is_null(cur); cur = ts_node_parent(cur)) {
++			if (eval_ag_pred(pr->inside, src, cur)) { ok = 1; break; }
++			if (pr->inside_neighbor) break;
++		}
++		if (!ok) return 0;
++	}
++	if (pr->has_c && !pred_subtree_has(pr->has_c, src, node, pr->has_neighbor)) return 0;
++	if (pr->follows || pr->precedes) {
++		TSNode base = node, par = ts_node_parent(node);
++		if (!ts_node_is_null(par) && strcmp(ts_node_type(par), "expression_statement") == 0) base = par;
++		if (pr->follows) {
++			int ok = 0;
++			for (TSNode cur = ts_node_prev_named_sibling(base); !ts_node_is_null(cur); cur = ts_node_prev_named_sibling(cur)) {
++				if (pred_subtree_has(pr->follows, src, cur, 0)) { ok = 1; break; }
++				if (pr->follows_neighbor) break;
++			}
++			if (!ok) return 0;
++		}
++		if (pr->precedes) {
++			int ok = 0;
++			for (TSNode cur = ts_node_next_named_sibling(base); !ts_node_is_null(cur); cur = ts_node_next_named_sibling(cur)) {
++				if (pred_subtree_has(pr->precedes, src, cur, 0)) { ok = 1; break; }
++				if (pr->precedes_neighbor) break;
++			}
++			if (!ok) return 0;
++		}
++	}
++	for (int i = 0; i < pr->nall; i++) if (!eval_ag_pred(pr->all_list[i], src, node)) return 0;
++	if (pr->nany > 0) {
++		int ok = 0;
++		for (int i = 0; i < pr->nany; i++) if (eval_ag_pred(pr->any_list[i], src, node)) { ok = 1; break; }
++		if (!ok) return 0;
++	}
++	return 1;
+ }
+ 
+ static int match_rule(const struct ag_rule *rule, const char *src, TSNode node, struct mv_bind binds[MAX_MV], const struct ag_pattern **matched_pat)
+@@ -356,14 +452,16 @@
+ 		if (!match_nodes(&rule->all_pats[i], rule->all_pats[i].root, src, node, ab)) return 0;
+ 	}
+ 	if (rule->regex_pat && !node_matches_regex(src, node, rule->regex_pat)) return 0;
+-	if (rule->has_inside && !ancestor_matches_pat(&rule->inside_p, src, node)) return 0;
+-	if (rule->has_child && !subtree_contains_pat(&rule->has_p, src, node)) return 0;
+-	if (rule->has_follows && !sibling_matches_pat(&rule->follows_p, src, node, -1)) return 0;
+-	if (rule->has_precedes && !sibling_matches_pat(&rule->precedes_p, src, node, 1)) return 0;
++	if (rule->has_inside && !ancestor_matches_pat(&rule->inside_p, src, node, rule->inside_stop_neighbor)) return 0;
++	if (rule->has_child && !subtree_contains_pat(&rule->has_p, src, node, rule->has_stop_neighbor)) return 0;
++	if (rule->has_follows && !sibling_matches_pat(&rule->follows_p, src, node, -1, rule->follows_stop_neighbor)) return 0;
++	if (rule->has_precedes && !sibling_matches_pat(&rule->precedes_p, src, node, 1, rule->precedes_stop_neighbor)) return 0;
+ 	if (rule->has_not) {
+ 		struct mv_bind nb[MAX_MV]; memset(nb, 0, sizeof(nb));
+ 		if (match_nodes(&rule->not_p, rule->not_p.root, src, node, nb)) return 0;
+ 	}
++	if (rule->has_not_inside && ancestor_matches_pat(&rule->not_inside_p, src, node, 0)) return 0;
++	if (rule->pred_tree && !eval_ag_pred(rule->pred_tree, src, node)) return 0;
+ 	return 1;
+ }
+ 
+@@ -518,6 +616,7 @@
+ 			char *out = xmalloc(cap);
+ 			for (size_t i = 0; i < ml.n; i++) {
+ 				struct ag_match *m = &ml.items[i];
++				if (m->start < pos) continue; /* skip overlapping inner edit */
+ 				size_t pre = m->start - pos, rl = 0;
+ 				char *rep = expand_ag_rewrite(ml.pats[i], rw, src, m->binds, &rl);
+ 				while (olen + pre + rl + 1 > cap) { cap *= 2; out = xrealloc(out, cap); }
+@@ -575,6 +674,51 @@
+ 			return yaml_document_get_node(doc, p->value);
+ 	}
+ 	return NULL;
++}
++
++static struct ag_pred *parse_yaml_pred(yaml_document_t *doc, yaml_node_t *rn, const struct bb_ts_lang *li)
++{
++	if (!rn || rn->type != YAML_MAPPING_NODE) return NULL;
++	struct ag_pred *pr = xzalloc(sizeof(*pr));
++	const char *s;
++	if ((s = ymap_scalar(doc, rn, "pattern"))) { compile_ag_pattern(&pr->pat, s, li); pr->has_pat = 1; }
++	if ((s = ymap_scalar(doc, rn, "kind"))) pr->kind = xstrdup(s);
++	if ((s = ymap_scalar(doc, rn, "regex"))) pr->regex_pat = xstrdup(s);
++	yaml_node_t *sub;
++	if ((sub = ymap_node(doc, rn, "not"))) pr->not_p = parse_yaml_pred(doc, sub, li);
++	if ((sub = ymap_node(doc, rn, "inside"))) {
++		pr->inside = parse_yaml_pred(doc, sub, li);
++		const char *sb = ymap_scalar(doc, sub, "stopBy");
++		if (sb && strcmp(sb, "neighbor") == 0) pr->inside_neighbor = 1;
++	}
++	if ((sub = ymap_node(doc, rn, "has"))) {
++		pr->has_c = parse_yaml_pred(doc, sub, li);
++		const char *sb = ymap_scalar(doc, sub, "stopBy");
++		if (sb && strcmp(sb, "neighbor") == 0) pr->has_neighbor = 1;
++	}
++	if ((sub = ymap_node(doc, rn, "follows"))) {
++		pr->follows = parse_yaml_pred(doc, sub, li);
++		const char *sb = ymap_scalar(doc, sub, "stopBy");
++		if (sb && strcmp(sb, "neighbor") == 0) pr->follows_neighbor = 1;
++	}
++	if ((sub = ymap_node(doc, rn, "precedes"))) {
++		pr->precedes = parse_yaml_pred(doc, sub, li);
++		const char *sb = ymap_scalar(doc, sub, "stopBy");
++		if (sb && strcmp(sb, "neighbor") == 0) pr->precedes_neighbor = 1;
++	}
++	if ((sub = ymap_node(doc, rn, "any")) && sub->type == YAML_SEQUENCE_NODE) {
++		for (yaml_node_item_t *it = sub->data.sequence.items.start; it < sub->data.sequence.items.top; it++) {
++			struct ag_pred *c = parse_yaml_pred(doc, yaml_document_get_node(doc, *it), li);
++			if (c) { pr->any_list = xrealloc(pr->any_list, (size_t)(pr->nany + 1) * sizeof(c)); pr->any_list[pr->nany++] = c; }
++		}
++	}
++	if ((sub = ymap_node(doc, rn, "all")) && sub->type == YAML_SEQUENCE_NODE) {
++		for (yaml_node_item_t *it = sub->data.sequence.items.start; it < sub->data.sequence.items.top; it++) {
++			struct ag_pred *c = parse_yaml_pred(doc, yaml_document_get_node(doc, *it), li);
++			if (c) { pr->all_list = xrealloc(pr->all_list, (size_t)(pr->nall + 1) * sizeof(c)); pr->all_list[pr->nall++] = c; }
++		}
++	}
++	return pr;
+ }
+ 
+ static void load_yaml_rule_file(struct ag_ctx *ctx, const char *path)
+@@ -606,11 +750,33 @@
+ 	if ((s = ymap_scalar(&doc, rn, "pattern"))) { compile_ag_pattern(&out->pat, s, li); out->has_pat = 1; }
+ 	if ((s = ymap_scalar(&doc, rn, "kind"))) out->kind = xstrdup(s);
+ 	if ((s = ymap_scalar(&doc, rn, "regex"))) out->regex_pat = xstrdup(s);
+-	if ((s = ymap_scalar(&doc, ymap_node(&doc, rn, "inside"), "pattern"))) { compile_ag_pattern(&out->inside_p, s, li); out->has_inside = 1; }
+-	if ((s = ymap_scalar(&doc, ymap_node(&doc, rn, "has"), "pattern"))) { compile_ag_pattern(&out->has_p, s, li); out->has_child = 1; }
+-	if ((s = ymap_scalar(&doc, ymap_node(&doc, rn, "not"), "pattern"))) { compile_ag_pattern(&out->not_p, s, li); out->has_not = 1; }
+-	if ((s = ymap_scalar(&doc, ymap_node(&doc, rn, "follows"), "pattern"))) { compile_ag_pattern(&out->follows_p, s, li); out->has_follows = 1; }
+-	if ((s = ymap_scalar(&doc, ymap_node(&doc, rn, "precedes"), "pattern"))) { compile_ag_pattern(&out->precedes_p, s, li); out->has_precedes = 1; }
++	yaml_node_t *ins_n = ymap_node(&doc, rn, "inside");
++	if ((s = ymap_scalar(&doc, ins_n, "pattern"))) {
++		compile_ag_pattern(&out->inside_p, s, li); out->has_inside = 1;
++		const char *sb = ymap_scalar(&doc, ins_n, "stopBy");
++		if (sb && strcmp(sb, "neighbor") == 0) out->inside_stop_neighbor = 1;
++	}
++	yaml_node_t *has_n = ymap_node(&doc, rn, "has");
++	if ((s = ymap_scalar(&doc, has_n, "pattern"))) {
++		compile_ag_pattern(&out->has_p, s, li); out->has_child = 1;
++		const char *sb = ymap_scalar(&doc, has_n, "stopBy");
++		if (sb && strcmp(sb, "neighbor") == 0) out->has_stop_neighbor = 1;
++	}
++	yaml_node_t *not_n = ymap_node(&doc, rn, "not");
++	if ((s = ymap_scalar(&doc, not_n, "pattern"))) { compile_ag_pattern(&out->not_p, s, li); out->has_not = 1; }
++	if ((s = ymap_scalar(&doc, ymap_node(&doc, not_n, "inside"), "pattern"))) { compile_ag_pattern(&out->not_inside_p, s, li); out->has_not_inside = 1; }
++	yaml_node_t *fol_n = ymap_node(&doc, rn, "follows");
++	if ((s = ymap_scalar(&doc, fol_n, "pattern"))) {
++		compile_ag_pattern(&out->follows_p, s, li); out->has_follows = 1;
++		const char *sb = ymap_scalar(&doc, fol_n, "stopBy");
++		if (sb && strcmp(sb, "neighbor") == 0) out->follows_stop_neighbor = 1;
++	}
++	yaml_node_t *pre_n = ymap_node(&doc, rn, "precedes");
++	if ((s = ymap_scalar(&doc, pre_n, "pattern"))) {
++		compile_ag_pattern(&out->precedes_p, s, li); out->has_precedes = 1;
++		const char *sb = ymap_scalar(&doc, pre_n, "stopBy");
++		if (sb && strcmp(sb, "neighbor") == 0) out->precedes_stop_neighbor = 1;
++	}
+ 	yaml_node_t *anyn = ymap_node(&doc, rn, "any");
+ 	if (anyn && anyn->type == YAML_SEQUENCE_NODE) {
+ 		for (yaml_node_item_t *it = anyn->data.sequence.items.start; it < anyn->data.sequence.items.top && out->nany < MAX_SUBRULES; it++) {
+@@ -625,6 +791,8 @@
+ 				compile_ag_pattern(&out->all_pats[out->nall++], s, li);
+ 		}
+ 	}
++	/* Full recursive predicate tree handles arbitrary nested any/all/not/inside/has/follows/precedes */
++	out->pred_tree = parse_yaml_pred(&doc, rn, li);
+ 
+ 	yaml_document_delete(&doc);
+ 	yaml_parser_delete(&parser);
+@@ -685,6 +853,91 @@
+ 	yaml_parser_delete(&parser);
+ 	free(buf);
+ }
++static int run_rule_test_file(struct ag_ctx *ctx, const char *path)
++{
++	int fd = open(path, O_RDONLY);
++	if (fd < 0) return 1;
++	size_t len = 0; char *buf = bb_read_fd_all(fd, 1024 * 1024, &len); close(fd);
++	yaml_parser_t parser; yaml_document_t doc;
++	yaml_parser_initialize(&parser);
++	yaml_parser_set_input_string(&parser, (const unsigned char *)buf, len);
++	int fails = 0;
++	if (yaml_parser_load(&parser, &doc)) {
++		yaml_node_t *root = yaml_document_get_root_node(&doc);
++		const char *rid = ymap_scalar(&doc, root, "id");
++		struct ag_rule *rule = NULL;
++		for (int k = 0; k < ctx->nrules; k++)
++			if (rid && ctx->rules[k].id && strcmp(ctx->rules[k].id, rid) == 0) { rule = &ctx->rules[k]; break; }
++		if (rule) {
++			ts_parser_set_language(ctx->parser, rule->lang->fn());
++			const char *keys[2] = { "valid", "invalid" };
++			for (int kk = 0; kk < 2; kk++) {
++				yaml_node_t *seq = ymap_node(&doc, root, keys[kk]);
++				if (!seq || seq->type != YAML_SEQUENCE_NODE) continue;
++				for (yaml_node_item_t *it = seq->data.sequence.items.start; it < seq->data.sequence.items.top; it++) {
++					yaml_node_t *sn = yaml_document_get_node(&doc, *it);
++					if (!sn || sn->type != YAML_SCALAR_NODE) continue;
++					const char *code = (const char *)sn->data.scalar.value;
++					TSTree *tr = ts_parser_parse_string(ctx->parser, NULL, code, (uint32_t)strlen(code));
++					struct ag_mlist ml = {0};
++					if (tr) { walk_cst_find(rule, code, ts_tree_root_node(tr), &ml); ts_tree_delete(tr); }
++					int ok = (kk == 0) ? (ml.n == 0) : (ml.n > 0);
++					if (!ok) { fprintf(stderr, "FAIL [%s] %s case: %s\n", rid, keys[kk], code); fails++; }
++					free(ml.items); free(ml.pats);
++				}
++			}
++		}
++		yaml_document_delete(&doc);
++	}
++	yaml_parser_delete(&parser); free(buf);
++	return fails;
++}
++
++static int run_sgconfig_tests(struct ag_ctx *ctx, const char *cfg_path)
++{
++	load_sgconfig(ctx, cfg_path);
++	int fd = open(cfg_path, O_RDONLY);
++	if (fd < 0) return 1;
++	size_t len = 0; char *buf = bb_read_fd_all(fd, 1024 * 1024, &len); close(fd);
++	yaml_parser_t parser; yaml_document_t doc;
++	yaml_parser_initialize(&parser);
++	yaml_parser_set_input_string(&parser, (const unsigned char *)buf, len);
++	int fails = 0;
++	if (yaml_parser_load(&parser, &doc)) {
++		yaml_node_t *root = yaml_document_get_root_node(&doc);
++		yaml_node_t *tdirs = ymap_node(&doc, root, "testDirs");
++		char *base = xstrdup(cfg_path);
++		char *sl = strrchr(base, '/');
++		if (sl) *sl = '\0'; else strcpy(base, ".");
++		if (tdirs && tdirs->type == YAML_SEQUENCE_NODE) {
++			for (yaml_node_item_t *it = tdirs->data.sequence.items.start; it < tdirs->data.sequence.items.top; it++) {
++				yaml_node_t *el = yaml_document_get_node(&doc, *it);
++				if (el && el->type == YAML_SCALAR_NODE) {
++					char *dp = xasprintf("%s/%s", base, (const char *)el->data.scalar.value);
++					DIR *d = opendir(dp);
++					if (d) {
++						struct dirent *de;
++						while ((de = readdir(d)) != NULL) {
++							const char *dot = strrchr(de->d_name, '.');
++							if (dot && (strcmp(dot, ".yml") == 0 || strcmp(dot, ".yaml") == 0)) {
++								char *fp = xasprintf("%s/%s", dp, de->d_name);
++								fails += run_rule_test_file(ctx, fp);
++								free(fp);
++							}
++						}
++						closedir(d);
++					}
++					free(dp);
++				}
++			}
++		}
++		free(base);
++		yaml_document_delete(&doc);
++	}
++	yaml_parser_delete(&parser); free(buf);
++	printf("ast-grep test: %s\n", fails ? "FAILED" : "OK");
++	return fails ? 1 : 0;
++}
+ #endif
+ 
+ static void ag_fw_hit(void *vctx, const struct fw_entry *e) { ag_process_file((struct ag_ctx *)vctx, e->path); }
+@@ -693,11 +946,12 @@
+ int ast_grep_main(int argc, char **argv)
+ {
+ 	const char *pattern = NULL, *rule_path = NULL, *cfg_path = NULL, *rewrite = NULL, *lang_opt = NULL;
+-	int update_all = 0, json_out = 0, no_ignore = 0, is_scan = 0, before_ctx = 0, after_ctx = 0;
++	int update_all = 0, json_out = 0, no_ignore = 0, is_scan = 0, is_test = 0, before_ctx = 0, after_ctx = 0;
+ 	int i = 1;
+ 
+ 	if (i < argc && strcmp(argv[i], "run") == 0) i++;
+ 	else if (i < argc && strcmp(argv[i], "scan") == 0) { is_scan = 1; i++; }
++	else if (i < argc && strcmp(argv[i], "test") == 0) { is_test = 1; i++; }
+ 
+ 	for (; i < argc; i++) {
+ 		const char *a = argv[i];
+@@ -724,6 +978,30 @@
+ 		else break;
+ 	}
+ 
++	if (is_test) {
++		struct ag_ctx tctx; memset(&tctx, 0, sizeof(tctx));
++		tctx.parser = ts_parser_new();
++		int trc = 1;
++#ifdef BB_VENDOR_YAML
++		trc = run_sgconfig_tests(&tctx, cfg_path ? cfg_path : "sgconfig.yml");
++#endif
++		for (int k = 0; k < tctx.nrules; k++) {
++			free(tctx.rules[k].id); free(tctx.rules[k].message); free(tctx.rules[k].severity);
++			free(tctx.rules[k].fix); free(tctx.rules[k].kind); free(tctx.rules[k].regex_pat);
++			if (tctx.rules[k].has_pat) free_ag_pattern(&tctx.rules[k].pat);
++			if (tctx.rules[k].has_inside) free_ag_pattern(&tctx.rules[k].inside_p);
++			if (tctx.rules[k].has_child) free_ag_pattern(&tctx.rules[k].has_p);
++			if (tctx.rules[k].has_not) free_ag_pattern(&tctx.rules[k].not_p);
++			if (tctx.rules[k].has_not_inside) free_ag_pattern(&tctx.rules[k].not_inside_p);
++			if (tctx.rules[k].has_follows) free_ag_pattern(&tctx.rules[k].follows_p);
++			if (tctx.rules[k].has_precedes) free_ag_pattern(&tctx.rules[k].precedes_p);
++			for (int a = 0; a < tctx.rules[k].nany; a++) free_ag_pattern(&tctx.rules[k].any_pats[a]);
++			for (int a = 0; a < tctx.rules[k].nall; a++) free_ag_pattern(&tctx.rules[k].all_pats[a]);
++			free_ag_pred(tctx.rules[k].pred_tree);
++		}
++		free(tctx.rules); ts_parser_delete(tctx.parser);
++		return trc;
++	}
+ 	if (!pattern && !rule_path && !cfg_path) bb_show_usage();
+ 
+ 	struct ag_ctx ctx;
+@@ -779,10 +1057,12 @@
+ 		if (ctx.rules[k].has_inside) free_ag_pattern(&ctx.rules[k].inside_p);
+ 		if (ctx.rules[k].has_child) free_ag_pattern(&ctx.rules[k].has_p);
+ 		if (ctx.rules[k].has_not) free_ag_pattern(&ctx.rules[k].not_p);
++		if (ctx.rules[k].has_not_inside) free_ag_pattern(&ctx.rules[k].not_inside_p);
+ 		if (ctx.rules[k].has_follows) free_ag_pattern(&ctx.rules[k].follows_p);
+ 		if (ctx.rules[k].has_precedes) free_ag_pattern(&ctx.rules[k].precedes_p);
+ 		for (int a = 0; a < ctx.rules[k].nany; a++) free_ag_pattern(&ctx.rules[k].any_pats[a]);
+ 		for (int a = 0; a < ctx.rules[k].nall; a++) free_ag_pattern(&ctx.rules[k].all_pats[a]);
++		free_ag_pred(ctx.rules[k].pred_tree);
+ 	}
+ 	free(ctx.rules);
+ 	ts_parser_delete(ctx.parser);
+diff --git a/miscutils/difft_applet.c b/miscutils/difft_applet.c
+--- a/miscutils/difft_applet.c
++++ b/miscutils/difft_applet.c
+@@ -313,6 +313,25 @@
+ 	fputs("]}}", stdout);
+ }
+ 
++#ifdef BB_VENDOR_TREESITTER
++static uint64_t ast_subtree_hash(TSNode n, const char *buf, int check_comments)
++{
++	const char *t = ts_node_type(n);
++	if (!check_comments && strstr(t, "comment")) return 0;
++	uint32_t nc = ts_node_child_count(n);
++	if (nc == 0) {
++		uint32_t s = ts_node_start_byte(n), e = ts_node_end_byte(n);
++		return fnv1a_tok(t, buf + s, e - s);
++	}
++	uint64_t h = 14695981039346656037ULL ^ (uint64_t)ts_node_symbol(n);
++	for (uint32_t i = 0; i < nc; i++) {
++		uint64_t ch = ast_subtree_hash(ts_node_child(n, i), buf, check_comments);
++		if (ch != 0) { h ^= ch; h *= 1099511628211ULL; }
++	}
++	return h;
++}
++#endif
++
+ static int diff_two_files(const char *old_path, const char *new_path, const char *label, const struct difft_opts *o)
+ {
+ 	struct dfile df1, df2;
+@@ -328,6 +347,7 @@
+ 		free(g);
+ 	}
+ 
++	int identical_ast = 0;
+ #ifdef BB_VENDOR_TREESITTER
+ 	const TSLanguage *tsl = difft_ts_lang(forced_lang, label, &lang_name);
+ 	if (!tsl) tsl = difft_ts_lang(forced_lang, old_path, &lang_name);
+@@ -336,8 +356,17 @@
+ 		ts_parser_set_language(p, tsl);
+ 		TSTree *t1 = ts_parser_parse_string(p, NULL, df1.buf, (uint32_t)df1.len);
+ 		TSTree *t2 = ts_parser_parse_string(p, NULL, df2.buf, (uint32_t)df2.len);
+-		if (t1) { collect_ts_tokens(ts_tree_root_node(t1), &df1, o->check_comments); ts_tree_delete(t1); }
+-		if (t2) { collect_ts_tokens(ts_tree_root_node(t2), &df2, o->check_comments); ts_tree_delete(t2); }
++		if (t1 && t2) {
++			uint64_t h1 = ast_subtree_hash(ts_tree_root_node(t1), df1.buf, o->check_comments);
++			uint64_t h2 = ast_subtree_hash(ts_tree_root_node(t2), df2.buf, o->check_comments);
++			if (h1 != 0 && h1 == h2) identical_ast = 1;
++		}
++		if (!identical_ast) {
++			if (t1) collect_ts_tokens(ts_tree_root_node(t1), &df1, o->check_comments);
++			if (t2) collect_ts_tokens(ts_tree_root_node(t2), &df2, o->check_comments);
++		}
++		if (t1) ts_tree_delete(t1);
++		if (t2) ts_tree_delete(t2);
+ 		ts_parser_delete(p);
+ 	} else {
+ 		collect_line_tokens(&df1);
+@@ -348,7 +377,7 @@
+ 	collect_line_tokens(&df2);
+ #endif
+ 
+-	int differs = diff_tokens(df1.toks, df1.ntoks, df2.toks, df2.ntoks);
++	int differs = identical_ast ? 0 : diff_tokens(df1.toks, df1.ntoks, df2.toks, df2.ntoks);
+ 	for (size_t i = 0; i < df1.ntoks; i++)
+ 		if (df1.toks[i].changed && df1.toks[i].line >= 1 && df1.toks[i].line <= df1.nlines)
+ 			df1.lines[df1.toks[i].line - 1].changed = 1;
+diff --git a/miscutils/yq_applet.c b/miscutils/yq_applet.c
+--- a/miscutils/yq_applet.c
++++ b/miscutils/yq_applet.c
+@@ -88,7 +88,36 @@
+ 		return arr;
+ 	}
+ 	jv obj = jv_object();
++	/* First pass: merge YAML `<<` merge keys (single mapping or sequence of mappings) */
++	for (yaml_node_pair_t *p = node->data.mapping.pairs.start; p < node->data.mapping.pairs.top; p++) {
++		yaml_node_t *kn = yaml_document_get_node(doc, p->key);
++		if (kn && kn->type == YAML_SCALAR_NODE && kn->data.scalar.length == 2 &&
++		    memcmp(kn->data.scalar.value, "<<", 2) == 0) {
++			jv mv = yaml_node_to_jv(doc, p->value);
++			if (jv_get_kind(mv) == JV_KIND_OBJECT) {
++				jv_object_foreach(mv, mk, mval) { obj = jv_object_set(obj, mk, mval); }
++				jv_free(mv);
++			} else if (jv_get_kind(mv) == JV_KIND_ARRAY) {
++				int an = jv_array_length(jv_copy(mv));
++				for (int ai = an - 1; ai >= 0; ai--) {
++					jv el = jv_array_get(jv_copy(mv), ai);
++					if (jv_get_kind(el) == JV_KIND_OBJECT) {
++						jv_object_foreach(el, mk, mval) { obj = jv_object_set(obj, mk, mval); }
++					}
++					jv_free(el);
++				}
++				jv_free(mv);
++			} else {
++				jv_free(mv);
++			}
++		}
++	}
++	/* Second pass: explicit keys override merged keys */
+ 	for (yaml_node_pair_t *p = node->data.mapping.pairs.start; p < node->data.mapping.pairs.top; p++) {
++		yaml_node_t *kn = yaml_document_get_node(doc, p->key);
++		if (kn && kn->type == YAML_SCALAR_NODE && kn->data.scalar.length == 2 &&
++		    memcmp(kn->data.scalar.value, "<<", 2) == 0)
++			continue;
+ 		jv k = yaml_node_to_jv(doc, p->key);
+ 		jv v = yaml_node_to_jv(doc, p->value);
+ 		if (jv_get_kind(k) != JV_KIND_STRING)
+@@ -449,12 +478,24 @@
+  * Returns 1 if applied in place (preserving comments/layout), 0 to fall back. */
+ static int try_comment_preserving_update(const char *path, const char *orig, size_t len, const char *filter)
+ {
+-	/* Match `.k1.k2 = rhs` with simple identifier keys and scalar RHS */
++	/* Match `del(.k1.k2)`, `.k1.k2 += ["item"]`, or `.k1.k2 = rhs` */
+ 	const char *p = filter;
+ 	while (*p == ' ' || *p == '\t') p++;
++	int is_del = 0, is_append = 0;
++	const char *end_path = NULL;
++	if (strncmp(p, "del(", 4) == 0) {
++		is_del = 1; p += 4;
++		while (*p == ' ' || *p == '\t') p++;
++		end_path = strchr(p, ')');
++		if (!end_path) return 0;
++	}
+ 	if (*p != '.') return 0;
+-	const char *eq = strchr(p, '=');
+-	if (!eq || eq[1] == '=' || eq[-1] == '|' || eq[-1] == '+' || eq[-1] == '!') return 0;
++	const char *eq = is_del ? end_path : strchr(p, '=');
++	if (!eq) return 0;
++	if (!is_del) {
++		if (eq[-1] == '+') { is_append = 1; eq--; }
++		else if (eq[1] == '=' || eq[-1] == '|' || eq[-1] == '!') return 0;
++	}
+ 
+ 	char *keys[8];
+ 	int nkeys = 0;
+@@ -469,26 +510,37 @@
+ 	}
+ 	if (nkeys == 0 || q != eq) { for (int k = 0; k < nkeys; k++) free(keys[k]); return 0; }
+ 
+-	const char *rhs = eq + 1;
+-	while (*rhs == ' ' || *rhs == '\t') rhs++;
+-	jv rval = jv_parse(rhs);
+-	if (!jv_is_valid(rval) || jv_get_kind(rval) == JV_KIND_OBJECT || jv_get_kind(rval) == JV_KIND_ARRAY) {
++	char *rendered = NULL;
++	if (!is_del) {
++		const char *rhs = eq + (is_append ? 2 : 1);
++		while (*rhs == ' ' || *rhs == '\t') rhs++;
++		jv rval = jv_parse(rhs);
++		if (is_append) {
++			if (jv_get_kind(rval) != JV_KIND_ARRAY || jv_array_length(jv_copy(rval)) != 1) {
++				jv_free(rval); for (int k = 0; k < nkeys; k++) free(keys[k]); return 0;
++			}
++			jv el = jv_array_get(rval, 0);
++			if (jv_get_kind(el) == JV_KIND_OBJECT || jv_get_kind(el) == JV_KIND_ARRAY) {
++				jv_free(el); for (int k = 0; k < nkeys; k++) free(keys[k]); return 0;
++			}
++			rval = el;
++		} else if (!jv_is_valid(rval) || jv_get_kind(rval) == JV_KIND_OBJECT || jv_get_kind(rval) == JV_KIND_ARRAY) {
++			jv_free(rval);
++			for (int k = 0; k < nkeys; k++) free(keys[k]);
++			return 0;
++		}
++		if (jv_get_kind(rval) == JV_KIND_STRING) {
++			const char *sv = jv_string_value(rval);
++			size_t sl = (size_t)jv_string_length_bytes(jv_copy(rval));
++			if (!yaml_needs_quotes(sv, sl)) rendered = xstrndup(sv, sl);
++			else { jv d = jv_dump_string(jv_copy(rval), 0); rendered = xstrdup(jv_string_value(d)); jv_free(d); }
++		} else {
++			jv d = jv_dump_string(jv_copy(rval), 0);
++			rendered = xstrdup(jv_string_value(d));
++			jv_free(d);
++		}
+ 		jv_free(rval);
+-		for (int k = 0; k < nkeys; k++) free(keys[k]);
+-		return 0;
+ 	}
+-	char *rendered;
+-	if (jv_get_kind(rval) == JV_KIND_STRING) {
+-		const char *sv = jv_string_value(rval);
+-		size_t sl = (size_t)jv_string_length_bytes(jv_copy(rval));
+-		if (!yaml_needs_quotes(sv, sl)) rendered = xstrndup(sv, sl);
+-		else { jv d = jv_dump_string(jv_copy(rval), 0); rendered = xstrdup(jv_string_value(d)); jv_free(d); }
+-	} else {
+-		jv d = jv_dump_string(jv_copy(rval), 0);
+-		rendered = xstrdup(jv_string_value(d));
+-		jv_free(d);
+-	}
+-	jv_free(rval);
+ 
+ 	/* Scan original YAML lines tracking indentation stack */
+ 	int ind_stack[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+@@ -510,6 +562,32 @@
+ 				size_t kl = (size_t)(colon - (line + ind));
+ 				if (strlen(keys[matched_depth]) == kl && memcmp(line + ind, keys[matched_depth], kl) == 0) {
+ 					if (matched_depth == nkeys - 1) {
++						if (is_del) {
++							target_s = pos;
++							target_e = nl ? (size_t)(nl - orig) + 1 : len;
++							found = 1;
++							break;
++						}
++						if (is_append) {
++							size_t cur = nl ? (size_t)(nl - orig) + 1 : len;
++							size_t item_ind = ind + 2, last_end = cur;
++							while (cur < len) {
++								const char *nnl = memchr(orig + cur, '\n', len - cur);
++								size_t nll = nnl ? (size_t)(nnl - (orig + cur)) : (len - cur);
++								size_t ni = 0; while (ni < nll && orig[cur + ni] == ' ') ni++;
++								if (ni < nll && orig[cur + ni] == '-' && ni >= ind) {
++									item_ind = ni;
++									cur = nnl ? (size_t)(nnl - orig) + 1 : len;
++									last_end = cur;
++								} else if (ni == nll || orig[cur + ni] == '#') {
++									cur = nnl ? (size_t)(nnl - orig) + 1 : len;
++								} else break;
++							}
++							char *ins = xasprintf("%*s- %s\n", (int)item_ind, "", rendered);
++							free(rendered); rendered = ins;
++							target_s = target_e = last_end; found = 1;
++							break;
++						}
+ 						/* Replace value after ':' while preserving any trailing # comment */
+ 						size_t vs = (size_t)(colon - orig) + 1;
+ 						while (vs < pos + ll && orig[vs] == ' ') vs++;
+@@ -539,7 +617,7 @@
+ 		struct stat st;
+ 		if (stat(path, &st) == 0) fchmod(tfd, st.st_mode & 07777);
+ 		full_write(tfd, orig, target_s);
+-		full_write(tfd, rendered, strlen(rendered));
++		if (rendered) full_write(tfd, rendered, strlen(rendered));
+ 		full_write(tfd, orig + target_e, len - target_e);
+ 		close(tfd);
+ 		xrename(tmp, path);
+@@ -793,7 +871,31 @@
+ 		}
+ 	}
+ 
++	/* Rewrite `select(fileIndex == N)` for `yq eval-all` multi-file merges */
++	char *rewritten_f = NULL;
++	if (slurp && strstr(filter, "fileIndex")) {
++		size_t cap = strlen(filter) * 2 + 32, ol = 0;
++		rewritten_f = xmalloc(cap);
++		for (const char *fp = filter; *fp; ) {
++			if (strncmp(fp, "select(fileIndex", 16) == 0) {
++				const char *eq2 = strstr(fp + 16, "==");
++				const char *rp = eq2 ? strchr(eq2 + 2, ')') : NULL;
++				if (eq2 && rp) {
++					int n = atoi(eq2 + 2);
++					while (ol + 16 > cap) { cap *= 2; rewritten_f = xrealloc(rewritten_f, cap); }
++					ol += (size_t)snprintf(rewritten_f + ol, cap - ol, ".[%d]", n);
++					fp = rp + 1; continue;
++				}
++			}
++			if (ol + 2 > cap) { cap *= 2; rewritten_f = xrealloc(rewritten_f, cap); }
++			rewritten_f[ol++] = *fp++;
++		}
++		rewritten_f[ol] = '\0';
++		filter = rewritten_f;
++	}
++
+ 	char *full_filter = xasprintf("%s %s", yq_jq_prelude, filter);
++	free(rewritten_f);
+ 	jq_state *jq = jq_init();
+ 	if (!jq_compile(jq, full_filter)) { free(full_filter); jq_teardown(&jq); return 3; }
+ 	free(full_filter);
+diff --git a/miscutils/mlr_applet.c b/miscutils/mlr_applet.c
+--- a/miscutils/mlr_applet.c
++++ b/miscutils/mlr_applet.c
+@@ -14,9 +14,8 @@
+ //config:	bool "mlr (Miller-compatible CSV/TSV/JSON/DKVP record processor)"
+ //config:	default n
+ //config:	help
+-//config:	  Record-stream processor for CSV, TSV, JSON, JSONL, and DKVP with
+-//config:	  chained `then` verbs: cat, head, tail, tac, cut, sort, uniq, count,
+-//config:	  stats1, filter, put, join, rename, reorder, top, sample, step, histogram.
++//config:	  Record-stream processor for CSV, TSV, JSON, JSONL, DKVP, XTAB, NIDX
++//config:	  with chained verbs (cat, cut, sort, stats1/2, filter, put, join...).
+ 
+ //applet:IF_MLR(APPLET(mlr, BB_DIR_USR_BIN, BB_SUID_DROP))
+ 
+@@ -43,7 +42,7 @@
+ #include "pcre2.h"
+ #endif
+ 
+-enum mlr_fmt { FMT_DKVP = 0, FMT_CSV, FMT_TSV, FMT_JSON, FMT_JSONL, FMT_PPRINT, FMT_MD };
++enum mlr_fmt { FMT_DKVP = 0, FMT_CSV, FMT_TSV, FMT_JSON, FMT_JSONL, FMT_PPRINT, FMT_MD, FMT_XTAB, FMT_NIDX };
+ 
+ struct mlr_kv { char *k; char *v; };
+ struct mlr_rec { struct mlr_kv *f; int nf, cap; };
+@@ -183,6 +182,47 @@
+ 				else { char kb[16]; snprintf(kb, sizeof(kb), "%d", idx); rec_set(r, kb, tok); }
+ 				idx++;
+ 				tok = strtok(NULL, ",");
++			}
++		}
++		free(line);
++	}
++}
++
++static void load_xtab(struct mlr_table *t, const char *buf, size_t len)
++{
++	size_t pos = 0;
++	struct mlr_rec *cur = NULL;
++	while (pos < len) {
++		const char *nl = memchr(buf + pos, '\n', len - pos);
++		size_t ll = nl ? (size_t)(nl - (buf + pos)) : (len - pos);
++		if (ll > 0 && buf[pos + ll - 1] == '\r') ll--;
++		const char *s = buf + pos;
++		pos = nl ? (size_t)(nl - buf) + 1 : len;
++		while (ll > 0 && (*s == ' ' || *s == '\t')) { s++; ll--; }
++		if (ll == 0) { cur = NULL; continue; }
++		if (!cur) cur = tbl_push(t);
++		size_t k = 0; while (k < ll && s[k] != ' ' && s[k] != '\t') k++;
++		size_t v = k; while (v < ll && (s[v] == ' ' || s[v] == '\t')) v++;
++		char *ks = xstrndup(s, k), *vs = xstrndup(s + v, ll - v);
++		rec_set(cur, ks, vs); free(ks); free(vs);
++	}
++}
++
++static void load_nidx(struct mlr_table *t, const char *buf, size_t len)
++{
++	size_t pos = 0;
++	while (pos < len) {
++		const char *nl = memchr(buf + pos, '\n', len - pos);
++		size_t ll = nl ? (size_t)(nl - (buf + pos)) : (len - pos);
++		if (ll > 0 && buf[pos + ll - 1] == '\r') ll--;
++		char *line = xstrndup(buf + pos, ll);
++		pos = nl ? (size_t)(nl - buf) + 1 : len;
++		if (line[0]) {
++			struct mlr_rec *r = tbl_push(t);
++			int idx = 1;
++			for (char *tok = strtok(line, " \t"); tok; tok = strtok(NULL, " \t")) {
++				char kb[16]; snprintf(kb, sizeof(kb), "%d", idx++);
++				rec_set(r, kb, tok);
+ 			}
+ 		}
+ 		free(line);
+@@ -226,6 +266,8 @@
+ #ifdef BB_VENDOR_JQ
+ 	else if (fmt == FMT_JSON || fmt == FMT_JSONL) load_json(t, buf, len);
+ #endif
++	else if (fmt == FMT_XTAB) load_xtab(t, buf, len);
++	else if (fmt == FMT_NIDX) load_nidx(t, buf, len);
+ 	else load_dkvp(t, buf, len);
+ }
+ 
+@@ -371,10 +413,25 @@
+ /* Evaluate one `put` RHS expression: supports functions, string concat `.`, and + - * / % */
+ static char *eval_put_expr(const struct mlr_rec *r, const char *expr);
+ 
++static struct mlr_rec g_mlr_oos;
++static size_t g_mlr_nr;
++
+ static char *eval_put_prim(const struct mlr_rec *r, const char **pp)
+ {
+ 	skip_sp(pp);
+ 	const char *p = *pp;
++	if (*p == '@') {
++		p++;
++		const char *ks = p;
++		while (isalnum((unsigned char)*p) || *p == '_') p++;
++		char *k = xstrndup(ks, (size_t)(p - ks));
++		*pp = p;
++		const char *v = rec_get(&g_mlr_oos, k);
++		free(k);
++		return xstrdup(v ? v : "0");
++	}
++	if (strncmp(p, "NR", 2) == 0 && !(isalnum((unsigned char)p[2]) || p[2] == '_')) { *pp = p + 2; return xasprintf("%zu", g_mlr_nr); }
++	if (strncmp(p, "NF", 2) == 0 && !(isalnum((unsigned char)p[2]) || p[2] == '_')) { *pp = p + 2; return xasprintf("%d", r->nf); }
+ 	/* Builtin function call: fn(arg) */
+ 	if (isalpha((unsigned char)*p)) {
+ 		const char *fs = p;
+@@ -388,11 +445,59 @@
+ 			char *arg_src = xstrndup(as, (size_t)(p - as));
+ 			if (*p == ')') p++;
+ 			*pp = p;
++			char *res;
++			if (strcmp(fn, "sub") == 0 || strcmp(fn, "gsub") == 0) {
++				int is_g = (fn[0] == 'g');
++				char *c1 = strchr(arg_src, ','), *c2 = c1 ? strchr(c1 + 1, ',') : NULL;
++				if (c1 && c2) {
++					*c1 = '\0'; *c2 = '\0';
++					char *sv = eval_put_expr(r, arg_src), *pat = eval_put_expr(r, c1 + 1), *rep = eval_put_expr(r, c2 + 1);
++					size_t pl = strlen(pat), rl = strlen(rep);
++					if (pl == 0) { res = xstrdup(sv); }
++					else {
++						size_t cap = strlen(sv) * 2 + 64, ol = 0; res = xmalloc(cap);
++						const char *q = sv;
++						while (*q) {
++							const char *hit = strstr(q, pat);
++							if (!hit) { size_t rem = strlen(q); while (ol + rem + 1 > cap) { cap *= 2; res = xrealloc(res, cap); } memcpy(res + ol, q, rem); ol += rem; break; }
++							size_t pre = (size_t)(hit - q);
++							while (ol + pre + rl + 1 > cap) { cap *= 2; res = xrealloc(res, cap); }
++							memcpy(res + ol, q, pre); ol += pre;
++							memcpy(res + ol, rep, rl); ol += rl;
++							q = hit + pl;
++							if (!is_g) { size_t rem = strlen(q); while (ol + rem + 1 > cap) { cap *= 2; res = xrealloc(res, cap); } memcpy(res + ol, q, rem); ol += rem; break; }
++						}
++						res[ol] = '\0';
++					}
++					free(sv); free(pat); free(rep);
++				} else res = eval_put_expr(r, arg_src);
++				free(arg_src); free(fn);
++				return res;
++			}
++			if (strcmp(fn, "substr") == 0) {
++				char *c1 = strchr(arg_src, ','), *c2 = c1 ? strchr(c1 + 1, ',') : NULL;
++				if (c1) {
++					*c1 = '\0';
++					char *sv = eval_put_expr(r, arg_src);
++					int i0 = atoi(c1 + 1), i1 = c2 ? atoi(c2 + 1) : (int)strlen(sv) - 1;
++					int sl = (int)strlen(sv);
++					if (i0 < 0) i0 = 0;
++					if (i1 >= sl) i1 = sl - 1;
++					res = (i0 <= i1) ? xstrndup(sv + i0, (size_t)(i1 - i0 + 1)) : xstrdup("");
++					free(sv);
++				} else res = eval_put_expr(r, arg_src);
++				free(arg_src); free(fn);
++				return res;
++			}
+ 			char *val = eval_put_expr(r, arg_src);
+ 			free(arg_src);
+-			char *res;
+ 			if (strcmp(fn, "toupper") == 0) { res = xstrdup(val); for (char *c = res; *c; c++) *c = (char)toupper((unsigned char)*c); }
+ 			else if (strcmp(fn, "tolower") == 0) { res = xstrdup(val); for (char *c = res; *c; c++) *c = (char)tolower((unsigned char)*c); }
++			else if (strcmp(fn, "strip") == 0) {
++				char *s = val; while (*s == ' ' || *s == '\t') s++;
++				size_t sl = strlen(s); while (sl > 0 && (s[sl - 1] == ' ' || s[sl - 1] == '\t')) sl--;
++				res = xstrndup(s, sl);
++			}
+ 			else if (strcmp(fn, "strlen") == 0) res = xasprintf("%zu", strlen(val));
+ 			else if (strcmp(fn, "round") == 0) res = xasprintf("%.10g", round(strtod(val, NULL)));
+ 			else if (strcmp(fn, "floor") == 0) res = xasprintf("%.10g", floor(strtod(val, NULL)));
+@@ -437,24 +542,56 @@
+ 
+ static void run_put_stmt(struct mlr_rec *r, const char *program)
+ {
+-	char *dup = xstrdup(program);
+-	char *stmt = strtok(dup, ";");
+-	while (stmt) {
+-		while (*stmt == ' ' || *stmt == '\t') stmt++;
+-		if (*stmt == '$') {
++	const char *p = program;
++	while (*p) {
++		while (*p == ' ' || *p == '\t' || *p == ';') p++;
++		if (!*p) break;
++		/* if (cond) { then } else { els } */
++		if (strncmp(p, "if", 2) == 0 && (p[2] == ' ' || p[2] == '(')) {
++			const char *lp = strchr(p + 2, '(');
++			const char *rp = lp ? strchr(lp + 1, ')') : NULL;
++			const char *lb = rp ? strchr(rp + 1, '{') : NULL;
++			const char *rb = lb ? strchr(lb + 1, '}') : NULL;
++			if (lp && rp && lb && rb) {
++				char *cond_s = xstrndup(lp + 1, (size_t)(rp - (lp + 1)));
++				const char *cp = cond_s;
++				int ok = eval_filter_or(r, &cp);
++				free(cond_s);
++				char *then_s = xstrndup(lb + 1, (size_t)(rb - (lb + 1)));
++				p = rb + 1;
++				while (*p == ' ' || *p == '\t') p++;
++				char *else_s = NULL;
++				if (strncmp(p, "else", 4) == 0 && (p[4] == ' ' || p[4] == '{')) {
++					const char *elb = strchr(p + 4, '{');
++					const char *erb = elb ? strchr(elb + 1, '}') : NULL;
++					if (elb && erb) {
++						else_s = xstrndup(elb + 1, (size_t)(erb - (elb + 1)));
++						p = erb + 1;
++					}
++				}
++				if (ok) run_put_stmt(r, then_s);
++				else if (else_s) run_put_stmt(r, else_s);
++				free(then_s); free(else_s);
++				continue;
++			}
++		}
++		const char *semi = strchr(p, ';');
++		char *stmt = semi ? xstrndup(p, (size_t)(semi - p)) : xstrdup(p);
++		p = semi ? semi + 1 : p + strlen(p);
++		if (stmt[0] == '$' || stmt[0] == '@') {
+ 			char *eq = strchr(stmt, '=');
+ 			if (eq) {
+ 				char *ke = eq;
+ 				while (ke > stmt + 1 && (ke[-1] == ' ' || ke[-1] == '\t')) ke--;
+ 				char *k = xstrndup(stmt + 1, (size_t)(ke - (stmt + 1)));
+ 				char *v = eval_put_expr(r, eq + 1);
+-				rec_set(r, k, v);
++				if (stmt[0] == '@') rec_set(&g_mlr_oos, k, v);
++				else rec_set(r, k, v);
+ 				free(k); free(v);
+ 			}
+ 		}
+-		stmt = strtok(NULL, ";");
++		free(stmt);
+ 	}
+-	free(dup);
+ }
+ 
+ static void run_verb(struct mlr_table *t, char **vargv, int vargc, enum mlr_fmt ifmt)
+@@ -508,7 +645,21 @@
+ 		return;
+ 	}
+ 	if (strcmp(v, "put") == 0 && vargc >= 2) {
+-		for (size_t i = 0; i < t->n; i++) run_put_stmt(&t->rows[i], vargv[1]);
++		rec_free(&g_mlr_oos);
++		const char *prog = vargv[1];
++		while (*prog == ' ' || *prog == '\t') prog++;
++		if (strncmp(prog, "begin", 5) == 0 && (prog[5] == ' ' || prog[5] == '{')) {
++			const char *lb = strchr(prog + 5, '{'), *rb = lb ? strchr(lb + 1, '}') : NULL;
++			if (lb && rb) {
++				char *bs = xstrndup(lb + 1, (size_t)(rb - (lb + 1)));
++				struct mlr_rec dummy = {0};
++				run_put_stmt(&dummy, bs); rec_free(&dummy); free(bs);
++				prog = rb + 1;
++				while (*prog == ' ' || *prog == '\t' || *prog == ';') prog++;
++			}
++		}
++		for (size_t i = 0; i < t->n; i++) { g_mlr_nr = i + 1; run_put_stmt(&t->rows[i], prog); }
++		rec_free(&g_mlr_oos);
+ 		return;
+ 	}
+ 	if (strcmp(v, "join") == 0) {
+@@ -979,6 +1130,24 @@
+ 			for (int k = 0; k < t->rows[i].nf; k++) {
+ 				if (k > 0) fputc(',', fp);
+ 				fprintf(fp, "%s=%s", t->rows[i].f[k].k, t->rows[i].f[k].v);
++			}
++			fputc('\n', fp);
++		}
++		return;
++	}
++	if (fmt == FMT_XTAB) {
++		for (size_t i = 0; i < t->n; i++) {
++			if (i > 0) fputc('\n', fp);
++			for (int k = 0; k < t->rows[i].nf; k++)
++				fprintf(fp, "%s %s\n", t->rows[i].f[k].k, t->rows[i].f[k].v);
++		}
++		return;
++	}
++	if (fmt == FMT_NIDX) {
++		for (size_t i = 0; i < t->n; i++) {
++			for (int k = 0; k < t->rows[i].nf; k++) {
++				if (k > 0) fputc(' ', fp);
++				fputs(t->rows[i].f[k].v, fp);
+ 			}
+ 			fputc('\n', fp);
+ 		}
+@@ -1073,12 +1242,18 @@
+ 		else if (strcmp(a, "--json") == 0) ifmt = ofmt = FMT_JSON;
+ 		else if (strcmp(a, "--jsonl") == 0) ifmt = ofmt = FMT_JSONL;
+ 		else if (strcmp(a, "--dkvp") == 0) ifmt = ofmt = FMT_DKVP;
++		else if (strcmp(a, "--xtab") == 0) ifmt = ofmt = FMT_XTAB;
++		else if (strcmp(a, "--nidx") == 0) ifmt = ofmt = FMT_NIDX;
+ 		else if (strcmp(a, "--icsv") == 0) ifmt = FMT_CSV;
+ 		else if (strcmp(a, "--itsv") == 0) ifmt = FMT_TSV;
+ 		else if (strcmp(a, "--ijson") == 0) ifmt = FMT_JSON;
+ 		else if (strcmp(a, "--ijsonl") == 0) ifmt = FMT_JSONL;
+ 		else if (strcmp(a, "--idkvp") == 0) ifmt = FMT_DKVP;
++		else if (strcmp(a, "--ixtab") == 0) ifmt = FMT_XTAB;
++		else if (strcmp(a, "--inidx") == 0) ifmt = FMT_NIDX;
+ 		else if (strcmp(a, "--ocsv") == 0) ofmt = FMT_CSV;
++		else if (strcmp(a, "--oxtab") == 0) ofmt = FMT_XTAB;
++		else if (strcmp(a, "--onidx") == 0) ofmt = FMT_NIDX;
+ 		else if (strcmp(a, "--otsv") == 0) ofmt = FMT_TSV;
+ 		else if (strcmp(a, "--ojson") == 0) ofmt = FMT_JSON;
+ 		else if (strcmp(a, "--ojsonl") == 0) ofmt = FMT_JSONL;
+diff --git a/miscutils/bat_applet.c b/miscutils/bat_applet.c
+--- a/miscutils/bat_applet.c
++++ b/miscutils/bat_applet.c
+@@ -11,7 +11,7 @@
+ //config:	help
+ //config:	  Non-interactive bat-compatible file viewer supporting --paging=never,
+ //config:	  -p/--plain, -n/--number, -r/--line-range, -A/--show-all, --style
+-//config:	  (incl. changes git gutter), --wrap=character, -H, and tree-sitter colors.
++//config:	  (incl. git gutter), --wrap=character, -H, and tree-sitter colors.
+ 
+ //applet:IF_BAT(APPLET(bat, BB_DIR_USR_BIN, BB_SUID_DROP))
+ 
+@@ -58,6 +58,7 @@
+ 	int term_width;
+ 	int diff_only;
+ 	int diff_ctx;
++	int theme_idx; /* 0=default/Monokai, 1=GitHub, 2=OneHalfDark */
+ 	const char *lang;
+ 	const char *file_name;
+ 	struct line_range ranges[MAX_RANGES];
+@@ -205,9 +206,14 @@
+ }
+ #endif
+ 
+-static void emit_line_body(const char *line, size_t len, const uint8_t *cmap, int show_all, int tabs, int wrap_w)
++static void emit_line_body(const char *line, size_t len, const uint8_t *cmap, int show_all, int tabs, int wrap_w, int theme_idx)
+ {
+-	static const char *const ansi[] = { "\033[0m", "\033[90m", "\033[32m", "\033[33m", "\033[36m", "\033[35m" };
++	static const char *const palettes[3][6] = {
++		{ "\033[0m", "\033[90m", "\033[32m", "\033[33m", "\033[36m", "\033[35m" },
++		{ "\033[0m", "\033[38;5;242m", "\033[38;5;28m", "\033[38;5;25m", "\033[38;5;90m", "\033[38;5;160m" },
++		{ "\033[0m", "\033[38;5;245m", "\033[38;5;114m", "\033[38;5;180m", "\033[38;5;75m", "\033[38;5;176m" },
++	};
++	const char *const *ansi = palettes[theme_idx >= 0 && theme_idx < 3 ? theme_idx : 0];
+ 	uint8_t cur = 0;
+ 	int col = 0;
+ 	for (size_t i = 0; i < len; i++) {
+@@ -314,7 +320,7 @@
+ 			if (git_marks) printf("%c ", git_marks[lineno]);
+ 			if (o->style_grid) fputs("│ ", stdout);
+ 			else if (o->style_numbers) fputs("  ", stdout);
+-			emit_line_body(buf + pos, llen, cmap ? cmap + pos : NULL, o->show_all, o->tabs, wrap_w);
++			emit_line_body(buf + pos, llen, cmap ? cmap + pos : NULL, o->show_all, o->tabs, wrap_w, o->theme_idx);
+ 		}
+ 		pos = nl ? (size_t)(nl - buf) + 1 : len;
+ 	}
+@@ -371,9 +377,15 @@
+ 		} else if (strncmp(a, "--color=", 8) == 0) {
+ 			const char *v = a + 8;
+ 			o.color_mode = (strcmp(v, "always") == 0) ? 1 : (strcmp(v, "never") == 0 ? 2 : 0);
+-		} else if (strcmp(a, "--paging") == 0 || strcmp(a, "--theme") == 0 || strcmp(a, "--pager") == 0 || strcmp(a, "--decorations") == 0) {
++		} else if (strcmp(a, "--theme") == 0 && i + 1 < argc) {
++			const char *tv = argv[++i];
++			o.theme_idx = (strcasecmp(tv, "GitHub") == 0) ? 1 : (strcasecmp(tv, "OneHalfDark") == 0 ? 2 : 0);
++		} else if (strncmp(a, "--theme=", 8) == 0) {
++			const char *tv = a + 8;
++			o.theme_idx = (strcasecmp(tv, "GitHub") == 0) ? 1 : (strcasecmp(tv, "OneHalfDark") == 0 ? 2 : 0);
++		} else if (strcmp(a, "--paging") == 0 || strcmp(a, "--pager") == 0 || strcmp(a, "--decorations") == 0) {
+ 			if (i + 1 < argc) i++;
+-		} else if (strncmp(a, "--paging=", 9) == 0 || strncmp(a, "--theme=", 8) == 0 ||
++		} else if (strncmp(a, "--paging=", 9) == 0 ||
+ 		           strncmp(a, "--decorations=", 14) == 0 || strcmp(a, "--no-paging") == 0 || strcmp(a, "-P") == 0) {
+ 		} else if (strcmp(a, "--tabs") == 0 && i + 1 < argc) o.tabs = atoi(argv[++i]);
+ 		else if (strncmp(a, "--tabs=", 7) == 0) o.tabs = atoi(a + 7);
+diff --git a/miscutils/scc_applet.c b/miscutils/scc_applet.c
+--- a/miscutils/scc_applet.c
++++ b/miscutils/scc_applet.c
+@@ -331,6 +331,7 @@
+ 	fwo.require_git = 0;
+ 
+ 	const char *fmt = "tabular";
++	int ci_ascii = 0;
+ 	g_scc_sort = 0;
+ 	int i = 1;
+ 	for (; i < argc; i++) {
+@@ -339,6 +340,7 @@
+ 		if ((strcmp(a, "-f") == 0 || strcmp(a, "--format") == 0) && i + 1 < argc) fmt = argv[++i];
+ 		else if (strncmp(a, "--format=", 9) == 0) fmt = a + 9;
+ 		else if (strcmp(a, "--by-file") == 0) ctx.by_file = 1;
++		else if (strcmp(a, "--ci") == 0) ci_ascii = 1;
+ 		else if (strcmp(a, "--no-gitignore") == 0 || strcmp(a, "--no-ignore") == 0) fwo.no_ignore = 1;
+ 		else if (strcmp(a, "--no-complexity") == 0 || strcmp(a, "-c") == 0) ctx.no_complexity = 1;
+ 		else if (strcmp(a, "--no-cocomo") == 0) ctx.no_cocomo = 1;
+@@ -436,12 +438,13 @@
+ 		puts("</tbody></table>");
+ 	} else {
+ 		int wide = (strcmp(fmt, "wide") == 0);
+-		puts("───────────────────────────────────────────────────────────────────────────────");
++		const char *rule = ci_ascii ? "-------------------------------------------------------------------------------" : "───────────────────────────────────────────────────────────────────────────────";
++		puts(rule);
+ 		if (wide)
+ 			printf("%-20s %8s %9s %8s %9s %9s %10s %10s\n", "Language", "Files", "Lines", "Blanks", "Comments", "Code", "Complexity", "Bytes");
+ 		else
+ 			printf("%-20s %8s %9s %8s %9s %9s %10s\n", "Language", "Files", "Lines", "Blanks", "Comments", "Code", "Complexity");
+-		puts("───────────────────────────────────────────────────────────────────────────────");
++		puts(rule);
+ 		for (int k = 0; k < nactive; k++) {
+ 			if (wide)
+ 				printf("%-20s %8llu %9llu %8llu %9llu %9llu %10llu %10llu\n",
+@@ -466,12 +469,12 @@
+ 				}
+ 			}
+ 		}
+-		puts("───────────────────────────────────────────────────────────────────────────────");
++		puts(rule);
+ 		printf("%-20s %8llu %9llu %8llu %9llu %9llu %10llu\n", "Total",
+ 			(unsigned long long)tot.files, (unsigned long long)tot.lines,
+ 			(unsigned long long)tot.blanks, (unsigned long long)tot.comments,
+ 			(unsigned long long)tot.code, (unsigned long long)tot.complexity);
+-		puts("───────────────────────────────────────────────────────────────────────────────");
++		puts(rule);
+ 		if (!ctx.no_cocomo && tot.code > 0) {
+ 			double kloc = (double)tot.code / 1000.0;
+ 			double effort = 3.2 * pow(kloc, 1.05);
+diff --git a/miscutils/fzf_applet.c b/miscutils/fzf_applet.c
+--- a/miscutils/fzf_applet.c
++++ b/miscutils/fzf_applet.c
+@@ -33,6 +33,7 @@
+ //usage:     "\n	--scheme=SCHEME		default, path, or history"
+ //usage:     "\n	--tiebreak=CRI		length, begin, index"
+ 
++#include <termios.h>
+ #include "libbb.h"
+ #include "json_write.h"
+ 
+@@ -372,8 +373,9 @@
+ 		}
+ 	}
+ 
+-	if (!filter && !select1 && !exit0) {
+-		bb_simple_error_msg("fzf: interactive TUI mode is not enabled in busybox-static; pass -f/--filter QUERY");
++	int want_tui = (!filter && !select1 && !exit0 && isatty(STDOUT_FILENO));
++	if (!filter && !select1 && !exit0 && !want_tui) {
++		bb_simple_error_msg("fzf: interactive TUI mode requires a TTY; pass -f/--filter QUERY");
+ 		return 2;
+ 	}
+ 	if (!filter) filter = "";
+@@ -440,6 +442,55 @@
+ 	if (!no_sort && n > 1)
+ 		qsort(items, n, sizeof(*items), cmp_fzf_items);
+ 
++	if (want_tui && !read0) {
++		int ttyfd = open("/dev/tty", O_RDWR);
++		int close_tty = (ttyfd >= 0);
++		if (ttyfd < 0) ttyfd = STDOUT_FILENO;
++		struct termios orig_t, raw_t;
++		if (tcgetattr(ttyfd, &orig_t) == 0) {
++			raw_t = orig_t;
++			raw_t.c_lflag &= (tcflag_t)~(ICANON | ECHO);
++			raw_t.c_cc[VMIN] = 1; raw_t.c_cc[VTIME] = 0;
++			tcsetattr(ttyfd, TCSAFLUSH, &raw_t);
++			char qbuf[128] = {0};
++			size_t qlen = 0, sel = 0;
++			int picked = -1;
++			for (;;) {
++				size_t *vis = xmalloc((n ? n : 1) * sizeof(size_t));
++				size_t nvis = 0;
++				for (size_t i = 0; i < n; i++) {
++					int beg = 0;
++					if (eval_query(items[i].text, items[i].len, qbuf[0] ? qbuf : NULL, exact, icase, path_scheme, &beg) >= 0)
++						vis[nvis++] = i;
++				}
++				if (sel >= nvis) sel = nvis ? nvis - 1 : 0;
++				dprintf(ttyfd, "\033[2J\033[H> %s (%zu/%zu)\r\n", qbuf, nvis, n);
++				for (size_t k = 0; k < nvis && k < 15; k++)
++					dprintf(ttyfd, "%s%.*s\r\n", k == sel ? "> " : "  ", (int)items[vis[k]].len, items[vis[k]].text);
++				unsigned char ch = 0;
++				ssize_t rd = read(ttyfd, &ch, 1);
++				if (rd <= 0 || ch == 27 || ch == 3) { free(vis); break; }
++				if (ch == '\r' || ch == '\n') { if (nvis > 0) picked = (int)vis[sel]; free(vis); break; }
++				if ((ch == 127 || ch == 8) && qlen > 0) qbuf[--qlen] = '\0';
++				else if (ch == 14 && sel + 1 < nvis) sel++;
++				else if (ch == 16 && sel > 0) sel--;
++				else if (ch >= 32 && ch < 127 && qlen + 1 < sizeof(qbuf)) { qbuf[qlen++] = (char)ch; qbuf[qlen] = '\0'; sel = 0; }
++				free(vis);
++			}
++			dprintf(ttyfd, "\033[2J\033[H");
++			tcsetattr(ttyfd, TCSAFLUSH, &orig_t);
++			if (close_tty) close(ttyfd);
++			if (picked >= 0) {
++				fwrite(items[picked].text, 1, items[picked].len, stdout);
++				putchar('\n');
++			}
++			for (size_t i = 0; i < n; i++) free(items[i].display);
++			free(items); free(buf);
++			return picked >= 0 ? 0 : 130;
++		}
++		if (close_tty) close(ttyfd);
++	}
++
+ 	char osep = print0 ? '\0' : '\n';
+ 	for (size_t i = 0; i < n; i++) {
+ 		if (items[i].len > 0) fwrite(items[i].text, 1, items[i].len, stdout);
+diff --git a/miscutils/jq_applet.c b/miscutils/jq_applet.c
+--- a/miscutils/jq_applet.c
++++ b/miscutils/jq_applet.c
+@@ -8,7 +8,7 @@
+ //config:	bool "jq (command-line JSON processor)"
+ //config:	default n
+ //config:	help
+-//config:	  Full jq 1.7.1 JSON filter engine compiled directly into busybox-static,
++//config:	  Full jq 1.7.1 JSON filter engine compiled into busybox-static,
+ //config:	  using embedded PCRE2 for test/match/sub/gsub/capture/scan.
+ 
+ //applet:IF_JQ(APPLET(jq, BB_DIR_USR_BIN, BB_SUID_DROP))

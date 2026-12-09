@@ -1,0 +1,1423 @@
+diff --git a/include/bb_http.h b/include/bb_http.h
+new file mode 100644
+--- /dev/null
++++ b/include/bb_http.h
+@@ -0,0 +1,31 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * bb_http.h - shared HTTP/HTTPS client engine exported from networking/http.c
++ * for both `http` and `curl` applets.
++ *
++ * SPDX-License-Identifier: GPL-2.0
++ */
++#ifndef BB_HTTP_H
++#define BB_HTTP_H 1
++
++struct bb_http_resp {
++	int status;
++	char status_line[256];
++	char *headers_raw;
++	size_t headers_len;
++	char *location;
++	int chunked;
++	char *body;
++	size_t body_len;
++};
++
++void bb_http_set_tls_opts(int insecure, const char *ca_bundle) FAST_FUNC;
++int bb_http_do_one(const char *url, const char *method,
++		char **req_hdrs, unsigned n_req_hdrs,
++		const char *req_body, size_t req_body_len,
++		unsigned long long deadline_ms, struct bb_http_resp *resp,
++		int *timed_out_out) FAST_FUNC;
++void bb_http_free_resp(struct bb_http_resp *r) FAST_FUNC;
++char *bb_http_resolve_redirect(const char *cur_url, const char *location) FAST_FUNC;
++
++#endif /* BB_HTTP_H */
+diff --git a/networking/curl_applet.c b/networking/curl_applet.c
+new file mode 100644
+--- /dev/null
++++ b/networking/curl_applet.c
+@@ -0,0 +1,345 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * curl - curl-compatible HTTP/HTTPS client sharing busybox http.c's Mbed TLS engine.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config CURL
++//config:	bool "curl (curl-compatible HTTP/HTTPS client)"
++//config:	default n
++//config:	select HTTP
++//config:	help
++//config:	  curl-compatible HTTP/HTTPS client built on busybox http/Mbed TLS:
++//config:	  -fsSL, -X, -H, -d/--data-raw/--data-binary/--data-urlencode, -F,
++//config:	  -u Basic auth, -I, -G, -i, -o/-O, -w, --retry, -b/-c cookies, -k.
++
++//applet:IF_CURL(APPLET(curl, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_CURL) += curl_applet.o
++
++//usage:#define curl_trivial_usage
++//usage:       "[-fsSLiIkGO] [-X METHOD] [-H 'K: V']... [-d DATA] [-u U:P] [-o FILE] [-w FMT] URL"
++//usage:#define curl_full_usage "\n\n"
++//usage:       "Transfer data over HTTP/HTTPS (curl-compatible)\n"
++//usage:     "\n	-X, --request METHOD	HTTP method"
++//usage:     "\n	-H, --header 'K: V'	Add request header (repeatable)"
++//usage:     "\n	-d, --data DATA		HTTP POST body (@file or string)"
++//usage:     "\n	--data-raw DATA		POST body without @file expansion"
++//usage:     "\n	--data-binary DATA	POST body verbatim (@file or string)"
++//usage:     "\n	--data-urlencode DATA	URL-encoded POST/query data"
++//usage:     "\n	-F, --form K=V		Multipart form field"
++//usage:     "\n	-G, --get		Send -d data as URL query string"
++//usage:     "\n	-I, --head		Send HEAD request and show headers"
++//usage:     "\n	-i, --include		Include response headers in output"
++//usage:     "\n	-u, --user USER:PASS	Basic authentication"
++//usage:     "\n	-A, --user-agent STR	User-Agent header"
++//usage:     "\n	-e, --referer URL	Referer header"
++//usage:     "\n	-b, --cookie DATA|FILE	Send cookies"
++//usage:     "\n	-c, --cookie-jar FILE	Save Set-Cookie headers to FILE"
++//usage:     "\n	-L, --location		Follow redirects"
++//usage:     "\n	--max-redirs N		Max redirect hops (default 10)"
++//usage:     "\n	-f, --fail		Exit 22 on HTTP >= 400 (no body)"
++//usage:     "\n	--fail-with-body	Exit 22 on HTTP >= 400 (emit body)"
++//usage:     "\n	-s, --silent		Silent mode"
++//usage:     "\n	-S, --show-error	Show error even with -s"
++//usage:     "\n	-o, --output FILE	Write response body to FILE"
++//usage:     "\n	-O, --remote-name	Save to basename of URL"
++//usage:     "\n	-w, --write-out FMT	Print metadata (%{http_code}, %{size_download}, ...)"
++//usage:     "\n	-m, --max-time SECS	Max total time (default 30)"
++//usage:     "\n	--connect-timeout SECS	Connection timeout"
++//usage:     "\n	--retry N		Retry transient failures N times"
++//usage:     "\n	-k, --insecure		Skip TLS certificate verification"
++//usage:     "\n	--cacert FILE		CA bundle PEM file"
++//usage:     "\n	-V, --version		Print version"
++
++#include "libbb.h"
++#include "bb_http.h"
++#include "json_write.h"
++
++static char *url_encode_str(const char *s, size_t n)
++{
++	static const char hex[] = "0123456789ABCDEF";
++	char *out = xmalloc(n * 3 + 1);
++	size_t o = 0;
++	for (size_t i = 0; i < n; i++) {
++		unsigned char c = (unsigned char)s[i];
++		if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~')
++			out[o++] = (char)c;
++		else {
++			out[o++] = '%';
++			out[o++] = hex[c >> 4];
++			out[o++] = hex[c & 15];
++		}
++	}
++	out[o] = '\0';
++	return out;
++}
++
++static char *read_at_data(const char *arg, size_t *out_len)
++{
++	if (arg[0] == '@') {
++		const char *path = arg + 1;
++		int fd = strcmp(path, "-") == 0 ? STDIN_FILENO : open(path, O_RDONLY);
++		if (fd < 0) bb_perror_msg_and_die("curl: %s", path);
++		char *b = bb_read_fd_all(fd, 64 * 1024 * 1024, out_len);
++		if (fd != STDIN_FILENO) close(fd);
++		return b ? b : xstrdup("");
++	}
++	*out_len = strlen(arg);
++	return xstrndup(arg, *out_len);
++}
++
++static char *find_header_ci(const char *raw, size_t len, const char *name)
++{
++	if (!raw || !len) return NULL;
++	size_t nl = strlen(name);
++	size_t pos = 0;
++	while (pos < len) {
++		const char *eol = memchr(raw + pos, '\n', len - pos);
++		size_t ll = eol ? (size_t)(eol - (raw + pos)) : (len - pos);
++		if (ll > 0 && raw[pos + ll - 1] == '\r') ll--;
++		if (ll > nl + 1 && strncasecmp(raw + pos, name, nl) == 0 && raw[pos + nl] == ':') {
++			size_t vs = pos + nl + 1;
++			while (vs < pos + ll && (raw[vs] == ' ' || raw[vs] == '\t')) vs++;
++			return xstrndup(raw + vs, pos + ll - vs);
++		}
++		pos = eol ? (size_t)(eol - raw) + 1 : len;
++	}
++	return NULL;
++}
++
++static void emit_write_out(const char *fmt, const struct bb_http_resp *resp,
++		const char *eff_url, unsigned long long dur_ms)
++{
++	char *ct = find_header_ci(resp->headers_raw, resp->headers_len, "Content-Type");
++	for (const char *p = fmt; *p; ) {
++		if (p[0] == '\\' && p[1]) {
++			if (p[1] == 'n') putchar('\n');
++			else if (p[1] == 't') putchar('\t');
++			else putchar(p[1]);
++			p += 2;
++		} else if (p[0] == '%' && p[1] == '{') {
++			const char *e = strchr(p + 2, '}');
++			if (!e) { putchar(*p++); continue; }
++			size_t kl = (size_t)(e - (p + 2));
++			if (kl == 9 && memcmp(p + 2, "http_code", 9) == 0) printf("%03d", resp->status);
++			else if (kl == 13 && memcmp(p + 2, "size_download", 13) == 0) printf("%zu", resp->body_len);
++			else if (kl == 10 && memcmp(p + 2, "time_total", 10) == 0) printf("%.6f", (double)dur_ms / 1000.0);
++			else if (kl == 12 && memcmp(p + 2, "content_type", 12) == 0) fputs(ct ? ct : "", stdout);
++			else if (kl == 13 && memcmp(p + 2, "url_effective", 13) == 0) fputs(eff_url, stdout);
++			else if (kl == 12 && memcmp(p + 2, "redirect_url", 12) == 0) fputs(resp->location ? resp->location : "", stdout);
++			p = e + 1;
++		} else {
++			putchar(*p++);
++		}
++	}
++	free(ct);
++}
++
++int curl_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int curl_main(int argc, char **argv)
++{
++	const char *method = NULL, *out_file = NULL, *write_out = NULL;
++	const char *cookie_jar = NULL, *ca_file = NULL, *url = NULL;
++	int silent = 0, show_err = 0, fail = 0, fail_body = 0, include_hdrs = 0;
++	int head_only = 0, follow = 0, max_redirs = 10, remote_name = 0;
++	int use_get = 0, insecure = 0, retries = 0;
++	double timeout_s = 30.0;
++	char **hdrs = xzalloc(sizeof(char *) * ((unsigned)argc * 2 + 16));
++	char **owned = xzalloc(sizeof(char *) * ((unsigned)argc * 2 + 16));
++	unsigned nhdrs = 0, nowned = 0;
++	char *body = NULL;
++	size_t body_len = 0;
++	int has_form = 0;
++	const char *boundary = "----BusyBoxCurlBoundary7MA4YWxkTrZu0gW";
++
++	for (int i = 1; i < argc; i++) {
++		const char *a = argv[i];
++		if (strcmp(a, "--") == 0) { if (i + 1 < argc) url = argv[++i]; break; }
++		if (strcmp(a, "-V") == 0 || strcmp(a, "--version") == 0) {
++			puts("curl (busybox-static, Mbed TLS 3.6.3)");
++			goto done_ok;
++		}
++		if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) bb_show_usage();
++		else if ((strcmp(a, "-X") == 0 || strcmp(a, "--request") == 0) && i + 1 < argc) method = argv[++i];
++		else if ((strcmp(a, "-H") == 0 || strcmp(a, "--header") == 0) && i + 1 < argc) hdrs[nhdrs++] = argv[++i];
++		else if ((strcmp(a, "-A") == 0 || strcmp(a, "--user-agent") == 0) && i + 1 < argc) {
++			char *h = xasprintf("User-Agent: %s", argv[++i]); owned[nowned++] = h; hdrs[nhdrs++] = h;
++		} else if ((strcmp(a, "-e") == 0 || strcmp(a, "--referer") == 0) && i + 1 < argc) {
++			char *h = xasprintf("Referer: %s", argv[++i]); owned[nowned++] = h; hdrs[nhdrs++] = h;
++		} else if ((strcmp(a, "-u") == 0 || strcmp(a, "--user") == 0) && i + 1 < argc) {
++			const char *up = argv[++i];
++			size_t ul = strlen(up);
++			char *b64 = xmalloc((ul + 3) * 2 + 4);
++			bb_uuencode(b64, up, ul, bb_uuenc_tbl_base64);
++			char *h = xasprintf("Authorization: Basic %s", b64);
++			free(b64); owned[nowned++] = h; hdrs[nhdrs++] = h;
++		} else if ((strcmp(a, "-b") == 0 || strcmp(a, "--cookie") == 0) && i + 1 < argc) {
++			const char *ck = argv[++i];
++			char *h = xasprintf("Cookie: %s", ck); owned[nowned++] = h; hdrs[nhdrs++] = h;
++		} else if ((strcmp(a, "-c") == 0 || strcmp(a, "--cookie-jar") == 0) && i + 1 < argc) cookie_jar = argv[++i];
++		else if ((strcmp(a, "-d") == 0 || strcmp(a, "--data") == 0 || strcmp(a, "--data-binary") == 0 || strcmp(a, "--data-ascii") == 0) && i + 1 < argc) {
++			size_t dl = 0; char *db = read_at_data(argv[++i], &dl);
++			if (body) { char *nb = xmalloc(body_len + dl + 2); memcpy(nb, body, body_len); nb[body_len] = '&'; memcpy(nb + body_len + 1, db, dl); body_len += dl + 1; nb[body_len] = '\0'; free(body); free(db); body = nb; }
++			else { body = db; body_len = dl; }
++		} else if (strcmp(a, "--data-raw") == 0 && i + 1 < argc) {
++			const char *s = argv[++i]; size_t dl = strlen(s);
++			if (body) { char *nb = xmalloc(body_len + dl + 2); memcpy(nb, body, body_len); nb[body_len] = '&'; memcpy(nb + body_len + 1, s, dl); body_len += dl + 1; nb[body_len] = '\0'; free(body); body = nb; }
++			else { body = xstrndup(s, dl); body_len = dl; }
++		} else if (strcmp(a, "--data-urlencode") == 0 && i + 1 < argc) {
++			const char *s = argv[++i], *eq = strchr(s, '=');
++			char *enc;
++			if (eq) { char *ev = url_encode_str(eq + 1, strlen(eq + 1)); enc = xasprintf("%.*s=%s", (int)(eq - s), s, ev); free(ev); }
++			else enc = url_encode_str(s, strlen(s));
++			size_t dl = strlen(enc);
++			if (body) { char *nb = xmalloc(body_len + dl + 2); memcpy(nb, body, body_len); nb[body_len] = '&'; memcpy(nb + body_len + 1, enc, dl); body_len += dl + 1; nb[body_len] = '\0'; free(body); free(enc); body = nb; }
++			else { body = enc; body_len = dl; }
++		} else if ((strcmp(a, "-F") == 0 || strcmp(a, "--form") == 0) && i + 1 < argc) {
++			const char *fv = argv[++i], *eq = strchr(fv, '=');
++			if (eq) {
++				has_form = 1;
++				char *part = xasprintf("--%s\r\nContent-Disposition: form-data; name=\"%.*s\"\r\n\r\n%s\r\n",
++						boundary, (int)(eq - fv), fv, eq + 1);
++				size_t pl = strlen(part);
++				body = xrealloc(body, body_len + pl + 1);
++				memcpy(body + body_len, part, pl); body_len += pl; body[body_len] = '\0';
++				free(part);
++			}
++		} else if ((strcmp(a, "-o") == 0 || strcmp(a, "--output") == 0) && i + 1 < argc) out_file = argv[++i];
++		else if ((strcmp(a, "-w") == 0 || strcmp(a, "--write-out") == 0) && i + 1 < argc) write_out = argv[++i];
++		else if ((strcmp(a, "-m") == 0 || strcmp(a, "--max-time") == 0 || strcmp(a, "--connect-timeout") == 0) && i + 1 < argc) timeout_s = strtod(argv[++i], NULL);
++		else if (strcmp(a, "--max-redirs") == 0 && i + 1 < argc) max_redirs = atoi(argv[++i]);
++		else if (strcmp(a, "--retry") == 0 && i + 1 < argc) retries = atoi(argv[++i]);
++		else if (strcmp(a, "--cacert") == 0 && i + 1 < argc) ca_file = argv[++i];
++		else if (strcmp(a, "--silent") == 0) silent = 1;
++		else if (strcmp(a, "--show-error") == 0) show_err = 1;
++		else if (strcmp(a, "--fail") == 0) fail = 1;
++		else if (strcmp(a, "--fail-with-body") == 0) fail_body = 1;
++		else if (strcmp(a, "--location") == 0) follow = 1;
++		else if (strcmp(a, "--include") == 0) include_hdrs = 1;
++		else if (strcmp(a, "--head") == 0) { head_only = 1; include_hdrs = 1; }
++		else if (strcmp(a, "--get") == 0) use_get = 1;
++		else if (strcmp(a, "--insecure") == 0) insecure = 1;
++		else if (strcmp(a, "--remote-name") == 0) remote_name = 1;
++		else if (a[0] == '-' && a[1] != '-' && a[1] != '\0') {
++			for (const char *f = a + 1; *f; f++) {
++				switch (*f) {
++				case 's': silent = 1; break;
++				case 'S': show_err = 1; break;
++				case 'f': fail = 1; break;
++				case 'L': follow = 1; break;
++				case 'i': include_hdrs = 1; break;
++				case 'I': head_only = 1; include_hdrs = 1; break;
++				case 'G': use_get = 1; break;
++				case 'k': insecure = 1; break;
++				case 'O': remote_name = 1; break;
++				default: bb_error_msg_and_die("curl: unknown option -%c", *f);
++				}
++			}
++		} else if (a[0] == '-') {
++			bb_error_msg_and_die("curl: unknown option %s", a);
++		} else {
++			url = a;
++		}
++	}
++
++	if (!url) bb_show_usage();
++	if (has_form && body) {
++		char *endb = xasprintf("--%s--\r\n", boundary);
++		size_t el = strlen(endb);
++		body = xrealloc(body, body_len + el + 1);
++		memcpy(body + body_len, endb, el); body_len += el; body[body_len] = '\0';
++		free(endb);
++		char *cth = xasprintf("Content-Type: multipart/form-data; boundary=%s", boundary);
++		owned[nowned++] = cth; hdrs[nhdrs++] = cth;
++	}
++
++	char *cur_url = xstrdup(url);
++	if (use_get && body && body_len > 0) {
++		char *nu = xasprintf("%s%c%s", cur_url, strchr(cur_url, '?') ? '&' : '?', body);
++		free(cur_url); cur_url = nu;
++		free(body); body = NULL; body_len = 0;
++	}
++	const char *eff_method = method ? method : (head_only ? "HEAD" : (body ? "POST" : "GET"));
++
++	bb_http_set_tls_opts(insecure, ca_file);
++	unsigned long long start_ms = monotonic_us() / 1000ULL;
++	unsigned long long deadline_ms = start_ms + (unsigned long long)((timeout_s > 0 ? timeout_s : 30.0) * 1000.0);
++
++	struct bb_http_resp resp;
++	memset(&resp, 0, sizeof(resp));
++	int rc = 0, timed_out = 0;
++	for (int attempt = 0; attempt <= retries; attempt++) {
++		int hops = 0;
++		for (;;) {
++			bb_http_free_resp(&resp);
++			rc = bb_http_do_one(cur_url, eff_method, hdrs, nhdrs, body, body_len, deadline_ms, &resp, &timed_out);
++			if (rc != 0) break;
++			if (follow && resp.location && hops < max_redirs &&
++			    (resp.status == 301 || resp.status == 302 || resp.status == 303 ||
++			     resp.status == 307 || resp.status == 308)) {
++				char *nu = bb_http_resolve_redirect(cur_url, resp.location);
++				free(cur_url); cur_url = nu;
++				if (resp.status == 303) { eff_method = "GET"; free(body); body = NULL; body_len = 0; }
++				hops++;
++				continue;
++			}
++			break;
++		}
++		if (rc == 0 && resp.status < 500) break;
++	}
++
++	unsigned long long dur_ms = (monotonic_us() / 1000ULL) - start_ms;
++	int exit_code = 0;
++	if (rc != 0) {
++		if (!silent || show_err)
++			fprintf(stderr, "curl: (%d) %s\n", timed_out ? 28 : 7, timed_out ? "operation timed out" : "failed to connect");
++		exit_code = timed_out ? 28 : (rc == -2 ? 3 : 7);
++	} else {
++		if (cookie_jar && resp.headers_raw) {
++			char *sc = find_header_ci(resp.headers_raw, resp.headers_len, "Set-Cookie");
++			if (sc) {
++				FILE *cf = fopen(cookie_jar, "w");
++				if (cf) { fprintf(cf, "%s\n", sc); fclose(cf); }
++				free(sc);
++			}
++		}
++		int http_err = (resp.status >= 400);
++		if (http_err && (fail || fail_body)) {
++			if (!silent || show_err)
++				fprintf(stderr, "curl: (22) The requested URL returned error: %d\n", resp.status);
++			exit_code = 22;
++		}
++		if (!(http_err && fail)) {
++			FILE *ofp = stdout;
++			char *rname = NULL;
++			if (remote_name && !out_file) {
++				const char *sl = strrchr(cur_url, '/');
++				rname = xstrdup((sl && sl[1]) ? sl + 1 : "index.html");
++				out_file = rname;
++			}
++			if (out_file) {
++				ofp = fopen(out_file, "wb");
++				if (!ofp) bb_perror_msg_and_die("curl: %s", out_file);
++			}
++			if (include_hdrs) {
++				if (resp.headers_raw && resp.headers_len) fwrite(resp.headers_raw, 1, resp.headers_len, ofp);
++				fputs("\r\n\r\n", ofp);
++			}
++			if (!head_only && resp.body && resp.body_len)
++				fwrite(resp.body, 1, resp.body_len, ofp);
++			if (out_file) fclose(ofp);
++			free(rname);
++		}
++		if (write_out) emit_write_out(write_out, &resp, cur_url, dur_ms);
++	}
++
++	bb_http_free_resp(&resp);
++	free(cur_url);
++done_ok:
++	free(body);
++	for (unsigned k = 0; k < nowned; k++) free(owned[k]);
++	free(owned);
++	free(hdrs);
++	return exit_code;
++}
+diff --git a/miscutils/duckdb_applet.c b/miscutils/duckdb_applet.c
+new file mode 100644
+--- /dev/null
++++ b/miscutils/duckdb_applet.c
+@@ -0,0 +1,940 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * duckdb - lightweight DuckDB-compatible SQL-over-files CLI backed by embedded
++ * SQLite 3.49.1 (JSON1 + FTS5) + PCRE2 10.45 + Zstd 1.5.7.
++ *
++ * Supports zero-import CSV/TSV/JSON/NDJSON/Zstd queries (`FROM 'file.csv'`,
++ * `read_csv('*.csv')`, `read_json_auto(...)`), `COPY (...) TO '...'`,
++ * `DESCRIBE`, `SUMMARIZE`, `SELECT * EXCLUDE (...)`, `GROUP BY ALL`, and
++ * DuckDB regex/string/math SQL functions.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config DUCKDB
++//config:	bool "duckdb (SQL-over-files CLI backed by SQLite + PCRE2)"
++//config:	default n
++//config:	help
++//config:	  DuckDB-compatible SQL CLI over CSV/TSV/JSON/NDJSON/SQLite files
++//config:	  backed by embedded SQLite 3.49.1, PCRE2, and zstd.
++
++//applet:IF_DUCKDB(APPLET(duckdb, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_DUCKDB) += duckdb_applet.o
++
++//usage:#define duckdb_trivial_usage
++//usage:       "[DB] [-c SQL]... [-f FILE] [-readonly] [-box|-markdown|-json|-jsonlines|-csv|-tsv|-list] [-noheader]"
++//usage:#define duckdb_full_usage "\n\n"
++//usage:       "Run analytical SQL queries over local CSV/TSV/JSON/NDJSON/SQLite files\n"
++//usage:     "\n	-c SQL		Execute SQL statement (repeatable)"
++//usage:     "\n	-f FILE		Read SQL from FILE"
++//usage:     "\n	-readonly	Open DB read-only"
++//usage:     "\n	-box		Unicode box table output (default)"
++//usage:     "\n	-markdown	Markdown table output"
++//usage:     "\n	-json		JSON array output"
++//usage:     "\n	-jsonlines	NDJSON output"
++//usage:     "\n	-csv,-tsv	CSV / TSV output"
++//usage:     "\n	-list,-table	Pipe-separated / ASCII table output"
++//usage:     "\n	-noheader	Suppress header row"
++//usage:     "\n	-bail		Stop on first SQL error"
++//usage:     "\n	-version	Print version"
++
++#include <glob.h>
++#include <math.h>
++#include "libbb.h"
++#include "json_write.h"
++#ifdef BB_VENDOR_JQ
++#include "jv.h"
++#endif
++
++#ifdef BB_VENDOR_SQLITE
++#include "sqlite3.h"
++#ifdef BB_VENDOR_PCRE2
++#define PCRE2_CODE_UNIT_WIDTH 8
++#include "pcre2.h"
++#endif
++#ifdef BB_VENDOR_ZSTD
++#include "zstd.h"
++#endif
++
++enum {
++	DFMT_BOX = 0, DFMT_MARKDOWN, DFMT_JSON, DFMT_JSONLINES,
++	DFMT_CSV, DFMT_TSV, DFMT_LIST, DFMT_TABLE
++};
++
++/* ---------- Custom DuckDB-compatible SQLite functions ---------- */
++
++static void fn_contains(sqlite3_context *ctx, int argc UNUSED_PARAM, sqlite3_value **argv)
++{
++	const char *h = (const char *)sqlite3_value_text(argv[0]);
++	const char *n = (const char *)sqlite3_value_text(argv[1]);
++	sqlite3_result_int(ctx, (h && n && strstr(h, n) != NULL) ? 1 : 0);
++}
++
++static void fn_starts_with(sqlite3_context *ctx, int argc UNUSED_PARAM, sqlite3_value **argv)
++{
++	const char *h = (const char *)sqlite3_value_text(argv[0]);
++	const char *p = (const char *)sqlite3_value_text(argv[1]);
++	sqlite3_result_int(ctx, (h && p && strncmp(h, p, strlen(p)) == 0) ? 1 : 0);
++}
++
++static void fn_ends_with(sqlite3_context *ctx, int argc UNUSED_PARAM, sqlite3_value **argv)
++{
++	const char *h = (const char *)sqlite3_value_text(argv[0]);
++	const char *s = (const char *)sqlite3_value_text(argv[1]);
++	if (!h || !s) { sqlite3_result_int(ctx, 0); return; }
++	size_t hl = strlen(h), sl = strlen(s);
++	sqlite3_result_int(ctx, (hl >= sl && memcmp(h + hl - sl, s, sl) == 0) ? 1 : 0);
++}
++
++static void fn_reverse(sqlite3_context *ctx, int argc UNUSED_PARAM, sqlite3_value **argv)
++{
++	const char *s = (const char *)sqlite3_value_text(argv[0]);
++	if (!s) { sqlite3_result_null(ctx); return; }
++	size_t n = (size_t)sqlite3_value_bytes(argv[0]);
++	char *out = xmalloc(n + 1);
++	for (size_t i = 0; i < n; i++) out[i] = s[n - 1 - i];
++	out[n] = '\0';
++	sqlite3_result_text(ctx, out, (int)n, free);
++}
++
++static void fn_left_right(sqlite3_context *ctx, int argc UNUSED_PARAM, sqlite3_value **argv)
++{
++	const char *s = (const char *)sqlite3_value_text(argv[0]);
++	int k = sqlite3_value_int(argv[1]);
++	int is_right = (int)(intptr_t)sqlite3_user_data(ctx);
++	if (!s) { sqlite3_result_null(ctx); return; }
++	int n = sqlite3_value_bytes(argv[0]);
++	if (k < 0) k = 0;
++	if (k > n) k = n;
++	sqlite3_result_text(ctx, is_right ? (s + n - k) : s, k, SQLITE_TRANSIENT);
++}
++
++static void fn_sha256(sqlite3_context *ctx, int argc UNUSED_PARAM, sqlite3_value **argv)
++{
++	const char *s = (const char *)sqlite3_value_text(argv[0]);
++	if (!s) { sqlite3_result_null(ctx); return; }
++	char hex[65];
++	bb_sha256_hex(s, (size_t)sqlite3_value_bytes(argv[0]), hex);
++	sqlite3_result_text(ctx, hex, 64, SQLITE_TRANSIENT);
++}
++
++#ifdef BB_VENDOR_PCRE2
++static void fn_regexp_matches(sqlite3_context *ctx, int argc UNUSED_PARAM, sqlite3_value **argv)
++{
++	const char *s = (const char *)sqlite3_value_text(argv[0]);
++	const char *p = (const char *)sqlite3_value_text(argv[1]);
++	if (!s || !p) { sqlite3_result_int(ctx, 0); return; }
++	int ec = 0; PCRE2_SIZE eo = 0;
++	pcre2_code *re = pcre2_compile((PCRE2_SPTR)p, strlen(p), PCRE2_UTF, &ec, &eo, NULL);
++	if (!re) { sqlite3_result_int(ctx, 0); return; }
++	pcre2_match_data *md = pcre2_match_data_create_from_pattern(re, NULL);
++	int rc = pcre2_match(re, (PCRE2_SPTR)s, (size_t)sqlite3_value_bytes(argv[0]), 0, 0, md, NULL);
++	pcre2_match_data_free(md); pcre2_code_free(re);
++	sqlite3_result_int(ctx, rc >= 0 ? 1 : 0);
++}
++
++static void fn_regexp_extract(sqlite3_context *ctx, int argc, sqlite3_value **argv)
++{
++	const char *s = (const char *)sqlite3_value_text(argv[0]);
++	const char *p = (const char *)sqlite3_value_text(argv[1]);
++	int grp = (argc >= 3) ? sqlite3_value_int(argv[2]) : 0;
++	if (!s || !p) { sqlite3_result_text(ctx, "", 0, SQLITE_STATIC); return; }
++	int ec = 0; PCRE2_SIZE eo = 0;
++	pcre2_code *re = pcre2_compile((PCRE2_SPTR)p, strlen(p), PCRE2_UTF, &ec, &eo, NULL);
++	if (!re) { sqlite3_result_text(ctx, "", 0, SQLITE_STATIC); return; }
++	pcre2_match_data *md = pcre2_match_data_create_from_pattern(re, NULL);
++	int rc = pcre2_match(re, (PCRE2_SPTR)s, (size_t)sqlite3_value_bytes(argv[0]), 0, 0, md, NULL);
++	if (rc > grp && grp >= 0) {
++		PCRE2_SIZE *ov = pcre2_get_ovector_pointer(md);
++		sqlite3_result_text(ctx, s + ov[2 * grp], (int)(ov[2 * grp + 1] - ov[2 * grp]), SQLITE_TRANSIENT);
++	} else {
++		sqlite3_result_text(ctx, "", 0, SQLITE_STATIC);
++	}
++	pcre2_match_data_free(md); pcre2_code_free(re);
++}
++
++static void fn_regexp_replace(sqlite3_context *ctx, int argc, sqlite3_value **argv)
++{
++	const char *s = (const char *)sqlite3_value_text(argv[0]);
++	const char *p = (const char *)sqlite3_value_text(argv[1]);
++	const char *r = (const char *)sqlite3_value_text(argv[2]);
++	const char *fl = (argc >= 4) ? (const char *)sqlite3_value_text(argv[3]) : "";
++	if (!s || !p || !r) { sqlite3_result_null(ctx); return; }
++	int ec = 0; PCRE2_SIZE eo = 0;
++	uint32_t copts = PCRE2_UTF | ((fl && strchr(fl, 'i')) ? PCRE2_CASELESS : 0);
++	uint32_t sopts = PCRE2_SUBSTITUTE_EXTENDED | ((fl && strchr(fl, 'g')) ? PCRE2_SUBSTITUTE_GLOBAL : 0);
++	pcre2_code *re = pcre2_compile((PCRE2_SPTR)p, strlen(p), copts, &ec, &eo, NULL);
++	if (!re) { sqlite3_result_text(ctx, s, -1, SQLITE_TRANSIENT); return; }
++	PCRE2_SIZE olen = (size_t)sqlite3_value_bytes(argv[0]) * 4 + 256;
++	char *obuf = xmalloc(olen);
++	int rc = pcre2_substitute(re, (PCRE2_SPTR)s, (size_t)sqlite3_value_bytes(argv[0]),
++			0, sopts, NULL, NULL, (PCRE2_SPTR)r, strlen(r), (PCRE2_UCHAR *)obuf, &olen);
++	pcre2_code_free(re);
++	if (rc >= 0) sqlite3_result_text(ctx, obuf, (int)olen, free);
++	else { free(obuf); sqlite3_result_text(ctx, s, -1, SQLITE_TRANSIENT); }
++}
++#endif
++
++struct agg_num_buf { double *v; size_t n, cap; };
++
++static int cmp_dbl(const void *a, const void *b)
++{
++	double da = *(const double *)a, db = *(const double *)b;
++	return (da > db) - (da < db);
++}
++
++static void agg_num_step(sqlite3_context *ctx, int argc UNUSED_PARAM, sqlite3_value **argv)
++{
++	if (sqlite3_value_type(argv[0]) == SQLITE_NULL) return;
++	struct agg_num_buf *b = sqlite3_aggregate_context(ctx, sizeof(*b));
++	if (b->n >= b->cap) { b->cap = b->cap ? b->cap * 2 : 32; b->v = xrealloc(b->v, b->cap * sizeof(double)); }
++	b->v[b->n++] = sqlite3_value_double(argv[0]);
++}
++
++static void agg_median_final(sqlite3_context *ctx)
++{
++	struct agg_num_buf *b = sqlite3_aggregate_context(ctx, 0);
++	if (!b || b->n == 0) { sqlite3_result_null(ctx); return; }
++	qsort(b->v, b->n, sizeof(double), cmp_dbl);
++	double m = (b->n & 1) ? b->v[b->n / 2] : (b->v[b->n / 2 - 1] + b->v[b->n / 2]) * 0.5;
++	free(b->v); b->v = NULL;
++	sqlite3_result_double(ctx, m);
++}
++
++static void agg_stddev_final(sqlite3_context *ctx)
++{
++	struct agg_num_buf *b = sqlite3_aggregate_context(ctx, 0);
++	if (!b || b->n < 2) { if (b) { free(b->v); b->v = NULL; } sqlite3_result_null(ctx); return; }
++	double sum = 0, sq = 0;
++	for (size_t i = 0; i < b->n; i++) sum += b->v[i];
++	double mean = sum / (double)b->n;
++	for (size_t i = 0; i < b->n; i++) { double d = b->v[i] - mean; sq += d * d; }
++	double sd = sqrt(sq / (double)(b->n - 1));
++	free(b->v); b->v = NULL;
++	sqlite3_result_double(ctx, sd);
++}
++
++static void register_duckdb_funcs(sqlite3 *db)
++{
++	sqlite3_create_function(db, "contains", 2, SQLITE_UTF8, NULL, fn_contains, NULL, NULL);
++	sqlite3_create_function(db, "starts_with", 2, SQLITE_UTF8, NULL, fn_starts_with, NULL, NULL);
++	sqlite3_create_function(db, "ends_with", 2, SQLITE_UTF8, NULL, fn_ends_with, NULL, NULL);
++	sqlite3_create_function(db, "reverse", 1, SQLITE_UTF8, NULL, fn_reverse, NULL, NULL);
++	sqlite3_create_function(db, "left", 2, SQLITE_UTF8, (void *)0, fn_left_right, NULL, NULL);
++	sqlite3_create_function(db, "right", 2, SQLITE_UTF8, (void *)1, fn_left_right, NULL, NULL);
++	sqlite3_create_function(db, "sha256", 1, SQLITE_UTF8, NULL, fn_sha256, NULL, NULL);
++	sqlite3_create_function(db, "median", 1, SQLITE_UTF8, NULL, NULL, agg_num_step, agg_median_final);
++	sqlite3_create_function(db, "stddev", 1, SQLITE_UTF8, NULL, NULL, agg_num_step, agg_stddev_final);
++	sqlite3_create_function(db, "stddev_samp", 1, SQLITE_UTF8, NULL, NULL, agg_num_step, agg_stddev_final);
++#ifdef BB_VENDOR_PCRE2
++	sqlite3_create_function(db, "regexp_matches", 2, SQLITE_UTF8, NULL, fn_regexp_matches, NULL, NULL);
++	sqlite3_create_function(db, "regexp_extract", 2, SQLITE_UTF8, NULL, fn_regexp_extract, NULL, NULL);
++	sqlite3_create_function(db, "regexp_extract", 3, SQLITE_UTF8, NULL, fn_regexp_extract, NULL, NULL);
++	sqlite3_create_function(db, "regexp_replace", 3, SQLITE_UTF8, NULL, fn_regexp_replace, NULL, NULL);
++	sqlite3_create_function(db, "regexp_replace", 4, SQLITE_UTF8, NULL, fn_regexp_replace, NULL, NULL);
++#endif
++}
++
++/* ---------- File auto-loader (CSV / TSV / JSON / NDJSON / Zstd / Globs) ---------- */
++
++static char *read_file_maybe_zst(const char *path, size_t *out_len)
++{
++	int fd = open(path, O_RDONLY);
++	if (fd < 0) return NULL;
++	char *raw = bb_read_fd_all(fd, 128 * 1024 * 1024, out_len);
++	close(fd);
++	if (!raw) return NULL;
++#ifdef BB_VENDOR_ZSTD
++	if (*out_len >= 4 && (unsigned char)raw[0] == 0x28 && (unsigned char)raw[1] == 0xb5 &&
++	    (unsigned char)raw[2] == 0x2f && (unsigned char)raw[3] == 0xfd) {
++		ZSTD_DStream *ds = ZSTD_createDStream();
++		ZSTD_initDStream(ds);
++		ZSTD_inBuffer inb = { raw, *out_len, 0 };
++		size_t cap = (*out_len) * 4 + 4096, olen = 0;
++		char *dec = xmalloc(cap);
++		int ok = 1;
++		while (inb.pos < inb.size) {
++			if (olen + 4096 > cap) { cap *= 2; dec = xrealloc(dec, cap); }
++			ZSTD_outBuffer outb = { dec + olen, cap - olen - 1, 0 };
++			size_t r = ZSTD_decompressStream(ds, &outb, &inb);
++			if (ZSTD_isError(r)) { ok = 0; break; }
++			olen += outb.pos;
++		}
++		ZSTD_freeDStream(ds);
++		if (ok) { dec[olen] = '\0'; free(raw); *out_len = olen; return dec; }
++		free(dec);
++	}
++#endif
++	return raw;
++}
++
++static int parse_csv_line(const char *s, size_t len, size_t *pos, char sep, char ***out, int *nf)
++{
++	if (*pos >= len) return 0;
++	int cap = 16, n = 0;
++	char **f = xmalloc(sizeof(char *) * cap);
++	while (*pos <= len) {
++		char *buf = xmalloc(64); size_t bl = 0, bc = 64;
++		if (*pos < len && s[*pos] == '"') {
++			(*pos)++;
++			while (*pos < len) {
++				if (s[*pos] == '"') {
++					if (*pos + 1 < len && s[*pos + 1] == '"') {
++						if (bl + 2 > bc) { bc *= 2; buf = xrealloc(buf, bc); }
++						buf[bl++] = '"'; (*pos) += 2; continue;
++					}
++					(*pos)++; break;
++				}
++				if (bl + 2 > bc) { bc *= 2; buf = xrealloc(buf, bc); }
++				buf[bl++] = s[(*pos)++];
++			}
++		} else {
++			while (*pos < len && s[*pos] != sep && s[*pos] != '\n' && s[*pos] != '\r') {
++				if (bl + 2 > bc) { bc *= 2; buf = xrealloc(buf, bc); }
++				buf[bl++] = s[(*pos)++];
++			}
++		}
++		buf[bl] = '\0';
++		if (n >= cap) { cap *= 2; f = xrealloc(f, sizeof(char *) * cap); }
++		f[n++] = buf;
++		if (*pos < len && s[*pos] == sep) { (*pos)++; continue; }
++		if (*pos < len && s[*pos] == '\r') (*pos)++;
++		if (*pos < len && s[*pos] == '\n') (*pos)++;
++		break;
++	}
++	*out = f; *nf = n;
++	return 1;
++}
++
++static void bind_inferred(sqlite3_stmt *st, int idx, const char *v)
++{
++	if (!v || !*v) { sqlite3_bind_null(st, idx); return; }
++	char *ep = NULL;
++	long long iv = strtoll(v, &ep, 10);
++	if (ep && *ep == '\0' && ep != v) { sqlite3_bind_int64(st, idx, iv); return; }
++	double dv = strtod(v, &ep);
++	if (ep && *ep == '\0' && ep != v) { sqlite3_bind_double(st, idx, dv); return; }
++	sqlite3_bind_text(st, idx, v, -1, SQLITE_TRANSIENT);
++}
++
++static void bind_jv_cell(sqlite3_stmt *ins, int idx, jv v)
++{
++	jv_kind k = jv_get_kind(v);
++	if (k == JV_KIND_NULL || k == JV_KIND_INVALID) sqlite3_bind_null(ins, idx);
++	else if (k == JV_KIND_TRUE || k == JV_KIND_FALSE) sqlite3_bind_int(ins, idx, k == JV_KIND_TRUE ? 1 : 0);
++	else if (k == JV_KIND_NUMBER) sqlite3_bind_double(ins, idx, jv_number_value(v));
++	else if (k == JV_KIND_STRING) sqlite3_bind_text(ins, idx, jv_string_value(v), jv_string_length_bytes(jv_copy(v)), SQLITE_TRANSIENT);
++	else { jv d = jv_dump_string(jv_copy(v), 0); sqlite3_bind_text(ins, idx, jv_string_value(d), -1, SQLITE_TRANSIENT); jv_free(d); }
++	jv_free(v);
++}
++
++static int load_json_into_table(sqlite3 *db, const char *tbl, const char *data, size_t len, int created)
++{
++#ifdef BB_VENDOR_JQ
++	struct jv_parser *jp = jv_parser_new(0);
++	jv_parser_set_buf(jp, data, (int)len, 0);
++	jv rows = jv_array();
++	jv v;
++	while (jv_is_valid(v = jv_parser_next(jp))) {
++		if (jv_get_kind(v) == JV_KIND_ARRAY) {
++			int n = jv_array_length(jv_copy(v));
++			for (int i = 0; i < n; i++) rows = jv_array_append(rows, jv_array_get(jv_copy(v), i));
++			jv_free(v);
++		} else {
++			rows = jv_array_append(rows, v);
++		}
++	}
++	jv_free(v);
++	jv_parser_free(jp);
++	int nrows = jv_array_length(jv_copy(rows));
++	if (nrows == 0) { jv_free(rows); return -1; }
++	jv first = jv_array_get(jv_copy(rows), 0);
++	if (jv_get_kind(first) != JV_KIND_OBJECT) { jv_free(first); jv_free(rows); return -1; }
++	char *cols[64]; int nc = 0;
++	jv_object_foreach(first, fk, fv) {
++		if (nc < 64) cols[nc++] = xstrdup(jv_string_value(fk));
++		jv_free(fk); jv_free(fv);
++	}
++	jv_free(first);
++	if (!created) {
++		char *ddl = xasprintf("CREATE TEMP TABLE \"%s\" (", tbl);
++		for (int c = 0; c < nc; c++) { char *nd = xasprintf("%s%s\"%s\"", ddl, c ? "," : "", cols[c]); free(ddl); ddl = nd; }
++		char *nd = xasprintf("%s)", ddl); free(ddl); ddl = nd;
++		sqlite3_exec(db, ddl, NULL, NULL, NULL); free(ddl);
++	}
++	char *sql = xasprintf("INSERT INTO \"%s\" VALUES (", tbl);
++	for (int c = 0; c < nc; c++) { char *ns = xasprintf("%s%s?", sql, c ? "," : ""); free(sql); sql = ns; }
++	char *ns = xasprintf("%s)", sql); free(sql); sql = ns;
++	sqlite3_stmt *ins = NULL;
++	sqlite3_prepare_v2(db, sql, -1, &ins, NULL); free(sql);
++	sqlite3_exec(db, "BEGIN", NULL, NULL, NULL);
++	for (int r = 0; r < nrows; r++) {
++		jv o = jv_array_get(jv_copy(rows), r);
++		if (jv_get_kind(o) == JV_KIND_OBJECT) {
++			sqlite3_reset(ins);
++			for (int c = 0; c < nc; c++)
++				bind_jv_cell(ins, c + 1, jv_object_get(jv_copy(o), jv_string(cols[c])));
++			sqlite3_step(ins);
++		}
++		jv_free(o);
++	}
++	sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
++	sqlite3_finalize(ins);
++	jv_free(rows);
++	for (int c = 0; c < nc; c++) free(cols[c]);
++	return 0;
++#else
++	(void)db; (void)tbl; (void)data; (void)len; (void)created;
++	return -1;
++#endif
++}
++
++static int load_file_pattern_as_table(sqlite3 *db, const char *pattern, const char *hint, const char *tbl)
++{
++	if (strstr(pattern, ".parquet")) {
++		bb_error_msg("duckdb: Parquet binary format requires standalone duckdb; CSV/TSV/JSON/NDJSON/SQLite supported natively");
++		return -2;
++	}
++	glob_t g;
++	memset(&g, 0, sizeof(g));
++	int grc = glob(pattern, 0, NULL, &g);
++	if (grc != 0 || g.gl_pathc == 0) {
++		globfree(&g);
++		bb_error_msg("duckdb: file not found: %s", pattern);
++		return -1;
++	}
++	int created = 0;
++	for (size_t gi = 0; gi < g.gl_pathc; gi++) {
++		const char *fp = g.gl_pathv[gi];
++		size_t dlen = 0;
++		char *data = read_file_maybe_zst(fp, &dlen);
++		if (!data) continue;
++		int is_text = (hint && strcmp(hint, "text") == 0);
++		int is_json = (!is_text && ((hint && strstr(hint, "json")) || strstr(fp, ".json") || strstr(fp, ".ndjson")));
++		if (is_text) {
++			if (!created) {
++				sqlite3_exec(db, xasprintf("CREATE TEMP TABLE \"%s\" (filename TEXT, content TEXT)", tbl), NULL, NULL, NULL);
++				created = 1;
++			}
++			sqlite3_stmt *ins = NULL;
++			char *q = xasprintf("INSERT INTO \"%s\" VALUES (?, ?)", tbl);
++			sqlite3_prepare_v2(db, q, -1, &ins, NULL); free(q);
++			sqlite3_bind_text(ins, 1, fp, -1, SQLITE_TRANSIENT);
++			sqlite3_bind_text(ins, 2, data, (int)dlen, SQLITE_TRANSIENT);
++			sqlite3_step(ins); sqlite3_finalize(ins);
++		} else if (is_json) {
++			load_json_into_table(db, tbl, data, dlen, created);
++			created = 1;
++		} else {
++			char sep = (strstr(fp, ".tsv") || strstr(fp, ".tab")) ? '\t' : ',';
++			size_t pos = 0;
++			char **hdr = NULL; int nh = 0;
++			if (parse_csv_line(data, dlen, &pos, sep, &hdr, &nh) && nh > 0) {
++				if (!created) {
++					char *ddl = xasprintf("CREATE TEMP TABLE \"%s\" (", tbl);
++					for (int c = 0; c < nh; c++) {
++						char *nd = xasprintf("%s%s\"%s\"", ddl, c ? "," : "", hdr[c]);
++						free(ddl); ddl = nd;
++					}
++					char *nd = xasprintf("%s)", ddl); free(ddl); ddl = nd;
++					sqlite3_exec(db, ddl, NULL, NULL, NULL);
++					free(ddl);
++					created = 1;
++				}
++				char *sql = xasprintf("INSERT INTO \"%s\" VALUES (", tbl);
++				for (int c = 0; c < nh; c++) { char *ns = xasprintf("%s%s?", sql, c ? "," : ""); free(sql); sql = ns; }
++				char *ns = xasprintf("%s)", sql); free(sql); sql = ns;
++				sqlite3_stmt *ins = NULL;
++				sqlite3_prepare_v2(db, sql, -1, &ins, NULL); free(sql);
++				sqlite3_exec(db, "BEGIN", NULL, NULL, NULL);
++				char **row = NULL; int nr = 0;
++				while (parse_csv_line(data, dlen, &pos, sep, &row, &nr)) {
++					if (nr == 1 && row[0][0] == '\0') { free(row[0]); free(row); continue; }
++					sqlite3_reset(ins);
++					for (int c = 0; c < nh; c++)
++						bind_inferred(ins, c + 1, c < nr ? row[c] : "");
++					sqlite3_step(ins);
++					for (int c = 0; c < nr; c++) free(row[c]);
++					free(row);
++				}
++				sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
++				sqlite3_finalize(ins);
++				for (int c = 0; c < nh; c++) free(hdr[c]);
++				free(hdr);
++			}
++		}
++		free(data);
++	}
++	globfree(&g);
++	return created ? 0 : -1;
++}
++
++/* Rewrite `FROM 'file.csv'`, `read_csv('...')`, `read_json_auto('...')`, `read_text('...')` */
++static char *preprocess_sql_files(sqlite3 *db, const char *sql, int *tidx, int *err_code)
++{
++	size_t cap = strlen(sql) * 2 + 128, olen = 0;
++	char *out = xmalloc(cap);
++	const char *p = sql;
++
++	while (*p) {
++		/* Match read_csv / read_csv_auto / read_json / read_json_auto / read_ndjson / read_text('path') */
++		const char *hint = NULL;
++		size_t fnlen = 0;
++		if (strncasecmp(p, "read_csv_auto(", 14) == 0) { hint = "csv"; fnlen = 14; }
++		else if (strncasecmp(p, "read_csv(", 9) == 0) { hint = "csv"; fnlen = 9; }
++		else if (strncasecmp(p, "read_json_auto(", 15) == 0) { hint = "json"; fnlen = 15; }
++		else if (strncasecmp(p, "read_json(", 10) == 0) { hint = "json"; fnlen = 10; }
++		else if (strncasecmp(p, "read_ndjson(", 12) == 0) { hint = "json"; fnlen = 12; }
++		else if (strncasecmp(p, "read_text(", 10) == 0) { hint = "text"; fnlen = 10; }
++
++		if (hint) {
++			const char *q = p + fnlen;
++			while (*q == ' ' || *q == '\t') q++;
++			if (*q == '\'') {
++				q++;
++				const char *pe = strchr(q, '\'');
++				const char *rp = pe ? strchr(pe + 1, ')') : NULL;
++				if (pe && rp) {
++					char *fpath = xstrndup(q, (size_t)(pe - q));
++					char tbl[32]; snprintf(tbl, sizeof(tbl), "__ddb_t%d", (*tidx)++);
++					int rc = load_file_pattern_as_table(db, fpath, hint, tbl);
++					free(fpath);
++					if (rc != 0) { *err_code = (rc == -2) ? 2 : 1; free(out); return NULL; }
++					while (olen + 40 > cap) { cap *= 2; out = xrealloc(out, cap); }
++					olen += (size_t)snprintf(out + olen, cap - olen, "\"%s\"", tbl);
++					p = rp + 1;
++					continue;
++				}
++			}
++		}
++
++		/* Match FROM 'path.csv' or JOIN 'path.json' */
++		if ((strncasecmp(p, "FROM ", 5) == 0 || strncasecmp(p, "JOIN ", 5) == 0) &&
++		    (p == sql || isspace((unsigned char)p[-1]) || p[-1] == '(')) {
++			const char *q = p + 5;
++			while (*q == ' ' || *q == '\t') q++;
++			if (*q == '\'') {
++				const char *pe = strchr(q + 1, '\'');
++				if (pe) {
++					char *fpath = xstrndup(q + 1, (size_t)(pe - (q + 1)));
++					char tbl[32]; snprintf(tbl, sizeof(tbl), "__ddb_t%d", (*tidx)++);
++					int rc = load_file_pattern_as_table(db, fpath, NULL, tbl);
++					free(fpath);
++					if (rc != 0) { *err_code = (rc == -2) ? 2 : 1; free(out); return NULL; }
++					while (olen + 48 > cap) { cap *= 2; out = xrealloc(out, cap); }
++					olen += (size_t)snprintf(out + olen, cap - olen, "%.*s\"%s\"", (int)(q - p), p, tbl);
++					p = pe + 1;
++					continue;
++				}
++			}
++		}
++
++		if (olen + 4 > cap) { cap *= 2; out = xrealloc(out, cap); }
++		out[olen++] = *p++;
++	}
++	out[olen] = '\0';
++	return out;
++}
++
++/* Rewrite `SELECT * EXCLUDE (c1, c2) FROM tbl` and `GROUP BY ALL` */
++static char *rewrite_duckdb_sugar(sqlite3 *db, char *sql)
++{
++	/* 1. SELECT * EXCLUDE (col1, col2) FROM "tbl" */
++	const char *ex = strcasestr(sql, "* EXCLUDE");
++	if (ex) {
++		const char *lp = strchr(ex, '(');
++		const char *rp = lp ? strchr(lp + 1, ')') : NULL;
++		const char *fr = rp ? strcasestr(rp + 1, "FROM ") : NULL;
++		if (lp && rp && fr) {
++			const char *ts = fr + 5;
++			while (*ts == ' ' || *ts == '\t' || *ts == '"') ts++;
++			const char *te = ts;
++			while (*te && (isalnum((unsigned char)*te) || *te == '_')) te++;
++			char *tname = xstrndup(ts, (size_t)(te - ts));
++			char *exlist = xstrndup(lp + 1, (size_t)(rp - (lp + 1)));
++			sqlite3_stmt *st = NULL;
++			char *pq = xasprintf("PRAGMA table_info(\"%s\")", tname);
++			if (sqlite3_prepare_v2(db, pq, -1, &st, NULL) == SQLITE_OK) {
++				char *cols = xstrdup("");
++				int first = 1;
++				while (sqlite3_step(st) == SQLITE_ROW) {
++					const char *cn = (const char *)sqlite3_column_text(st, 1);
++					if (!cn) continue;
++					/* Check if cn is in exlist */
++					int skip = 0;
++					char *dup = xstrdup(exlist);
++					for (char *tok = strtok(dup, ", \t"); tok; tok = strtok(NULL, ", \t"))
++						if (strcasecmp(tok, cn) == 0) { skip = 1; break; }
++					free(dup);
++					if (!skip) {
++						char *nc = xasprintf("%s%s\"%s\"", cols, first ? "" : ", ", cn);
++						free(cols); cols = nc; first = 0;
++					}
++				}
++				sqlite3_finalize(st);
++				if (cols[0]) {
++					char *ns = xasprintf("%.*s%s%s", (int)(ex - sql), sql, cols, rp + 1);
++					free(sql); sql = ns;
++				}
++				free(cols);
++			}
++			free(pq); free(exlist); free(tname);
++		}
++	}
++
++	/* 2. GROUP BY ALL -> GROUP BY 1, 2, ... for non-aggregate SELECT items */
++	const char *gba = strcasestr(sql, "GROUP BY ALL");
++	if (gba) {
++		const char *sel = strcasestr(sql, "SELECT ");
++		const char *fr = sel ? strcasestr(sel + 7, " FROM ") : NULL;
++		if (sel && fr) {
++			char *slist = xstrndup(sel + 7, (size_t)(fr - (sel + 7)));
++			char *gb = xstrdup("");
++			int idx = 1, depth = 0, first = 1;
++			const char *is = slist;
++			for (const char *q = slist; ; q++) {
++				if (*q == '(') depth++;
++				else if (*q == ')') depth--;
++				else if ((*q == ',' && depth == 0) || *q == '\0') {
++					char *item = xstrndup(is, (size_t)(q - is));
++					int is_agg = (strcasestr(item, "count(") || strcasestr(item, "sum(") ||
++					              strcasestr(item, "avg(") || strcasestr(item, "min(") ||
++					              strcasestr(item, "max(") || strcasestr(item, "median(") ||
++					              strcasestr(item, "stddev("));
++					if (!is_agg) {
++						char *ng = xasprintf("%s%s%d", gb, first ? "" : ", ", idx);
++						free(gb); gb = ng; first = 0;
++					}
++					free(item); idx++;
++					if (*q == '\0') break;
++					is = q + 1;
++				}
++			}
++			if (gb[0]) {
++				char *ns = xasprintf("%.*sGROUP BY %s%s", (int)(gba - sql), sql, gb, gba + 12);
++				free(sql); sql = ns;
++			}
++			free(gb); free(slist);
++		}
++	}
++	return sql;
++}
++
++/* ---------- Result formatting & COPY/DESCRIBE/SUMMARIZE ---------- */
++
++static void write_csv_cell(FILE *fp, const char *s, char sep)
++{
++	int q = (strchr(s, sep) || strchr(s, '"') || strchr(s, '\n') || strchr(s, '\r'));
++	if (!q) { fputs(s, fp); return; }
++	fputc('"', fp);
++	for (const char *p = s; *p; p++) { if (*p == '"') fputs("\"\"", fp); else fputc(*p, fp); }
++	fputc('"', fp);
++}
++
++static int run_query_emit(sqlite3 *db, const char *sql, int fmt, int noheader, FILE *fp)
++{
++	sqlite3_stmt *st = NULL;
++	if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
++		bb_error_msg("duckdb: %s", sqlite3_errmsg(db));
++		return 1;
++	}
++	int ncols = sqlite3_column_count(st);
++	if (ncols == 0) {
++		int rc = sqlite3_step(st);
++		sqlite3_finalize(st);
++		if (rc != SQLITE_DONE) { bb_error_msg("duckdb: %s", sqlite3_errmsg(db)); return 1; }
++		return 0;
++	}
++
++	if (fmt == DFMT_JSON || fmt == DFMT_JSONLINES) {
++		if (fmt == DFMT_JSON) fputc('[', fp);
++		int nrows = 0;
++		while (sqlite3_step(st) == SQLITE_ROW) {
++			if (fmt == DFMT_JSON && nrows) fputc(',', fp);
++			fputc('{', fp);
++			for (int c = 0; c < ncols; c++) {
++				if (c) fputc(',', fp);
++				bb_json_write_str(fp, sqlite3_column_name(st, c));
++				fputc(':', fp);
++				int ct = sqlite3_column_type(st, c);
++				if (ct == SQLITE_NULL) fputs("null", fp);
++				else if (ct == SQLITE_INTEGER) fprintf(fp, "%lld", (long long)sqlite3_column_int64(st, c));
++				else if (ct == SQLITE_FLOAT) fprintf(fp, "%.15g", sqlite3_column_double(st, c));
++				else bb_json_write_str(fp, (const char *)sqlite3_column_text(st, c));
++			}
++			fputc('}', fp);
++			if (fmt == DFMT_JSONLINES) fputc('\n', fp);
++			nrows++;
++		}
++		if (fmt == DFMT_JSON) fputs("]\n", fp);
++		sqlite3_finalize(st);
++		return 0;
++	}
++
++	if (fmt == DFMT_CSV || fmt == DFMT_TSV || fmt == DFMT_LIST) {
++		char sep = (fmt == DFMT_CSV) ? ',' : (fmt == DFMT_TSV) ? '\t' : '|';
++		if (!noheader) {
++			for (int c = 0; c < ncols; c++) {
++				if (c) fputc(sep, fp);
++				write_csv_cell(fp, sqlite3_column_name(st, c), sep);
++			}
++			fputc('\n', fp);
++		}
++		while (sqlite3_step(st) == SQLITE_ROW) {
++			for (int c = 0; c < ncols; c++) {
++				if (c) fputc(sep, fp);
++				const char *v = (const char *)sqlite3_column_text(st, c);
++				write_csv_cell(fp, v ? v : "", sep);
++			}
++			fputc('\n', fp);
++		}
++		sqlite3_finalize(st);
++		return 0;
++	}
++
++	/* Tabular formats: BOX, MARKDOWN, TABLE */
++	size_t rcap = 32, nrows = 0;
++	char ***rows = xmalloc(sizeof(char **) * rcap);
++	size_t *widths = xzalloc(sizeof(size_t) * ncols);
++	for (int c = 0; c < ncols; c++) widths[c] = strlen(sqlite3_column_name(st, c));
++	while (sqlite3_step(st) == SQLITE_ROW) {
++		if (nrows >= rcap) { rcap *= 2; rows = xrealloc(rows, sizeof(char **) * rcap); }
++		rows[nrows] = xmalloc(sizeof(char *) * ncols);
++		for (int c = 0; c < ncols; c++) {
++			const char *v = (const char *)sqlite3_column_text(st, c);
++			rows[nrows][c] = xstrdup(v ? v : "NULL");
++			size_t vl = strlen(rows[nrows][c]);
++			if (vl > widths[c]) widths[c] = vl;
++		}
++		nrows++;
++	}
++
++	if (fmt == DFMT_MARKDOWN) {
++		fputc('|', fp);
++		for (int c = 0; c < ncols; c++) fprintf(fp, " %-*s |", (int)widths[c], sqlite3_column_name(st, c));
++		fputc('\n', fp);
++		fputc('|', fp);
++		for (int c = 0; c < ncols; c++) { fputc(' ', fp); for (size_t k = 0; k < widths[c]; k++) fputc('-', fp); fputs(" |", fp); }
++		fputc('\n', fp);
++		for (size_t r = 0; r < nrows; r++) {
++			fputc('|', fp);
++			for (int c = 0; c < ncols; c++) fprintf(fp, " %-*s |", (int)widths[c], rows[r][c]);
++			fputc('\n', fp);
++		}
++	} else {
++		int box = (fmt == DFMT_BOX);
++		const char *tl = box ? "┌" : "+", *tm = box ? "┬" : "+", *tr = box ? "┐" : "+";
++		const char *ml = box ? "├" : "+", *mm = box ? "┼" : "+", *mr = box ? "┤" : "+";
++		const char *bl = box ? "└" : "+", *bm = box ? "┴" : "+", *br = box ? "┘" : "+";
++		const char *hz = box ? "─" : "-", *vt = box ? "│" : "|";
++		fputs(tl, fp);
++		for (int c = 0; c < ncols; c++) { if (c) fputs(tm, fp); for (size_t k = 0; k < widths[c] + 2; k++) fputs(hz, fp); }
++		fprintf(fp, "%s\n", tr);
++		if (!noheader) {
++			fputs(vt, fp);
++			for (int c = 0; c < ncols; c++) fprintf(fp, " %-*s %s", (int)widths[c], sqlite3_column_name(st, c), vt);
++			fputc('\n', fp);
++			fputs(ml, fp);
++			for (int c = 0; c < ncols; c++) { if (c) fputs(mm, fp); for (size_t k = 0; k < widths[c] + 2; k++) fputs(hz, fp); }
++			fprintf(fp, "%s\n", mr);
++		}
++		for (size_t r = 0; r < nrows; r++) {
++			fputs(vt, fp);
++			for (int c = 0; c < ncols; c++) fprintf(fp, " %-*s %s", (int)widths[c], rows[r][c], vt);
++			fputc('\n', fp);
++		}
++		fputs(bl, fp);
++		for (int c = 0; c < ncols; c++) { if (c) fputs(bm, fp); for (size_t k = 0; k < widths[c] + 2; k++) fputs(hz, fp); }
++		fprintf(fp, "%s\n", br);
++	}
++
++	for (size_t r = 0; r < nrows; r++) {
++		for (int c = 0; c < ncols; c++) free(rows[r][c]);
++		free(rows[r]);
++	}
++	free(rows); free(widths);
++	sqlite3_finalize(st);
++	return 0;
++}
++
++static int exec_duckdb_stmt(sqlite3 *db, const char *raw_sql, int fmt, int noheader, int *tidx)
++{
++	while (*raw_sql && isspace((unsigned char)*raw_sql)) raw_sql++;
++	if (!*raw_sql) return 0;
++
++	/* COPY (query) TO 'outfile' */
++	if (strncasecmp(raw_sql, "COPY ", 5) == 0) {
++		const char *to = strcasestr(raw_sql + 5, " TO ");
++		if (to) {
++			const char *q1 = strchr(to + 4, '\'');
++			const char *q2 = q1 ? strchr(q1 + 1, '\'') : NULL;
++			if (q1 && q2) {
++				char *outp = xstrndup(q1 + 1, (size_t)(q2 - (q1 + 1)));
++				if (strstr(outp, ".parquet")) {
++					free(outp);
++					bb_error_msg("duckdb: Parquet export requires standalone duckdb");
++					return 2;
++				}
++				const char *qs = raw_sql + 5, *qe = to;
++				while (qs < qe && isspace((unsigned char)*qs)) qs++;
++				while (qe > qs && isspace((unsigned char)qe[-1])) qe--;
++				char *inner;
++				if (*qs == '(' && qe[-1] == ')') inner = xstrndup(qs + 1, (size_t)(qe - qs - 2));
++				else inner = xasprintf("SELECT * FROM %.*s", (int)(qe - qs), qs);
++				int errc = 0;
++				char *prep = preprocess_sql_files(db, inner, tidx, &errc);
++				free(inner);
++				if (!prep) { free(outp); return errc; }
++				int cfmt = strstr(outp, ".jsonl") || strstr(outp, ".ndjson") ? DFMT_JSONLINES :
++				           strstr(outp, ".json") ? DFMT_JSON :
++				           strstr(outp, ".tsv") ? DFMT_TSV : DFMT_CSV;
++				FILE *fp = fopen(outp, "wb");
++				if (!fp) { bb_perror_msg("duckdb: %s", outp); free(prep); free(outp); return 1; }
++				int rc = run_query_emit(db, prep, cfmt, 0, fp);
++				fclose(fp); free(prep); free(outp);
++				return rc;
++			}
++		}
++	}
++
++	/* DESCRIBE tbl | 'file'  and  SUMMARIZE tbl | 'file' */
++	int is_desc = (strncasecmp(raw_sql, "DESCRIBE ", 9) == 0);
++	int is_sum = (strncasecmp(raw_sql, "SUMMARIZE ", 10) == 0);
++	if (is_desc || is_sum) {
++		const char *tgt = raw_sql + (is_desc ? 9 : 10);
++		while (*tgt == ' ' || *tgt == '\t') tgt++;
++		char *tname = NULL;
++		if (*tgt == '\'') {
++			const char *pe = strchr(tgt + 1, '\'');
++			if (pe) {
++				char *fpath = xstrndup(tgt + 1, (size_t)(pe - (tgt + 1)));
++				tname = xasprintf("__ddb_t%d", (*tidx)++);
++				int rc = load_file_pattern_as_table(db, fpath, NULL, tname);
++				free(fpath);
++				if (rc != 0) { free(tname); return (rc == -2) ? 2 : 1; }
++			}
++		} else {
++			const char *te = tgt;
++			while (*te && !isspace((unsigned char)*te) && *te != ';') te++;
++			tname = xstrndup(tgt, (size_t)(te - tgt));
++		}
++		if (!tname) return 1;
++		if (is_desc) {
++			char *q = xasprintf("SELECT name AS column_name, COALESCE(NULLIF(type,''),'ANY') AS column_type, CASE WHEN \"notnull\"=1 THEN 'NO' ELSE 'YES' END AS \"null\" FROM pragma_table_info('%s')", tname);
++			int rc = run_query_emit(db, q, fmt, noheader, stdout);
++			free(q); free(tname);
++			return rc;
++		}
++		/* SUMMARIZE: compute count, min, max, distinct, nulls per column */
++		sqlite3_stmt *st = NULL;
++		char *pq = xasprintf("PRAGMA table_info(\"%s\")", tname);
++		char *u = NULL;
++		if (sqlite3_prepare_v2(db, pq, -1, &st, NULL) == SQLITE_OK) {
++			while (sqlite3_step(st) == SQLITE_ROW) {
++				const char *cn = (const char *)sqlite3_column_text(st, 1);
++				char *part = xasprintf(
++					"SELECT '%s' AS column_name, MIN(\"%s\") AS min, MAX(\"%s\") AS max, "
++					"COUNT(DISTINCT \"%s\") AS approx_unique, AVG(CASE WHEN typeof(\"%s\") IN ('integer','real') THEN \"%s\" END) AS avg, "
++					"COUNT(*) AS count, SUM(CASE WHEN \"%s\" IS NULL THEN 1 ELSE 0 END) AS nulls FROM \"%s\"",
++					cn, cn, cn, cn, cn, cn, cn, tname);
++				if (u) { char *nu = xasprintf("%s UNION ALL %s", u, part); free(u); free(part); u = nu; }
++				else u = part;
++			}
++			sqlite3_finalize(st);
++		}
++		free(pq); free(tname);
++		if (!u) return 1;
++		int rc = run_query_emit(db, u, fmt, noheader, stdout);
++		free(u);
++		return rc;
++	}
++
++	int errc = 0;
++	char *prep = preprocess_sql_files(db, raw_sql, tidx, &errc);
++	if (!prep) return errc;
++	prep = rewrite_duckdb_sugar(db, prep);
++	int rc = run_query_emit(db, prep, fmt, noheader, stdout);
++	free(prep);
++	return rc;
++}
++
++int duckdb_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int duckdb_main(int argc, char **argv)
++{
++	const char *db_path = ":memory:", *sql_file = NULL;
++	const char *cmds[64]; int ncmds = 0;
++	int fmt = DFMT_BOX, noheader = 0, readonly = 0, bail = 0;
++
++	for (int i = 1; i < argc; i++) {
++		const char *a = argv[i];
++		if (strcmp(a, "-version") == 0 || strcmp(a, "--version") == 0) {
++			puts("v1.0.0-compat (busybox-static, SQLite " SQLITE_VERSION " + PCRE2 + Zstd)");
++			return 0;
++		}
++		if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) bb_show_usage();
++		else if ((strcmp(a, "-c") == 0 || strcmp(a, "--command") == 0) && i + 1 < argc) { if (ncmds < 64) cmds[ncmds++] = argv[++i]; }
++		else if ((strcmp(a, "-f") == 0 || strcmp(a, "--file") == 0) && i + 1 < argc) sql_file = argv[++i];
++		else if (strcmp(a, "-box") == 0) fmt = DFMT_BOX;
++		else if (strcmp(a, "-markdown") == 0) fmt = DFMT_MARKDOWN;
++		else if (strcmp(a, "-json") == 0) fmt = DFMT_JSON;
++		else if (strcmp(a, "-jsonlines") == 0) fmt = DFMT_JSONLINES;
++		else if (strcmp(a, "-csv") == 0) fmt = DFMT_CSV;
++		else if (strcmp(a, "-tsv") == 0) fmt = DFMT_TSV;
++		else if (strcmp(a, "-list") == 0) fmt = DFMT_LIST;
++		else if (strcmp(a, "-table") == 0) fmt = DFMT_TABLE;
++		else if (strcmp(a, "-noheader") == 0) noheader = 1;
++		else if (strcmp(a, "-readonly") == 0) readonly = 1;
++		else if (strcmp(a, "-bail") == 0) bail = 1;
++		else if (a[0] == '-') bb_error_msg_and_die("duckdb: unknown option %s", a);
++		else if (strcmp(db_path, ":memory:") == 0) db_path = a;
++		else if (ncmds < 64) cmds[ncmds++] = a;
++	}
++
++	/* Detect native .duckdb binary files cleanly */
++	if (strcmp(db_path, ":memory:") != 0) {
++		int fd = open(db_path, O_RDONLY);
++		if (fd >= 0) {
++			char hdr[16] = {0};
++			ssize_t r = read(fd, hdr, sizeof(hdr));
++			close(fd);
++			if (r >= 12 && memcmp(hdr + 8, "DUCK", 4) == 0)
++				bb_error_msg_and_die("duckdb: native .duckdb binary file '%s' requires standalone duckdb", db_path);
++		}
++	}
++
++	sqlite3 *db = NULL;
++	int flags = readonly ? SQLITE_OPEN_READONLY : (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
++	if (sqlite3_open_v2(db_path, &db, flags, NULL) != SQLITE_OK) {
++		bb_error_msg("duckdb: cannot open %s: %s", db_path, db ? sqlite3_errmsg(db) : "oom");
++		if (db) sqlite3_close(db);
++		return 1;
++	}
++	register_duckdb_funcs(db);
++
++	int rc = 0, tidx = 0;
++	if (sql_file) {
++		int fd = strcmp(sql_file, "-") == 0 ? STDIN_FILENO : open(sql_file, O_RDONLY);
++		if (fd < 0) bb_perror_msg_and_die("duckdb: %s", sql_file);
++		size_t fl = 0; char *fb = bb_read_fd_all(fd, 16 * 1024 * 1024, &fl);
++		if (fd != STDIN_FILENO) close(fd);
++		if (fb) { rc = exec_duckdb_stmt(db, fb, fmt, noheader, &tidx); free(fb); }
++	} else if (ncmds > 0) {
++		for (int i = 0; i < ncmds; i++) {
++			int r = exec_duckdb_stmt(db, cmds[i], fmt, noheader, &tidx);
++			if (r != 0) { rc = r; if (bail) break; }
++		}
++	} else {
++		size_t sl = 0; char *sb = bb_read_fd_all(STDIN_FILENO, 16 * 1024 * 1024, &sl);
++		if (sb) { rc = exec_duckdb_stmt(db, sb, fmt, noheader, &tidx); free(sb); }
++	}
++
++	sqlite3_close(db);
++	return rc;
++}
++#else
++int duckdb_main(int argc UNUSED_PARAM, char **argv UNUSED_PARAM) MAIN_EXTERNALLY_VISIBLE;
++int duckdb_main(int argc UNUSED_PARAM, char **argv UNUSED_PARAM)
++{
++	bb_simple_error_msg_and_die("duckdb requires embedded SQLite support");
++}
++#endif
+diff --git a/networking/http.c b/networking/http.c
+--- a/networking/http.c
++++ b/networking/http.c
+@@ -37,6 +37,7 @@
+ 
+ #include <sys/wait.h>
+ #include "libbb.h"
++#include "bb_http.h"
+ #include "json_write.h"
+ #ifdef BB_VENDOR_MBEDTLS
+ #include "mbedtls/ssl.h"
+@@ -140,15 +141,8 @@
+ 	return out;
+ }
+ 
+-struct http_resp {
+-	int status;
+-	char *headers_raw;
+-	size_t headers_len;
+-	char *location;
+-	int chunked;
+-	char *body;
+-	size_t body_len;
+-};
++#define http_resp bb_http_resp
++static void free_resp(struct http_resp *r);
+ 
+ #ifdef BB_VENDOR_MBEDTLS
+ static int mbed_bio_send(void *ctx, const unsigned char *buf, size_t len)
+@@ -536,6 +530,41 @@
+ 	memset(r, 0, sizeof(*r));
+ }
+ 
++void FAST_FUNC bb_http_set_tls_opts(int insecure, const char *ca_bundle)
++{
++	opt_tls_insecure = insecure;
++	opt_ca_bundle = ca_bundle;
++}
++
++int FAST_FUNC bb_http_do_one(const char *url, const char *method,
++		char **req_hdrs, unsigned n_req_hdrs,
++		const char *req_body, size_t req_body_len,
++		unsigned long long deadline_ms, struct bb_http_resp *resp,
++		int *timed_out_out)
++{
++	return do_one_request(url, method, req_hdrs, n_req_hdrs,
++			req_body, req_body_len, deadline_ms, resp, timed_out_out);
++}
++
++void FAST_FUNC bb_http_free_resp(struct bb_http_resp *r)
++{
++	free_resp(r);
++}
++
++char * FAST_FUNC bb_http_resolve_redirect(const char *cur_url, const char *location)
++{
++	if (strncmp(location, "http://", 7) == 0 || strncmp(location, "https://", 8) == 0)
++		return xstrdup(location);
++	struct url_parts u;
++	if (parse_url(cur_url, &u) != 0)
++		return xstrdup(location);
++	char *next = xasprintf("%s://%s:%d%s%s",
++			u.is_https ? "https" : "http", u.host, u.port,
++			location[0] == '/' ? "" : "/", location);
++	free_url(&u);
++	return next;
++}
++
+ int http_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int http_main(int argc UNUSED_PARAM, char **argv)
+ {
+diff --git a/libbb/appletlib.c b/libbb/appletlib.c
+--- a/libbb/appletlib.c
++++ b/libbb/appletlib.c
+@@ -1250,6 +1250,8 @@
+ 			CAP_FEATURE(ENABLE_AST_GREP, "ast-grep");
+ 			CAP_FEATURE(ENABLE_JUST, "just");
+ 			CAP_FEATURE(ENABLE_MLR, "mlr");
++			CAP_FEATURE(ENABLE_CURL, "curl");
++			CAP_FEATURE(ENABLE_DUCKDB, "duckdb");
+ #ifdef BB_VENDOR_LIBGIT2
+ 			CAP_FEATURE(ENABLE_GIT, "git");
+ #endif
+@@ -1345,6 +1347,8 @@
+ 			CAP_FEATURE(ENABLE_AST_GREP, "ast-grep");
+ 			CAP_FEATURE(ENABLE_JUST, "just");
+ 			CAP_FEATURE(ENABLE_MLR, "mlr");
++			CAP_FEATURE(ENABLE_CURL, "curl");
++			CAP_FEATURE(ENABLE_DUCKDB, "duckdb");
+ #ifdef BB_VENDOR_LIBGIT2
+ 			CAP_FEATURE(ENABLE_GIT, "git");
+ #endif

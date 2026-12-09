@@ -1,0 +1,255 @@
+diff --git a/archival/libarchive/unsafe_symlink_target.c b/archival/libarchive/unsafe_symlink_target.c
+--- a/archival/libarchive/unsafe_symlink_target.c
++++ b/archival/libarchive/unsafe_symlink_target.c
+@@ -68,6 +68,22 @@
+ 			goto err;
+ 		}
+ 		if ((list->data[0] ? link : symlink) (target, linkname)) {
++			if (errno == EEXIST) {
++				struct stat sb;
++				if (lstat(linkname, &sb) == 0) {
++					if (S_ISDIR(sb.st_mode)) {
++						if (rmdir(linkname) == 0
++						 && (list->data[0] ? link : symlink)(target, linkname) == 0) {
++							list = list->link;
++							continue;
++						}
++					} else if (unlink(linkname) == 0
++					 && (list->data[0] ? link : symlink)(target, linkname) == 0) {
++						list = list->link;
++						continue;
++					}
++				}
++			}
+ 			// shared message
+  err:
+ 			bb_perror_msg_and_die("can't create %slink '%s' to '%s'",
+diff --git a/include/bb_http.h b/include/bb_http.h
+--- a/include/bb_http.h
++++ b/include/bb_http.h
+@@ -20,6 +20,7 @@
+ };
+ 
+ void bb_http_set_tls_opts(int insecure, const char *ca_bundle) FAST_FUNC;
++const char *bb_http_last_error(void) FAST_FUNC;
+ int bb_http_do_one(const char *url, const char *method,
+ 		char **req_hdrs, unsigned n_req_hdrs,
+ 		const char *req_body, size_t req_body_len,
+diff --git a/miscutils/git_applet.c b/miscutils/git_applet.c
+--- a/miscutils/git_applet.c
++++ b/miscutils/git_applet.c
+@@ -87,10 +87,16 @@
+ 	static int ca_done = 0;
+ 	const char *env_ca;
+ 	static const char *const ca_paths[] = {
++#if defined(__APPLE__)
++		"/opt/homebrew/etc/ca-certificates/cert.pem",
++		"/usr/local/etc/ca-certificates/cert.pem",
+ 		"/etc/ssl/cert.pem",
++#else
+ 		"/etc/ssl/certs/ca-certificates.crt",
+ 		"/etc/pki/tls/certs/ca-bundle.crt",
+ 		"/etc/ssl/ca-bundle.pem",
++		"/etc/ssl/cert.pem",
++#endif
+ 	};
+ 	unsigned i;
+ 
+diff --git a/networking/curl_applet.c b/networking/curl_applet.c
+--- a/networking/curl_applet.c
++++ b/networking/curl_applet.c
+@@ -292,9 +292,13 @@
+ 	unsigned long long dur_ms = (monotonic_us() / 1000ULL) - start_ms;
+ 	int exit_code = 0;
+ 	if (rc != 0) {
++		int ccode = timed_out ? 28 : (rc == -2 ? 3 : (rc == -4 ? 60 : (rc == -5 ? 35 : 7)));
++		const char *cmsg = timed_out ? "operation timed out" :
++			(rc == -4 || rc == -5) ? (bb_http_last_error()[0] ? bb_http_last_error() : "TLS handshake failed") :
++			(rc == -2 ? "URL using bad/illegal format" : "failed to connect");
+ 		if (!silent || show_err)
+-			fprintf(stderr, "curl: (%d) %s\n", timed_out ? 28 : 7, timed_out ? "operation timed out" : "failed to connect");
+-		exit_code = timed_out ? 28 : (rc == -2 ? 3 : 7);
++			fprintf(stderr, "curl: (%d) %s\n", ccode, cmsg);
++		exit_code = ccode;
+ 	} else {
+ 		if (cookie_jar && resp.headers_raw) {
+ 			char *sc = find_header_ci(resp.headers_raw, resp.headers_len, "Set-Cookie");
+diff --git a/networking/http.c b/networking/http.c
+--- a/networking/http.c
++++ b/networking/http.c
+@@ -141,12 +141,19 @@
+ 
+ #define http_resp bb_http_resp
+ static void free_resp(struct http_resp *r);
++static char g_http_last_err[256];
+ 
++const char * FAST_FUNC bb_http_last_error(void)
++{
++	return g_http_last_err;
++}
++
+ #ifdef BB_VENDOR_MBEDTLS
+-static void run_mbedtls_proxy(int net_fd, int local_fd, const char *host)
++static void run_mbedtls_proxy(int net_fd, int local_fd, int err_fd, const char *host)
+ {
+ 	bb_tls_opts topts;
+ 	bb_tls_conn *conn;
++	char errbuf[256] = "";
+ 	memset(&topts, 0, sizeof(topts));
+ 	topts.host = host;
+ 	topts.ca_file = opt_ca_bundle;
+@@ -155,8 +162,22 @@
+ 	topts.insecure = opt_tls_insecure;
+ 	topts.min_version = opt_tls_min;
+ 	topts.max_version = opt_tls_max;
+-	conn = bb_tls_client_handshake(net_fd, &topts, NULL, 0);
+-	if (!conn) _exit(1);
++	conn = bb_tls_client_handshake(net_fd, &topts, errbuf, sizeof(errbuf));
++	if (!conn) {
++		int mrc = bb_tls_last_mbed_err();
++		int is_cert = (mrc == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED
++			|| (errbuf[0] && (strstr(errbuf, "Certificate verification") != NULL
++				|| strstr(errbuf, "CA bundle") != NULL
++				|| strstr(errbuf, "CA trust") != NULL)));
++		const char *msg = errbuf[0] ? errbuf : "TLS handshake failed";
++		if (err_fd >= 0) {
++			full_write(err_fd, msg, strlen(msg));
++			close(err_fd);
++		}
++		_exit(is_cert ? 2 : 3);
++	}
++	if (err_fd >= 0)
++		close(err_fd);
+ 	bb_tls_proxy_loop(conn, local_fd, local_fd, 0);
+ 	bb_tls_close(conn);
+ 	_exit(0);
+@@ -172,12 +193,14 @@
+ 	struct url_parts u;
+ 	len_and_sockaddr *lsa;
+ 	int fd, flags, iofd;
++	int tls_err_fd = -1;
+ 	pid_t tls_pid = -1;
+ 	char *raw = NULL;
+ 	size_t raw_len = 0, raw_cap = 0;
+ 	const char *sep;
+ 	size_t hdr_end;
+ 
++	g_http_last_err[0] = '\0';
+ 	memset(resp, 0, sizeof(*resp));
+ 	if (parse_url(url, &u) != 0)
+ 		return -2;
+@@ -234,16 +257,22 @@
+ #if ENABLE_TLS || defined(BB_VENDOR_MBEDTLS)
+ 	if (u.is_https) {
+ 		int sp[2];
++		int ep[2] = { -1, -1 };
+ 		if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) {
+ 			close(fd);
+ 			free_url(&u);
+ 			return -1;
+ 		}
++		if (pipe(ep) != 0) {
++			ep[0] = ep[1] = -1;
++		}
+ 		fflush_all();
+ 		tls_pid = fork();
+ 		if (tls_pid < 0) {
+ 			close(sp[0]);
+ 			close(sp[1]);
++			if (ep[0] >= 0) close(ep[0]);
++			if (ep[1] >= 0) close(ep[1]);
+ 			close(fd);
+ 			free_url(&u);
+ 			return -1;
+@@ -251,14 +280,16 @@
+ 		if (tls_pid == 0) {
+ 			int nul;
+ 			close(sp[0]);
++			if (ep[0] >= 0) close(ep[0]);
+ 			nul = open("/dev/null", O_WRONLY);
+ 			if (nul >= 0) {
+ 				dup2(nul, 2);
+ 				if (nul > 2) close(nul);
+ 			}
+ #ifdef BB_VENDOR_MBEDTLS
+-			run_mbedtls_proxy(fd, sp[1], u.host);
++			run_mbedtls_proxy(fd, sp[1], ep[1], u.host);
+ #else
++			if (ep[1] >= 0) close(ep[1]);
+ 			{
+ 				tls_state_t *tls;
+ 				xmove_fd(sp[1], 0);
+@@ -272,6 +303,8 @@
+ #endif
+ 		}
+ 		close(sp[1]);
++		if (ep[1] >= 0) close(ep[1]);
++		tls_err_fd = ep[0];
+ 		close(fd);
+ 		iofd = sp[0];
+ 	}
+@@ -360,15 +393,38 @@
+ 		raw_len += (size_t)r;
+ 	}
+ 	close(iofd);
+-	if (tls_pid > 0) {
+-		kill(tls_pid, SIGKILL);
+-		waitpid(tls_pid, NULL, 0);
+-	}
+-	free_url(&u);
++	{
++		int tls_status = 0;
++		int tls_exited = 0;
++		if (tls_err_fd >= 0) {
++			if (raw_len == 0 && !*timed_out_out) {
++				ssize_t en = read(tls_err_fd, g_http_last_err, sizeof(g_http_last_err) - 1);
++				if (en > 0)
++					g_http_last_err[en] = '\0';
++			}
++			close(tls_err_fd);
++		}
++		if (tls_pid > 0) {
++			if (raw_len == 0 && !*timed_out_out) {
++				if (waitpid(tls_pid, &tls_status, 0) == tls_pid)
++					tls_exited = 1;
++			}
++			if (!tls_exited) {
++				kill(tls_pid, SIGKILL);
++				waitpid(tls_pid, &tls_status, 0);
++			}
++		}
++		free_url(&u);
+ 
+-	if (*timed_out_out || raw_len == 0) {
+-		free(raw);
+-		return -1;
++		if (*timed_out_out || raw_len == 0) {
++			free(raw);
++			if (!*timed_out_out && tls_exited && WIFEXITED(tls_status)) {
++				int code = WEXITSTATUS(tls_status);
++				if (code == 2) return -4; /* TLS cert verification error */
++				if (code == 3) return -5; /* TLS handshake error */
++			}
++			return -1;
++		}
+ 	}
+ 	raw[raw_len] = '\0';
+ 	sep = strstr(raw, "\r\n\r\n");
+@@ -621,10 +677,15 @@
+ 		unsigned long long dur_ms = (monotonic_us() / 1000ULL) - start_ms;
+ 
+ 		if (rc != 0) {
+-			const char *code = timed_out ? "TIMEOUT" : (rc == -2 ? "INVALID_ARGUMENT" : "NOT_FOUND");
++			const char *code = timed_out ? "TIMEOUT" :
++					rc == -2 ? "INVALID_ARGUMENT" :
++					rc == -4 ? "TLS_CERT_ERROR" :
++					rc == -5 ? "TLS_ERROR" : "NOT_FOUND";
+ 			const char *msg = timed_out ? "request timed out" :
+ 					rc == -2 ? "invalid URL" :
+-					rc == -3 ? "TLS not enabled" : "connection failed";
++					rc == -3 ? "TLS not enabled" :
++					(rc == -4 || rc == -5) ? (g_http_last_err[0] ? g_http_last_err : "TLS handshake failed") :
++					"connection failed";
+ 			if (json) {
+ 				fputs("{\"schema\":1,\"status\":\"error\",\"code\":\"", stdout);
+ 				fputs(code, stdout);

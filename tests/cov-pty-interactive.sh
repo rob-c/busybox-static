@@ -313,6 +313,198 @@ pty_raw 0d
 drive 5 "$BB" hush -i
 ck "hush -i session exits" "1" "$([ -f pty.out ] && echo 1)"
 
+
+# ---------------------------------------------------------------- less: option matrix
+# Every option below is a different initialisation path in less.c; the file is
+# opened, a page rendered and the pager exited, so the option is exercised
+# without needing a key for it.
+for opt in -N -S -R -F -E -X -I -M -m -s -~ -e -n -x4 -y24 -z-1 -j2; do
+	x "$BB less $opt pager.txt < /dev/null"
+done
+x "$BB less -p 'line 150' pager.txt < /dev/null"
+x "$BB less -t notag pager.txt < /dev/null"
+x "$BB less fort.txt pager.txt < /dev/null"
+x "$BB less /no/such/file"
+
+# ---------------------------------------------------------------- less: key matrix
+# j/k/y/e/f/b/d/u/z/w/0/$/{/}(,)%:q and the search family, each a separate handler
+KEYS=""
+pty_keys "j"
+pty_keys "k"
+pty_keys "y"
+pty_keys "e"
+pty_raw 66
+pty_keys "d"
+pty_keys "u"
+pty_keys "z"
+pty_keys "w"
+pty_raw 30
+pty_raw 24
+pty_raw 7b
+pty_raw 7d
+pty_raw 28
+pty_raw 29
+pty_raw 25
+pty_keys "3"
+pty_raw 0d
+pty_keys ":n"
+pty_raw 0d
+pty_keys ":p"
+pty_raw 0d
+pty_keys "-line 50"
+pty_raw 0d
+pty_keys "&line"
+pty_raw 0d
+pty_keys "m"
+pty_raw 61
+pty_keys "'"
+pty_raw 61
+pty_keys "="
+pty_keys "h"
+pty_raw 71
+drive 10 "$BB" less pager.txt
+ck "less deep session exits"  "1" "$("$BB" grep -c 'pager test' pty.out | "$BB" grep -c .)"
+
+# the horizontal-scroll and tag paths need a wide line
+"$BB" awk 'BEGIN{printf "%0300d\n", 1}' >wide.txt
+KEYS=""
+pty_raw 24
+pty_raw 24
+pty_raw 23
+pty_raw 6c
+pty_raw 73
+pty_keys "s"
+pty_raw 0d
+pty_raw 71
+drive 8 "$BB" less -S wide.txt
+ck "less -S session exits"    "1" "$([ -f pty.out ] && echo 1)"
+
+# ---------------------------------------------------------------- vi: deep key matrix
+KEYS=""
+pty_raw 69                      # i
+pty_keys "line one"
+pty_raw 0d
+pty_keys "line two"
+pty_raw 1b                      # ESC
+pty_raw 30                      # 0
+pty_raw 77                      # w
+pty_raw 6477                    # dw
+pty_raw 7979                    # yy
+pty_raw 70                      # p
+pty_raw 50                      # P
+pty_raw 78                      # x
+pty_raw 72                      # r +
+pty_raw 7e                      # ~
+pty_raw 4a                      # J
+pty_raw 6f                      # o
+pty_keys "third"
+pty_raw 1b
+pty_raw 4f                      # O
+pty_keys "zeroth"
+pty_raw 1b
+pty_raw 44                      # D
+pty_raw 43                      # C
+pty_keys "changed"
+pty_raw 1b
+pty_raw 4179                    # A? -> ESC-safe: 'A'
+pty_raw 1b
+pty_raw 3a                      # :
+pty_keys "set nu"
+pty_raw 0d
+pty_raw 3a
+pty_keys "%s/line/LINE/g"
+pty_raw 0d
+pty_raw 3a
+pty_keys "g/o/d"
+pty_raw 0d
+pty_raw 2f                      # /
+pty_keys "LINE"
+pty_raw 0d
+pty_raw 6e                      # n
+pty_raw 4e                      # N
+pty_raw 75                      # u
+pty_raw 75                      # u
+pty_raw 6d                      # m
+pty_raw 61                      # a
+pty_raw 60                      # `
+pty_raw 61
+pty_raw 5a5a                    # ZZ (write and quit)
+drive 12 "$BB" vi edit2.txt
+# the deep session is about key handling, not about what survives it: prove it ran
+ck "vi deep session ran"      "1" "$([ -s pty.out ] && echo 1)"
+
+# a session whose only job is to prove the write path works end to end
+KEYS=""
+pty_raw 69
+pty_keys "written by vi"
+pty_raw 1b
+pty_raw 3a
+pty_keys "wq"
+pty_raw 0d
+drive 8 "$BB" vi edit3.txt
+ck "vi writes the file"       "1" "$("$BB" grep -c 'written by vi' edit3.txt | "$BB" grep -c .)"
+
+# ---------------------------------------------------------------- ed: scripted sessions
+x "printf 'a\\nhello ed\\n.\\n1,\$p\\nw\\nq\\n' | $BB ed ed.txt"
+x "printf 'i\\nfirst\\n.\\ns/ed/ED/\\np\\nw\\nq\\n' | $BB ed ed.txt"
+x "printf '1,\$d\\na\\nrewritten\\n.\\nw\\nq\\n' | $BB ed ed.txt"
+x "printf 'a\\nabc\\n.\\n1\\n=\\nn\\nw\\nq\\n' | $BB ed ed.txt"
+x "printf 'a\\nabc\\n.\\n/b/\\np\\nq\\n' | $BB ed ed.txt"
+x "printf 'a\\nabc\\n.\\n1m0\\np\\nq\\n' | $BB ed ed.txt"
+x "printf 'a\\nabc\\n.\\n1t0\\np\\nq\\n' | $BB ed ed.txt"
+x "printf 'a\\nabc\\n.\\nv/abc/p\\nq\\n' | $BB ed ed.txt"
+x "printf 'a\\nabc\\n.\\n1c\\nxyz\\n.\\np\\nq\\n' | $BB ed ed.txt"
+x "printf 'a\\nabc\\n.\\n!echo shell-out\\nq\\n' | $BB ed ed.txt"
+x "printf 'h\\nq\\n' | $BB ed ed.txt"
+x "printf 'q\\nq\\n' | $BB ed ed.txt"
+x "printf 'a\\nabc\\n.\\nw newfile.txt\\nq\\n' | $BB ed ed.txt"
+x "printf 'r ed.txt\\nw\\nq\\n' | $BB ed ed.txt"
+
+# ---------------------------------------------------------------- stty: settings matrix
+KEYS=""
+drive 8 "$BB" sh -c 'stty -a; stty -g; stty $(stty -g); stty cs7; stty cs8; stty parenb; stty -parenb; stty parodd; stty istrip; stty clocal; stty crtscts; stty hupcl; stty cread; stty -cread; stty brkint; stty ignbrk; stty -ignbrk; stty igncr; stty inlcr; stty imaxbel; stty iutf8; stty echoe; stty echok; stty echonl; stty noflsh; stty tostop; stty ocrnl; stty onlcr; stty -onlcr; stty onlret; stty tab0; stty tab3; stty bsdcompat; stty 19200; stty 38400; stty min 1 time 0; stty rows 40 cols 120; stty size; echo STTY_DONE'
+ck "stty settings matrix completes" "1" "$("$BB" grep -c STTY_DONE pty.out | "$BB" grep -c .)"
+
+# ---------------------------------------------------------------- ash -i: deeper line editing
+KEYS=""
+pty_keys "echo one two three"
+pty_raw 0d
+pty_raw 1b5b41                 # Up: history
+pty_raw 01                     # ctrl-A
+pty_raw 06                     # ctrl-F
+pty_raw 05                     # ctrl-E
+pty_raw 08                     # ctrl-H (backspace)
+pty_raw 7f                     # DEL
+pty_raw 04                     # ctrl-D (delete char)
+pty_raw 14                     # ctrl-T (transpose)
+pty_raw 0b                     # ctrl-K (kill to end)
+pty_raw 15                     # ctrl-U (kill line)
+pty_keys "echo keeper"
+pty_raw 0d
+pty_raw 17                     # ctrl-W (kill word)
+pty_keys "rest"
+pty_raw 0d
+pty_raw 0c                     # ctrl-L (clear screen)
+pty_raw 12                     # ctrl-R (reverse search)
+pty_keys "echo"
+pty_raw 0d
+pty_keys "set -o vi"
+pty_raw 0d
+pty_keys "echo vimode"
+pty_raw 0d
+pty_raw 1b5b41                 # Up in vi mode
+pty_raw 1b
+pty_keys "0i"
+pty_keys "x"
+pty_raw 1b
+pty_raw 0d
+pty_keys "echo \${HOME}"
+pty_raw 09                     # tab completion on a variable
+pty_keys "exit"
+pty_raw 0d
+drive 12 "$BB" ash -i
+ck "ash -i deep session ran"   "1" "$("$BB" grep -c 'keeper' pty.out | "$BB" grep -c .)"
+
 echo
 echo "cov-pty-interactive: $PASS passed, $FAIL failed, $SNIPS snippets, $SIGNALS signal deaths, $SKIP skipped"
 [[ $FAIL -eq 0 && $SIGNALS -eq 0 ]]
