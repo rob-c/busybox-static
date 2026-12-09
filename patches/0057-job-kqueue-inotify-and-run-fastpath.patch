@@ -1,0 +1,867 @@
+From: Antigravity <dev@busybox-static>
+Subject: [PATCH 0057] Event-driven job waits (kqueue/inotify) and run fast paths
+
+1. miscutils/job.c: Replace 10-25ms usleep polling in wait_for_ready_file()
+   and wait_for_job() with kqueue EVFILT_VNODE on Darwin and inotify on
+   non-FUSE Linux filesystems, and keep stdout/stderr fds open across scans.
+2. coreutils/run.c:
+   - Darwin posix_spawn/posix_spawnp fast path for non-PTY runs (with
+     O_CLOEXEC on artifact/timeline/ctl fds so guest fd inheritance matches
+     fork() exactly while avoiding VM page-table duplication).
+   - Inline stream_scan in pump() to avoid post-run disk re-reads.
+   - 16 KB buffered live timeline writes (tl_flush_live).
+   - O(1) .seq run-id hint and qsort() in prune_runs().
+   - Linux pidfd_open() + close_range() in reap_wait()/spawn_reaper().
+
+--- a/miscutils/job.c
++++ b/miscutils/job.c
+@@ -37,6 +37,10 @@
+ #if defined(__APPLE__)
+ # include <libproc.h>
+ # include <mach/mach_time.h>
++# include <sys/event.h>
++#elif defined(__linux__)
++# include <sys/inotify.h>
++# include <poll.h>
+ #endif
+ 
+ static char *job_default_root(void)
+@@ -251,6 +255,7 @@
+ 
+ struct job_watch_stream {
+ 	char *path;
++	int fd;
+ 	size_t off;
+ 	char *ovl;
+ 	size_t ovl_len;
+@@ -262,17 +267,19 @@
+ 		const char *const *needles, unsigned n_needles, size_t max_nlen,
+ 		const regex_t *re, int have_re)
+ {
+-	int fd = open(ws->path, O_RDONLY);
+ 	struct stat st;
+ 	int hit = 0;
+ 
+-	if (fd < 0)
+-		return 0;
+-	if (fstat(fd, &st) == 0 && (size_t)st.st_size > ws->off) {
+-		if (lseek(fd, (off_t)ws->off, SEEK_SET) >= 0) {
++	if (ws->fd < 0) {
++		ws->fd = open(ws->path, O_RDONLY | O_CLOEXEC);
++		if (ws->fd < 0)
++			return 0;
++	}
++	if (fstat(ws->fd, &st) == 0 && (size_t)st.st_size > ws->off) {
++		if (lseek(ws->fd, (off_t)ws->off, SEEK_SET) >= 0) {
+ 			char tmp[8192];
+ 			ssize_t r;
+-			while ((r = safe_read(fd, tmp, sizeof(tmp))) > 0) {
++			while ((r = safe_read(ws->fd, tmp, sizeof(tmp))) > 0) {
+ 				size_t ur = (size_t)r;
+ 				ws->off += ur;
+ 
+@@ -329,7 +336,6 @@
+ 			}
+ 		}
+ 	}
+-	close(fd);
+ 	return hit;
+ }
+ 
+@@ -347,6 +353,74 @@
+ 	}
+ 	closedir(d);
+ 	return best + 1;
++}
++
++static void wait_for_ready_file(const char *jdir, const char *readyf, unsigned long long timeout_ms)
++{
++	unsigned long long dl = monotonic_ms() + timeout_ms;
++	struct stat st;
++#if defined(__APPLE__)
++	int kq = kqueue();
++	int dfd = open(jdir, O_EVTONLY | O_CLOEXEC);
++	if (kq >= 0 && dfd >= 0) {
++		struct kevent ev;
++		EV_SET(&ev, (uintptr_t)dfd, EVFILT_VNODE, EV_ADD | EV_CLEAR,
++			NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_RENAME, 0, NULL);
++		if (kevent(kq, &ev, 1, NULL, 0, NULL) == 0) {
++			for (;;) {
++				unsigned long long now, rem;
++				struct timespec ts;
++				if (stat(readyf, &st) == 0)
++					break;
++				now = monotonic_ms();
++				if (now >= dl)
++					break;
++				rem = dl - now;
++				if (rem > 100) rem = 100;
++				ts.tv_sec = (time_t)(rem / 1000);
++				ts.tv_nsec = (long)((rem % 1000) * 1000000ULL);
++				(void)kevent(kq, NULL, 0, &ev, 1, &ts);
++			}
++			close(dfd);
++			close(kq);
++			return;
++		}
++	}
++	if (dfd >= 0) close(dfd);
++	if (kq >= 0) close(kq);
++#elif defined(__linux__)
++	if (!bb_is_fuse_path(jdir)) {
++		int ifd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
++		if (ifd >= 0) {
++			int wd = inotify_add_watch(ifd, jdir, IN_CREATE | IN_MOVED_TO | IN_CLOSE_WRITE);
++			if (wd >= 0) {
++				for (;;) {
++					unsigned long long now, rem;
++					struct pollfd pfd;
++					char drain[512];
++					if (stat(readyf, &st) == 0)
++						break;
++					now = monotonic_ms();
++					if (now >= dl)
++						break;
++					rem = dl - now;
++					if (rem > 100) rem = 100;
++					pfd.fd = ifd;
++					pfd.events = POLLIN;
++					pfd.revents = 0;
++					if (poll(&pfd, 1, (int)rem) > 0) {
++						while (read(ifd, drain, sizeof(drain)) > 0) {}
++					}
++				}
++				close(ifd);
++				return;
++			}
++			close(ifd);
++		}
++	}
++#endif
++	while (stat(readyf, &st) != 0 && monotonic_ms() < dl)
++		usleep(2 * 1000);
+ }
+ 
+ static int wait_for_job(const char *jdir,
+@@ -362,6 +436,31 @@
+ 	size_t max_nlen = 0;
+ 	unsigned i;
+ 	int reason = WAIT_TIMEOUT;
++#if defined(__APPLE__)
++	int kq = kqueue();
++	int dfd = open(jdir, O_EVTONLY | O_CLOEXEC);
++	int watched[2] = { 0, 0 };
++	int ev_ready = 0;
++	if (kq >= 0 && dfd >= 0) {
++		struct kevent kev;
++		EV_SET(&kev, (uintptr_t)dfd, EVFILT_VNODE, EV_ADD | EV_CLEAR,
++			NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_RENAME, 0, NULL);
++		if (kevent(kq, &kev, 1, NULL, 0, NULL) == 0)
++			ev_ready = 1;
++	}
++#elif defined(__linux__)
++	int ifd = -1;
++	if (!bb_is_fuse_path(jdir)) {
++		ifd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
++		if (ifd >= 0) {
++			if (inotify_add_watch(ifd, jdir,
++					IN_MODIFY | IN_CREATE | IN_MOVED_TO | IN_CLOSE_WRITE) < 0) {
++				close(ifd);
++				ifd = -1;
++			}
++		}
++	}
++#endif
+ 
+ 	if (wait_regex && *wait_regex) {
+ 		if (regcomp(&re, wait_regex, REG_EXTENDED | REG_NOSUB) != 0)
+@@ -374,12 +473,15 @@
+ 	}
+ 	memset(ws, 0, sizeof(ws));
+ 	ws[0].path = xasprintf("%s/stdout", jdir);
++	ws[0].fd = -1;
+ 	ws[0].off = from_out;
+ 	ws[1].path = xasprintf("%s/stderr", jdir);
++	ws[1].fd = -1;
+ 	ws[1].off = from_err;
+ 
+ 	for (;;) {
+ 		char state[32] = "";
++		unsigned long long now, rem;
+ 		if (have_pat) {
+ 			if (scan_stream_incremental(&ws[0], needles, n_needles, max_nlen, &re, have_re)
+ 			 || scan_stream_incremental(&ws[1], needles, n_needles, max_nlen, &re, have_re)) {
+@@ -398,15 +500,62 @@
+ 			}
+ 			break;
+ 		}
+-		if (monotonic_ms() >= deadline) {
++		now = monotonic_ms();
++		if (now >= deadline) {
+ 			reason = WAIT_TIMEOUT;
+ 			break;
+ 		}
+-		usleep(25 * 1000);
++		rem = deadline - now;
++#if defined(__APPLE__)
++		if (ev_ready) {
++			int recheck = 0;
++			struct kevent evs[4];
++			struct timespec ts;
++			for (i = 0; i < 2; i++) {
++				if (have_pat && !watched[i] && ws[i].fd >= 0) {
++					struct kevent kev;
++					EV_SET(&kev, (uintptr_t)ws[i].fd, EVFILT_VNODE, EV_ADD | EV_CLEAR,
++						NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB, 0, NULL);
++					if (kevent(kq, &kev, 1, NULL, 0, NULL) == 0) {
++						watched[i] = 1;
++						recheck = 1; /* close open->watch race */
++					}
++				}
++			}
++			if (recheck)
++				continue;
++			if (rem > 250) rem = 250;
++			ts.tv_sec = (time_t)(rem / 1000);
++			ts.tv_nsec = (long)((rem % 1000) * 1000000ULL);
++			(void)kevent(kq, NULL, 0, evs, 4, &ts);
++			continue;
++		}
++#elif defined(__linux__)
++		if (ifd >= 0) {
++			struct pollfd pfd;
++			char drain[1024];
++			if (rem > 250) rem = 250;
++			pfd.fd = ifd;
++			pfd.events = POLLIN;
++			pfd.revents = 0;
++			if (poll(&pfd, 1, (int)rem) > 0) {
++				while (read(ifd, drain, sizeof(drain)) > 0) {}
++			}
++			continue;
++		}
++#endif
++		usleep((rem < 25 ? rem : 25) * 1000);
+ 	}
++#if defined(__APPLE__)
++	if (dfd >= 0) close(dfd);
++	if (kq >= 0) close(kq);
++#elif defined(__linux__)
++	if (ifd >= 0) close(ifd);
++#endif
+ 	if (have_re)
+ 		regfree(&re);
+ 	for (i = 0; i < 2; i++) {
++		if (ws[i].fd >= 0) close(ws[i].fd);
+ 		free(ws[i].path);
+ 		free(ws[i].ovl);
+ 		free(ws[i].linebuf);
+@@ -626,12 +775,7 @@
+ 			_exit(127);
+ 		}
+ 		/* Wait up to 3s for ready file */
+-		{
+-			unsigned long long dl = monotonic_ms() + 3000ULL;
+-			struct stat st;
+-			while (stat(readyf, &st) != 0 && monotonic_ms() < dl)
+-				usleep(10 * 1000);
+-		}
++		wait_for_ready_file(jdir, readyf, 3000ULL);
+ 		{
+ 			int have_pat = (n_wait_fors > 0 || (wait_regex && *wait_regex));
+ 			int wr = WAIT_NONE;
+--- a/coreutils/run.c
++++ b/coreutils/run.c
+@@ -109,12 +109,19 @@
+ #if defined(__APPLE__)
+ # include <sys/event.h>       /* kqueue: child exit notification without polling */
+ # include <spawn.h>           /* posix_spawn for the guest (no fork) */
+-#endif
+-#if defined(__APPLE__)
+ # include <mach-o/dyld.h>
+ # include <libproc.h>
+ # include <sys/proc_info.h>
+ # include <mach/mach_time.h>
++#elif defined(__linux__)
++# include <sys/syscall.h>
++# include <sys/prctl.h>
++# ifndef __NR_pidfd_open
++#  define __NR_pidfd_open 434
++# endif
++# ifndef __NR_close_range
++#  define __NR_close_range 436
++# endif
+ #endif
+ #include "libbb.h"
+ #include "json_write.h"
+@@ -278,6 +285,24 @@
+ 			if (r <= 0)
+ 				sleep_ms(1);   /* spurious/again: re-check wait4 */
+ 		}
++#elif defined(__linux__)
++		{
++			int pfd = (int)syscall(__NR_pidfd_open, pid, 0);
++			if (pfd >= 0) {
++				struct pollfd pf;
++				unsigned long long elapsed = now_ms() - t0;
++				int rem = (elapsed < (unsigned long long)timeout_ms)
++					? (int)((unsigned long long)timeout_ms - elapsed) : 0;
++				if (rem > 1000) rem = 1000;
++				pf.fd = pfd;
++				pf.events = POLLIN;
++				pf.revents = 0;
++				(void)poll(&pf, 1, rem);
++				close(pfd);
++			} else if (errno != ESRCH) {
++				sleep_ms(1);
++			}
++		}
+ #else
+ 		sleep_ms(1);
+ #endif
+@@ -343,7 +368,7 @@
+ 	return "/tmp/busybox-run";
+ }
+ 
+-static unsigned next_run_id(const char *root)
++static unsigned next_run_id_scan(const char *root)
+ {
+ 	DIR *d = opendir(root);
+ 	struct dirent *de;
+@@ -364,6 +389,44 @@
+ 	return max + 1;
+ }
+ 
++/* O(1) run-id sequence hint stored in <root>/.seq; mkdir("R<id>") remains the
++ * atomic claim, and any miss/collision falls back to next_run_id_scan(). */
++static unsigned next_run_id(const char *root, int force_scan)
++{
++	if (!force_scan) {
++		char *sp = xasprintf("%s/.seq", root);
++		int fd = open(sp, O_RDONLY);
++		free(sp);
++		if (fd >= 0) {
++			char buf[32];
++			ssize_t n = read(fd, buf, sizeof(buf) - 1);
++			close(fd);
++			if (n > 0) {
++				unsigned v;
++				buf[n] = '\0';
++				v = (unsigned)strtoul(buf, NULL, 10);
++				if (v > 0)
++					return v + 1;
++			}
++		}
++	}
++	return next_run_id_scan(root);
++}
++
++static void save_run_seq(const char *root, unsigned id)
++{
++	char *sp = xasprintf("%s/.seq", root);
++	int fd = open(sp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
++	free(sp);
++	if (fd >= 0) {
++		char buf[32];
++		int n = snprintf(buf, sizeof(buf), "%u\n", id);
++		if (n > 0)
++			(void)full_write(fd, buf, (size_t)n);
++		close(fd);
++	}
++}
++
+ static char *art_path(const char *dir, const char *name)
+ {
+ 	return xasprintf("%s/%s", dir, name);
+@@ -663,40 +726,62 @@
+ 	}
+ }
+ 
+-/* Count lines, notice NULs and a missing final newline in one pass. */
+-static void run_scan_stream(const char *path, unsigned long long *lines,
+-		int *is_binary, int *final_nl)
+-{
+-	int fd = open(path, O_RDONLY);
+-	char buf[8192];
+-	ssize_t n;
+-	unsigned long long count = 0;
+-	int last = -1, seen = 0, bin = 0;
++/* Inline stream scanner: exact equivalent of reading the artifact file back
++ * after pump(), eliminating two open()+read()+close() round-trips per run. */
++struct stream_scan {
++	unsigned long long bytes;
++	unsigned long long lines;
++	int last;
++	int seen;
++	int bin;
++};
+ 
+-	*lines = 0;
+-	*is_binary = 0;
+-	*final_nl = 0;
+-	if (fd < 0)
+-		return;
+-	while ((n = safe_read(fd, buf, sizeof(buf))) > 0) {
+-		ssize_t i;
++static void stream_scan_init(struct stream_scan *s)
++{
++	s->bytes = 0;
++	s->lines = 0;
++	s->last = -1;
++	s->seen = 0;
++	s->bin = 0;
++}
+ 
+-		if (seen < 8192 && memchr(buf, 0, (size_t)n))
+-			bin = 1;
+-		for (i = 0; i < n; i++)
+-			if (buf[i] == '\n')
+-				count++;
+-		last = (unsigned char)buf[n - 1];
+-		seen += (int)n;
++static void stream_scan_feed(struct stream_scan *s, const char *buf, size_t n)
++{
++	const char *p = buf, *end = buf + n;
++
++	if (!n)
++		return;
++	s->bytes += (unsigned long long)n;
++	if (!s->bin && s->seen < 8192) {
++		size_t chk = (size_t)(8192 - s->seen);
++		if (chk > n)
++			chk = n;
++		if (memchr(buf, 0, chk))
++			s->bin = 1;
+ 	}
+-	close(fd);
+-	*is_binary = bin;
+-	if (last >= 0) {
+-		*final_nl = (last == '\n');
++	if (s->seen < 8192)
++		s->seen += (n > 8192 ? 8192 : (int)n);
++	while ((p = memchr(p, '\n', (size_t)(end - p))) != NULL) {
++		s->lines++;
++		p++;
++	}
++	s->last = (unsigned char)buf[n - 1];
++}
++
++static void stream_scan_finish(const struct stream_scan *s,
++		unsigned long long *lines, int *is_binary, int *final_nl)
++{
++	unsigned long long cnt = s->lines;
++
++	*is_binary = s->bin;
++	if (s->last >= 0) {
++		*final_nl = (s->last == '\n');
+ 		if (!*final_nl)
+-			count++;      /* a trailing partial line still counts */
++			cnt++;
++	} else {
++		*final_nl = 0;
+ 	}
+-	*lines = count;
++	*lines = cnt;
+ }
+ 
+ /* A shell command that reproduces this run exactly. */
+@@ -851,20 +936,45 @@
+ 	size_t plen[2], pcap[2];
+ 	int on;
+ 	int fd;           /* live timeline artifact fd (-1 if closed) */
++	char wbuf[16384];
++	size_t wlen;
+ } tl;
+ 
+ static void tl_stamp(char *out, unsigned long long ns);
+ 
++static void tl_flush_live(void)
++{
++	if (tl.fd >= 0 && tl.wlen > 0) {
++		full_write(tl.fd, tl.wbuf, tl.wlen);
++		tl.wlen = 0;
++	}
++}
++
+ static void tl_append_live(int i, const char *p, size_t n, unsigned long long ns)
+ {
+ 	char hdr[64];
+ 	char st[40];
+ 	int hn;
++	size_t need;
+ 
+ 	if (tl.fd < 0)
+ 		return;
+ 	tl_stamp(st, ns);
+ 	hn = sprintf(hdr, "%s%s] ", st, i ? "err" : "out");
++	need = (size_t)hn + n + 1;
++	if (need <= sizeof(tl.wbuf)) {
++		if (tl.wlen + need > sizeof(tl.wbuf))
++			tl_flush_live();
++		memcpy(tl.wbuf + tl.wlen, hdr, (size_t)hn);
++		tl.wlen += (size_t)hn;
++		if (n) {
++			memcpy(tl.wbuf + tl.wlen, p, n);
++			tl.wlen += n;
++		}
++		tl.wbuf[tl.wlen++] = '\n';
++		return;
++	}
++	tl_flush_live();
+ 	full_write(tl.fd, hdr, (size_t)hn);
+ 	if (n)
+ 		full_write(tl.fd, p, n);
+@@ -1773,7 +1883,7 @@
+ 	if (mkfifo(path, 0600) != 0)
+ 		return -1;
+ 	chmod(path, 0600);
+-	fd = open(path, O_RDWR | O_NONBLOCK);
++	fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+ 	if (fd < 0) {
+ 		unlink(path);
+ 		return -1;
+@@ -1877,7 +1987,7 @@
+ 		int feed_always, long deadline_ms, int kill_after_ms,
+ 		long capture_limit, pid_t pid, unsigned long long started_ms,
+ 		int *reaped_out, int *status_out, struct rusage *ru_out,
+-		struct meta *m)
++		struct meta *m, struct stream_scan scans[2])
+ {
+ 	struct pollfd pfd[5];
+ 	unsigned long long captured = 0, term_at = 0, last_data = 0;
+@@ -2069,6 +2179,7 @@
+ 				}
+ 			}
+ 			/* Under --jsonl-chunks, flush unterminated prompt text on idle. */
++			tl_flush_live();
+ 			if (jsonl_on && jsonl_chunks) {
+ 				unsigned long long idle_dur = last_data ? (now_ms() - last_data) : (now_ms() - started_ms);
+ 				for (i = 0; i < 2; i++) {
+@@ -2116,6 +2227,8 @@
+ 				if (w < 0)
+ 					w = 0;
+ 				quota_used[i] += w;
++				if (w > 0 && i < 2)
++					stream_scan_feed(&scans[i], buf, (size_t)w);
+ 			}
+ 			if (quota_used[i] >= capture_limit && (size_t)r > (size_t)w) {
+ 				m->capture_complete = 0;
+@@ -2128,6 +2241,7 @@
+ 	}
+ 	(void)captured;
+ 	tl_flush_partials();
++	tl_flush_live();
+ 	if (jsonl_on)
+ 		jsonl_flush_parts();
+ 	free(buf);
+@@ -2357,6 +2471,9 @@
+ 	 * does not have is 250 wasted syscalls; only fds that are actually open can
+ 	 * matter here, and everything above 2 was just replaced by the /dev/null
+ 	 * dup2s, so the loop is bounded by what the kernel really has open. */
++#if defined(__linux__)
++	if (syscall(__NR_close_range, 3U, ~0U, 0U) != 0)
++#endif
+ 	for (i = 3; i < 256; i++) {
+ 		if (close(i) == 0)
+ 			continue;
+@@ -2384,7 +2501,33 @@
+ 				_exit(0);
+ 			}
+ 			close(kq);
++		}
++	}
++#elif defined(__linux__)
++	{
++		int pfd = (int)syscall(__NR_pidfd_open, me, 0);
++		if (pfd >= 0) {
++			struct pollfd pf;
++			if (getppid() != me) {
++				close(pfd);
++				kill(-target_group, SIGKILL);
++				_exit(0);
++			}
++			pf.fd = pfd;
++			pf.events = POLLIN;
++			pf.revents = 0;
++			(void)poll(&pf, 1, -1);
++			close(pfd);
++			kill(-target_group, SIGKILL);
++			_exit(0);
+ 		}
++		/* Fallback for kernels without pidfd_open: interrupt sleep on parent death */
++		signal(SIGUSR1, on_sig);
++		(void)prctl(PR_SET_PDEATHSIG, SIGUSR1);
++		if (getppid() != me) {
++			kill(-target_group, SIGKILL);
++			_exit(0);
++		}
+ 	}
+ #endif
+ 	for (;;) {
+@@ -2394,13 +2537,20 @@
+ 	}
+ 	kill(-target_group, SIGKILL);
+ 	_exit(0);
++}
++
++static int cmp_uint_desc(const void *a, const void *b)
++{
++	unsigned ua = *(const unsigned *)a;
++	unsigned ub = *(const unsigned *)b;
++	return (ub > ua) - (ub < ua);
+ }
+ 
+ static unsigned prune_runs(const char *root, unsigned keep, long min_age_secs)
+ {
+ 	struct dirent *de;
+ 	DIR *d;
+-	unsigned *ids, n = 0, cap = 64, i, j, removed = 0;
++	unsigned *ids, n = 0, cap = 64, i, removed = 0;
+ 	time_t now_t = time(NULL);
+ 
+ 	d = opendir(root);
+@@ -2421,13 +2571,8 @@
+ 	closedir(d);
+ 
+ 	/* newest first */
+-	for (i = 1; i < n; i++) {
+-		unsigned t = ids[i];
+-
+-		for (j = i; j > 0 && ids[j - 1] < t; j--)
+-			ids[j] = ids[j - 1];
+-		ids[j] = t;
+-	}
++	if (n > 1)
++		qsort(ids, n, sizeof(ids[0]), cmp_uint_desc);
+ 	for (i = keep; i < n; i++) {
+ 		char *dir = xasprintf("%s/R%u", root, ids[i]);
+ 		struct stat st;
+@@ -2884,7 +3029,7 @@
+ 		/* Claim the id with mkdir, which is atomic. Tolerating EEXIST here would
+ 		 * let two concurrent runs share one directory and truncate each other's
+ 		 * artifacts; instead, re-scan and take the next free id. */
+-		id = next_run_id(root);
++		id = next_run_id(root, 0);
+ 		dir = xasprintf("%s/R%u", root, id);
+ 		{
+ 			int tries = 0;
+@@ -2895,21 +3040,22 @@
+ 				if (++tries > 1000)
+ 					bb_error_msg_and_die("cannot claim a run id under %s", root);
+ 				free(dir);
+-				id = next_run_id(root);
++				id = next_run_id(root, 1);
+ 				dir = xasprintf("%s/R%u", root, id);
+ 			}
++			save_run_seq(root, id);
+ 		}
+ 	}
+ 
+-	art_out = open(art_path(dir, "stdout"), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+-	art_err = open(art_path(dir, "stderr"), O_WRONLY | O_CREAT | O_TRUNC, 0600);
++	art_out = open(art_path(dir, "stdout"), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
++	art_err = open(art_path(dir, "stderr"), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+ 	if (art_out < 0 || art_err < 0)
+ 		bb_perror_msg_and_die("cannot create artifacts in %s", dir);
+ 
+ 	tl.fd = -1;
+ 	if (tl.on) {
+ 		char *tlp = art_path(dir, "timeline");
+-		tl.fd = open(tlp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
++		tl.fd = open(tlp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+ 		free(tlp);
+ 	}
+ 
+@@ -3001,9 +3147,113 @@
+ 			bb_perror_msg_and_die("pipe");
+ 	}
+ 	started = now_ms();
+-	pid = fork();
+-	if (pid < 0)
+-		bb_perror_msg_and_die("fork");
++	pid = -1;
++#if defined(__APPLE__)
++	/* Fast path on Darwin: posix_spawn() avoids copying the 15 MB process VM
++	 * page tables via fork() for the common non-PTY case. On any error (e.g.
++	 * ENOENT/EACCES), fall through to fork() so error reporting & rc=127 stay
++	 * byte-for-byte identical. */
++	if (!pty_mode && !opt_stdin && !opt_cwd && outp[0] > 2 && outp[1] > 2 && errp[0] > 2 && errp[1] > 2) {
++		posix_spawn_file_actions_t fa;
++		posix_spawnattr_t attr;
++		sigset_t def_sigs;
++		char *extra[3];
++		char *cwd_art = art_path(dir, "cwd");
++		char **envp;
++		size_t n_base = 0, n_extra = 3 + (size_t)n_child_env, ei, ej, k = 0;
++		char *shv[4];
++		char *const *spawn_argv;
++		const char *spawn_exe = NULL;
++		int sp_rc = -1;
++
++		extra[0] = xasprintf("BUSYBOX_RUN_ID=R%u", id);
++		extra[1] = xasprintf("BUSYBOX_RUN_DIR=%s", dir);
++		extra[2] = xasprintf("BUSYBOX_RUN_CWD=%s", cwd_art);
++		free(cwd_art);
++
++		if (environ)
++			while (environ[n_base]) n_base++;
++		envp = xmalloc((n_base + n_extra + 1) * sizeof(char *));
++		for (ei = 0; ei < n_base; ei++) {
++			const char *eq = strchr(environ[ei], '=');
++			size_t klen = eq ? (size_t)(eq - environ[ei]) : strlen(environ[ei]);
++			int overridden = 0;
++			for (ej = 0; ej < 3; ej++) {
++				if (strncmp(environ[ei], extra[ej], klen) == 0 && extra[ej][klen] == '=') {
++					overridden = 1;
++					break;
++				}
++			}
++			for (ej = 0; !overridden && ej < (size_t)n_child_env; ej++) {
++				if (strncmp(environ[ei], child_env[ej], klen) == 0 && child_env[ej][klen] == '=') {
++					overridden = 1;
++					break;
++				}
++			}
++			if (!overridden)
++				envp[k++] = environ[ei];
++		}
++		for (ej = 0; ej < 3; ej++)
++			envp[k++] = extra[ej];
++		for (ej = 0; ej < (size_t)n_child_env; ej++)
++			envp[k++] = child_env[ej];
++		envp[k] = NULL;
++
++		posix_spawn_file_actions_init(&fa);
++		posix_spawn_file_actions_adddup2(&fa, outp[1], 1);
++		posix_spawn_file_actions_adddup2(&fa, errp[1], 2);
++		posix_spawn_file_actions_addclose(&fa, outp[0]);
++		posix_spawn_file_actions_addclose(&fa, outp[1]);
++		posix_spawn_file_actions_addclose(&fa, errp[0]);
++		posix_spawn_file_actions_addclose(&fa, errp[1]);
++		if (ctl_in_pipe[0] >= 0) {
++			posix_spawn_file_actions_adddup2(&fa, ctl_in_pipe[0], 0);
++			if (ctl_in_pipe[0] > 2)
++				posix_spawn_file_actions_addclose(&fa, ctl_in_pipe[0]);
++			if (ctl_in_pipe[1] > 2)
++				posix_spawn_file_actions_addclose(&fa, ctl_in_pipe[1]);
++		} else if (no_stdin_mode) {
++			posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
++		}
++
++		posix_spawnattr_init(&attr);
++		posix_spawnattr_setflags(&attr,
++			POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF);
++		posix_spawnattr_setpgroup(&attr, 0);
++		sigemptyset(&def_sigs);
++		sigaddset(&def_sigs, SIGINT);
++		sigaddset(&def_sigs, SIGTERM);
++		posix_spawnattr_setsigdefault(&attr, &def_sigs);
++
++		if (use_shell) {
++			shv[0] = (char *)"sh";
++			shv[1] = (char *)"-c";
++			shv[2] = argv[0];
++			shv[3] = NULL;
++			spawn_argv = shv;
++			spawn_exe = self_exe ? self_exe : bb_busybox_exec_path;
++			sp_rc = posix_spawn(&pid, spawn_exe, &fa, &attr, spawn_argv, envp);
++		} else if (self_exe && strcmp(argv[0], "sh") == 0) {
++			sp_rc = posix_spawn(&pid, self_exe, &fa, &attr, argv, envp);
++		} else {
++			sp_rc = posix_spawnp(&pid, argv[0], &fa, &attr, argv, envp);
++		}
++
++		posix_spawn_file_actions_destroy(&fa);
++		posix_spawnattr_destroy(&attr);
++		free(envp);
++		free(extra[0]);
++		free(extra[1]);
++		free(extra[2]);
++		if (sp_rc != 0)
++			pid = -1;
++	}
++#endif
++	if (pid < 0) {
++		pid = fork();
++		if (pid < 0)
++			bb_perror_msg_and_die("fork");
++	}
+ 	if (pid == 0) {
+ 		char **shv;
+ 		int i;
+@@ -3167,8 +3417,11 @@
+ 	{
+ 		int fds[3] = { -1, -1, -1 }, arts[3] = { -1, -1, -1 }, nr;
+ 		int child_reaped = 0;
++		struct stream_scan scans[2];
+ 
+ 		memset(&ru, 0, sizeof(ru));
++		stream_scan_init(&scans[0]);
++		stream_scan_init(&scans[1]);
+ 		if (pty_mode && pty_child_lost) {
+ 			/* Nothing to read: the guest never reached its terminal. */
+ 		} else if (pty_mode) {
+@@ -3186,7 +3439,7 @@
+ 			pump(fds, arts, nr, pb.master, feed_from,
+ 					opt_stdin ? 1 : 0,
+ 					deadline_ms, kill_after, capture_limit, pid, started,
+-					&child_reaped, &status, &ru, &m);
++					&child_reaped, &status, &ru, &m, scans);
+ 		} else {
+ 			fds[0] = outp[0];
+ 			arts[0] = art_out;
+@@ -3194,7 +3447,7 @@
+ 			arts[1] = art_err;
+ 			pump(fds, arts, 2, -1, -1, 0,
+ 					deadline_ms, kill_after, capture_limit, pid, started,
+-					&child_reaped, &status, &ru, &m);
++					&child_reaped, &status, &ru, &m, scans);
+ 		}
+ 		/* Whatever the loop left open. The master especially: a leaked fd
+ 		 * here would keep the terminal alive past the guest. */
+@@ -3220,6 +3473,10 @@
+ 			reap_wait(pid, &status, &ru,
+ 				m.timed_out || m.cancelled || m.idle_out, 10000);
+ 		}
++		m.out_bytes = scans[0].bytes;
++		m.err_bytes = scans[1].bytes;
++		stream_scan_finish(&scans[0], &out_lines, &out_binary, &out_final_nl);
++		stream_scan_finish(&scans[1], &err_lines, &err_binary, &err_final_nl);
+ 	}
+ 	m.duration_ms = (long)(now_ms() - started);
+ 	if (m.child_exit_ms < 0)
+@@ -3245,12 +3502,7 @@
+ 	{
+ 		char *p1 = art_path(dir, "stdout");
+ 		char *p2 = art_path(dir, "stderr");
+-		struct stat st;
+ 
+-		if (stat(p1, &st) == 0)
+-			m.out_bytes = (unsigned long long)st.st_size;
+-		if (stat(p2, &st) == 0)
+-			m.err_bytes = (unsigned long long)st.st_size;
+ 		close(art_out);
+ 		close(art_err);
+ 		{
+@@ -3267,20 +3519,12 @@
+ 				if (cwd_final[0])
+ 					cwd_final_known = 1;
+ 			}
+-		}
+-		{
+-			char *p = art_path(dir, "stdout");
+-
+-			run_scan_stream(p, &out_lines, &out_binary, &out_final_nl);
+-			free(p);
+-			p = art_path(dir, "stderr");
+-			run_scan_stream(p, &err_lines, &err_binary, &err_final_nl);
+-			free(p);
+ 		}
+ 		if (want_effects)
+ 			run_effects_snapshot(cwd_start, &eff_after);
+ 		dropped_bytes = m.dropped_bytes;
+ 		if (tl.fd >= 0) {
++			tl_flush_live();
+ 			close(tl.fd);
+ 			tl.fd = -1;
+ 		} else if (tl.on) {

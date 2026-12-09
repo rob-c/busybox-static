@@ -40,8 +40,10 @@ PIDS=()
 run_cc() {
 	local obj="$1" src="$2"
 	shift 2
+	# $VENDOR_OPT (default -O2) is the optimisation used for hot libraries; a
+	# caller may pass -O1 in "$@" (later flags win) for generated table code.
 	# shellcheck disable=SC2086
-	$CC_CMD -O2 -ffunction-sections -fdata-sections -DNDEBUG -w -c "$@" -o "$obj" "$src" &
+	$CC_CMD ${VENDOR_OPT:--O2} ${VENDOR_EXTRA:-} -ffunction-sections -fdata-sections -DNDEBUG -w -c "$@" -o "$obj" "$src" &
 	PIDS+=($!)
 	if (( ${#PIDS[@]} >= JOBS )); then
 		wait "${PIDS[0]}"
@@ -56,6 +58,33 @@ wait_all() {
 	done
 	PIDS=()
 }
+
+# Optimisation tier for the hot vendor libraries.  Lua, SQLite, zstd and PCRE2
+# are on the latency path of `lua`, `sqlite`, `search`, `replace` and `brief`, so
+# they get -O3; tree-sitter's generated parser tables stay at -O1 (they are data
+# and -O3 on them only costs build time).  Coverage builds keep -O0 elsewhere and
+# are unaffected: this script never sees the instrumentation flags.
+VENDOR_OPT="${VENDOR_OPT:--O3}"
+VENDOR_EXTRA=""
+case "$CC_CMD" in
+*"mmacosx-version-min"*)
+	# -mcpu=apple-m1 is an ARM64 CPU name.  The x86_64 slices compile with the
+	# same macOS SDK but must never see it: clang rejects it with the misleading
+	# "clang: error: unsupported option '-mcpu=' for target 'arm64-apple-darwin'"
+	# (the empty value and the host triple are both artefacts of its error
+	# formatting), and that is what broke darwin-amd64 and, through it,
+	# darwin-universal on the first 0.9.0 build-all run.
+	case "$CC_CMD" in
+	*"-arch arm64"*) VENDOR_OPT="$VENDOR_OPT -mcpu=apple-m1" ;;
+	esac
+	;;
+*)
+	# Linux: the vendor archive carries ~231 KB of .eh_frame/.eh_frame_hdr that
+	# nothing in a static musl binary ever unwinds.  No C++ is compiled here, so
+	# dropping the tables is safe and costs nothing at runtime.
+	VENDOR_EXTRA="-fno-unwind-tables -fno-asynchronous-unwind-tables"
+	;;
+esac
 
 echo "    [vendor] compiling Lua 5.4, SQLite 3, zstd, PCRE2, libyaml, Mbed TLS 3.6, tree-sitter (+14 grammars)..."
 
@@ -74,6 +103,8 @@ run_cc "$OUT/obj/sqlite3.o" "$VROOT/sqlite/sqlite3.c" \
 	-DSQLITE_DQS=0 \
 	-DSQLITE_DEFAULT_MEMSTATUS=0 \
 	-DSQLITE_OMIT_DEPRECATED=1 \
+	-DSQLITE_OMIT_PROGRESS_CALLBACK=1 \
+	-DSQLITE_DEFAULT_CACHE_SIZE=-16000 \
 	-I"$VROOT/sqlite"
 
 # 3. zstd 1.5.7 (pure C, no asm, no threads)
@@ -123,6 +154,17 @@ PCRE2_SRCS=(
 	pcre2_valid_utf.c
 	pcre2_xclass.c
 )
+# PCRE2's JIT lives in pcre2_jit_compile.c, which #includes ../deps/sljit/...
+# That directory is not part of the pcre2 release tarball this project unpacks
+# (it ships with the upstream git tree only), so the JIT can only be built when
+# sljit is actually present.  Turning SUPPORT_JIT on without it fails the build,
+# and vendoring another source tree needs a network fetch, which this repo does
+# not do at build time - so JIT stays off unless sljit appears.
+PCRE2_JIT_DEFINE=""
+if [[ -f "$VROOT/pcre2/deps/sljit/sljit_src/sljitLir.c" ]] \
+&& ! grep -q '^#define SUPPORT_JIT' "$VROOT/pcre2/src/config.h" 2>/dev/null; then
+	PCRE2_JIT_DEFINE="-DSUPPORT_JIT"
+fi
 for s in "${PCRE2_SRCS[@]}"; do
 	b="${s%.c}"
 	run_cc "$OUT/obj/pcre2_${b}.o" "$VROOT/pcre2/src/$s" \
@@ -130,6 +172,7 @@ for s in "${PCRE2_SRCS[@]}"; do
 		-DPCRE2_CODE_UNIT_WIDTH=8 \
 		-DPCRE2_STATIC \
 		-DSUPPORT_UNICODE \
+		${PCRE2_JIT_DEFINE:-} \
 		-I"$VROOT/pcre2/src"
 done
 
@@ -141,7 +184,7 @@ run_cc "$OUT/obj/ts_runtime.o" "$VROOT/treesitter/runtime/src/lib.c" \
 # 6. tree-sitter pure-C grammars (compile huge parser.c tables with -O1 for speed & size)
 for g in c cpp python javascript typescript tsx go rust bash java json yaml html css; do
 	gdir="$VROOT/treesitter/grammars/$g/src"
-	run_cc "$OUT/obj/ts_${g}_parser.o" "$gdir/parser.c" \
+	VENDOR_OPT=-O1 run_cc "$OUT/obj/ts_${g}_parser.o" "$gdir/parser.c" \
 		-O1 \
 		-I"$gdir" \
 		-I"$VROOT/treesitter/runtime/include"

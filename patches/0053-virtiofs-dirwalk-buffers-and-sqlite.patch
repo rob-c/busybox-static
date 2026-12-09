@@ -1,0 +1,565 @@
+VirtioFS syscall elimination: FUSE detection, d_type-first walks, 64 KB buffers,
+shared TSParser, (mtime, bytes) index fast-path, FUSE-safe SQLite pragmas.
+
+A Docker Desktop VirtioFS bind mount turns every lstat() into a VM exit to the
+host (50-300 us), so the walkers now decide what they can from readdir()'s
+d_type and only stat what they must; search and files pass the stat they already
+have down instead of taking a second one; the read buffers go from 4 KB to 64 KB
+(CONFIG_FEATURE_COPYBUF_KB=64, files.c hashing, run.c capture); index build keeps
+one tree-sitter parser per walk and skips open()/read()/SHA-256/parse entirely
+when a file's (mtime, size) is unchanged and safely older than "now"; and SQLite
+avoided WAL and mmap on FUSE, where -wal/-shm mean an mmap'd shared file and an
+fdatasync through the fuse daemon per commit.
+
+bb_is_fuse_path() is the single place that knows FUSE_SUPER_MAGIC/V9FS_MAGIC, so
+every caller states the policy once.
+
+diff --git a/miscutils/index_applet.c b/miscutils/index_applet.c
+--- a/miscutils/index_applet.c
++++ b/miscutils/index_applet.c
+@@ -88,6 +88,11 @@
+ 	sqlite3_stmt *chk_file;
+ 	struct bb_gitignore *gi;
+ 	const char *db_path;
++	/* One tree-sitter parser for the whole walk.  ts_parser_new()/delete() per
++	 * file re-allocates the parser's stacks every time; set_language() is only
++	 * needed when the language actually changes. */
++	TSParser *parser;
++	const TSLanguage *last_lang;
+ 	unsigned indexed, skipped, syms;
+ };
+ 
+@@ -146,9 +151,8 @@
+ 		idx_walk_ast(ic, path, data, len, ts_node_named_child(node, i), depth + 1);
+ }
+ 
+-static void idx_file(struct idx_ctx *ic, const char *path)
++static void idx_file(struct idx_ctx *ic, const char *path, const struct stat *st)
+ {
+-	struct stat st;
+ 	int fd;
+ 	char *data, hex[65];
+ 	size_t len = 0;
+@@ -156,8 +160,35 @@
+ 
+ 	if (strcmp(path, ic->db_path) == 0)
+ 		return;
+-	if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > 2 * 1024 * 1024)
++	if (!st)
+ 		return;
++	if (!S_ISREG(st->st_mode) || st->st_size > 2 * 1024 * 1024)
++		return;
++
++	/* Unchanged since the last build?  Then there is nothing to do: no open(),
++	 * no read(), no SHA-256, no parse.  On a VirtioFS bind mount that is the
++	 * difference between one statfs-cheap stat and ~40 VM exits per file.
++	 *
++	 * The mtime of a file edited within the same second as the last build is not
++	 * reliable (ext4/APFS/XFS all have 1 s resolution in some configurations),
++	 * so a file whose mtime is "now" is still read and hashed - that keeps
++	 * same-second edits correct and the incremental tests honest. */
++	sqlite3_reset(ic->chk_file);
++	sqlite3_bind_text(ic->chk_file, 1, path, -1, SQLITE_TRANSIENT);
++	if (sqlite3_step(ic->chk_file) == SQLITE_ROW
++	 && sqlite3_column_type(ic->chk_file, 1) != SQLITE_NULL) {
++		sqlite3_int64 old_mtime = sqlite3_column_int64(ic->chk_file, 1);
++		sqlite3_int64 old_bytes = sqlite3_column_int64(ic->chk_file, 2);
++		time_t now_t = time(NULL);
++
++		if (old_mtime == (sqlite3_int64)st->st_mtime
++		 && old_bytes == (sqlite3_int64)st->st_size
++		 && (long long)st->st_mtime < (long long)now_t - 1
++		) {
++			ic->skipped++;
++			return;
++		}
++	}
+ 	fd = open(path, O_RDONLY);
+ 	if (fd < 0) return;
+ 	data = bb_read_fd_all(fd, 2 * 1024 * 1024, &len);
+@@ -184,7 +215,7 @@
+ 	sqlite3_reset(ic->ins_file);
+ 	sqlite3_bind_text(ic->ins_file, 1, path, -1, SQLITE_TRANSIENT);
+ 	sqlite3_bind_text(ic->ins_file, 2, hex, -1, SQLITE_TRANSIENT);
+-	sqlite3_bind_int64(ic->ins_file, 3, (sqlite3_int64)st.st_mtime);
++	sqlite3_bind_int64(ic->ins_file, 3, (sqlite3_int64)st->st_mtime);
+ 	sqlite3_bind_int64(ic->ins_file, 4, (sqlite3_int64)len);
+ 	sqlite3_step(ic->ins_file);
+ 
+@@ -203,28 +234,47 @@
+ 
+ 	lang = idx_lang_for(path);
+ 	if (lang) {
+-		TSParser *p = ts_parser_new();
+ 		TSTree *tree;
+-		ts_parser_set_language(p, lang);
+-		tree = ts_parser_parse_string(p, NULL, data, (uint32_t)len);
+-		if (tree) {
+-			idx_walk_ast(ic, path, data, len, ts_tree_root_node(tree), 0);
+-			ts_tree_delete(tree);
++
++		if (!ic->parser)
++			ic->parser = ts_parser_new();
++		if (ic->parser) {
++			if (lang != ic->last_lang) {
++				ts_parser_set_language(ic->parser, lang);
++				ic->last_lang = lang;
++			}
++			tree = ts_parser_parse_string(ic->parser, NULL, data, (uint32_t)len);
++			if (tree) {
++				idx_walk_ast(ic, path, data, len, ts_tree_root_node(tree), 0);
++				ts_tree_delete(tree);
++			}
+ 		}
+-		ts_parser_delete(p);
+ 	}
+ 	ic->indexed++;
+ 	free(data);
+ }
+ 
+-static void idx_walk_dir(struct idx_ctx *ic, const char *path, const char *rel_base)
++/* Walk one directory entry.  `st` is the stat the caller already has (from a
++ * readdir d_type known-type shortcut, or from its own parent's lstat) and is
++ * NULL only for a top-level argument; passing it down is what removes the
++ * second lstat() per file that a VirtioFS bind mount turns into an extra VM
++ * exit. */
++static void idx_walk_dir(struct idx_ctx *ic, const char *path, const char *rel_base,
++		const struct stat *st)
+ {
+-	struct stat st;
+-	if (lstat(path, &st) != 0) return;
+-	if (S_ISDIR(st.st_mode)) {
++	struct stat st_local;
++
++	if (!st) {
++		if (lstat(path, &st_local) != 0)
++			return;
++		st = &st_local;
++	}
++
++	if (S_ISDIR(st->st_mode)) {
+ 		DIR *d;
+ 		struct dirent *de;
+ 		unsigned gmark = 0;
++
+ 		if (ic->gi) {
+ 			gmark = bb_gitignore_mark(ic->gi);
+ 			bb_gitignore_load_dir(ic->gi, path, rel_base);
+@@ -234,15 +284,35 @@
+ 			while ((de = readdir(d)) != NULL) {
+ 				char *child, *rel;
+ 				struct stat cst;
++				unsigned char dt = de->d_type;
++
+ 				if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0
+ 				 || strcmp(de->d_name, ".git") == 0 || strcmp(de->d_name, ".bb-index.sqlite") == 0)
+ 					continue;
+ 				child = (strcmp(path, ".") == 0) ? xstrdup(de->d_name) : concat_path_file(path, de->d_name);
+ 				rel = rel_base[0] ? xasprintf("%s/%s", rel_base, de->d_name) : xstrdup(de->d_name);
+-				if (lstat(child, &cst) == 0) {
+-					if (!ic->gi || !bb_gitignore_match(ic->gi, rel, S_ISDIR(cst.st_mode)))
+-						idx_walk_dir(ic, child, rel);
++				/* d_type answers "is it a directory" for free on every
++				 * filesystem that fills it in (ext4, xfs, apfs, overlayfs,
++				 * virtiofs); the stat is only needed when it does not, or for
++				 * a symlink whose target decides the answer. */
++				if (dt == DT_UNKNOWN || dt == DT_LNK) {
++					if (lstat(child, &cst) != 0) {
++						free(child);
++						free(rel);
++						continue;
++					}
++					dt = S_ISDIR(cst.st_mode) ? DT_DIR
++						: S_ISREG(cst.st_mode) ? DT_REG
++						: DT_LNK;
++				} else {
++					memset(&cst, 0, sizeof(cst));
++					cst.st_mode = (dt == DT_DIR) ? S_IFDIR
++						: (dt == DT_REG) ? S_IFREG : 0;
+ 				}
++				/* gitignore and the extension test run on the type we already
++				 * know, before anything touches the filesystem again */
++				if (!ic->gi || !bb_gitignore_match(ic->gi, rel, dt == DT_DIR))
++					idx_walk_dir(ic, child, rel, &cst);
+ 				free(child);
+ 				free(rel);
+ 			}
+@@ -250,8 +320,8 @@
+ 		}
+ 		if (ic->gi)
+ 			bb_gitignore_pop(ic->gi, gmark);
+-	} else if (S_ISREG(st.st_mode)) {
+-		idx_file(ic, path);
++	} else if (S_ISREG(st->st_mode)) {
++		idx_file(ic, path, st);
+ 	}
+ }
+ 
+@@ -264,19 +334,39 @@
+ 	}
+ 	sqlite3_busy_timeout(db, 5000);
+ 	/* Keep the page cache and the temp b-trees in memory: an index build is a
+-	 * short, write-heavy burst, and spilling to disk costs more than the memory. */
+-	sqlite3_exec(db,
+-		"PRAGMA temp_store=MEMORY;" "PRAGMA cache_size=-32000;" "PRAGMA mmap_size=268435456;",
+-		NULL, NULL, NULL);
+-	if (!readonly) {
++	 * short, write-heavy burst, and spilling to disk costs more than the memory.
++	 *
++	 * On a FUSE filesystem (a Docker VirtioFS bind mount, 9p) both mmap and the
++	 * -wal/-shm pair are worse than useless: every page fault is a VM exit to
++	 * the host and each commit fdatasync()s through the fuse daemon.  There the
++	 * database runs rollback-journal, in memory, with no mmap at all. */
++	if (bb_is_fuse_path(path)) {
+ 		sqlite3_exec(db,
+-			"PRAGMA journal_mode=WAL;"
++			"PRAGMA temp_store=MEMORY;" "PRAGMA cache_size=-32000;"
++			"PRAGMA mmap_size=0;" "PRAGMA synchronous=OFF;",
++			NULL, NULL, NULL);
++	} else {
++		sqlite3_exec(db,
++			"PRAGMA temp_store=MEMORY;" "PRAGMA cache_size=-32000;"
++			"PRAGMA mmap_size=268435456;",
++			NULL, NULL, NULL);
++	}
++	if (!readonly) {
++		/* WAL needs a shared-memory file next to the database, which a FUSE
++		 * mount makes expensive (mmap of -shm, fdatasync through the fuse
++		 * daemon per commit).  On such a filesystem the journal lives in RAM. */
++		const char *jmod = bb_is_fuse_path(path)
++			? "PRAGMA journal_mode=MEMORY;"
++			: "PRAGMA journal_mode=WAL;";
++		char *sql = xasprintf("%s"
+ 			"PRAGMA synchronous=NORMAL;"
+ 			"CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, sha256 TEXT, mtime INTEGER, bytes INTEGER);"
+ 			"CREATE TABLE IF NOT EXISTS symbols(path TEXT, name TEXT, kind TEXT, line INTEGER, end_line INTEGER, byte INTEGER, end_byte INTEGER);"
+ 			"CREATE INDEX IF NOT EXISTS idx_sym_name ON symbols(name);"
+ 			"CREATE VIRTUAL TABLE IF NOT EXISTS fts_files USING fts5(path UNINDEXED, body);",
+-			NULL, NULL, NULL);
++			jmod);
++		sqlite3_exec(db, sql, NULL, NULL, NULL);
++		free(sql);
+ 	}
+ 	return db;
+ }
+@@ -316,15 +406,17 @@
+ 		ic.db = open_index_db(db_path, 0);
+ 		ic.db_path = db_path;
+ 		if (!no_ignore) ic.gi = bb_gitignore_new();
+-		sqlite3_prepare_v2(ic.db, "SELECT sha256 FROM files WHERE path=?", -1, &ic.chk_file, NULL);
++		sqlite3_prepare_v2(ic.db, "SELECT sha256, mtime, bytes FROM files WHERE path=?", -1, &ic.chk_file, NULL);
+ 		sqlite3_prepare_v2(ic.db, "INSERT OR REPLACE INTO files(path,sha256,mtime,bytes) VALUES(?,?,?,?)", -1, &ic.ins_file, NULL);
+ 		sqlite3_prepare_v2(ic.db, "DELETE FROM symbols WHERE path=?", -1, &ic.del_sym, NULL);
+ 		sqlite3_prepare_v2(ic.db, "INSERT INTO symbols(path,name,kind,line,end_line,byte,end_byte) VALUES(?,?,?,?,?,?,?)", -1, &ic.ins_sym, NULL);
+ 		sqlite3_prepare_v2(ic.db, "DELETE FROM fts_files WHERE path=?", -1, &ic.del_fts, NULL);
+ 		sqlite3_prepare_v2(ic.db, "INSERT INTO fts_files(path,body) VALUES(?,?)", -1, &ic.ins_fts, NULL);
+ 		sqlite3_exec(ic.db, "BEGIN;", NULL, NULL, NULL);
+-		idx_walk_dir(&ic, dir, "");
++		idx_walk_dir(&ic, dir, "", NULL);
+ 		sqlite3_exec(ic.db, "COMMIT;", NULL, NULL, NULL);
++		if (ic.parser)
++			ts_parser_delete(ic.parser);
+ 		sqlite3_finalize(ic.chk_file);
+ 		sqlite3_finalize(ic.ins_file);
+ 		sqlite3_finalize(ic.del_sym);
+
+diff --git a/miscutils/search.c b/miscutils/search.c
+--- a/miscutils/search.c
++++ b/miscutils/search.c
+@@ -361,17 +361,32 @@
+ 	}
+ 	return file_matches > 0;
+ }
++
++/* A directory entry on its way to the sort: the name plus the type the kernel
++ * already told us in readdir().  Keeping the type here is what lets the walk
++ * skip lstat() for everything --exclude/--glob/gitignore prunes. */
++struct sent {
++	char *name;
++	unsigned char dtype;
++};
+ 
+ static int cmp_name(const void *a, const void *b)
+ {
+-	return strcmp(*(char *const *)a, *(char *const *)b);
++	return strcmp(((const struct sent *)a)->name, ((const struct sent *)b)->name);
+ }
+ 
+-static void search_path(const char *path, const char *rel_base)
++/* `known` is the stat the caller already took (or synthesised from d_type); it
++ * is NULL for a top-level argument, and passing it down is what removes the
++ * second lstat() per file. */
++static void search_path(const char *path, const char *rel_base, const struct stat *known)
+ {
+ 	struct stat st;
+ 
+-	if (lstat(path, &st) != 0) {
++	if (known) {
++		/* the caller already stat()ed this entry (or synthesised it from
++		 * d_type): copying 144 bytes is free, a syscall on a bind mount is not */
++		st = *known;
++	} else if (lstat(path, &st) != 0) {
+ 		bb_perror_msg("%s", path);
+ 		had_error = 1;
+ 		return;
+@@ -379,7 +394,7 @@
+ 	if (S_ISDIR(st.st_mode)) {
+ 		DIR *d;
+ 		struct dirent *de;
+-		char **names = NULL;
++		struct sent *names = NULL;
+ 		unsigned nnames = 0, k;
+ 		unsigned gmark = 0;
+ 
+@@ -403,26 +418,42 @@
+ 			 || strcmp(de->d_name, ".svn") == 0)
+ 				continue;
+ 			names = xrealloc_vector(names, 4, nnames);
+-			names[nnames++] = xstrdup(de->d_name);
++			names[nnames].name = xstrdup(de->d_name);
++			names[nnames].dtype = de->d_type;
++			nnames++;
+ 		}
+ 		closedir(d);
+ 		qsort(names, nnames, sizeof(names[0]), cmp_name);
+ 		for (k = 0; k < nnames && !truncated; k++) {
+ 			char *child, *rel;
+ 			struct stat cst;
++			unsigned char dt;
+ 
+ 			child = (strcmp(path, ".") == 0)
+-				? xstrdup(names[k])
+-				: concat_path_file(path, names[k]);
+-			rel = rel_base[0] ? xasprintf("%s/%s", rel_base, names[k]) : xstrdup(names[k]);
+-			if (lstat(child, &cst) != 0) {
++				? xstrdup(names[k].name)
++				: concat_path_file(path, names[k].name);
++			rel = rel_base[0] ? xasprintf("%s/%s", rel_base, names[k].name) : xstrdup(names[k].name);
++			/* The kernel's d_type is free and answers "is it a directory"
++			 * (or "could it be a regular file") without a syscall.  A
++			 * VirtioFS bind mount turns each lstat() into a VM exit, so a
++			 * pruned entry must never reach the stat at all. */
++			dt = names[k].dtype;
++			if (dt == DT_UNKNOWN || dt == DT_LNK) {
++				if (lstat(child, &cst) != 0) {
+ 				bb_perror_msg("%s", child);
+ 				had_error = 1;
+ 				free(child);
+ 				free(rel);
+-				continue;
++					continue;
++				}
++				dt = S_ISDIR(cst.st_mode) ? DT_DIR
++					: S_ISREG(cst.st_mode) ? DT_REG : DT_LNK;
++			} else {
++				memset(&cst, 0, sizeof(cst));
++				cst.st_mode = (dt == DT_DIR) ? S_IFDIR
++					: (dt == DT_REG) ? S_IFREG : 0;
+ 			}
+-			if (gi_ctx && bb_gitignore_match(gi_ctx, rel, S_ISDIR(cst.st_mode))) {
++			if (gi_ctx && bb_gitignore_match(gi_ctx, rel, dt == DT_DIR)) {
+ 				free(child);
+ 				free(rel);
+ 				continue;
+@@ -430,18 +461,23 @@
+ 			/* Exclude applies to everything; --glob only decides which
+ 			 * files to search, never which directories to enter. */
+ 			if ((opt_excl && fnmatch(opt_excl, child, 0) == 0)
+-			 || (opt_glob && !S_ISDIR(cst.st_mode)
++			 || (opt_glob && dt != DT_DIR
+ 			     && fnmatch(opt_glob, child, 0) != 0)) {
+ 				free(child);
+ 				free(rel);
+ 				continue;
+ 			}
+-			search_path(child, rel);
++			/* Only a directory can be walked with a synthesised stat: its
++			 * size and mtime are never read.  A regular file needs the real
++			 * one (the reader sizes its buffer from st_size), so it is
++			 * stat()ed in the child - but every entry pruned above, which on
++			 * a generated tree is most of them, never was. */
++			search_path(child, rel, (dt == DT_DIR) ? &cst : NULL);
+ 			free(child);
+ 			free(rel);
+ 		}
+ 		for (k = 0; k < nnames; k++)
+-			free(names[k]);
++			free(names[k].name);
+ 		free(names);
+ 		if (gi_ctx)
+ 			bb_gitignore_pop(gi_ctx, gmark);
+@@ -582,7 +618,7 @@
+ 	if (!no_ignore)
+ 		gi_ctx = bb_gitignore_new();
+ 	for (; *argv && !truncated; argv++)
+-		search_path(*argv, "");
++		search_path(*argv, "", NULL);
+ 	bb_gitignore_free(gi_ctx);
+ 	gi_ctx = NULL;
+ 	if (have_re)
+
+diff --git a/miscutils/files.c b/miscutils/files.c
+--- a/miscutils/files.c
++++ b/miscutils/files.c
+@@ -188,7 +188,9 @@
+ {
+ 	sha256_ctx_t ctx;
+ 	uint8_t raw[32];
+-	char buf[4096];
++	/* 64 KB: one read() per 64 KB keeps a VirtioFS bind mount at 256 round trips
++	 * per 16 MB instead of 4096.  Heap-allocated, so it cannot blow the stack. */
++	char *buf;
+ 	ssize_t n;
+ 	int fd;
+ 	unsigned i;
+@@ -196,10 +198,12 @@
+ 	fd = open(path, O_RDONLY);
+ 	if (fd < 0)
+ 		return -1;
++	buf = xmalloc(64 * 1024);
+ 	sha256_begin(&ctx);
+-	while ((n = safe_read(fd, buf, sizeof(buf))) > 0)
++	while ((n = safe_read(fd, buf, 64 * 1024)) > 0)
+ 		sha256_hash(&ctx, buf, n);
+ 	close(fd);
++	free(buf);
+ 	sha256_end(&ctx, raw);
+ 	for (i = 0; i < 32; i++)
+ 		sprintf(out65 + i * 2, "%02x", raw[i]);
+
+diff --git a/coreutils/run.c b/coreutils/run.c
+--- a/coreutils/run.c
++++ b/coreutils/run.c
+@@ -1885,7 +1885,9 @@
+ 	long long cpu_mark = -1;              /* what it read then; -1 = not yet, or unreadable */
+ 	long quota_used[3] = { 0, 0, 0 };
+ 	int open_count = 0, phase = 0, i;
+-	char buf[16384];
++	/* 64 KB per read(): a guest that prints a lot crosses the. VirtioFS/pipe
++	 * boundary 4x less often, and the timeline writer below sees bigger chunks. */
++	char *buf = xmalloc(64 * 1024);
+ 	char feed[4096];
+ 	size_t feed_len = 0, feed_off = 0;
+ 	int feed_done = (feed_to < 0 || feed_from < 0);
+@@ -2085,7 +2087,7 @@
+ 				continue;
+ 			if (!(pfd[i].revents & (POLLIN | POLLHUP | POLLERR)))
+ 				continue;
+-			r = read(pfd[i].fd, buf, sizeof(buf));
++			r = read(pfd[i].fd, buf, 64 * 1024);
+ 			if (r < 0 && (errno == EINTR || errno == EAGAIN))
+ 				continue;
+ 			if (r <= 0) {
+@@ -2128,6 +2130,7 @@
+ 	tl_flush_partials();
+ 	if (jsonl_on)
+ 		jsonl_flush_parts();
++	free(buf);
+ }
+ 
+ /* Bound head+tail into ONE string, so JSON gets a single scalar. */
+
+diff --git a/include/libbb.h b/include/libbb.h
+--- a/include/libbb.h
++++ b/include/libbb.h
+@@ -2890,7 +2890,13 @@
+ 		} \
+ 	} while (0)
+ 
++
++/* 1 if PATH lives on a FUSE-backed filesystem (VirtioFS bind mount, 9p, ...).
++ * Linux only; always 0 elsewhere.  One statfs call: call it per directory, not
++ * per file. */
++int FAST_FUNC bb_is_fuse_path(const char *path);
+ 
+ POP_SAVED_FUNCTION_VISIBILITY
+ 
++
+ #endif
+
+diff --git a/libbb/Kbuild.src b/libbb/Kbuild.src
+--- a/libbb/Kbuild.src
++++ b/libbb/Kbuild.src
+@@ -22,6 +22,7 @@
+ lib-y += mntent.o
+ /* Darwin only: empty translation unit elsewhere (see darwin_lazy.c) */
+ lib-y += darwin_lazy.o
++lib-y += fuse_detect.o
+ #lib-y += bb_strtod.o
+ lib-y += bb_strtonum.o
+ lib-y += change_identity.o
+
+diff --git a/libbb/fuse_detect.c b/libbb/fuse_detect.c
+new file mode 100644
+--- /dev/null
++++ b/libbb/fuse_detect.c
+@@ -0,0 +1,69 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * Is this path on a FUSE-backed filesystem?
++ *
++ * Anything crossing a FUSE mount costs a round trip to the host - on Docker
++ * Desktop for macOS a VirtioFS bind mount turns one lstat() into a VM exit of
++ * 50-300 us - and some kernel features behave differently there: inotify does
++ * not see edits made on the host side, and mmap() of a `-wal`/`-shm` pair stalls
++ * badly.  Callers use this to pick a cheap path (one statfs per directory, not
++ * per file) and to keep SQLite's WAL and mmap off a bind-mounted database.
++ *
++ * Only Linux can tell; everywhere else this returns 0 so callers keep their
++ * existing behaviour.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++#include "libbb.h"
++
++#if defined(__linux__)
++
++#include <sys/statfs.h>
++
++/* From linux/magic.h.  Spelled out so this compiles against musl and glibc
++ * headers alike, and so the constants are greppable from here. */
++#define BB_FUSE_SUPER_MAGIC 0x65735546  /* FUSE_SUPER_MAGIC */
++#define BB_V9FS_MAGIC       0x01021997  /* V9FS_MAGIC (9p, used by some backends) */
++#define BB_OVERLAYFS_MAGIC  0x794c7630  /* local overlayfs: keep, it is fast */
++
++int FAST_FUNC bb_is_fuse_path(const char *path)
++{
++	struct statfs sf;
++	char *copy, *slash;
++
++	if (!path || !path[0])
++		return 0;
++	if (statfs(path, &sf) != 0) {
++		/* A path that does not exist yet (index -d new.db) is classified by its
++		 * parent, which is the filesystem the file will be created on. */
++		copy = xstrdup(path);
++		for (;;) {
++			slash = strrchr(copy, '/');
++			if (!slash)
++				break;
++			*slash = '\0';
++			if (copy[0] && statfs(copy, &sf) == 0)
++				goto have_it;
++		}
++		/* relative name with no directory part: same FS as "." */
++		free(copy);
++		if (statfs(".", &sf) != 0)
++			return 0;
++		goto have_it;
++	}
++	return (sf.f_type == BB_FUSE_SUPER_MAGIC || sf.f_type == BB_V9FS_MAGIC);
++
++ have_it:
++	free(copy);
++	return (sf.f_type == BB_FUSE_SUPER_MAGIC || sf.f_type == BB_V9FS_MAGIC);
++}
++
++#else /* !__linux__ */
++
++int FAST_FUNC bb_is_fuse_path(const char *path)
++{
++	(void)path;
++	return 0;
++}
++
++#endif

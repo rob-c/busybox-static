@@ -136,8 +136,9 @@ LTS (selected under GPL-2.0-or-later), and tree-sitter 0.25.3 + 14 grammars
 (MIT).
 
 The Linux binaries statically contain musl (MIT) and compiler-rt
-(Apache-2.0 WITH LLVM-exception). The Darwin binaries link Apple's
-libSystem and, except the \`-pure\` builds, libresolv and IOKit/CoreFoundation.
+(Apache-2.0 WITH LLVM-exception). All Darwin binaries link Apple's
+\`/usr/lib/libSystem.B.dylib\` alone (\`iostat\`/\`lsblk\` lazy-\`dlopen()\`
+IOKit/CoreFoundation on first use; \`-pure\` builds omit them and \`nslookup\`).
 
 ## Assets
 
@@ -154,8 +155,9 @@ EOF
 	cat <<'EOF'
 
 Linux binaries are fully static (no DT_NEEDED) and run in a scratch container.
-Darwin binaries are dynamically linked against libSystem, because Apple ships no
-static libc; `-pure` builds drop `nslookup` and depend on libSystem alone.
+Darwin binaries link `/usr/lib/libSystem.B.dylib` alone (5 dyld initializers;
+Apple ships no static libc); `-pure` builds drop `nslookup`, `iostat`, and
+`lsblk` so they never call `dlopen()`.
 macOS minimums: arm64 11.0, x86_64 10.13.
 
 ## Verify your download
@@ -199,8 +201,9 @@ EOF
 echo "==> release bundle: $OUT"
 ls -1 "$OUT" | sed 's/^/    /'
 echo
+PROJVER="$(tr -d '[:space:]' < "$ROOT/VERSION" 2>/dev/null || echo "$BASEVER")"
 echo "next: review NOTES.md, then"
-echo "  gh release create ${TAG} --repo rob-c/busybox-static \\"
-echo "      --title 'busybox ${BASEVER} (${SHA})' --notes-file '$OUT/NOTES.md' \\"
+echo "  gh release create v${PROJVER} --repo rob-c/busybox-static \\"
+echo "      --title 'busybox-static v${PROJVER} (upstream ${BASEVER} ${SHA})' --notes-file '$OUT/NOTES.md' \\"
 echo "      '$OUT'/*"
 echo "(stamp: $STAMP)"

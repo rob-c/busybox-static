@@ -75,13 +75,15 @@ ck "run -q -r 200 exact stdout" "hello" "$QOUT"
 TOUT="$("$BB" run -D "$PD" -t -r 200 -- "$BB" echo hello)"
 ck_not_re "run -t -r 200 omits pruned=0" '^pruned=' "$TOUT"
 
-# -t -r 2 when runs ARE pruned: emits pruned=N keep=2
+# -t -r 2 when runs ARE pruned: timeline stays clean (no stray pruned= line); plain text reports pruned=1 keep=2
 PD2="$TMP/prune-d2"
 mkdir -p "$PD2"
 "$BB" run -D "$PD2" -q -- "$BB" true >/dev/null
 "$BB" run -D "$PD2" -q -- "$BB" true >/dev/null
 TOUT2="$("$BB" run -D "$PD2" -t -r 2 -- "$BB" echo hi)"
-ck_re "run -t -r 2 prints pruned=1 keep=2 when pruned" '^pruned=1 keep=2$' "$TOUT2"
+ck_not_re "run -t -r 2 omits stray pruned= in timeline mode" '^pruned=' "$TOUT2"
+POUT2="$("$BB" run -D "$PD2" -r 2 -- "$BB" echo hi)"
+ck_re "run plain -r 2 prints pruned=1 keep=2 when pruned" '^pruned=1 keep=2$' "$POUT2"
 
 # -J -r 2 when runs ARE pruned: still 100% valid JSON (prune event JSON, no plain text)
 JOUT2="$("$BB" run -D "$PD2" -J -r 2 -- "$BB" echo hi)"

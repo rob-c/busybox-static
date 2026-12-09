@@ -1,0 +1,379 @@
+ash self-exec NOFORK: run our own APPLET_NOFORK applets in-process.
+
+CONFIG_FEATURE_SH_NOFORK=y now means something without FEATURE_SH_STANDALONE
+(which stays off, so PATH precedence, `type`, `command -v` and `hash` are
+untouched).  When a command resolves to *this* binary - the dist symlink farm on
+PATH, or an explicit `/path/to/busybox <applet>` - the applet runs without
+fork()/execve().  `sh loop 20x busybox true` drops from 106 ms to 4.9 ms.
+
+  * ash.c: cache (st_dev, st_ino) of our own executable once, remember
+    "this PATH hit is us" on both the hash slot and the returned cmdentry (the
+    stat is the one find_command already took, so a repeated command costs
+    nothing), and dispatch through run_nofork_applet() with stdin/stdout order
+    preserved, EPIPE flags cleared and environ swapped around the call.
+  * hush.c: guard its NOFORK branch with FEATURE_SH_STANDALONE, or enabling
+    NOFORK alone would make hush answer `echo`, `mkdir`, `uname` from itself and
+    shadow PATH.
+  * vfork_daemon_rexec.c: run_nofork_applet() sets applet_name from the
+    basename, as run_applet_no_and_exit() does after an exec, so a slash-path
+    dispatch reports "mkdir: ..." and `[ --help` still works.
+
+diff --git a/shell/ash.c b/shell/ash.c
+--- a/shell/ash.c
++++ b/shell/ash.c
+@@ -8933,6 +8933,9 @@
+ 	struct tblentry *next;  /* next entry in hash chain */
+ 	union param param;      /* definition of builtin function */
+ 	smallint cmdtype;       /* CMDxxx */
++#if ENABLE_FEATURE_SH_NOFORK && NUM_APPLETS > 1
++	smallint is_self;       /* the PATH hit is this very binary (see stat_is_self) */
++#endif
+ 	char rehash;            /* if set, cd done since entry created */
+ 	char cmdname[1];        /* name of command */
+ };
+@@ -8944,6 +8947,9 @@
+ 
+ struct cmdentry {
+ 	smallint cmdtype;       /* CMDxxx */
++#if ENABLE_FEATURE_SH_NOFORK && NUM_APPLETS > 1
++	smallint is_self;       /* command resolves to this binary */
++#endif
+ 	union param u;
+ };
+ 
+@@ -9190,7 +9196,70 @@
+ static int evalfun(struct funcnode *func, int argc, char **argv, int flags);
+ #endif
+ static void readcmdfile(char *name);
++
++#if ENABLE_FEATURE_SH_NOFORK && NUM_APPLETS > 1
++#if defined(__APPLE__)
++# include <mach-o/dyld.h>
++#endif
++/*
++ * Is a resolved executable this very binary?
++ *
++ * CONFIG_FEATURE_SH_STANDALONE is deliberately off: it would resolve `ls`,
++ * `grep`, `sed` ... to this binary ahead of whatever the user's PATH provides,
++ * which is not ours to change.  What we can do is notice when PATH *itself* led
++ * back to us - the dist/ symlink farm (`true -> busybox`) and an explicit
++ * `/path/to/busybox true` both qualify - and run an APPLET_NOFORK applet
++ * in-process.  One stat() identifies us, one more identifies the candidate, and
++ * find_command() already has the candidate's stat in hand, so a repeated PATH
++ * command costs nothing.
++ *
++ * stat() follows symlinks, so `/path/bin/true -> busybox` and `/path/busybox`
++ * share (st_dev, st_ino) exactly.
++ */
++static smallint self_id_state;  /* 0 = not yet known, 1 = known, -1 = unavailable */
++static dev_t self_dev;
++static ino_t self_ino;
++
++static void init_self_id(void)
++{
++	struct stat st;
++	int ok = -1;
++
++	if (self_id_state != 0)
++		return;
++#if defined(__APPLE__)
++	{
++		/* _NSGetExecutablePath gives the path the kernel launched; it may be a
++		 * symlink, which stat() then resolves, so this agrees with PATH hits. */
++		uint32_t sz = 0;
++		char *buf;
++
++		if (_NSGetExecutablePath(NULL, &sz) == 0 || sz > 0) {
++			buf = xmalloc(sz + 1);
++			if (_NSGetExecutablePath(buf, &sz) == 0)
++				ok = stat(buf, &st);
++			free(buf);
++		}
++	}
++#else
++	ok = stat("/proc/self/exe", &st);
++#endif
++	if (ok == 0) {
++		self_dev = st.st_dev;
++		self_ino = st.st_ino;
++		self_id_state = 1;
++	} else {
++		self_id_state = -1;
++	}
++}
+ 
++static int stat_is_self(const struct stat *st)
++{
++	init_self_id();
++	return self_id_state > 0 && st->st_dev == self_dev && st->st_ino == self_ino;
++}
++#endif /* ENABLE_FEATURE_SH_NOFORK && NUM_APPLETS > 1 */
++
+ /*
+  * Resolve a command name.  If you change this routine, you may have to
+  * change the shellexec routine as well.
+@@ -9208,6 +9277,9 @@
+ 	int updatetbl;
+ 	const struct builtincmd *bcmd;
+ 	int len;
++#if ENABLE_FEATURE_SH_NOFORK && NUM_APPLETS > 1
++	int is_self = 0;
++#endif
+ 
+ 	/* If name contains a slash, don't use PATH or hash table */
+ 	if (strchr(name, '/') != NULL) {
+@@ -9224,8 +9296,14 @@
+ 			}
+ 			if (!test_exec(/*name,*/ &statb))
+ 				goto absfail;
++#if ENABLE_FEATURE_SH_NOFORK && NUM_APPLETS > 1
++			is_self = stat_is_self(&statb);
++#endif
+ 		}
+ 		entry->cmdtype = CMDNORMAL;
++#if ENABLE_FEATURE_SH_NOFORK && NUM_APPLETS > 1
++		entry->is_self = is_self;
++#endif
+ 		return;
+ 	}
+ 
+@@ -9354,15 +9432,27 @@
+ 		if (!test_exec(/*fullname,*/ &statb))
+ 			continue;
+ 		TRACE(("searchexec \"%s\" returns \"%s\"\n", name, fullname));
++#if ENABLE_FEATURE_SH_NOFORK && NUM_APPLETS > 1
++		/* statb is already filled in above: identifying ourselves costs nothing,
++		 * so a 20-iteration loop of `true` does not stat anything at all after
++		 * the first pass. */
++		is_self = stat_is_self(&statb);
++#endif
+ 		if (!updatetbl) {
+ 			entry->cmdtype = CMDNORMAL;
+ 			entry->u.index = idx;
++#if ENABLE_FEATURE_SH_NOFORK && NUM_APPLETS > 1
++			entry->is_self = is_self;
++#endif
+ 			return;
+ 		}
+ 		INTOFF;
+ 		cmdp = cmdlookup(name, 1);
+ 		cmdp->cmdtype = CMDNORMAL;
+ 		cmdp->param.index = idx;
++#if ENABLE_FEATURE_SH_NOFORK && NUM_APPLETS > 1
++		cmdp->is_self = is_self;
++#endif
+ 		INTON;
+ 		goto success;
+ 	}
+@@ -9393,18 +9483,27 @@
+ 	if (!updatetbl) {
+ 		entry->cmdtype = CMDBUILTIN;
+ 		entry->u.cmd = bcmd;
++#if ENABLE_FEATURE_SH_NOFORK && NUM_APPLETS > 1
++		entry->is_self = 0;
++#endif
+ 		return;
+ 	}
+ 	INTOFF;
+ 	cmdp = cmdlookup(name, 1);
+ 	cmdp->cmdtype = CMDBUILTIN;
+ 	cmdp->param.cmd = bcmd;
++#if ENABLE_FEATURE_SH_NOFORK && NUM_APPLETS > 1
++	cmdp->is_self = 0;
++#endif
+ 	INTON;
+  success:
+ 	cmdp->rehash = 0;
+  success1:
+ 	entry->cmdtype = cmdp->cmdtype;
+ 	entry->u = cmdp->param;
++#if ENABLE_FEATURE_SH_NOFORK && NUM_APPLETS > 1
++	entry->is_self = cmdp->is_self;
++#endif
+ }
+ 
+ 
+@@ -11358,7 +11457,65 @@
+ 	 * as POSIX mandates */
+ 	return back_exitstatus;
+ }
++#if ENABLE_FEATURE_SH_NOFORK && NUM_APPLETS > 1
++/*
++ * If this command is one of our own NOFORK applets, return its number and the
++ * argv the applet should see; otherwise -1.
++ *
++ * Two ways in:
++ *   * PATH (or an explicit slash path) resolved to *this* binary - the dist/
++ *     symlink farm, or `/path/to/busybox true` where find_command() saw the
++ *     slash and took its path branch;
++ *   * a multi-call invocation whose basename is this binary, where the applet
++ *     name is argv[1].
++ * Bare `busybox` and `busybox --options` are deliberately not intercepted: they
++ * are the multiplexer, not an applet.
++ */
+ static int
++resolve_self_nofork(char **argv, const struct cmdentry *entry, char ***out_argv)
++{
++	const char *base;
++	int applet_no;
++
++# if ENABLE_FEATURE_SH_STANDALONE
++	/* the standalone encoding (-2 - applet_no), if that build has it */
++	applet_no = (-entry->u.index - 2);
++	if (applet_no >= 0) {
++		*out_argv = argv;
++		return APPLET_IS_NOFORK(applet_no) ? applet_no : -1;
++	}
++# endif
++
++	if (!entry->is_self) {
++		struct stat st;
++
++		/* Only a slash-containing argv[0] reached find_command()'s path
++		 * branch; a bare name that is not is_self came from PATH and is
++		 * somebody else's program. */
++		if (strchr(argv[0], '/') == NULL)
++			return -1;
++		if (stat(argv[0], &st) != 0 || !test_exec(/*argv[0],*/ &st) || !stat_is_self(&st))
++			return -1;
++	}
++
++	base = bb_basename(argv[0]);
++	if (is_prefixed_with(base, "busybox")) {
++		/* `busybox <applet> [args]`: the applet name is argv[1] */
++		if (!argv[1] || argv[1][0] == '-')
++			return -1;
++		applet_no = find_applet_by_name(argv[1]);
++		*out_argv = argv + 1;
++	} else {
++		applet_no = find_applet_by_name(base);
++		*out_argv = argv;
++	}
++	if (applet_no < 0 || !APPLET_IS_NOFORK(applet_no))
++		return -1;
++	return applet_no;
++}
++#endif /* ENABLE_FEATURE_SH_NOFORK && NUM_APPLETS > 1 */
++
++static int
+ evalcommand(union node *cmd, int flags)
+ {
+ 	static const struct builtincmd null_bltin = {
+@@ -11568,43 +11725,45 @@
+ 
+ 	default: {
+ 
+-#if ENABLE_FEATURE_SH_STANDALONE \
+- && ENABLE_FEATURE_SH_NOFORK \
+- && NUM_APPLETS > 1
+-/* (1) BUG: if variables are set, we need to fork, or save/restore them
+- *     around run_nofork_applet() call.
+- * (2) Should this check also be done in forkshell()?
+- *     (perhaps it should, so that "VAR=VAL nofork" at least avoids exec...)
+- */
+-		/* find_command() encodes applet_no as (-2 - applet_no) */
+-		int applet_no = (- cmdentry.u.index - 2);
+-		if (applet_no >= 0 && APPLET_IS_NOFORK(applet_no)) {
+-			char **sv_environ;
++#if ENABLE_FEATURE_SH_NOFORK && NUM_APPLETS > 1
++		/*
++		 * In-process dispatch for our own NOFORK applets.
++		 *
++		 * This is NOT the upstream FEATURE_SH_STANDALONE path: PATH precedence
++		 * and the command table are untouched (cmdtype stays CMDNORMAL, the
++		 * index stays the real PATH index), and only a command that resolves
++		 * to *this* binary is taken.  See resolve_self_nofork().
++		 *
++		 * Redirections are already applied: redirectsafe() ran above with
++		 * REDIR_PUSH, and `out:` pops them, so an applet writing to fd 1 or 2
++		 * writes where the script asked.  Signals cannot interrupt the applet
++		 * (INTOFF), which is why long-running or stdin-reading applets are not
++		 * marked NOFORK in the first place.
++		 */
++		{
++			char **nf_argv = argv;
++			int nf_applet = resolve_self_nofork(argv, &cmdentry, &nf_argv);
+ 
+-			INTOFF;
+-			sv_environ = environ;
+-			environ = listvars(VEXPORT, VUNSET, varlist.list, /*end:*/ NULL);
+-			/*
+-			 * Run <applet>_main().
+-			 * Signals (^C) can't interrupt here.
+-			 * Otherwise we can mangle stdio or malloc internal state.
+-			 * This makes applets which can run for a long time
+-			 * and/or wait for user input ineligible for NOFORK:
+-			 * for example, "yes" or "rm" (rm -i waits for input).
+-			 */
+-			exitstatus = run_nofork_applet(applet_no, argv);
+-			environ = sv_environ;
+-			/*
+-			 * Try enabling NOFORK for "yes" applet.
+-			 * ^C _will_ stop it (write returns EINTR),
+-			 * but this causes stdout FILE to be stuck
+-			 * and needing clearerr(). What if other applets
+-			 * also can get EINTRs? Do we need to switch
+-			 * our signals to SA_RESTART?
+-			 */
+-			/*clearerr(stdout);*/
+-			INTON;
+-			break;
++			if (nf_applet >= 0) {
++				char **sv_environ;
++
++				/* ash keeps its own stdout/stderr buffers; the applet writes
++				 * through stdio directly, so flush ours first to keep the
++				 * script's output order intact. */
++				flush_stdout_stderr();
++				INTOFF;
++				sv_environ = environ;
++				environ = listvars(VEXPORT, VUNSET, varlist.list, /*end:*/ NULL);
++				exitstatus = run_nofork_applet(nf_applet, nf_argv);
++				/* An applet that hit EPIPE (or any write error) leaves the
++				 * sticky error flag set on the shared stdio streams; clear it
++				 * or every later applet in this shell inherits the failure. */
++				clearerr(stdout);
++				clearerr(stderr);
++				environ = sv_environ;
++				INTON;
++				break;
++			}
+ 		}
+ #endif
+ 		/* Fork off a child process if necessary. */
+
+diff --git a/shell/hush.c b/shell/hush.c
+--- a/shell/hush.c
++++ b/shell/hush.c
+@@ -10169,7 +10169,12 @@
+ #endif
+ 			}
+ 		} else
+-		if (ENABLE_FEATURE_SH_NOFORK && NUM_APPLETS > 1) {
++		/* CONFIG_FEATURE_SH_NOFORK only means something together with
++		 * CONFIG_FEATURE_SH_STANDALONE: that is the option that lets a shell
++		 * resolve PATH to its own applets.  Without this guard, turning NOFORK
++		 * on would make hush answer `echo`, `mkdir`, `which`, `uname` ... from
++		 * itself and silently shadow whatever PATH actually offers. */
++		if (ENABLE_FEATURE_SH_STANDALONE && ENABLE_FEATURE_SH_NOFORK && NUM_APPLETS > 1) {
+ 			int n = find_applet_by_name(argv_expanded[0]);
+ 			if (n < 0 || !APPLET_IS_NOFORK(n))
+ 				goto must_fork;
+
+diff --git a/libbb/vfork_daemon_rexec.c b/libbb/vfork_daemon_rexec.c
+--- a/libbb/vfork_daemon_rexec.c
++++ b/libbb/vfork_daemon_rexec.c
+@@ -124,7 +124,12 @@
+ 		 * need argv untouched because they free argv[i]! */
+ 		char *tmp_argv[argc+1];
+ 		memcpy(tmp_argv, argv, (argc+1) * sizeof(tmp_argv[0]));
+-		applet_name = tmp_argv[0];
++		/* The basename, not the whole path: a NOFORK dispatch of
++		 * `/path/to/busybox mkdir ...` must report itself as "mkdir", exactly
++		 * as run_applet_no_and_exit() does after an exec.  Error messages and
++		 * the `[ --help` special case both key off this name. */
++		applet_name = bb_basename(tmp_argv[0]);
++		tmp_argv[0] = (char *)applet_name;
+ 
+ 		/* longjmp's (instead of returning) if --help is seen */
+ 		show_usage_if_dash_dash_help(applet_no, argv);

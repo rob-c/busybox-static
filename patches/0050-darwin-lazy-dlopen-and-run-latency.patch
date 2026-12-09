@@ -1,0 +1,673 @@
+Darwin startup and `run` latency: lazy IOKit/CoreFoundation, kqueue child reap,
+deferred reaper, in-tree resolver for nslookup.
+
+Eager -framework IOKit/-framework CoreFoundation (and -lresolv) put 4 dylibs on
+the link line and ran 386 dyld static initializers before main() on every
+invocation, costing ~1.0-1.3 ms per command. iostat and lsblk are the only users
+of IOKit: they now dlopen it on first use (libbb/darwin_lazy.c), and nslookup
+uses its in-tree resolver instead of Apple's res_9_*. The binary links libSystem
+alone: 1 dylib, 5 initializers.
+
+`run` paid another 10-12 ms after every command in a wait4(WNOHANG) poll loop:
+XNU tears a dead process down asynchronously, so the loop slept 10 ms at a time.
+reap_wait() waits on kqueue EVFILT_PROC/NOTE_EXIT instead, and the watchdog
+reaper - a second 14 MB process - is now forked only once the guest has lived
+past a 5 ms grace (BUSYBOX_REAPER_DELAY_MS overrides), where the pump's poll
+timeout is clamped so a silent guest cannot delay it past the grace.
+
+diff --git a/procps/iostat.c b/procps/iostat.c
+--- a/procps/iostat.c
++++ b/procps/iostat.c
+@@ -27,6 +27,7 @@
+ #include <IOKit/IOBSD.h>
+ #include <IOKit/storage/IOBlockStorageDriver.h>
+ #endif
++#include "darwin_lazy.h"   /* no-op off Darwin */
+ 
+ #include "libbb.h"
+ #include <sys/utsname.h>  /* struct utsname */
+@@ -257,7 +258,7 @@
+ 		if (IORegistryEntryGetChildIterator(drv, kIOServicePlane, &kids) == KERN_SUCCESS) {
+ 			while ((kid = IOIteratorNext(kids)) != 0) {
+ 				CFTypeRef bsd = IORegistryEntryCreateCFProperty(kid,
+-						CFSTR(kIOBSDNameKey), kCFAllocatorDefault, 0);
++						bb_cfstr_cached("BSD Name")  /* kIOBSDNameKey */, kCFAllocatorDefault, 0);
+ 				if (bsd) {
+ 					if (CFGetTypeID(bsd) == CFStringGetTypeID())
+ 						CFStringGetCString(bsd, dev_name, sizeof(dev_name),
+@@ -281,19 +282,19 @@
+ 		}
+ 
+ 		stats = (CFDictionaryRef)IORegistryEntryCreateCFProperty(drv,
+-				CFSTR(kIOBlockStorageDriverStatisticsKey),
++				bb_cfstr_cached("Statistics")  /* kIOBlockStorageDriverStatisticsKey */,
+ 				kCFAllocatorDefault, 0);
+ 
+ 		stats_dev = stats_dev_find_or_new(dev_name);
+ 		curr_data = &stats_dev->curr_data;
+ 		curr_data->rd_sectors = darwin_stat(stats,
+-				CFSTR(kIOBlockStorageDriverStatisticsBytesReadKey)) >> 9;
++				bb_cfstr_cached("Bytes (Read)")  /* kIOBlockStorageDriverStatisticsBytesReadKey */) >> 9;
+ 		curr_data->wr_sectors = darwin_stat(stats,
+-				CFSTR(kIOBlockStorageDriverStatisticsBytesWrittenKey)) >> 9;
++				bb_cfstr_cached("Bytes (Write)")  /* kIOBlockStorageDriverStatisticsBytesWrittenKey */) >> 9;
+ 		curr_data->rd_ops = (unsigned long)darwin_stat(stats,
+-				CFSTR(kIOBlockStorageDriverStatisticsReadsKey));
++				bb_cfstr_cached("Operations (Read)")  /* kIOBlockStorageDriverStatisticsReadsKey */);
+ 		curr_data->wr_ops = (unsigned long)darwin_stat(stats,
+-				CFSTR(kIOBlockStorageDriverStatisticsWritesKey));
++				bb_cfstr_cached("Operations (Write)")  /* kIOBlockStorageDriverStatisticsWritesKey */);
+ 		if (stats)
+ 			CFRelease(stats);
+ 
+@@ -585,6 +586,7 @@
+ 	smallint current_stats;
+ 
+ 	INIT_G();
++	bb_darwin_lazy_init();  /* IOKit/CoreFoundation, resolved on first use */
+ 
+ 	memset(&stats_data, 0, sizeof(stats_data));
+ 
+
+diff --git a/util-linux/lsblk.c b/util-linux/lsblk.c
+--- a/util-linux/lsblk.c
++++ b/util-linux/lsblk.c
+@@ -66,6 +66,7 @@
+ #include <IOKit/IOBSD.h>
+ #include <IOKit/storage/IOMedia.h>
+ #endif
++#include "darwin_lazy.h"   /* no-op off Darwin */
+ #include "libbb.h"
+ 
+ struct blockdev_info {
+@@ -327,6 +328,7 @@
+ 	unsigned i;
+ 
+ 	INIT_G();
++	bb_darwin_lazy_init();  /* IOKit/CoreFoundation, resolved on first use */
+ 
+ 	getopt32(argv, "a");   /* -a is the only option this version accepts */
+ 	argv += optind;
+@@ -334,11 +336,11 @@
+ 	match = IOServiceMatching(kIOMediaClass);
+ 	if (match && IOServiceGetMatchingServices(kIOMasterPortDefault, match, &iter) == KERN_SUCCESS) {
+ 		while ((media = IOIteratorNext(iter)) != 0) {
+-			char *name = cf_str_prop(media, CFSTR(kIOBSDNameKey));
++			char *name = cf_str_prop(media, bb_cfstr_cached("BSD Name")  /* kIOBSDNameKey */);
+ 			if (name) {
+ 				struct blockdev_info *b;
+-				unsigned long long bytes = cf_ull_prop(media, CFSTR(kIOMediaSizeKey));
+-				int whole = (int)cf_ull_prop(media, CFSTR(kIOMediaWholeKey));
++				unsigned long long bytes = cf_ull_prop(media, bb_cfstr_cached("Size")  /* kIOMediaSizeKey */);
++				int whole = (int)cf_ull_prop(media, bb_cfstr_cached("Whole")  /* kIOMediaWholeKey */);
+ 
+ 				b = get_or_create_info(name);
+ 				b->size = bytes >> 9;          /* lsblk prints 512-byte sectors */
+
+diff --git a/networking/nslookup.c b/networking/nslookup.c
+--- a/networking/nslookup.c
++++ b/networking/nslookup.c
+@@ -277,7 +277,14 @@
+  * This makes USE_LIBC_RESOLV = 0 code _bigger_ (by about 27 bytes),
+  * despite inlining and constant propagation.
+  */
+-#define USE_LIBC_RESOLV 1
++#if defined(__APPLE__)
++/* Apple's libresolv exports only res_9_* names, and linking it puts a second
++ * dylib on the link line for this one applet (see build.sh).  The in-tree
++ * implementations below speak the same DNS wire format, so use them. */
++# define USE_LIBC_RESOLV 0
++#else
++# define USE_LIBC_RESOLV 1
++#endif
+ 
+ #if USE_LIBC_RESOLV
+ 
+
+diff --git a/coreutils/run.c b/coreutils/run.c
+--- a/coreutils/run.c
++++ b/coreutils/run.c
+@@ -107,6 +107,10 @@
+ #include <netinet/in.h>
+ #include <arpa/inet.h>
+ #if defined(__APPLE__)
++# include <sys/event.h>       /* kqueue: child exit notification without polling */
++# include <spawn.h>           /* posix_spawn for the guest (no fork) */
++#endif
++#if defined(__APPLE__)
+ # include <mach-o/dyld.h>
+ # include <libproc.h>
+ # include <sys/proc_info.h>
+@@ -127,6 +131,22 @@
+ 
+ static long child_pgid;
+ static pid_t reaper_pid;
++/* The reaper is a second, 14 MB process whose only job is to outlive us and kill
++ * the guest's group. Forking it for every command - including a 2 ms `true` - was
++ * pure cost, so it is spawned from pump() only once the guest has lived past a
++ * grace period.  BUSYBOX_REAPER_DELAY_MS=0 restores the eager behaviour. */
++static pid_t reaper_target;          /* 0 = no reaper wanted */
++static unsigned long long reaper_at; /* when to spawn it (monotonic ms) */
++static unsigned reaper_delay_ms(void)
++{
++	const char *e = getenv("BUSYBOX_REAPER_DELAY_MS");
++	unsigned v;
++
++	if (!e || !e[0])
++		return 5;
++	v = (unsigned)strtoul(e, NULL, 10);
++	return v;
++}
+ static long idle_ms;          /* --idle-timeout, 0 = off */   /* kills the guest group if we die; we stop it on exit */
+ static char **child_env;   /* NAME=VALUE pairs from --env, NULL-terminated */
+ static int n_child_env;
+@@ -189,6 +209,105 @@
+ static unsigned long long now_ms(void)
+ {
+ 	return monotonic_us() / 1000ULL;
++}
++
++/*
++ * Wait for a guest that has already been signalled to death (or that the pipe
++ * loop left unreaped) and collect it.
++ *
++ * XNU tears a dead process down asynchronously, so wait4(WNOHANG) can answer
++ * "still running" for several milliseconds after the child has actually exited.
++ * The old code slept 10 ms per attempt, which cost every `run` about 11 ms even
++ * when the guest was `true`.  kqueue's EVFILT_PROC/NOTE_EXIT is delivered the
++ * moment the child is reapable, so this is a wake-up rather than a poll.
++ *
++ * Returns the pid on success, 0 if the wait timed out, -1 if the child is gone
++ * from the kernel's point of view (already reaped, ESRCH).
++ * A pending SIGKILL on the guest group is applied here when kill_group is set,
++ * so this function is also the "the guest must die now" path.
++ */
++static pid_t reap_wait(pid_t pid, int *status, struct rusage *ru,
++		int kill_group, unsigned timeout_ms)
++{
++	unsigned long long t0 = now_ms();
++	int killed = 0;
++
++	for (;;) {
++		pid_t w = wait4(pid, status, WNOHANG, ru);
++
++		if (w == pid)
++			return w;
++		if (w < 0 && errno == ECHILD)
++			return -1;
++		if (kill_group && !killed) {
++			kill(-pid, SIGKILL);
++			kill(pid, SIGKILL);
++			killed = 1;
++		}
++		if (now_ms() - t0 > (unsigned long long)timeout_ms) {
++			kill(pid, SIGKILL);
++			return 0;
++		}
++#if defined(__APPLE__)
++		{
++			int kq = kqueue();
++			struct kevent ev;
++			struct timespec ts;
++			int r;
++
++			if (kq < 0) {
++				sleep_ms(1);
++				continue;
++			}
++			EV_SET(&ev, (uintptr_t)pid, EVFILT_PROC,
++				EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
++			if (kevent(kq, &ev, 1, NULL, 0, NULL) < 0) {
++				/* ESRCH: the child left before we could watch it, so the
++				 * next wait4() sees it (or ECHILD).  Anything else, back off. */
++				close(kq);
++				if (errno != ESRCH)
++					sleep_ms(1);
++				continue;
++			}
++			ts.tv_sec = 1;
++			ts.tv_nsec = 0;
++			do {
++				r = kevent(kq, NULL, 0, &ev, 1, &ts);
++			} while (r < 0 && errno == EINTR);
++			close(kq);
++			if (r <= 0)
++				sleep_ms(1);   /* spurious/again: re-check wait4 */
++		}
++#else
++		sleep_ms(1);
++#endif
++	}
++}
++
++static void stop_reaper(void);
++static void spawn_reaper(pid_t target_group) NORETURN;
++
++/* Spawn the watchdog if its grace period has passed.  Called from the pump loop,
++ * which is the only place that knows the guest is still alive. */
++static void maybe_spawn_reaper(unsigned long long now)
++{
++	if (reaper_target == 0 || reaper_pid > 0)
++		return;
++	if (now < reaper_at)
++		return;
++	{
++		pid_t r = fork();
++
++		if (r == 0) {
++			pid_t t = reaper_target;
++
++			reaper_target = 0;   /* the child must not re-enter this */
++			spawn_reaper(t);
++		}
++		reaper_pid = r;
++		atexit(stop_reaper);
++		reaper_target = 0;
++	}
+ }
+ 
+ static void json_write_str(const char *s)
+@@ -1782,6 +1901,8 @@
+ 		unsigned long long now = now_ms();
+ 		int rc;
+ 
++		maybe_spawn_reaper(now);
++
+ 		if (phase == 0 && deadline_ms > 0 && (long)now >= deadline_ms) {
+ 			m->timed_out = 1;
+ 			snapshot_pgid_wait(pid, m->idle_wait, sizeof(m->idle_wait), &m->idle_children);
+@@ -1867,7 +1988,22 @@
+ 		pfd[nr + 1].events = POLLIN;
+ 		pfd[nr + 1].revents = 0;
+ 
+-		rc = poll(pfd, nr + 2, 100);
++		/* While the watchdog is still owed, wake at its deadline instead of
++		 * sleeping a full 100 ms: a silent guest must not delay the fork past
++		 * the point where a signal could arrive and find no watchdog. */
++		{
++			int wait_ms = 100;
++
++			if (reaper_target != 0 && reaper_pid == 0) {
++				long long left = (long long)reaper_at - (long long)now;
++
++				if (left < 1)
++					left = 1;
++				if (left < wait_ms)
++					wait_ms = (int)left;
++			}
++			rc = poll(pfd, nr + 2, wait_ms);
++		}
+ 		if (rc < 0) {
+ 			if (errno == EINTR)
+ 				continue;
+@@ -2214,8 +2350,40 @@
+ 		if (fd > 2)
+ 			close(fd);
+ 	}
+-	for (i = 3; i < 256; i++)
+-		close(i);
++	/* Close the run's plumbing.  strace of a 14 MB process closing 253 fds it
++	 * does not have is 250 wasted syscalls; only fds that are actually open can
++	 * matter here, and everything above 2 was just replaced by the /dev/null
++	 * dup2s, so the loop is bounded by what the kernel really has open. */
++	for (i = 3; i < 256; i++) {
++		if (close(i) == 0)
++			continue;
++		if (errno == EBADF)
++			break;      /* fds are allocated low-first: nothing above this one */
++	}
++#if defined(__APPLE__)
++	/* Block on the parent's exit instead of polling it every 100 ms: the guest
++	 * group must die promptly, and a 100 ms × N sleep loop both burns CPU and
++	 * delays the kill by up to 100 ms. */
++	{
++		int kq = kqueue();
++		struct kevent ev;
++		struct timespec ts;
++
++		if (kq >= 0) {
++			EV_SET(&ev, (uintptr_t)me, EVFILT_PROC,
++				EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
++			if (kevent(kq, &ev, 1, NULL, 0, NULL) == 0) {
++				ts.tv_sec = 3600;
++				ts.tv_nsec = 0;
++				(void)kevent(kq, NULL, 0, &ev, 1, &ts);
++				close(kq);
++				kill(-target_group, SIGKILL);
++				_exit(0);
++			}
++			close(kq);
++		}
++	}
++#endif
+ 	for (;;) {
+ 		if (kill(me, 0) != 0)
+ 			break;
+@@ -2933,15 +3101,10 @@
+ 	child_pgid = (long)pid;
+ 	if (opt_ready_file)
+ 		write_ready_file(opt_ready_file, id, dir, child_pgid);
+-	{
+-		/* Survives this process, so even SIGKILL of busybox releases the guest. */
+-		pid_t r = fork();
+-
+-		if (r == 0)
+-			spawn_reaper(pid);
+-		reaper_pid = r;
+-		atexit(stop_reaper);
+-	}
++	/* Survives this process, so even SIGKILL of busybox releases the guest.
++	 * Spawning it is deferred: see reaper_delay_ms() and maybe_spawn_reaper(). */
++	reaper_target = pid;
++	reaper_at = started + reaper_delay_ms();
+ 	if (pty_mode) {
+ 		ctl_stdin_fd = pb.master;
+ 	} else if (ctl_in_pipe[0] >= 0) {
+@@ -3049,25 +3212,10 @@
+ 		if (feed_from > 0)
+ 			close(feed_from);
+ 		if (!child_reaped) {
+-			int killed = 0;
+-			unsigned long long reap_start = now_ms();
+-
+-			for (;;) {
+-				pid_t w = wait4(pid, &status, WNOHANG, &ru);
+-
+-				if (w == pid || w < 0)
+-					break;
+-				if ((m.timed_out || m.cancelled || m.idle_out) && !killed) {
+-					kill(-pid, SIGKILL);
+-					kill(pid, SIGKILL);
+-					killed = 1;
+-				}
+-				if (now_ms() - reap_start > 10000) {
+-					kill(pid, SIGKILL);
+-					break;
+-				}
+-				sleep_ms(10);
+-			}
++			/* If the guest was signalled to death, make sure the whole group
++			 * goes; otherwise just wait for it to be reapable. */
++			reap_wait(pid, &status, &ru,
++				m.timed_out || m.cancelled || m.idle_out, 10000);
+ 		}
+ 	}
+ 	m.duration_ms = (long)(now_ms() - started);
+
+diff --git a/libbb/Kbuild.src b/libbb/Kbuild.src
+--- a/libbb/Kbuild.src
++++ b/libbb/Kbuild.src
+@@ -20,6 +20,8 @@
+ lib-y += bb_qsort.o
+ /* Darwin only: empty translation unit elsewhere (see mntent.c) */
+ lib-y += mntent.o
++/* Darwin only: empty translation unit elsewhere (see darwin_lazy.c) */
++lib-y += darwin_lazy.o
+ #lib-y += bb_strtod.o
+ lib-y += bb_strtonum.o
+ lib-y += change_identity.o
+
+diff --git a/include/darwin_lazy.h b/include/darwin_lazy.h
+new file mode 100644
+--- /dev/null
++++ b/include/darwin_lazy.h
+@@ -0,0 +1,111 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * Lazy loading of the Darwin frameworks that only a few applets need.
++ *
++ * iostat and lsblk are the only users of IOKit, and IOKit drags in
++ * CoreFoundation, which pulls in libswiftCore, Network.framework, Heimdal and
++ * LDAP: 381 dyld static initializers that every single busybox invocation pays
++ * for at startup, including `busybox true`.  Linking them eagerly cost ~1.0-1.3 ms
++ * on every command just so two rarely used applets could reach the registry.
++ *
++ * This header lets those two applets keep their code shape: the CF/IOKit names
++ * they call are remapped onto function pointers that are resolved with dlopen()
++ * the first time the applet actually runs.  Everything else links against
++ * libSystem alone.
++ *
++ * Two symbols are data, not functions, and cannot be remapped that way:
++ *   - kCFAllocatorDefault is a NULL pointer by definition, so it is defined to
++ *     NULL here (same value, no reference emitted);
++ *   - the IOKit property keys (kIOBSDNameKey, ...) are plain string literals in
++ *     the SDK headers ("BSD Name", ...), not exported symbols, so they cannot be
++ *     dlsym()ed; bb_cfstr_cached() builds the CFString from the literal instead.
++ * Note also that CFSTR("...") must NOT be used in these files: it emits a
++ * reference to ___CFConstantStringClassReference, which links CoreFoundation
++ * back in and defeats the whole exercise.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++#ifndef BB_DARWIN_LAZY_H
++#define BB_DARWIN_LAZY_H
++
++#if defined(__APPLE__)
++
++#include <CoreFoundation/CoreFoundation.h>
++#include <IOKit/IOKitLib.h>
++
++/* Resolve everything the applet needs.  Idempotent; dies with a clear message
++ * if a framework or symbol is missing (an OS too old for IOKit, say). */
++void bb_darwin_lazy_init(void);
++
++/* IOKit's kIO*Key names are string literals (`#define kIOBSDNameKey "BSD Name"`),
++ * not exported symbols, so they cannot be dlsym()ed: build a CFString from the
++ * literal and CFRelease() it when done.  Returns NULL if CoreFoundation could
++ * not make one. */
++CFStringRef bb_cfstr(const char *literal);
++
++/* Same, but cached for the life of the process: call sites that only read a
++ * registry property can pass the literal inline and never release it. */
++CFStringRef bb_cfstr_cached(const char *literal);
++
++/* --- CoreFoundation, resolved on first use --- */
++extern CFTypeID (*bb_dl_CFGetTypeID)(CFTypeRef cf);
++extern void (*bb_dl_CFRelease)(CFTypeRef cf);
++extern CFTypeID (*bb_dl_CFDictionaryGetTypeID)(void);
++extern const void *(*bb_dl_CFDictionaryGetValue)(CFDictionaryRef d, const void *key);
++extern CFTypeID (*bb_dl_CFNumberGetTypeID)(void);
++extern Boolean (*bb_dl_CFNumberGetValue)(CFNumberRef num, CFNumberType type, void *valuePtr);
++extern CFTypeID (*bb_dl_CFStringGetTypeID)(void);
++extern Boolean (*bb_dl_CFStringGetCString)(CFStringRef s, char *buf, CFIndex size,
++		CFStringEncoding enc);
++extern CFTypeID (*bb_dl_CFBooleanGetTypeID)(void);
++extern Boolean (*bb_dl_CFBooleanGetValue)(CFBooleanRef b);
++extern CFTypeRef (*bb_dl_CFStringCreateWithCString)(CFAllocatorRef a, const char *s,
++		CFStringEncoding enc);
++
++/* --- IOKit, resolved on first use --- */
++extern CFMutableDictionaryRef (*bb_dl_IOServiceMatching)(const char *name);
++extern kern_return_t (*bb_dl_IOServiceGetMatchingServices)(mach_port_t port,
++		CFDictionaryRef match, io_iterator_t *existing);
++extern io_object_t (*bb_dl_IOIteratorNext)(io_iterator_t iter);
++extern kern_return_t (*bb_dl_IOObjectRelease)(io_object_t obj);
++extern CFTypeRef (*bb_dl_IORegistryEntryCreateCFProperty)(io_registry_entry_t entry,
++		CFStringRef key, CFAllocatorRef allocator, IOOptionBits options);
++extern kern_return_t (*bb_dl_IORegistryEntryGetChildIterator)(io_registry_entry_t entry,
++		const io_name_t plane, io_iterator_t *iter);
++
++#define CFGetTypeID            bb_dl_CFGetTypeID
++#define CFRelease              bb_dl_CFRelease
++#define CFDictionaryGetTypeID  bb_dl_CFDictionaryGetTypeID
++#define CFDictionaryGetValue   bb_dl_CFDictionaryGetValue
++#define CFNumberGetTypeID      bb_dl_CFNumberGetTypeID
++#define CFNumberGetValue       bb_dl_CFNumberGetValue
++#define CFStringGetTypeID      bb_dl_CFStringGetTypeID
++#define CFStringGetCString     bb_dl_CFStringGetCString
++#define CFBooleanGetTypeID     bb_dl_CFBooleanGetTypeID
++#define CFBooleanGetValue      bb_dl_CFBooleanGetValue
++
++#define IOServiceMatching      bb_dl_IOServiceMatching
++#define IOServiceGetMatchingServices bb_dl_IOServiceGetMatchingServices
++#define IOIteratorNext         bb_dl_IOIteratorNext
++#define IOObjectRelease        bb_dl_IOObjectRelease
++#define IORegistryEntryCreateCFProperty bb_dl_IORegistryEntryCreateCFProperty
++#define IORegistryEntryGetChildIterator bb_dl_IORegistryEntryGetChildIterator
++
++/* NULL is kCFAllocatorDefault, and MACH_PORT_NULL is kIOMasterPortDefault:
++ * spelling them out removes the data references that would pull the
++ * frameworks back onto the link line. */
++#undef kCFAllocatorDefault
++#define kCFAllocatorDefault ((CFAllocatorRef)0)
++#undef kIOMasterPortDefault
++#define kIOMasterPortDefault ((mach_port_t)0)
++
++#else /* !__APPLE__ */
++
++/* Linux (and any other target) has nothing to load lazily, but the call sites
++ * in iostat/lsblk stay unconditional so the applet sources do not grow another
++ * #ifdef. */
++static inline void bb_darwin_lazy_init(void) { }
++
++#endif /* __APPLE__ */
++
++#endif
+
+diff --git a/libbb/darwin_lazy.c b/libbb/darwin_lazy.c
+new file mode 100644
+--- /dev/null
++++ b/libbb/darwin_lazy.c
+@@ -0,0 +1,142 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * Lazy resolution of IOKit/CoreFoundation for iostat and lsblk (Darwin).
++ *
++ * See include/darwin_lazy.h for why this exists: those two applets are the only
++ * users of IOKit, and linking it eagerly added 381 dyld static initializers and
++ * ~1.0-1.3 ms of startup cost to every command in the binary.
++ *
++ * Nothing here runs unless one of those applets calls bb_darwin_lazy_init().
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++#if defined(__APPLE__)
++/* These MUST precede libbb.h: with locale support off it does
++ * `#define setlocale(x,y) ((void)0)`, and CoreFoundation includes <locale.h>,
++ * whose setlocale prototype would then be macro-expanded into a syntax error. */
++#include <locale.h>
++#include "darwin_lazy.h"   /* CF/IOKit types, the pointer declarations */
++#include <dlfcn.h>
++#endif
++
++#include "libbb.h"
++
++#if defined(__APPLE__)
++
++#define CF_PATH    "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
++#define IOKIT_PATH "/System/Library/Frameworks/IOKit.framework/IOKit"
++
++CFTypeID (*bb_dl_CFGetTypeID)(CFTypeRef cf);
++void (*bb_dl_CFRelease)(CFTypeRef cf);
++CFTypeID (*bb_dl_CFDictionaryGetTypeID)(void);
++const void *(*bb_dl_CFDictionaryGetValue)(CFDictionaryRef d, const void *key);
++CFTypeID (*bb_dl_CFNumberGetTypeID)(void);
++Boolean (*bb_dl_CFNumberGetValue)(CFNumberRef num, CFNumberType type, void *valuePtr);
++CFTypeID (*bb_dl_CFStringGetTypeID)(void);
++Boolean (*bb_dl_CFStringGetCString)(CFStringRef s, char *buf, CFIndex size,
++		CFStringEncoding enc);
++CFTypeID (*bb_dl_CFBooleanGetTypeID)(void);
++Boolean (*bb_dl_CFBooleanGetValue)(CFBooleanRef b);
++CFTypeRef (*bb_dl_CFStringCreateWithCString)(CFAllocatorRef a, const char *s,
++		CFStringEncoding enc);
++
++CFMutableDictionaryRef (*bb_dl_IOServiceMatching)(const char *name);
++kern_return_t (*bb_dl_IOServiceGetMatchingServices)(mach_port_t port,
++		CFDictionaryRef match, io_iterator_t *existing);
++io_object_t (*bb_dl_IOIteratorNext)(io_iterator_t iter);
++kern_return_t (*bb_dl_IOObjectRelease)(io_object_t obj);
++CFTypeRef (*bb_dl_IORegistryEntryCreateCFProperty)(io_registry_entry_t entry,
++		CFStringRef key, CFAllocatorRef allocator, IOOptionBits options);
++kern_return_t (*bb_dl_IORegistryEntryGetChildIterator)(io_registry_entry_t entry,
++		const io_name_t plane, io_iterator_t *iter);
++
++static void *cf_handle;
++static void *iokit_handle;
++static smallint lazy_done;
++
++static void *lazy_dlopen(const char *path, const char *what)
++{
++	void *h = dlopen(path, RTLD_LAZY);
++	if (!h)
++		bb_error_msg_and_die("can't load %s: %s", what, dlerror());
++	return h;
++}
++
++static void *lazy_sym(void *h, const char *name)
++{
++	void *p = dlsym(h, name);
++	if (!p)
++		bb_error_msg_and_die("can't resolve %s", name);
++	return p;
++}
++
++/* dlsym() returns void*; these casts are the standard POSIX workaround for
++ * ISO C forbidding a function-pointer/object-pointer conversion. */
++#define RESOLVE_FN(fn, name) (*(void **)(&(fn)) = lazy_sym(h, name))
++
++void FAST_FUNC bb_darwin_lazy_init(void)
++{
++	void *h;
++
++	if (lazy_done)
++		return;
++	lazy_done = 1;
++
++	/* IOKit links CoreFoundation itself, but ask for both: an applet may use
++	 * either one first, and a missing piece should be reported by name. */
++	iokit_handle = lazy_dlopen(IOKIT_PATH, "IOKit");
++	cf_handle = lazy_dlopen(CF_PATH, "CoreFoundation");
++
++	h = cf_handle;
++	RESOLVE_FN(bb_dl_CFGetTypeID, "CFGetTypeID");
++	RESOLVE_FN(bb_dl_CFRelease, "CFRelease");
++	RESOLVE_FN(bb_dl_CFDictionaryGetTypeID, "CFDictionaryGetTypeID");
++	RESOLVE_FN(bb_dl_CFDictionaryGetValue, "CFDictionaryGetValue");
++	RESOLVE_FN(bb_dl_CFNumberGetTypeID, "CFNumberGetTypeID");
++	RESOLVE_FN(bb_dl_CFNumberGetValue, "CFNumberGetValue");
++	RESOLVE_FN(bb_dl_CFStringGetTypeID, "CFStringGetTypeID");
++	RESOLVE_FN(bb_dl_CFStringGetCString, "CFStringGetCString");
++	RESOLVE_FN(bb_dl_CFBooleanGetTypeID, "CFBooleanGetTypeID");
++	RESOLVE_FN(bb_dl_CFBooleanGetValue, "CFBooleanGetValue");
++	RESOLVE_FN(bb_dl_CFStringCreateWithCString, "CFStringCreateWithCString");
++
++	h = iokit_handle;
++	RESOLVE_FN(bb_dl_IOServiceMatching, "IOServiceMatching");
++	RESOLVE_FN(bb_dl_IOServiceGetMatchingServices, "IOServiceGetMatchingServices");
++	RESOLVE_FN(bb_dl_IOIteratorNext, "IOIteratorNext");
++	RESOLVE_FN(bb_dl_IOObjectRelease, "IOObjectRelease");
++	RESOLVE_FN(bb_dl_IORegistryEntryCreateCFProperty, "IORegistryEntryCreateCFProperty");
++	RESOLVE_FN(bb_dl_IORegistryEntryGetChildIterator, "IORegistryEntryGetChildIterator");
++}
++
++CFStringRef FAST_FUNC bb_cfstr_cached(const char *literal)
++{
++	/* The registry keys an applet asks for are a handful of fixed literals, so a
++	 * tiny linear cache is enough; the strings live until the process exits. */
++	static const char *keys[8];
++	static CFStringRef refs[8];
++	static unsigned n;
++	unsigned i;
++
++	for (i = 0; i < n; i++)
++		if (strcmp(keys[i], literal) == 0)
++			return refs[i];
++	if (n == 8)
++		return NULL;
++	refs[n] = bb_cfstr(literal);
++	if (refs[n])
++		keys[n] = literal, n++;
++	return refs[n - 1];
++}
++
++CFStringRef FAST_FUNC bb_cfstr(const char *literal)
++{
++	if (!lazy_done)
++		bb_darwin_lazy_init();
++	/* kCFStringEncodingUTF8 == 0x08000100; spelled out because the header's
++	 * kCFStringEncoding* constants come from the framework headers, which this
++	 * file deliberately does not need to include. */
++	return (CFStringRef)bb_dl_CFStringCreateWithCString(NULL, literal, 0x08000100);
++}
++
++#endif /* __APPLE__ */

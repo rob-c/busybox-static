@@ -1,0 +1,262 @@
+--- a/coreutils/run.c
++++ b/coreutils/run.c
+@@ -1348,7 +1348,8 @@
+ 			continue;
+ 		if (proc_pid_rusage(pids[i], RUSAGE_INFO_V2, (rusage_info_t *)&ri) != 0)
+ 			continue;   /* gone since the listing, or not ours */
+-		total += ri.ri_user_time + ri.ri_system_time;
++		total += ri.ri_user_time + ri.ri_system_time
++			+ ri.ri_child_user_time + ri.ri_child_system_time;
+ 	}
+ 	/* mach time units -> ns -> ms */
+ 	return (long long)(total * tb.numer / tb.denom / 1000000ULL);
+@@ -1368,6 +1369,7 @@
+ 		char path[64], line[1024], *p;
+ 		int fd, n, pgrp = 0;
+ 		unsigned long long ut = 0, st = 0;
++		long long cut = 0, cst = 0;
+ 
+ 		if (!isdigit((unsigned char)de->d_name[0]))
+ 			continue;
+@@ -1381,17 +1383,18 @@
+ 			continue;
+ 		line[n] = '\0';
+ 		/* "pid (comm) state ppid pgrp session tty tpgid flags minflt cminflt
+-		 * majflt cmajflt utime stime ...": comm may hold spaces and parens,
+-		 * so count fields from the last ')'. */
++		 * majflt cmajflt utime stime cutime cstime ...": comm may hold spaces
++		 * and parens, so count fields from the last ')'. */
+ 		p = strrchr(line, ')');
+ 		if (!p)
+ 			continue;
+-		if (sscanf(p + 1, " %*c %*d %d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu",
+-				&pgrp, &ut, &st) != 3)
++		if (sscanf(p + 1, " %*c %*d %d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu %lld %lld",
++				&pgrp, &ut, &st, &cut, &cst) < 3)
+ 			continue;
+ 		if (pgrp != (int)pgid)
+ 			continue;
+-		ticks += ut + st;
++		ticks += ut + st + (cut > 0 ? (unsigned long long)cut : 0)
++				+ (cst > 0 ? (unsigned long long)cst : 0);
+ 		seen = 1;
+ 	}
+ 	closedir(dir);
+@@ -1790,25 +1793,30 @@
+ 		if (idle_ms > 0 && last_data == 0)
+ 			last_data = now;   /* silence counts from the start, not from data */
+ 		if (phase == 0 && idle_ms > 0) {
+-			/* Work counts as activity too. The group's CPU time is sampled a few
+-			 * times per idle window (never more than about once a second), and a
+-			 * step of at least 2% of one core since the last sample means the
+-			 * guest is computing, however quiet it is: the silence starts over. */
++			/* Work counts as activity too. Wait until the guest has been silent
++			 * for at least one sample interval (every = clamp(idle_ms/4, 250, 5000))
++			 * before taking a CPU baseline (skipping t=0 child startup/execve CPU),
++			 * and only reset the silence deadline and increment idle_cpu_resets when
++			 * silence has reached half the idle window and CPU advanced by >= 2%. */
+ 			unsigned long long every = (unsigned long long)idle_ms / 4;
++			unsigned long long silent = now - last_data;
+ 
+ 			if (every < 250)
+ 				every = 250;
+ 			if (every > 5000)
+ 				every = 5000;
+-			if (cpu_seen_at == 0 || now - cpu_seen_at >= every) {
++			if (silent >= every && (cpu_seen_at == 0 || now - cpu_seen_at >= every)) {
+ 				long long cpu = group_cpu_ms(pid);
+-				long long need = (long long)(now - cpu_seen_at) / 50;
+ 
+-				if (need < 10)
+-					need = 10;
+-				if (cpu_seen_at != 0 && cpu >= 0 && cpu_mark >= 0 && cpu - cpu_mark >= need) {
+-					last_data = now;
+-					m->idle_cpu_resets++;
++				if (cpu_seen_at != 0 && cpu >= 0 && cpu_mark >= 0) {
++					long long need = (long long)(now - cpu_seen_at) / 50;
++
++					if (need < 10)
++						need = 10;
++					if (cpu - cpu_mark >= need && silent >= (unsigned long long)idle_ms / 2) {
++						last_data = now;
++						m->idle_cpu_resets++;
++					}
+ 				}
+ 				cpu_mark = cpu;
+ 				cpu_seen_at = now;
+@@ -1956,6 +1964,8 @@
+ 			}
+ 			captured += (unsigned long long)r;
+ 			last_data = now;      /* the idle deadline measures silence, not runtime */
++			cpu_seen_at = 0;
++			cpu_mark = -1;
+ 			if (i == 0)
+ 				m->out_bytes += (unsigned long long)r;
+ 			else
+@@ -3470,7 +3480,7 @@
+ 		unsigned gone = prune_runs(root, keep ? keep : 1, opt_prune_age);
+ 
+ 		if (gone > 0) {
+-			if (!json && !jsonl_on && !quiet)
++			if (!json && !jsonl_on && !quiet && !tl.on && !compact_header)
+ 				printf("pruned=%u keep=%u\n", gone, keep);
+ 			else if (jsonl_on)
+ 				printf("{\"event\":\"prune\",\"pruned\":%u,\"keep\":%u}\n", gone, keep);
+--- a/miscutils/lua_applet.c
++++ b/miscutils/lua_applet.c
+@@ -29,8 +29,9 @@
+ //usage:     "\n	bb.sha256(str)         Hex SHA-256 digest"
+ //usage:     "\n	bb.readfile(path)      Read file contents or nil, err"
+ //usage:     "\n	bb.writefile(path, s)  Atomic temp+rename write or nil, err"
+-//usage:     "\n	bb.json_decode(str)    Parse JSON into Lua values"
+-//usage:     "\n	bb.json_encode(val)    Serialize Lua value to JSON string"
++//usage:     "\n	bb.json_decode(str[, opts]) Parse JSON (arrays keep bb.null; opts={null=bb.null|false})"
++//usage:     "\n	bb.json_encode(val)    Serialize Lua value (incl. bb.null) to JSON string"
++//usage:     "\n	bb.null                Sentinel value for JSON null"
+ 
+ #include "libbb.h"
+ #include "json_read.h"
+@@ -147,8 +148,11 @@
+ 	return 1;
+ }
+ 
+-/* ---- bb.json_decode(str) ---- */
+-static void push_jval(lua_State *L, const json_value_t *v)
++/* ---- bb.null sentinel + bb.json_decode(str[, opts]) ---- */
++static int bb_null_marker;
++#define BB_NULL_PTR ((void *)&bb_null_marker)
++
++static void push_jval(lua_State *L, const json_value_t *v, int null_in_obj, int null_in_arr, int in_arr)
+ {
+ 	const json_value_t *ch;
+ 	lua_Integer idx;
+@@ -159,7 +163,10 @@
+ 	}
+ 	switch (v->type) {
+ 	case JSON_NULL:
+-		lua_pushnil(L);
++		if (in_arr ? null_in_arr : null_in_obj)
++			lua_pushlightuserdata(L, BB_NULL_PTR);
++		else
++			lua_pushnil(L);
+ 		break;
+ 	case JSON_TRUE:
+ 		lua_pushboolean(L, 1);
+@@ -180,7 +187,7 @@
+ 		lua_newtable(L);
+ 		idx = 1;
+ 		for (ch = v->child; ch; ch = ch->next) {
+-			push_jval(L, ch);
++			push_jval(L, ch, null_in_obj, null_in_arr, 1);
+ 			lua_rawseti(L, -2, idx++);
+ 		}
+ 		break;
+@@ -189,7 +196,7 @@
+ 		for (ch = v->child; ch; ch = ch->next) {
+ 			if (ch->key) {
+ 				lua_pushstring(L, ch->key);
+-				push_jval(L, ch);
++				push_jval(L, ch, null_in_obj, null_in_arr, 0);
+ 				lua_rawset(L, -3);
+ 			}
+ 		}
+@@ -202,15 +209,34 @@
+ 	size_t len = 0;
+ 	const char *s = luaL_checklstring(L, 1, &len);
+ 	char *err = NULL;
+-	json_value_t *v = json_parse(s, len, &err);
++	json_value_t *v;
++	int null_in_obj = 0, null_in_arr = 1;
+ 
++	if (lua_gettop(L) >= 2 && !lua_isnil(L, 2)) {
++		if (lua_isboolean(L, 2)) {
++			null_in_obj = lua_toboolean(L, 2);
++			null_in_arr = null_in_obj;
++		} else if (lua_istable(L, 2)) {
++			lua_getfield(L, 2, "null");
++			if (lua_isboolean(L, -1)) {
++				null_in_obj = lua_toboolean(L, -1);
++				null_in_arr = null_in_obj;
++			} else if (lua_islightuserdata(L, -1) && lua_touserdata(L, -1) == BB_NULL_PTR) {
++				null_in_obj = 1;
++				null_in_arr = 1;
++			}
++			lua_pop(L, 1);
++		}
++	}
++
++	v = json_parse(s, len, &err);
+ 	if (!v) {
+ 		lua_pushnil(L);
+ 		lua_pushstring(L, err ? err : "invalid JSON");
+ 		free(err);
+ 		return 2;
+ 	}
+-	push_jval(L, v);
++	push_jval(L, v, null_in_obj, null_in_arr, 0);
+ 	json_free(v);
+ 	return 1;
+ }
+@@ -254,6 +280,7 @@
+ 	t = lua_type(L, idx);
+ 	switch (t) {
+ 	case LUA_TNIL:
++	case LUA_TLIGHTUSERDATA:
+ 		luaL_addstring(B, "null");
+ 		break;
+ 	case LUA_TBOOLEAN:
+@@ -739,6 +766,8 @@
+ 
+ 	/* Register global 'bb' helper table */
+ 	luaL_newlib(L, bb_funcs);
++	lua_pushlightuserdata(L, BB_NULL_PTR);
++	lua_setfield(L, -2, "null");
+ 	lua_setglobal(L, "bb");
+ 
+ 	/* Populate global 'arg' table */
+--- a/editors/sed.c
++++ b/editors/sed.c
+@@ -126,6 +126,7 @@
+ 	unsigned invert:1;      /* the '!' after the address */
+ 	unsigned in_match:1;    /* Next line also included in match? */
+ 	unsigned sub_p:1;       /* (s) print option */
++	unsigned end_mod:1;     /* address2 is ~N (next multiple of N) */
+ 
+ 	char sw_last_char;      /* Last line written by (sw) had no '\n' */
+ 
+@@ -722,6 +723,13 @@
+ 				idx = strtol(cmdstr+1, &end, 10);
+ 				sed_cmd->end_line = -2 - idx;
+ 				cmdstr = end;
++			} else if (*cmdstr == '~' && isdigit(cmdstr[1])) {
++				/* GNU sed: addr1,~N matches until next line that is a multiple of N */
++				char *end;
++				idx = strtol(cmdstr+1, &end, 10);
++				sed_cmd->end_line = -2 - idx;
++				sed_cmd->end_mod = 1;
++				cmdstr = end;
+ 			} else {
+ 				idx = get_address(cmdstr, &sed_cmd->end_line, &sed_cmd->end_match);
+ 				cmdstr += idx;
+@@ -1190,8 +1198,19 @@
+ 
+ 		if (matched) {
+ 			if (sed_cmd->end_line <= -2) {
+-				/* address2 is +N, i.e. N lines from beg_line */
+-				sed_cmd->end_line = linenum + (-sed_cmd->end_line - 2);
++				int n = -sed_cmd->end_line - 2;
++				if (sed_cmd->end_mod) {
++					/* address2 is ~N: next line >= linenum that is a multiple of N */
++					if (n <= 1) {
++						sed_cmd->end_line = linenum;
++					} else {
++						int rem = linenum % n;
++						sed_cmd->end_line = rem ? (linenum + n - rem) : linenum;
++					}
++				} else {
++					/* address2 is +N, i.e. N lines from beg_line */
++					sed_cmd->end_line = linenum + n;
++				}
+ 			}
+ 			/* once matched, "n,xxx" range is dead, disabling it */
+ 			if (sed_cmd->beg_line > 0) {

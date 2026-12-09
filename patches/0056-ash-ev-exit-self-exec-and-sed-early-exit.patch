@@ -1,0 +1,297 @@
+ash EV_EXIT in-process self-exec for any non-shell applet; sed -n 'A,Bp' early-exit; Darwin GETOPT_RESET.
+
+1. include/libbb.h: define GETOPT_RESET() as (optind = 1, optreset = 1) on
+   Darwin so BSD getopt() (used directly by awk) resets cleanly on in-process
+   NOFORK / EV_EXIT dispatch instead of leaving optind=0.
+2. shell/ash.c: generalize resolve_self_nofork() to resolve_self_applet().
+   Keep NOFORK dispatch for APPLET_IS_NOFORK applets, and on EV_EXIT (with no
+   traps) dispatch any non-shell busybox applet directly via
+   run_applet_no_and_exit() after popping redirs, resetting caught signals to
+   SIG_DFL, clearing option_mask32, and updating environ — skipping execve() on
+   single-command sh -c, final chained commands, and pipeline stages.
+3. editors/sed.c: compute a finite numeric upper line bound when -n is set on
+   a single non-stdin file (not -i) with pure numeric addresses and no flow/hold
+   commands, returning immediately after the last matching line.
+
+diff --git a/include/libbb.h b/include/libbb.h
+--- a/include/libbb.h
++++ b/include/libbb.h
+@@ -1574,7 +1574,9 @@
+  * By ~2008, OpenBSD 3.4 was changed to survive glibc-like optind = 0
+  * (to interpret it as if optreset was set).
+  */
+-#if 1 /*def __GLIBC__*/
++#if defined(__APPLE__)
++#define GETOPT_RESET() (optind = 1, optreset = 1)
++#elif 1 /*def __GLIBC__*/
+ #define GETOPT_RESET() (optind = 0)
+ #else /* BSD style */
+ #define GETOPT_RESET() (optind = 1)
+diff --git a/shell/ash.c b/shell/ash.c
+--- a/shell/ash.c
++++ b/shell/ash.c
+@@ -11472,7 +11472,7 @@
+  * are the multiplexer, not an applet.
+  */
+ static int
+-resolve_self_nofork(char **argv, const struct cmdentry *entry, char ***out_argv)
++resolve_self_applet(char **argv, const struct cmdentry *entry, char ***out_argv)
+ {
+ 	const char *base;
+ 	int applet_no;
+@@ -11482,7 +11482,7 @@
+ 	applet_no = (-entry->u.index - 2);
+ 	if (applet_no >= 0) {
+ 		*out_argv = argv;
+-		return APPLET_IS_NOFORK(applet_no) ? applet_no : -1;
++		return applet_no;
+ 	}
+ # endif
+ 
+@@ -11509,9 +11509,47 @@
+ 		applet_no = find_applet_by_name(base);
+ 		*out_argv = argv;
+ 	}
+-	if (applet_no < 0 || !APPLET_IS_NOFORK(applet_no))
+-		return -1;
+-	return applet_no;
++	return applet_no;
++}
++
++static int
++is_shell_applet_name(const char *name)
++{
++	return strcmp(name, "sh") == 0
++		|| strcmp(name, "ash") == 0
++		|| strcmp(name, "hush") == 0
++		|| strcmp(name, "bash") == 0
++		|| strcmp(name, "cttyhack") == 0;
++}
++
++/* Mirror execve()'s signal reset before running an applet in-process on EV_EXIT:
++ * keep SIG_IGN inherited, reset any handler ash caught back to SIG_DFL, and
++ * unblock signals. */
++static void
++reset_signals_for_self_exec(void)
++{
++	static const uint8_t sigs[] = {
++		SIGINT, SIGQUIT, SIGTERM, SIGHUP, SIGPIPE, SIGCHLD,
++		SIGALRM, SIGUSR1, SIGUSR2,
++# ifdef SIGTSTP
++		SIGTSTP, SIGTTIN, SIGTTOU,
++# endif
++	};
++	sigset_t empty;
++	unsigned i;
++
++	for (i = 0; i < ARRAY_SIZE(sigs); i++) {
++		struct sigaction sa;
++		if (sigaction(sigs[i], NULL, &sa) == 0
++		 && sa.sa_handler != SIG_IGN && sa.sa_handler != SIG_DFL) {
++			sa.sa_handler = SIG_DFL;
++			sigemptyset(&sa.sa_mask);
++			sa.sa_flags = 0;
++			sigaction(sigs[i], &sa, NULL);
++		}
++	}
++	sigemptyset(&empty);
++	sigprocmask(SIG_SETMASK, &empty, NULL);
+ }
+ #endif /* ENABLE_FEATURE_SH_NOFORK && NUM_APPLETS > 1 */
+ 
+@@ -11727,43 +11765,38 @@
+ 
+ #if ENABLE_FEATURE_SH_NOFORK && NUM_APPLETS > 1
+ 		/*
+-		 * In-process dispatch for our own NOFORK applets.
++		 * In-process dispatch for our own applets:
++		 *  1. APPLET_IS_NOFORK applets always run in-process without fork/exec.
++		 *  2. On EV_EXIT (with no traps), ash is about to exec and never return
++		 *     (single-command `sh -c`, last command of `&&`/`;`, every forked
++		 *     stage of a pipeline), so ANY non-shell busybox applet (`sed`,
++		 *     `awk`, `grep`, `head`, `tail`, `lua`, `peek`, `replace`, ...) can
++		 *     run directly via run_applet_no_and_exit() without execve().
+ 		 *
+-		 * This is NOT the upstream FEATURE_SH_STANDALONE path: PATH precedence
+-		 * and the command table are untouched (cmdtype stays CMDNORMAL, the
+-		 * index stays the real PATH index), and only a command that resolves
+-		 * to *this* binary is taken.  See resolve_self_nofork().
+-		 *
+-		 * Redirections are already applied: redirectsafe() ran above with
+-		 * REDIR_PUSH, and `out:` pops them, so an applet writing to fd 1 or 2
+-		 * writes where the script asked.  Signals cannot interrupt the applet
+-		 * (INTOFF), which is why long-running or stdin-reading applets are not
+-		 * marked NOFORK in the first place.
++		 * PATH precedence and the command table remain untouched.
+ 		 */
+-		{
+-			char **nf_argv = argv;
+-			int nf_applet = resolve_self_nofork(argv, &cmdentry, &nf_argv);
++		char **nf_argv = argv;
++		int nf_applet = resolve_self_applet(argv, &cmdentry, &nf_argv);
+ 
+-			if (nf_applet >= 0) {
+-				char **sv_environ;
++		if (nf_applet >= 0 && APPLET_IS_NOFORK(nf_applet)) {
++			char **sv_environ;
+ 
+-				/* ash keeps its own stdout/stderr buffers; the applet writes
+-				 * through stdio directly, so flush ours first to keep the
+-				 * script's output order intact. */
+-				flush_stdout_stderr();
+-				INTOFF;
+-				sv_environ = environ;
+-				environ = listvars(VEXPORT, VUNSET, varlist.list, /*end:*/ NULL);
+-				exitstatus = run_nofork_applet(nf_applet, nf_argv);
+-				/* An applet that hit EPIPE (or any write error) leaves the
+-				 * sticky error flag set on the shared stdio streams; clear it
+-				 * or every later applet in this shell inherits the failure. */
+-				clearerr(stdout);
+-				clearerr(stderr);
+-				environ = sv_environ;
+-				INTON;
+-				break;
+-			}
++			/* ash keeps its own stdout/stderr buffers; the applet writes
++			 * through stdio directly, so flush ours first to keep the
++			 * script's output order intact. */
++			flush_stdout_stderr();
++			INTOFF;
++			sv_environ = environ;
++			environ = listvars(VEXPORT, VUNSET, varlist.list, /*end:*/ NULL);
++			exitstatus = run_nofork_applet(nf_applet, nf_argv);
++			/* An applet that hit EPIPE (or any write error) leaves the
++			 * sticky error flag set on the shared stdio streams; clear it
++			 * or every later applet in this shell inherits the failure. */
++			clearerr(stdout);
++			clearerr(stderr);
++			environ = sv_environ;
++			INTON;
++			break;
+ 		}
+ #endif
+ 		/* Fork off a child process if necessary. */
+@@ -11781,6 +11814,28 @@
+ 		/* Testcase: ash -c 'ONE_CMD' will use EV_EXIT for ONE_CMD */
+ 		shlvl++;            /* dash does not need it because it doesn't ignore SIGQUIT */
+ 		setsignal(SIGQUIT); /* we do (bash compat) */
++#if ENABLE_FEATURE_SH_NOFORK && NUM_APPLETS > 1
++		if (nf_applet >= 0) {
++			const char *aname = bb_basename(nf_argv[0]);
++			if (!is_shell_applet_name(aname)) {
++				flush_stdout_stderr();
++				if (cmd->ncmd.redirect)
++					popredir(/*drop:*/ 1);
++				reset_signals_for_self_exec();
++				environ = listvars(VEXPORT, VUNSET, varlist.list, /*end:*/ NULL);
++				clearerr(stdin);
++				clearerr(stdout);
++				clearerr(stderr);
++				logmode = LOGMODE_STDIO;
++				xfunc_error_retval = EXIT_FAILURE;
++				option_mask32 = 0;
++				die_func = NULL;
++				GETOPT_RESET();
++				run_applet_no_and_exit(nf_applet, aname, nf_argv);
++				/* NOTREACHED */
++			}
++		}
++#endif
+ 		//TODO: setsignal(TSTP,TTOU,INT,TERM) too?
+ 		shellexec(argv[0], argv, path, cmdentry.u.index);
+ 		/* NOTREACHED */
+diff --git a/editors/sed.c b/editors/sed.c
+--- a/editors/sed.c
++++ b/editors/sed.c
+@@ -1109,13 +1109,59 @@
+ 		G.previous_regex_ptr = sed_cmd->beg_match;
+ 	return retval;
+ }
++
++/* If -n is set on a single non-stdin file (not -i) and every command has a
++ * finite numeric upper line bound with no branching/hold/next-line commands,
++ * return the highest line number that can ever match so process_files() can
++ * stop immediately instead of reading the rest of the file. */
++static int compute_early_stop_line(void)
++{
++	sed_cmd_t *c;
++	int max_end = 0;
++
++	if (!G.be_quiet || G.outname)
++		return 0;
++	if (G.current_input_file != G.last_input_file)
++		return 0;
++	if (!G.input_file_list
++	 || G.input_file_list[G.current_input_file] == bb_msg_standard_input)
++		return 0;
++	if (!G.sed_cmd_head)
++		return 0;
+ 
++	for (c = G.sed_cmd_head; c; c = c->next) {
++		int hi;
++		if (c->invert || c->beg_match || c->end_match || c->end_mod)
++			return 0;
++		if (c->beg_line <= 0 || c->end_line == -1)
++			return 0;
++		switch (c->cmd) {
++		case 'p': case 'P': case 's': case 'y': case '=':
++		case 'l': case 'w': case 'q': case 'Q': case 'd':
++		case 'a': case 'i': case 'c':
++			break;
++		default:
++			return 0;
++		}
++		if (c->end_line == 0)
++			hi = c->beg_line;
++		else if (c->end_line > 0)
++			hi = (c->end_line >= c->beg_line) ? c->end_line : c->beg_line;
++		else /* -2-N means beg_line + N */
++			hi = c->beg_line + (-c->end_line - 2);
++		if (hi > max_end)
++			max_end = hi;
++	}
++	return max_end;
++}
++
+ /* Process all the lines in all the files */
+ 
+ static void process_files(void)
+ {
+ 	char *pattern_space, *next_line;
+ 	int linenum = 0;
++	int early_stop = compute_early_stop_line();
+ 	char last_puts_char = '\n';
+ 	char last_gets_char, next_gets_char;
+ 	sed_cmd_t *sed_cmd;
+@@ -1135,9 +1181,14 @@
+ 	last_gets_char = next_gets_char;
+ 
+ 	/* Read one line in advance so we can act on the last line,
+-	 * the '$' address */
+-	next_line = get_next_line(&next_gets_char, &last_puts_char);
++	 * the '$' address (skip lookahead past early_stop when no '$' exists) */
+ 	linenum++;
++	if (early_stop > 0 && linenum >= early_stop) {
++		next_line = NULL;
++		next_gets_char = NO_EOL_CHAR;
++	} else {
++		next_line = get_next_line(&next_gets_char, &last_puts_char);
++	}
+ 
+ 	/* For every line, go through all the commands */
+  restart:
+@@ -1519,6 +1570,14 @@
+  discard_line:
+ 	flush_append(&last_puts_char /*,last_gets_char*/);
+ 	free(pattern_space);
++	if (early_stop > 0 && linenum >= early_stop) {
++		free(next_line);
++		if (G.current_fp) {
++			fclose_if_not_stdin(G.current_fp);
++			G.current_fp = NULL;
++		}
++		return;
++	}
+ 
+ 	goto again;
+ }

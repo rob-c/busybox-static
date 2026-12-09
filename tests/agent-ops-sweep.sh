@@ -216,7 +216,9 @@ done
 sec "5. malformed numbers are usage errors, and never write"
 printf 'aa\n' > "$T/m1"
 before=$("$BB" md5sum < "$T/m1")
-for bad in abc -1 0x10 ""; do
+# -1 is not malformed: `replace -x N|all` documents -1 as "all", so it is checked
+# separately below rather than expected to refuse.
+for bad in abc 0x10 ""; do
 	ck "brief -B '$bad' rc" "1" "$(is_ok_code "$(rc "$BB" brief -B "$bad" "$FX/three")")"
 	ck "peek -B '$bad' rc" "1" "$(is_ok_code "$(rc "$BB" peek -l 1:1 -B "$bad" "$FX/three")")"
 	ck "run -B '$bad' rc" "1" "$(is_ok_code "$(rc "$BB" run -B "$bad" -- "$BB" true)")"
@@ -224,6 +226,12 @@ for bad in abc -1 0x10 ""; do
 	ck "replace -x '$bad' rc" "1" "$(is_ok_code "$(rc "$BB" replace "$T/m1" --old aa --new bb -x "$bad")")"
 	ck "replace -x '$bad' wrote nothing" "$before" "$("$BB" md5sum < "$T/m1")"
 done
+printf 'aa\nx\naa\n' > "$T/m1all"
+ck "replace -x -1 rc" "0" "$(rc "$BB" replace "$T/m1all" --old aa --new bb -x -1)"
+ck "replace -x -1 replaced all" "2" "$("$BB" grep -c bb "$T/m1all")"
+ck "replace -x all rc" "0" "$(rc "$BB" replace "$T/m1all" --old bb --new cc -x all)"
+ck "replace -x all replaced all" "2" "$("$BB" grep -c cc "$T/m1all")"
+
 for bad in 1:2:3 : , 1, 3:1 -5:2; do
 	r=$(rc "$BB" peek -l "$bad" "$FX/ten")
 	ckrc "peek -l '$bad' rc" "$r"

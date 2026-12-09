@@ -111,13 +111,15 @@ expect_out() {
 	local name="$1" want="$2" cmd="$3" got
 	got="$(PATH="$PATH" BB="$BB" RUNNER="$RUNNER" timeout -k 2 "$DEF_T" bash -c "$cmd" 2>&1)"
 	local rc=$?
+	# 124 = GNU timeout killed it, 143 = BusyBox timeout re-raised SIGTERM on
+	# itself; both are "ran past the budget", which is a hang, not a crash.
+	if [[ $rc -eq 124 ]] || [[ $rc -eq 143 ]]; then
+		hangs=$((hangs+1)); FAILED+=("HANG   $name")
+		printf 'HANG   %-44s\n' "$name"; return
+	fi
 	if [[ $rc -ge 128 ]]; then
 		crashes=$((crashes+1)); FAILED+=("CRASH  $name ($(signame "$rc"))")
 		printf 'CRASH  %-44s %s\n' "$name" "$(signame "$rc")"; return
-	fi
-	if [[ $rc -eq 124 ]]; then
-		hangs=$((hangs+1)); FAILED+=("HANG   $name")
-		printf 'HANG   %-44s\n' "$name"; return
 	fi
 	if [[ "$got" == "$want" ]]; then
 		pass=$((pass+1))
@@ -143,7 +145,12 @@ expect_fast() {
 		timeout -k 1 $(( maxms / 1000 + 5 )) bash -c "$cmd" >/dev/null 2>&1
 	rc=$?
 	e="$(now_ms)"; el=$(( e - s ))
-	if [[ $rc -eq 124 ]]; then
+	# GNU `timeout` exits 124 when it kills the child; BusyBox's `timeout` exits
+	# 143, because it re-raises SIGTERM on itself.  Both mean "the wrapper killed
+	# it at the budget", which is a hang, not a crash -- and the budget is
+	# maxms+5s, so a 143 only counts as a hang once the command has actually run
+	# to maxms.  Anything else in the 128+ range is still a crash.
+	if [[ $rc -eq 124 ]] || { [[ $rc -eq 143 ]] && [[ $el -ge $maxms ]]; }; then
 		hangs=$((hangs+1)); FAILED+=("HANG   $name")
 		printf 'HANG   %-44s\n' "$name"; return
 	fi
@@ -215,10 +222,15 @@ if true; then
 	*) fail=$((fail+1)); FAILED+=("STRUCT not a Mach-O: $ftype"); echo "STRUCT not Mach-O: $ftype" ;;
 	esac
 	# an entry point must be declared
-	if otool -l "$BB" | grep -q 'LC_MAIN'; then pass=$((pass+1)); else
+	# NB: not `otool -l "$BB" | grep -q 'LC_MAIN'` -- under `set -o pipefail` grep
+	# exits on the first match, otool dies of SIGPIPE, the pipeline reports 141 and
+	# a binary that plainly has LC_MAIN is reported as having none.  Match the
+	# captured output instead.
+	loadcmds="$(otool -l "$BB" 2>/dev/null)"
+	if [[ "$loadcmds" == *LC_MAIN* ]]; then pass=$((pass+1)); else
 		fail=$((fail+1)); FAILED+=("STRUCT no LC_MAIN"); echo "STRUCT no LC_MAIN"; fi
 	# load commands must all parse (lmad escapes are a corruption symptom)
-	if otool -l "$BB" 2>&1 | grep -qiE 'truncated|malformed|not a Mach-O'; then
+	if [[ "$loadcmds" == *runcated* || "$loadcmds" == *alformed* ]]; then
 		fail=$((fail+1)); FAILED+=("STRUCT corrupt load commands"); echo "STRUCT corrupt load commands"
 	else pass=$((pass+1)); fi
 	# arm64 slices must carry a valid signature or the kernel kills them

@@ -4,6 +4,168 @@ Project releases of `busybox-static` on top of upstream busybox
 (`1.39.0.git`). The upstream applet set is unchanged except where noted; the
 `patches/` series is the record of every local change.
 
+## 0.9.0 — 2026-12-09
+
+Fourteen patches (`0045`–`0058`) and a large change to how this project is built,
+optimized, and measured. Nothing in the applet *set* grew (except `killall5`
+disabled on Darwin); what changed is that the binaries are built for latency
+rather than flash size, the hot shell/`run`/`job`/`sed`/`sha256`/`lua` paths
+were systematically accelerated, latent crashes are gone, and the tree carries a
+coverage gate, latency harnesses, and refreshed documentation.
+
+- **`check` reads stdin through the fd, not `/dev/stdin` (patch `0045`).**
+  - `-L`/case-table input used `xmalloc_open_read_close("/dev/stdin")`, which
+    fails with `EPERM` on macOS when stdin is a redirect. It now reads
+    `STDIN_FILENO` directly, and frees its allocations on the `-L` path.
+- **`sh` (`ash`) quoted heredocs no longer emit `0x81` before `{`, `,`, `}` (P0,
+  patch `0046`).**
+  - The bash-compat brace parser escaped `{`, `}`, `,` with `CTLESC` whenever
+    `SQSYNTAX`/`DQSYNTAX` was active, including `<<'EOF'`. Because `NHERE`
+    bypasses expansion the raw byte landed in output files. Gated on
+    `eofmark == NULL`.
+- **`run`, `replace`, `job`, `peek`, `ast`, `procinfo`, `log` — the 0.8.2 fix
+  batch (patches `0046`–`0048`).**
+  - `run -r/--prune` reports `pruned=N keep=K` only when there is something to
+    report, and emits NDJSON/`-q` output without polluting it; `-J` gains a
+    structured prune event.
+  - `run -t` framing fixed, `--stamp us|ns|ms|compact` and `--compact-header`
+    added, and `idle_cpu_resets` / `child_exit_ms` now appear in text headers,
+    `meta` and JSONL exit events.
+  - `job`: incremental `--from-byte`/`--from-stderr-byte` scanning instead of
+    full-file re-reads, `"exit_code":null` while running, `wait_reason`, early
+    crash (`rc=1`) vs wait timeout (`rc=3`), repeatable `--wait-for`,
+    `--wait-regex`, `-s` on `start`, live PGID `cpu_ms`, `EEXIST`-safe starts.
+  - `job`'s CPU accounting counts reaped children (`ri_child_*`), so a quiet
+    parent spawning short-lived workers is no longer IDLE-killed.
+  - `ast def` keeps original indentation, decorators and `export`/`const`,
+    resolves `Class.method` / `Class::method`, and suggests close symbols on a
+    miss; `peek` gains `-l A:+N`, repeatable `-l`, `-b`/`-A`, `-c B:A`;
+    `replace` validates `-R` schemas, adds `--all`/`-x all`, `\1`–`\9` and
+    `$1`–`$9` groups, multiline `first_diff_line` diagnostics and
+    `--old-file`/`--new-file`; `procinfo --fds` resolves socket endpoints;
+    `log --follow` watches both streams; `sed` accepts GNU `ADDR,~N` ranges and
+    expands `~` in paths; `lua` keeps `bb.null` in arrays.
+- **`killall5` and `envdir` no longer crash (patch `0049`).**
+  - `killall5 -0` no longer sends `SIGSTOP`/`SIGCONT` while probing.
+  - `envdir` used `strchr(buf, '\n')` where `buf` can contain NUL before the
+    newline, returning `NULL` and dereferencing it; `chpst`/`envdir` now use
+    `memchr(buf, '\n', size + 1)`. `killall5` is disabled on Darwin
+    (`prune/darwin-off.txt`), where it is a SysVinit shutdown tool.
+- **Startup is ~1.3 ms faster per command and the Darwin binary links libSystem
+  alone (patch `0050`).**
+  - `iostat` and `lsblk` were the only users of IOKit, which drags in
+    CoreFoundation and its 381 dyld initializers. They now `dlopen()` both
+    frameworks on first use (`libbb/darwin_lazy.c`); `CFSTR()` is gone (it emits
+    `___CFConstantStringClassReference` and re-links CoreFoundation) and the
+    IOKit property keys are built from their SDK literals. `nslookup` uses its
+    in-tree resolver instead of Apple's `res_9_*`, dropping `-lresolv`.
+  - Result: **1 dylib and 5 dyld initializers**, from 4 and 386.
+  - `run` reaps with `kqueue EVFILT_PROC/NOTE_EXIT` instead of a 10 ms
+    `wait4` poll (XNU tears a dead process down asynchronously), and its
+    watchdog reaper is forked only after a 5 ms grace
+    (`BUSYBOX_REAPER_DELAY_MS` overrides), with the pump's poll timeout clamped
+    so a silent guest cannot delay it. `run --compact-header -- /usr/bin/true`:
+    **21.8 ms → 11.5 ms p50**.
+- **Built for latency, not size (patches `0051`, `0054`).**
+  - `src/Makefile.flags` skips `-Oz`, `-finline-limit=0`, `-fno-builtin-strlen`,
+    `-fno-builtin-printf`, `-fno-guess-branch-probability` and `-falign-*=1`
+    when `LATENCY_MODE` is set, which `build.sh` does for every non-coverage
+    build (macOS via `CC`, Linux via `LATENCY_BUILD=1`). Linux gains `-O2` and
+    `-Wl,--gc-sections`; `LINUX_CPU=apple-m1` tunes a dedicated VM build.
+  - Vendor libraries (Lua, SQLite, zstd, PCRE2, libyaml, tree-sitter) build at
+    `-O3`, with tree-sitter's generated parser tables pinned to `-O1`; SQLite
+    loses the progress callback and gains a 16 MB page cache.
+  - Linux binaries drop **231 KB** of `.eh_frame`/`.eh_frame_hdr` that nothing
+    in a static musl binary unwinds.
+  - `COVERAGE=1` is unaffected: it stays `-O0 -g` with no codegen flags.
+- **`spawn()` uses `posix_spawnp()` on Darwin (patch `0052`).** `vfork()` is
+  deprecated there and `fork()` copies a 15 MB process; this is the one call
+  site behind `xargs`, `find -exec`, `tar`, `watch` and `timeout`.
+- **VirtioFS / Docker guest work (patch `0053`).**
+  - New `bb_is_fuse_path()` (one `statfs`, `FUSE_SUPER_MAGIC`/`V9FS_MAGIC`,
+    parent-directory fallback) so callers can state the policy once.
+  - `search`, `files`, `index`, `codestat` and `ast` use `d_type` before
+    `lstat()` and pass the stat they already have down instead of taking a
+    second one; read buffers go from 4 KB to 64 KB
+    (`CONFIG_FEATURE_COPYBUF_KB=64`); `index build` keeps one tree-sitter parser
+    per walk and skips open/read/SHA-256/parse entirely when a file's
+    `(mtime, size)` is unchanged and safely older than "now".
+  - SQLite avoids WAL and mmap on a bind mount, where `-wal`/`-shm` mean an
+    mmap'd shared file and an `fdatasync` through the fuse daemon per commit:
+    **`index build` cold with the database on VirtioFS: 51 → 25 ms**.
+- **`ash` runs our own `APPLET_NOFORK` applets in-process (patch `0055`).**
+  - When a command resolves to *this* binary — the `dist/` symlink farm on
+    `PATH`, or an explicit `/path/to/busybox <applet>` — it runs without
+    `fork()`/`execve()`. `CONFIG_FEATURE_SH_STANDALONE` stays off, so PATH
+    precedence, `type`, `command -v` and `hash` are unchanged; the identity check
+    is one cached `(st_dev, st_ino)` plus the stat `find_command()` already
+    takes. `hush`'s NOFORK branch is guarded by `STANDALONE` so it can never
+    shadow PATH.
+  - **`sh` loop 20× `busybox true`: 106 ms → 6.6 ms p50 (~15×; 13.7× faster than macOS `/bin/sh`).**
+- **`ash` `EV_EXIT` in-process self-exec & `sed -n 'A,Bp'` early exit (patch `0056`).**
+  - Generalized self-exec resolution in `shell/ash.c` so any non-shell busybox
+    applet (`sed`, `awk`, `grep`, `cat`, `tr`, …) runs in-process via
+    `run_applet_no_and_exit()` when `EV_EXIT` is set (last command in `sh -c`
+    or pipeline stage, no traps), preserving redirections, temp env vars,
+    signals, and `PATH` precedence.
+  - Fixed `GETOPT_RESET()` on Darwin (`include/libbb.h`) to
+    `(optind = 1, optreset = 1)` so Apple BSD `getopt()` (used by `awk`) resets
+    cleanly after in-process dispatch.
+  - Added `compute_early_stop_line()` in `editors/sed.c` so `sed -n 'A,Bp'`
+    (single non-stdin file, finite positive line ranges, no `!`/regex/branch/
+    hold/next-line commands) stops reading immediately once `linenum >= early_stop`.
+  - Measured vs 0.8.2 on Darwin: `sh -c 'bb sed -n 10,20p run.c'`
+    **22.7 → 10.1 ms** (2.25×); `sh -c 'bb awk END{print NR} run.c'`
+    **21.9 → 11.3 ms** (1.94×); `sed -n '10,20p'` on 100k lines
+    **28.7 → 7.0 ms** (4.09×; 2.5× faster than macOS `/usr/bin/sed`).
+- **Event-driven `job` waits (`kqueue`/`inotify`) & `run` fast paths (patch `0057`).**
+  - `miscutils/job.c`: replaced 10–25 ms `usleep()` polling in
+    `wait_for_ready_file()` and `wait_for_job()` with `kqueue` (`EVFILT_VNODE`)
+    on Darwin and `inotify` on non-FUSE Linux filesystems, keeping `stdout`/
+    `stderr` fds open across scans (**37.4 → 27.2 ms** p50, **66.7 → 32.0 ms** p95).
+  - `coreutils/run.c`: Darwin `posix_spawn`/`posix_spawnp` fast path for
+    non-PTY runs (with `O_CLOEXEC` on artifact/timeline/ctl fds so guest fd
+    inheritance matches `fork()` exactly); inline `stream_scan` in `pump()` to
+    eliminate post-run disk re-reads; 16 KB buffered live timeline writes
+    (`tl_flush_live`: `run -t -- seq 1 5000` **145.0 → 23.0 ms** p50, **6.3×**,
+    p95 **10.1×**); O(1) `<root>/.seq` run-id hint; `qsort()` in
+    `prune_runs()`; and Linux `pidfd_open()` + `close_range()` in
+    `reap_wait()` / `spawn_reaper()`.
+- **ARMv8 hardware SHA-256 & persistent `lua --server` coprocess (patch `0058`).**
+  - `libbb/hash_md5_sha.c`: added ARMv8 NEON SHA-256 hardware block function
+    (`sha256_process_block64_arm64`), unconditionally enabled on `darwin-arm64`
+    and runtime-gated via `HWCAP_SHA2` on `linux-arm64`. Hashing the ~15 MB
+    binary drops **99.6 → 18.8 ms** (5.3×; **4.7× faster** than macOS
+    `/usr/bin/shasum`).
+  - `miscutils/lua_applet.c`: cached reusable `TSParser *` across
+    `bb.treesitter_sexp()` calls, and added `busybox lua --server` persistent
+    NDJSON stdio coprocess with per-request `_ENV` isolation, protected JSON
+    result encoding, `print()` capture, and `fchdir()` `cwd` restore
+    (**35.2 µs p50** per request, >28,000 req/s — ~200× faster than one-shot
+    `lua` and ~980× faster than `python3`).
+- **Coverage, benchmarks and docs (repo files, not patches).**
+  - `scripts/coverage.sh` + `COVERAGE=1` build: LLVM source-based line coverage
+    of `src/` with an `--fail-under` gate, 51 suites, upstream `src/testsuite`,
+    `ash_test` and `hush_test` corpora, and a report of the top missed files.
+  - `scripts/bench-darwin.sh` / `bench-driver.c` and
+    `scripts/bench-docker-guest.sh`: `posix_spawn`-based launch timing with an
+    OS-floor control row, and an interleaved A/B mode for two builds in one
+    container.
+  - `tests/`: 30+ new `cov-*` suites, `ash-nofork.sh`, `perf-0.9.0.sh` (49
+    checks covering patches `0056`–`0058`), Docker/VirtioFS sweeps.
+  - `docs/`: added `docs/CAPABILITIES-VS-STOCK.md` (head-to-head comparison vs
+    stock BusyBox & macOS/Linux tools), `docs/APPLETS-AND-RECIPES.md`, rebuilt
+    `docs/README.md` across all 170+ notes, and updated `README.md`,
+    `BUSYBOX-CONTRACT.md`, `AGENT-FEATURES.md`, and `RELEASING.md` to 0.9.0.
+- **Build fix: the x86_64 Darwin slices (repo file `vendor/build-vendor.sh`).**
+  - `-mcpu=apple-m1` is gated on `-arch arm64`. It had been keyed off
+    `-mmacosx-version-min`, which every Darwin target passes, so
+    `darwin-amd64`, `darwin-amd64-pure` and `darwin-universal` failed in the
+    vendor archive with clang's misleading
+    `unsupported option '-mcpu=' for target 'arm64-apple-darwin'`.
+  - Only `./build-all.sh` exercises those targets; `./build.sh darwin-arm64`
+    never showed it.
+
 ## 0.8.2 — 2026-12-05
 
 - **`run -r/--prune` protocol hygiene (P0, patch `0047`).**

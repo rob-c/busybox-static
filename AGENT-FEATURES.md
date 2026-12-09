@@ -1,5 +1,14 @@
 # Agent-facing features for `busybox-static`
 
+> **Historical design record (patches `0006`–`0008`).** This document captures the
+> original three-tier proposal that landed `peek`, `waitfor`, `replace`, `run`, `log`,
+> `doctor`, and `busybox --caps`. The project has since grown to **v0.9.0 (`patches/0001`–`0058`,
+> 459 Linux / 310 Darwin applets, 64 `--caps` features)**, adding `job`, `ast`, `index`,
+> `checkpoint`, `brief`, `json`/`yaml`/`toml`/`xml`/`csv`/`dotenv`, embedded Lua 5.4 (`--server`),
+> SQLite 3.49.1, zstd, PCRE2, Mbed TLS, and full latency optimizations. For the current
+> feature surface, see **[README.md](README.md)**, **[docs/CAPABILITIES-VS-STOCK.md](docs/CAPABILITIES-VS-STOCK.md)**,
+> **[docs/APPLETS-AND-RECIPES.md](docs/APPLETS-AND-RECIPES.md)**, and **[BUSYBOX-CONTRACT.md](BUSYBOX-CONTRACT.md)**.
+
 **Status: implemented** as `patches/0006`-`0008` (one patch per tier), tested by
 `./test.sh` on every target. This document is kept as the design record: what was
 built, what changed during implementation, and what was deliberately left out.

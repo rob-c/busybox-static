@@ -10,8 +10,9 @@ the one shipped (see [Rehearsed](#rehearsed)).
 **Read this first:** the macOS binaries **cannot** be statically linked. Apple
 ships no static libc, and arm64 macOS kills dyld-free executables. Only the
 Linux targets are static. "All static targets" therefore means: Linux = fully
-static ELF, Darwin = Mach-O linked against libSystem (or libSystem only, for
-`-pure`). Details in `README.md` and
+static ELF (`0 NEEDED`), Darwin = Mach-O linked against `/usr/lib/libSystem.B.dylib`
+alone (5 dyld initializers; `iostat`/`lsblk` lazy-`dlopen` `IOKit`/`CoreFoundation`
+on first use, and `-pure` omits them completely). Details in `README.md` and
 `docs/discoveries/static-macos-binaries-are-impossible-no-static-libc-exists-only.md`.
 
 ---
@@ -112,14 +113,18 @@ git reset --hard -q FETCH_HEAD               # move to new upstream
 git log -1 --format='now at %h (%ad)' --date=short
 ```
 
-Then re-apply, checking before mutating anything:
+Then re-apply and verify that `patches/0001`–`0058` reconstruct `src/` with zero drift:
 
 ```sh
-for p in ../patches/*.patch; do
-  printf '%-50s ' "$(basename "$p")"
-  git apply --check "$p" && git apply "$p" && echo APPLIED || echo NEEDS-FIXING
-done
-git status --porcelain        # expect 10 modified + libbb/mntent.c untracked
+./dist/darwin-arm64/bin/busybox patchcheck -d patches   # expect checked=58 bad=0
+./tests/patch-reconstruct.sh                            # expect files differing: 0
+```
+
+Before building, ensure the pinned GPLv2-compatible vendor libraries (`lua`, `sqlite`,
+`zstd`, `pcre2`, `treesitter`, `libyaml`, `mbedtls`) are present in `vendor/`:
+
+```sh
+./vendor/fetch-vendor.sh
 ```
 
 ### If a patch no longer applies
@@ -222,15 +227,29 @@ It tars the *working tree* rather than using `git archive HEAD`, because the
 patches are uncommitted and `libbb/mntent.c` is untracked — an archive of `HEAD`
 would be unpatched source, which is exactly the GPL violation to avoid.
 
-Review `NOTES.md`, then publish:
+Review `NOTES.md`, then publish using the **project version tag** from `VERSION`
+(e.g. `v0.9.0`, **not** the upstream `v1.39.0-<sha>` folder name — see
+`docs/decisions/project-release-is-version-file-tag-not-the-pack-release-default.md`):
 
 ```sh
-TAG=v1.39.0-<sha>            # printed by pack-release.sh
+TAG="v$(cat VERSION)"          # e.g. v0.9.0
+DIR="$(ls -dt release/v* | head -1)"
 gh release create "$TAG" --repo rob-c/busybox-static \
-  --title "busybox 1.39.0 (<sha>)" \
-  --notes-file "release/$TAG/NOTES.md" \
+  --title "busybox-static $TAG (upstream 1.39.0.git)" \
+  --notes-file "$DIR/NOTES.md" \
   --target main \
-  "release/$TAG"/*
+  "$DIR"/*
+```
+
+Before tagging, run the verification & coverage gates:
+
+```sh
+./dist/darwin-arm64/bin/busybox patchcheck -d patches
+./tests/patch-reconstruct.sh
+./tests/perf-0.9.0.sh dist/darwin-arm64/bin/busybox
+./tests/ash-nofork.sh dist/darwin-arm64/bin/busybox
+./tests/pty.sh        dist/darwin-arm64/bin/busybox
+./scripts/coverage.sh --fail-under 60
 ```
 
 Useful flags (verified on `gh` 2.105): `--draft` to stage privately before
@@ -284,8 +303,10 @@ Each release must ship, alongside the binaries:
   compilation and installation"; the `.config` per target qualifies
 * the `.patch` files, so modifications are visible (`§2(a)`)
 * build scripts in the repo at that tag
-* `LICENSE` unchanged, and the BSD/MIT notices retained in `shell/ash.c`,
-  `coreutils/{od,echo,env}.c`, `shell/math.c`, `libbb/yescrypt/*`
+* `LICENSE` unchanged, the BSD/MIT notices retained in `shell/ash.c`,
+  `coreutils/{od,echo,env}.c`, `shell/math.c`, `libbb/yescrypt/*`, and the
+  `vendor/` sources & licenses (Lua MIT, SQLite Public Domain, zstd BSD/GPLv2,
+  PCRE2 BSD-3, tree-sitter MIT, libyaml MIT, Mbed TLS GPL-2.0-or-later)
 
 Keep the source asset available for as long as the binaries are downloadable.
 
@@ -304,7 +325,9 @@ Symptoms seen on this project, in the order they tend to appear:
 | `archival/rpm.c: no member named 'pagesize'` | upstream regression, x86 masks it | `patches/0001` |
 | `editors/diff.c: typedef redefinition ... token_t` | `<sys/mount.h>` pulls in `<bsm/audit.h>` | never include `<sys/mount.h>` from `libbb.h`; include it narrowly |
 | `fatal error: 'mntent.h' file not found` | Darwin has no mntent API | `libbb/mntent.c` shim over `getmntinfo(3)` |
-| `Undefined symbols: _res_9_ns_get16` | Darwin's libresolv only exports the `res_9_*` names | `CONFIG_EXTRA_LDLIBS="-lresolv"`, or use a `-pure` target |
+| `Undefined symbols: _res_9_ns_get16` | Darwin's libresolv only exports `res_9_*` | `patches/0050` uses the in-tree DNS resolver (`CONFIG_EXTRA_LDLIBS` no longer needs `-lresolv`) |
+| `unsupported option '-mcpu=' for target 'arm64-apple-darwin'` | `-mcpu=apple-m1` passed to x86_64 slice | Gate `-mcpu=apple-m1` on `-arch arm64` in `vendor/build-vendor.sh` (`docs/gotchas/mcpu-apple-m1-breaks-the-x86-64-darwin-slices.md`) |
+| `awk: END{print NR}: No such file or directory` after in-proc dispatch | Darwin BSD `getopt()` does not reset on `optind = 0` | `GETOPT_RESET()` sets `(optind = 1, optreset = 1)` on `__APPLE__` (`patches/0056`) |
 | `error: libbb/mntent.c: already exists in working directory` | `git checkout FETCH_HEAD` kept the old patches applied | `git reset --hard && git clean -fd` first (§2) |
 | `git describe` → `No names found` | `src/` is shallow with no tags | use `git ls-remote --tags` (§1) |
 

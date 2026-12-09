@@ -128,15 +128,22 @@ echo "== Tier 3: http (argument/error validation + loopback if permitted) =="
 ck "http rejects bad scheme non-zero" "1" "$(! "$BB" http ftp://example.com >/dev/null 2>&1 && echo 1 || echo 0)"
 # Try spinning up busybox httpd on 127.0.0.1 ephemeral port if sandbox permits local bind
 mkdir -p www && printf '{"hello":"http"}\n' > www/data.json
-if "$BB" httpd -p 127.0.0.1:18765 -h www 2>/dev/null; then
-	sleep 0.1
+# -h needs the absolute docroot: httpd chdirs into it before serving
+# -f keeps the server in this process tree (so $! is the server), and -h needs the
+# absolute docroot: httpd chdirs into it before serving
+"$BB" httpd -f -p 127.0.0.1:18765 -h "$PWD/www" 2>/dev/null &
+HTTPD_PID=$!
+if sleep 0.2 && "$BB" nc -z 127.0.0.1 18765 2>/dev/null; then
 	H_JSON="$("$BB" http -F json http://127.0.0.1:18765/data.json)"
 	ck "http GET json valid" "0" "$(printf '%s\n' "$H_JSON" | "$BB" json -c >/dev/null 2>&1; echo $?)"
-	ck "http GET status 200" "200" "$(printf '%s\n' "$H_JSON" | "$BB" json -g .http_status)"
+	# the payload key is "status" (see http --help); "http_status" never existed
+	ck "http GET status 200" "200" "$(printf '%s\n' "$H_JSON" | "$BB" json -g .status)"
 	ck_re "http GET body" 'hello' "$H_JSON"
-	# Clean up httpd
-	kill "$("$BB" pidof httpd 2>/dev/null || true)" 2>/dev/null || true
+	# Kill only the server this check started: `pidof httpd` would take out every
+	# other httpd on the machine, including a developer's own.
+	kill "$HTTPD_PID" 2>/dev/null || true
 else
+	kill "$HTTPD_PID" 2>/dev/null || true
 	echo "note: loopback httpd bind restricted in this environment; skipping live http GET check"
 fi
 

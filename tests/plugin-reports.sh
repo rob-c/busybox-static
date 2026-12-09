@@ -45,7 +45,8 @@ for mode in "" "-t"; do
 done
 "$BB" run -t -q -D "$T/prune2" --prune 2 -- true >/dev/null 2>&1
 ck "prune.omits_zero" "0" "$("$BB" run -t -D "$T/prune2" --prune 2 -- true 2>/dev/null | "$BB" grep -c '^pruned=' || true)"
-ck "prune.reports_count" "1" "$("$BB" run -t -D "$T/prune2" --prune 2 -- true 2>/dev/null | "$BB" grep -c '^pruned=1 keep=2$')"
+ck "prune.timeline_stays_clean" "0" "$("$BB" run -t -D "$T/prune2" --prune 2 -- true 2>/dev/null | "$BB" grep -c '^pruned=' || true)"
+ck "prune.plain_reports_count" "1" "$("$BB" run -D "$T/prune2" --prune 2 -- true 2>/dev/null | "$BB" grep -c '^pruned=1 keep=2$')"
 
 # ------------------------------------------------------- R2: unzip -d DIR
 sec "R2. unzip -d DIR extracts, wherever the option sits"

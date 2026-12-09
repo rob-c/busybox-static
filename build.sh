@@ -14,7 +14,14 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="$ROOT/src"
 TARGET="${1:?usage: build.sh TARGET (linux-amd64, linux-arm64, darwin-arm64, darwin-amd64, darwin-arm64-pure, darwin-amd64-pure)}"
-BUILD="$ROOT/build/$TARGET"
+# COVERAGE=1 builds an instrumented, unstripped copy in its own build dir and
+# leaves dist/ alone, so ./scripts/coverage.sh can measure src/ without the
+# release artifacts ever being touched.  See scripts/coverage.sh.
+if [[ "${COVERAGE:-0}" == 1 ]]; then
+	BUILD="$ROOT/build/${TARGET}-cov"
+else
+	BUILD="$ROOT/build/$TARGET"
+fi
 DIST="$ROOT/dist"
 JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 
@@ -54,10 +61,19 @@ if [[ -n "$ZIGTRIPLE" ]]; then
 		RANLIB="$LLVM_BIN/llvm-ranlib"
 	)
 	EXTRA_CONFIG=(
+		# 64 KB instead of the default 4 KB: a 16 MB read over a VirtioFS bind
+		# mount is 256 FUSE round trips instead of 4096.
+		"CONFIG_FEATURE_COPYBUF_KB=64"
 		"CONFIG_STATIC=y"        # -static: real static ELF against musl
 		"CONFIG_STATIC_LIBGCC=n" # no libgcc.a with clang/zig
 		# GNU long options for applets that only parse short ones, so the
 		# same command line works in both the Linux and the Darwin binary.
+		# ash resolves a command to *this* binary and runs APPLET_NOFORK
+		# applets in-process (patches/0055).  STANDALONE stays off: it is what
+		# would shadow PATH tools (rg, fd, jq), and NOFORK does not need it.
+		"CONFIG_FEATURE_SH_NOFORK=y"
+		"CONFIG_FEATURE_SH_STANDALONE=n"
+		"CONFIG_FEATURE_PREFER_APPLETS=n"
 		"CONFIG_FEATURE_GNU_LONG_OPTS=y"
 		# agent-facing table formatter (new applet, patch 0004)
 		"CONFIG_COLUMN=y"
@@ -133,11 +149,18 @@ else
 	# Apple ships no static libSystem, so -static cannot work. The binary is a
 	# plain Mach-O: our objects are self-contained, but libc comes from the OS.
 	EXTRA_CONFIG=(
+		"CONFIG_FEATURE_COPYBUF_KB=64"
 		"CONFIG_STATIC=n"
 		"CONFIG_STATIC_LIBGCC=n"
 		"CONFIG_PIE=n"
 		# Same long-option support as the Linux builds: one command line,
 		# identical behaviour on both platforms.
+		# ash resolves a command to *this* binary and runs APPLET_NOFORK
+		# applets in-process (patches/0055).  STANDALONE stays off: it is what
+		# would shadow PATH tools (rg, fd, jq), and NOFORK does not need it.
+		"CONFIG_FEATURE_SH_NOFORK=y"
+		"CONFIG_FEATURE_SH_STANDALONE=n"
+		"CONFIG_FEATURE_PREFER_APPLETS=n"
 		"CONFIG_FEATURE_GNU_LONG_OPTS=y"
 		# agent-facing table formatter (new applet, patch 0004)
 		"CONFIG_COLUMN=y"
@@ -231,10 +254,11 @@ else
 		"CONFIG_LSBLK=n")
 		EXTRA_LDLIBS_BASE=""
 	else
-		# nslookup uses ns_get16/ns_parserr etc, which Darwin's libresolv
-		# only exports as res_9_ns_* (so they must be linked explicitly)
-		# -framework IOKit: public on every supported macOS, used by iostat
-		EXTRA_LDLIBS_BASE="-lresolv -Wl,-framework,IOKit -Wl,-framework,CoreFoundation"
+		# No frameworks on the link line.  IOKit and CoreFoundation are dlopen()ed
+		# by iostat/lsblk on first use (libbb/darwin_lazy.c) and nslookup uses its
+		# in-tree resolver, so an unqualified launch links libSystem alone: 4 dylibs
+		# and 386 dyld initializers drop to 1 and 5, worth ~1.0-1.3 ms per command.
+		EXTRA_LDLIBS_BASE=""
 	fi
 fi
 
@@ -243,8 +267,10 @@ fi
 EXTRA_CFLAGS_VAL=""
 EXTRA_LDFLAGS_VAL=""
 EXTRA_LDLIBS_VAL="${EXTRA_LDLIBS_BASE:-}"
-if [[ -z "$ZIGTRIPLE" ]]; then
-	# Mach-O dead stripping reclaims unused vendor archive code (equivalent to Linux --gc-sections)
+if [[ -z "$ZIGTRIPLE" ]] && [[ "${COVERAGE:-0}" != 1 ]]; then
+	# Mach-O dead stripping reclaims unused vendor archive code (equivalent to Linux --gc-sections).
+	# Skipped for coverage builds: dead stripping also drops the __LLVM_COV / __llvm_covmap
+	# sections and every function nothing calls, which is exactly what we want measured.
 	EXTRA_LDFLAGS_VAL="-Wl,-dead_strip"
 fi
 if [[ "${NO_VENDOR:-0}" != 1 ]] && [[ -d "$ROOT/vendor/lua" ]]; then
@@ -262,6 +288,49 @@ if [[ "${NO_VENDOR:-0}" != 1 ]] && [[ -d "$ROOT/vendor/lua" ]]; then
 		EXTRA_CFLAGS_VAL="$EXTRA_CFLAGS_VAL -DBB_VENDOR_MBEDTLS -I$ROOT/vendor/mbedtls/include"
 	fi
 	EXTRA_LDLIBS_VAL="${EXTRA_LDLIBS_VAL:+$EXTRA_LDLIBS_VAL }-L$BUILD/vendor -lbb_vendor"
+fi
+if [[ "${COVERAGE:-0}" == 1 ]]; then
+	# LLVM source-based coverage (clang instrumented, llvm-cov read).  -O0 keeps line
+	# attribution honest and -g keeps the file/line tables.  vendor/ is deliberately
+	# left uninstrumented: build-vendor.sh never sees these flags, so the profile
+	# measures src/ only and the link stays fast.
+	EXTRA_CFLAGS_VAL="$EXTRA_CFLAGS_VAL -fprofile-instr-generate -fcoverage-mapping -O0 -g"
+	EXTRA_LDFLAGS_VAL="$EXTRA_LDFLAGS_VAL -fprofile-instr-generate"
+	# ash and hush exit via _exit(), which skips the profile runtime's atexit
+	# writer - without this object the shell suites report 0% for shell/*.c.  See
+	# the comment in scripts/coverage-exit-hook.c.
+	if [[ -n "$ZIGTRIPLE" ]]; then
+		HOOK_CC="zig cc -target $ZIGTRIPLE"
+	else
+		HOOK_CC="cc -arch $DARCH -mmacosx-version-min=$MINV"
+	fi
+	COV_HOOK_OBJ="$BUILD/coverage-exit-hook.o"
+	# shellcheck disable=SC2086
+	$HOOK_CC -fprofile-instr-generate -fcoverage-mapping -O0 -g -c \
+		"$ROOT/scripts/coverage-exit-hook.c" -o "$COV_HOOK_OBJ"
+	EXTRA_LDLIBS_VAL="${EXTRA_LDLIBS_VAL:+$EXTRA_LDLIBS_VAL }$COV_HOOK_OBJ"
+elif [[ -n "${ZIGTRIPLE:-}" ]]; then
+	# Linux, latency-first: same reasoning as Darwin below.  -O2 plus the
+	# remaining pessimisations removed (src/Makefile.flags keys off LATENCY_BUILD,
+	# passed to make further down); LINUX_CPU lets a dedicated Apple Silicon VM
+	# build tune for its own core without affecting the portable default.
+	EXTRA_CFLAGS_VAL="$EXTRA_CFLAGS_VAL -O2"
+	if [[ -n "${LINUX_CPU:-}" ]]; then
+		EXTRA_CFLAGS_VAL="$EXTRA_CFLAGS_VAL -mcpu=${LINUX_CPU}"
+	fi
+	# dead sections out of the vendor archive and unused applet paths
+	EXTRA_LDFLAGS_VAL="$EXTRA_LDFLAGS_VAL -Wl,--gc-sections"
+elif [[ -n "${DARCH:-}" ]]; then
+	# Darwin, latency-first: -O2 and Apple Silicon instruction selection instead of
+	# the size-tuned defaults.  src/Makefile.flags skips -Oz and the companion
+	# pessimisations (-finline-limit=0, -fno-builtin-*, -falign-*=1) whenever the
+	# target is macOS, because a tool that starts in 4 ms is not fighting for
+	# initramfs space.  Never applied when COVERAGE=1 (rule 5).
+	if [[ "$DARCH" == arm64 ]]; then
+		EXTRA_CFLAGS_VAL="$EXTRA_CFLAGS_VAL -O2 -mcpu=apple-m1"
+	else
+		EXTRA_CFLAGS_VAL="$EXTRA_CFLAGS_VAL -O2"
+	fi
 fi
 EXTRA_CONFIG+=("CONFIG_EXTRA_CFLAGS=\"$EXTRA_CFLAGS_VAL\"")
 EXTRA_CONFIG+=("CONFIG_EXTRA_LDFLAGS=\"$EXTRA_LDFLAGS_VAL\"")
@@ -311,14 +380,34 @@ for kv in "CONFIG_FEATURE_DEFAULT_PASSWD_ALGO=\"des\""; do
 done
 
 echo "==> [$TARGET] building (-j$JOBS)"
-make -C "$SRC" O="$BUILD" -j"$JOBS" "${TOOLCHAIN[@]}" 2>&1 \
+# LATENCY_BUILD=1 tells src/Makefile.flags to skip the size tuning.  Never for a
+# coverage build: those must stay -O0 -g with no codegen flags (hard rule 5).
+LATENCY_ENV=()
+if [[ "${COVERAGE:-0}" != 1 ]]; then
+	LATENCY_ENV=(LATENCY_BUILD=1)
+fi
+make -C "$SRC" O="$BUILD" -j"$JOBS" "${TOOLCHAIN[@]}" "${LATENCY_ENV[@]}" 2>&1 \
 	| grep -vE '^zig: warning|^clang: warning|warning:|note:|^ *[0-9]+ \||^ *\||^ *\^|^ +[0-9]+ \| ' || true
 
 BB="$BUILD/busybox"
 [[ -x "$BB" ]] || { echo "!! build produced no binary; see errors above" >&2; exit 1; }
 
+if [[ "${COVERAGE:-0}" == 1 ]]; then
+	# Install the UNSTRIPPED binary: `make install` strips busybox, which throws away
+	# the Mach-O __LLVM_COV / __llvm_covmap sections llvm-cov reads, and it would
+	# also overwrite dist/.  Build the applet symlink farm by hand instead.
+	COVBIN="$BUILD/bin"
+	rm -rf "$COVBIN"
+	mkdir -p "$COVBIN"
+	cp "$BUILD/busybox_unstripped" "$COVBIN/busybox"
+	"$COVBIN/busybox" --list | while IFS= read -r a; do
+		[[ -n "$a" ]] && ln -sf busybox "$COVBIN/$a"
+	done
+	echo "==> [$TARGET] coverage build ready: $COVBIN/busybox (unstripped, instrumented)"
+else
 echo "==> [$TARGET] installing to dist/$TARGET"
 rm -rf "${DIST:?}/$TARGET"
 make -C "$SRC" O="$BUILD" "${TOOLCHAIN[@]}" CONFIG_PREFIX="$DIST/$TARGET" install >/dev/null
 
 echo "==> [$TARGET] done: $DIST/$TARGET/bin/busybox"
+fi

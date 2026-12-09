@@ -5,11 +5,13 @@ this plugin actually executes and parses, captured from a real build rather than
 from the design notes. If a change to the binary breaks one of these, the plugin
 breaks silently — most of these fields are read with a default when missing.
 
-- **Build this was verified against:** the **0.5.1** tree, busybox
-  `1.39.0.git`, asset `busybox-static-1.39.0-aac079e-darwin-universal`, **276 applets**,
-  `--caps` features `gnu-long-opts,peek,replace,waitfor,run,log,doctor,json`.
+- **Build this was verified against:** the **0.9.0** tree (backward-compatible with
+  0.5.1+), busybox `1.39.0.git`, **310 applets on Darwin / 459 on Linux**,
+  **64 `--caps` features** (`gnu-long-opts,peek,replace,waitfor,run,log,doctor,json,brief,timeline,pty,…`,
+  plus `ast`, `index`, `job`, `lua`, `sqlite`, `zstd`, `pcre2`, `yaml`, `toml`, `xml`, `cert`, `tls-verify`,
+  `fswatch`, `codestat`, `procinfo`, `checkpoint`).
 - **Plugin side:** `src/agentops.ts` (argv building, payload parsing, salvage) and
-  the three tools in `src/extension.ts`.
+  the managed tools in `pi-managed-tools` / `agy-managed-tools`.
 - **Re-capture it yourself:** `./scripts/capture-busybox-contract.sh` in this repo
   prints every invocation below with its real payload.
 
@@ -535,7 +537,7 @@ One object per line, flushed as it arrives; `t` is microseconds from the first e
 are reassembled across read() boundaries, stderr is tagged `"s":"err"`, and the human summary
 is suppressed so the stream stays parseable. Pinned by `tests/timeline-query.sh` section Q7.
 
-### 9.6 Patch application with preconditions
+### 9.6 Patch application with preconditions — [done]
 
 `replace` takes single literals; models emit unified diffs.
 
@@ -544,7 +546,7 @@ patchapply --dry-run --sha256 pkg.ts=sha256:750d… change.patch --format json
 # results:[{path,status,code,changes}] per file, atomic temp+rename, refuses stale input
 ```
 
-### 9.7 Navigation without reading a file
+### 9.7 Navigation without reading a file — [done]
 
 ```sh
 outline src/app.ts --format json
@@ -580,12 +582,33 @@ feature-detect instead of assuming one build's shape. Pinned by section Q7.
 - `--caps .features` now lists `mark`, `outline` and `patchapply` too, so all nineteen
   capabilities are discoverable.
 
+### 9.11 Shipped in 0.8.2–0.9.0 — [done]
+
+- **`run`**: `--compact-header`, `--stamp us|ns|ms|compact` / `--compact-stamps`,
+  `idle_cpu_resets`, `child_exit_ms`, `children`, `idle_wait`, `--ctl-sock`, and
+  hygienic `--prune` (no `pruned=0` noise in text/NDJSON/quiet modes).
+- **`job`**: incremental `--from-byte` / `--from-stderr-byte`, event-driven `kqueue`/`inotify`
+  waits, repeatable `--wait-for` (OR semantics), `--wait-regex`, `-s`/`--shell` on `start`,
+  `"exit_code":null` while running, `"wait_reason":"matched"|"exited"|"timeout"`, and live
+  PGID `cpu_ms`.
+- **`peek`**: relative spans `-l A:+N`, repeatable `-l`, asymmetric context `-b`/`-A`/`-c B:A`.
+- **`replace`**: `--all`, `-r` regex capture backrefs (`\1`–`\9`, `$1`–`$9`), multi-file
+  `files:[{path,edits}]` preflight-all-then-commit, `--old-file`/`--new-file`, and multiline
+  near-match / CRLF / whitespace diagnostics (`first_diff_line`, `mismatch_hint`).
+- **`ast` / `index` / `checkpoint` / `procinfo`**: tree-sitter 14-language `def`/`query`/`diff`/`dump`/`langs`,
+  incremental SQLite FTS5 `index`, workspace rollback `checkpoint`, and `procinfo --fds` socket resolution.
+- **`lua --server`**: persistent NDJSON stdio coprocess (`{"id":…,"code":…,"cwd":…}` →
+  `{"id":…,"ok":true|false,"stdout":…,"result":…|"error":…,"us":…}`) with isolated per-request
+  `_ENV` and `fchdir()` `cwd` restore.
+
 ## 10. How this side verifies the contract now
 
 ```sh
 ./tests/plugin-reports.sh dist/<target>/bin/busybox   # 26 checks, one per reported defect
 ./tests/agent-ops.sh      dist/<target>/bin/busybox   # 1299 payload/exit-code checks
 ./tests/streams.sh        dist/<target>/bin/busybox   # 37 stdout/stderr + error-id checks
+./tests/timeline-query.sh dist/<target>/bin/busybox   # 55 timeline/idle/compact-stamp checks
+./tests/perf-0.9.0.sh     dist/<target>/bin/busybox   # 49 checks for 0.9.0 paths & lua --server
 ```
 
 `tests/plugin-reports.sh` is the file to extend when this document gains a defect: each

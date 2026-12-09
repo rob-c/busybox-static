@@ -1,0 +1,429 @@
+From: Antigravity <dev@busybox-static>
+Subject: [PATCH 0058] ARMv8 hardware SHA-256 and persistent Lua NDJSON server
+
+1. libbb/hash_md5_sha.c: Add ARMv8 NEON SHA-256 hardware block function
+   (unconditional on Apple Silicon darwin-arm64; HWCAP_SHA2 runtime-gated
+   on linux-arm64).
+2. miscutils/lua_applet.c: Reuse a cached TSParser across bb.treesitter_sexp
+   calls and add `busybox lua --server` persistent NDJSON stdio coprocess
+   with per-request _ENV isolation, protected JSON result encoding, stdout
+   capture, and cwd restore.
+
+--- a/libbb/hash_md5_sha.c
++++ b/libbb/hash_md5_sha.c
+@@ -13,6 +13,16 @@
+ 
+ #define NEED_SHA512 (ENABLE_SHA512SUM || ENABLE_SHA384SUM || ENABLE_USE_BB_CRYPT_SHA)
+ 
++#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
++# include <arm_neon.h>
++# if defined(__linux__)
++#  include <sys/auxv.h>
++#  ifndef HWCAP_SHA2
++#   define HWCAP_SHA2 (1UL << 6)
++#  endif
++# endif
++#endif
++
+ #if ENABLE_SHA1_HWACCEL || ENABLE_SHA256_HWACCEL
+ # if defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__))
+ static void cpuid_eax_ebx_ecx(unsigned *eax, unsigned *ebx, unsigned *ecx, unsigned *edx)
+@@ -1242,6 +1252,90 @@
+ 	0xdb0c2e0d64f98fa7,
+ 	0x47b5481dbefa4fa4,
+ };
++#endif
++
++#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
++static const uint32_t sha256_K_arm64[64] __attribute__((aligned(16))) = {
++	0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U,
++	0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
++	0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U,
++	0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
++	0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU,
++	0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
++	0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U,
++	0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
++	0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U,
++	0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
++	0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U,
++	0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
++	0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U,
++	0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
++	0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U,
++	0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U,
++};
++
++# if defined(__linux__)
++static smallint arm64_sha2_cap;
++static NOINLINE int get_arm64_sha2(void)
++{
++	arm64_sha2_cap = (getauxval(AT_HWCAP) & HWCAP_SHA2) ? 1 : -1;
++	return arm64_sha2_cap;
++}
++# endif
++
++# if defined(__GNUC__) || defined(__clang__)
++__attribute__((target("+crypto")))
++# endif
++static void FAST_FUNC sha256_process_block64_arm64(sha256_ctx_t *ctx)
++{
++	const uint8_t *w = ctx->wbuffer;
++	uint32x4_t state0 = vld1q_u32(&ctx->hash[0]);
++	uint32x4_t state1 = vld1q_u32(&ctx->hash[4]);
++	uint32x4_t s0 = state0;
++	uint32x4_t s1 = state1;
++	uint32x4_t m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(w + 0)));
++	uint32x4_t m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(w + 16)));
++	uint32x4_t m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(w + 32)));
++	uint32x4_t m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(w + 48)));
++	uint32x4_t tmp, s0_save;
++
++#define ARM64_SHA256_R4(m_cur, k_idx) do { \
++	tmp = vaddq_u32((m_cur), vld1q_u32(&sha256_K_arm64[(k_idx)])); \
++	s0_save = s0; \
++	s0 = vsha256hq_u32(s0, s1, tmp); \
++	s1 = vsha256h2q_u32(s1, s0_save, tmp); \
++} while (0)
++#define ARM64_SHA256_S(a, b, c, d) do { \
++	(a) = vsha256su0q_u32((a), (b)); \
++	(a) = vsha256su1q_u32((a), (c), (d)); \
++} while (0)
++
++	ARM64_SHA256_R4(m0,  0); ARM64_SHA256_S(m0, m1, m2, m3);
++	ARM64_SHA256_R4(m1,  4); ARM64_SHA256_S(m1, m2, m3, m0);
++	ARM64_SHA256_R4(m2,  8); ARM64_SHA256_S(m2, m3, m0, m1);
++	ARM64_SHA256_R4(m3, 12); ARM64_SHA256_S(m3, m0, m1, m2);
++
++	ARM64_SHA256_R4(m0, 16); ARM64_SHA256_S(m0, m1, m2, m3);
++	ARM64_SHA256_R4(m1, 20); ARM64_SHA256_S(m1, m2, m3, m0);
++	ARM64_SHA256_R4(m2, 24); ARM64_SHA256_S(m2, m3, m0, m1);
++	ARM64_SHA256_R4(m3, 28); ARM64_SHA256_S(m3, m0, m1, m2);
++
++	ARM64_SHA256_R4(m0, 32); ARM64_SHA256_S(m0, m1, m2, m3);
++	ARM64_SHA256_R4(m1, 36); ARM64_SHA256_S(m1, m2, m3, m0);
++	ARM64_SHA256_R4(m2, 40); ARM64_SHA256_S(m2, m3, m0, m1);
++	ARM64_SHA256_R4(m3, 44); ARM64_SHA256_S(m3, m0, m1, m2);
++
++	ARM64_SHA256_R4(m0, 48);
++	ARM64_SHA256_R4(m1, 52);
++	ARM64_SHA256_R4(m2, 56);
++	ARM64_SHA256_R4(m3, 60);
++
++#undef ARM64_SHA256_R4
++#undef ARM64_SHA256_S
++
++	vst1q_u32(&ctx->hash[0], vaddq_u32(s0, state0));
++	vst1q_u32(&ctx->hash[4], vaddq_u32(s1, state1));
++}
+ #endif
+ 
+ /* Initialize structure containing state of computation.
+@@ -1251,7 +1345,17 @@
+ 	memcpy(&ctx->total64, init256, sizeof(init256));
+ 	/*ctx->total64 = 0; - done by prepending two 32-bit zeros to init256 */
+ 	ctx->process_block = sha256_process_block64;
+-#if ENABLE_SHA256_HWACCEL
++#if defined(__aarch64__) && defined(__APPLE__)
++	ctx->process_block = sha256_process_block64_arm64;
++#elif defined(__aarch64__) && defined(__linux__)
++	{
++		int cap = arm64_sha2_cap;
++		if (!cap)
++			cap = get_arm64_sha2();
++		if (cap > 0)
++			ctx->process_block = sha256_process_block64_arm64;
++	}
++#elif ENABLE_SHA256_HWACCEL
+ # if defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__))
+ 	{
+ 		int ni = shaNI;
+--- a/miscutils/lua_applet.c
++++ b/miscutils/lua_applet.c
+@@ -18,12 +18,13 @@
+ //kbuild:lib-$(CONFIG_LUA) += lua_applet.o
+ 
+ //usage:#define lua_trivial_usage
+-//usage:       "[-e CODE] [-l MOD] [-v] [SCRIPT [ARGS...]]"
++//usage:       "[-e CODE] [-l MOD] [-v] [--server] [SCRIPT [ARGS...]]"
+ //usage:#define lua_full_usage "\n\n"
+ //usage:       "Run Lua 5.4 code with built-in bb helpers\n"
+ //usage:     "\n	-e CODE	Execute string CODE (repeatable)"
+ //usage:     "\n	-l MOD	Require module MOD into global MOD"
+ //usage:     "\n	-v	Print Lua version and exit"
++//usage:     "\n	--server Persistent NDJSON stdio coprocess (one JSON request/response per line)"
+ //usage:     "\n"
+ //usage:     "\nBuilt-in 'bb' table:"
+ //usage:     "\n	bb.sha256(str)         Hex SHA-256 digest"
+@@ -606,13 +607,17 @@
+ #endif
+ 
+ #ifdef BB_VENDOR_TREESITTER
++#ifdef BB_VENDOR_TREESITTER
++static TSParser *lua_ts_parser;
++static const TSLanguage *lua_ts_last_lang;
++#endif
++
+ static int l_bb_treesitter_sexp(lua_State *L)
+ {
+ 	const char *lname = luaL_checkstring(L, 1);
+ 	size_t slen = 0;
+ 	const char *code = luaL_checklstring(L, 2, &slen);
+ 	const TSLanguage *lang = NULL;
+-	TSParser *p;
+ 	TSTree *tree;
+ 	char *sexp;
+ 
+@@ -635,12 +640,17 @@
+ 		lua_pushstring(L, "unknown language");
+ 		return 2;
+ 	}
+-	p = ts_parser_new();
+-	ts_parser_set_language(p, lang);
+-	tree = ts_parser_parse_string(p, NULL, code, (uint32_t)slen);
++	if (!lua_ts_parser) {
++		lua_ts_parser = ts_parser_new();
++		lua_ts_last_lang = NULL;
++	}
++	if (lang != lua_ts_last_lang) {
++		ts_parser_set_language(lua_ts_parser, lang);
++		lua_ts_last_lang = lang;
++	}
++	tree = ts_parser_parse_string(lua_ts_parser, NULL, code, (uint32_t)slen);
+ 	sexp = tree ? ts_node_string(ts_tree_root_node(tree)) : NULL;
+ 	if (tree) ts_tree_delete(tree);
+-	ts_parser_delete(p);
+ 	if (!sexp) {
+ 		lua_pushnil(L);
+ 		return 1;
+@@ -707,6 +717,184 @@
+ 	status = lua_pcall(L, narg, nres, base);
+ 	lua_remove(L, base);
+ 	return status;
++}
++
++/* ---- Persistent NDJSON stdio coprocess (--server) ---- */
++static unsigned long long lua_now_us(void)
++{
++	return monotonic_us();
++}
++
++struct srv_outbuf {
++	char *data;
++	size_t len;
++	size_t cap;
++};
++
++static void srv_out_append(struct srv_outbuf *ob, const char *s, size_t n)
++{
++	if (!n)
++		return;
++	if (ob->len + n + 1 > ob->cap) {
++		size_t ncap = ob->cap ? ob->cap * 2 : 256;
++		while (ncap < ob->len + n + 1)
++			ncap *= 2;
++		ob->data = xrealloc(ob->data, ncap);
++		ob->cap = ncap;
++	}
++	memcpy(ob->data + ob->len, s, n);
++	ob->len += n;
++	ob->data[ob->len] = '\0';
++}
++
++static int l_srv_print(lua_State *L)
++{
++	struct srv_outbuf *ob = (struct srv_outbuf *)lua_touserdata(L, lua_upvalueindex(1));
++	int n = lua_gettop(L);
++	int i;
++
++	for (i = 1; i <= n; i++) {
++		size_t sl = 0;
++		const char *s = luaL_tolstring(L, i, &sl);
++		if (i > 1)
++			srv_out_append(ob, "\t", 1);
++		srv_out_append(ob, s, sl);
++		lua_pop(L, 1);
++	}
++	srv_out_append(ob, "\n", 1);
++	return 0;
++}
++
++static void srv_emit_id(const json_value_t *idv)
++{
++	fputs("{\"id\":", stdout);
++	if (!idv || idv->type == JSON_NULL) {
++		fputs("null", stdout);
++	} else if (idv->type == JSON_NUMBER && idv->str) {
++		fputs(idv->str, stdout);
++	} else if (idv->type == JSON_STRING && idv->str) {
++		bb_json_write_str(stdout, idv->str);
++	} else {
++		fputs("null", stdout);
++	}
++}
++
++static int run_lua_server(lua_State *L)
++{
++	int orig_cwd_fd = open(".", O_RDONLY | O_CLOEXEC);
++	char *line;
++
++	while ((line = xmalloc_fgetline(stdin)) != NULL) {
++		char *perr = NULL;
++		json_value_t *req;
++		const json_value_t *idv = NULL, *codev, *cwdv;
++		const char *code, *cwd;
++		unsigned long long t0 = lua_now_us();
++		struct srv_outbuf ob;
++		int status, did_chdir = 0;
++
++		if (line[0] == '\0') {
++			free(line);
++			continue;
++		}
++		memset(&ob, 0, sizeof(ob));
++		req = json_parse(line, strlen(line), &perr);
++		if (!req || req->type != JSON_OBJECT) {
++			fputs("{\"id\":null,\"ok\":false,\"error\":", stdout);
++			bb_json_write_str(stdout, perr ? perr : "expected JSON object");
++			printf(",\"us\":%llu}\n", lua_now_us() - t0);
++			fflush(stdout);
++			free(perr);
++			json_free(req);
++			free(line);
++			continue;
++		}
++		idv = json_get(req, "id");
++		codev = json_get(req, "code");
++		cwdv = json_get(req, "cwd");
++		code = (codev && codev->type == JSON_STRING) ? codev->str : NULL;
++		cwd = (cwdv && cwdv->type == JSON_STRING) ? cwdv->str : NULL;
++
++		if (!code) {
++			srv_emit_id(idv);
++			fputs(",\"ok\":false,\"error\":\"missing 'code' string\"", stdout);
++			printf(",\"us\":%llu}\n", lua_now_us() - t0);
++			fflush(stdout);
++			json_free(req);
++			free(line);
++			continue;
++		}
++		if (cwd && cwd[0]) {
++			if (chdir(cwd) != 0) {
++				srv_emit_id(idv);
++				fputs(",\"ok\":false,\"error\":", stdout);
++				bb_json_write_str(stdout, strerror(errno));
++				printf(",\"us\":%llu}\n", lua_now_us() - t0);
++				fflush(stdout);
++				json_free(req);
++				free(line);
++				continue;
++			}
++			did_chdir = 1;
++		}
++
++		status = luaL_loadbuffer(L, code, strlen(code), "=req");
++		if (status == LUA_OK) {
++			/* Fresh per-request _ENV inheriting _G read-only so globals never
++			 * leak between requests, with print() captured into ob. */
++			lua_newtable(L);                    /* env */
++			lua_pushlightuserdata(L, &ob);
++			lua_pushcclosure(L, l_srv_print, 1);
++			lua_setfield(L, -2, "print");
++			lua_newtable(L);                    /* mt */
++			lua_pushglobaltable(L);
++			lua_setfield(L, -2, "__index");
++			lua_setmetatable(L, -2);
++			lua_setupvalue(L, -2, 1);           /* chunk._ENV = env */
++			status = docall(L, 0, 1);
++		}
++
++		if (did_chdir && orig_cwd_fd >= 0)
++			(void)fchdir(orig_cwd_fd);
++
++		srv_emit_id(idv);
++		if (status == LUA_OK) {
++			lua_pushcfunction(L, l_bb_json_encode);
++			lua_insert(L, -2);
++			if (lua_pcall(L, 1, 1, 0) == LUA_OK) {
++				size_t rlen = 0;
++				const char *rjson = lua_tolstring(L, -1, &rlen);
++				fputs(",\"ok\":true,\"stdout\":", stdout);
++				bb_json_write_str_n(stdout, ob.data ? ob.data : "", ob.len);
++				fputs(",\"result\":", stdout);
++				fwrite(rjson, 1, rlen, stdout);
++				printf(",\"us\":%llu}\n", lua_now_us() - t0);
++			} else {
++				const char *emsg = lua_tostring(L, -1);
++				fputs(",\"ok\":false,\"stdout\":", stdout);
++				bb_json_write_str_n(stdout, ob.data ? ob.data : "", ob.len);
++				fputs(",\"error\":", stdout);
++				bb_json_write_str(stdout, emsg ? emsg : "json encode error");
++				printf(",\"us\":%llu}\n", lua_now_us() - t0);
++			}
++		} else {
++			const char *emsg = lua_tostring(L, -1);
++			fputs(",\"ok\":false,\"stdout\":", stdout);
++			bb_json_write_str_n(stdout, ob.data ? ob.data : "", ob.len);
++			fputs(",\"error\":", stdout);
++			bb_json_write_str(stdout, emsg ? emsg : "(non-string error)");
++			printf(",\"us\":%llu}\n", lua_now_us() - t0);
++		}
++		fflush(stdout);
++		lua_settop(L, 0);
++		lua_gc(L, LUA_GCSTEP, 10);
++		free(ob.data);
++		json_free(req);
++		free(line);
++	}
++	if (orig_cwd_fd >= 0)
++		close(orig_cwd_fd);
++	return 0;
+ }
+ 
+ int lua_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+@@ -716,7 +904,7 @@
+ 	const char **exprs = NULL;
+ 	const char **mods = NULL;
+ 	unsigned n_expr = 0, n_mod = 0, u;
+-	int i = 1, show_ver = 0, rc = 0;
++	int i = 1, show_ver = 0, server_mode = 0, rc = 0;
+ 
+ 	while (i < argc && argv[i][0] == '-' && argv[i][1] != '\0') {
+ 		if (strcmp(argv[i], "--") == 0) {
+@@ -726,6 +914,9 @@
+ 		if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--version") == 0) {
+ 			show_ver = 1;
+ 			i++;
++		} else if (strcmp(argv[i], "--server") == 0) {
++			server_mode = 1;
++			i++;
+ 		} else if (strcmp(argv[i], "-e") == 0) {
+ 			if (i + 1 >= argc)
+ 				bb_show_usage();
+@@ -791,6 +982,12 @@
+ 		lua_setglobal(L, mods[u]);
+ 	}
+ 
++	/* Run --server persistent NDJSON coprocess if requested */
++	if (server_mode) {
++		rc = run_lua_server(L);
++		goto done;
++	}
++
+ 	/* Run -e chunks */
+ 	for (u = 0; u < n_expr; u++) {
+ 		int status = luaL_loadbuffer(L, exprs[u], strlen(exprs[u]), "=(command line)");
+@@ -832,6 +1029,13 @@
+ 	}
+ 
+ done:
++#ifdef BB_VENDOR_TREESITTER
++	if (lua_ts_parser) {
++		ts_parser_delete(lua_ts_parser);
++		lua_ts_parser = NULL;
++		lua_ts_last_lang = NULL;
++	}
++#endif
+ 	lua_close(L);
+ 	free(exprs);
+ 	free(mods);

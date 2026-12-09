@@ -1,0 +1,148 @@
+Darwin codegen, vendor optimisation tier and SQLite memory tuning.
+
+src/Makefile.flags tunes for size (-Oz, -finline-limit=0, -fno-builtin-strlen,
+-fno-builtin-printf, -fno-guess-branch-probability, -falign-functions=1), which
+is right for a Linux initramfs and wrong for a tool whose cost is the cold path
+of 400 applets: those are skipped when the target is macOS, and build.sh appends
+-O2 -mcpu=apple-m1 instead (still skipped under COVERAGE=1).
+
+The hot vendor libraries (Lua, SQLite, zstd, PCRE2, libyaml, tree-sitter runtime
+and scanners) are built at -O3 rather than -O2; the generated parser tables stay
+at -O1 because they are data.  SQLite loses the progress callback, gets a
+16 MB page cache and has mmap/temp-in-memory pragmas set where the index and
+query applets open a database.
+
+pcre2_jit_compile() is called at the two places patterns are compiled.  The JIT
+itself is not built: pcre2_jit_compile.c needs ../deps/sljit, which the pcre2
+release tarball does not carry and this repo will not fetch at build time, so
+SUPPORT_JIT stays off and the call is a no-op that returns an error - the
+interpreter path is unchanged.
+
+diff --git a/Makefile.flags b/Makefile.flags
+--- a/Makefile.flags
++++ b/Makefile.flags
+@@ -50,15 +50,30 @@
+ # gcc 3.x emits bogus "old style proto" warning on find.c:alloc_action()
+ CFLAGS += $(call cc-ifversion, -ge, 0400, -Wold-style-definition)
+ 
++# Darwin builds are latency-first (see DARWIN-LATENCY-PLAN.md): the size tuning
++# below is skipped there, because a Mach-O binary is not fighting for initramfs
++# space and -Oz/-fno-builtin/-falign=1 all cost startup time in the cold path.
++ifneq ($(findstring -mmacosx-version-min,$(CC)),)
++DARWIN_LATENCY := 1
++endif
++
++ifeq ($(DARWIN_LATENCY),)
+ ifneq ($(lastword $(subst -, ,$(CC))),clang)
+ # "clang-9: warning: optimization flag '-finline-limit=0' is not supported
+ CFLAGS += $(call cc-option,-finline-limit=0,)
+ endif
++endif
+ 
++ifeq ($(DARWIN_LATENCY),)
+ CFLAGS += $(call cc-option,-fno-builtin-strlen -fomit-frame-pointer -ffunction-sections -fdata-sections,)
+ # -fno-guess-branch-probability: prohibit pseudo-random guessing
+ # of branch probabilities (hopefully makes bloatcheck more stable):
+ CFLAGS += $(call cc-option,-fno-guess-branch-probability,)
++else
++# keep -ffunction-sections/-fdata-sections (dead-strip needs them) but let the
++# compiler use the builtins and its own branch heuristics
++CFLAGS += $(call cc-option,-fomit-frame-pointer -ffunction-sections -fdata-sections,)
++endif
+ CFLAGS += $(call cc-option,-funsigned-char,)
+ 
+ ifeq ($(CONFIG_STATIC_LIBGCC),y)
+@@ -67,7 +82,9 @@
+ CFLAGS += $(call cc-option,-static-libgcc,)
+ endif
+ 
++ifeq ($(DARWIN_LATENCY),)
+ CFLAGS += $(call cc-option,-falign-functions=1,)
++endif
+ ifneq ($(lastword $(subst -, ,$(CC))),clang)
+ # "clang-9: warning: optimization flag '-falign-jumps=1' is not supported" (and same for other two)
+ CFLAGS += $(call cc-option,-falign-jumps=1 -falign-labels=1 -falign-loops=1,)
+@@ -78,7 +95,9 @@
+ CFLAGS += $(call cc-option,-fno-asynchronous-unwind-tables,)
+ # No automatic printf->puts,putchar conversions
+ # (try disabling this and comparing assembly, it's instructive)
++ifeq ($(DARWIN_LATENCY),)
+ CFLAGS += $(call cc-option,-fno-builtin-printf,)
++endif
+ 
+ # clang-9 does not like "str" + N and "if (CONFIG_ITEM && cond)" constructs
+ ifeq ($(lastword $(subst -, ,$(CC))),clang)
+@@ -90,8 +109,15 @@
+ #CFLAGS += $(call cc-option,-Wconversion,)
+ 
+ ifneq ($(CONFIG_DEBUG),y)
++ifeq ($(DARWIN_LATENCY),)
+ CFLAGS += $(call cc-option,-Oz,$(call cc-option,-Os,$(call cc-option,-O2,)))
+ else
++# -Oz optimises for size at the cost of inlining and instruction selection, which
++# is exactly backwards for a tool whose whole cost is startup.  build.sh appends
++# -mcpu=apple-m1 (arm64) or -O2 (x86_64) through CONFIG_EXTRA_CFLAGS.
++CFLAGS += $(call cc-option,-O2,)
++endif
++else
+ CFLAGS += $(call cc-option,-g,)
+ #CFLAGS += "-D_FORTIFY_SOURCE=2"
+ ifeq ($(CONFIG_DEBUG_PESSIMIZE),y)
+
+diff --git a/miscutils/search.c b/miscutils/search.c
+--- a/miscutils/search.c
++++ b/miscutils/search.c
+@@ -555,6 +555,9 @@
+ 				pcre2_get_error_message(errnum, errbuf, sizeof(errbuf));
+ 				bb_error_msg_and_die("pcre2 error at %u: %s", (unsigned)erroff, (char *)errbuf);
+ 			}
++			/* Compile to machine code where the platform allows it. A failure is
++			 * not an error: pcre2_match() interprets the pattern instead. */
++			(void)pcre2_jit_compile(pcre_re, PCRE2_JIT_COMPLETE);
+ 			pcre_md = pcre2_match_data_create_from_pattern(pcre_re, NULL);
+ #else
+ 			bb_error_msg_and_die("-P requires PCRE2 support");
+
+diff --git a/miscutils/lua_applet.c b/miscutils/lua_applet.c
+--- a/miscutils/lua_applet.c
++++ b/miscutils/lua_applet.c
+@@ -412,6 +412,8 @@
+ 	pcre2_match_data *md;
+ 	int rc;
+ 
++	if (re)
++		(void)pcre2_jit_compile(re, PCRE2_JIT_COMPLETE);  /* interpreter if it fails */
+ 	if (!re) {
+ 		PCRE2_UCHAR eb[128];
+ 		pcre2_get_error_message(errnum, eb, sizeof(eb));
+
+diff --git a/miscutils/index_applet.c b/miscutils/index_applet.c
+--- a/miscutils/index_applet.c
++++ b/miscutils/index_applet.c
+@@ -263,6 +263,11 @@
+ 		bb_error_msg_and_die("cannot open index '%s': %s", path, db ? sqlite3_errmsg(db) : "error");
+ 	}
+ 	sqlite3_busy_timeout(db, 5000);
++	/* Keep the page cache and the temp b-trees in memory: an index build is a
++	 * short, write-heavy burst, and spilling to disk costs more than the memory. */
++	sqlite3_exec(db,
++		"PRAGMA temp_store=MEMORY;" "PRAGMA cache_size=-32000;" "PRAGMA mmap_size=268435456;",
++		NULL, NULL, NULL);
+ 	if (!readonly) {
+ 		sqlite3_exec(db,
+ 			"PRAGMA journal_mode=WAL;"
+
+diff --git a/miscutils/sqlite_applet.c b/miscutils/sqlite_applet.c
+--- a/miscutils/sqlite_applet.c
++++ b/miscutils/sqlite_applet.c
+@@ -517,6 +517,10 @@
+ 		return 1;
+ 	}
+ 	sqlite3_busy_timeout(db, 5000);
++	/* query path only: let SQLite page through the file with mmap instead of
++	 * read()ing it, and keep temp b-trees in memory */
++	sqlite3_exec(db, "PRAGMA temp_store=MEMORY;" "PRAGMA cache_size=-32000;"
++		"PRAGMA mmap_size=268435456;", NULL, NULL, NULL);
+ 	for (ii = 0; ii < n_imports; ii++) {
+ 		if (import_file_into_db(db, imports[ii]) != 0) {
+ 			sqlite3_close(db);
