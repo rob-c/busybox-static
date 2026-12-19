@@ -1,0 +1,1387 @@
+From: busybox-static
+Subject: [PATCH 139] Win32 Wave 7: virtual /dev/* & /proc/self/fd/*, mpstat/iostat/ps/sysctl, ssh, traceroute/traceroute6, lpd, chat, microcom, lspci, who/users/w, crond/crontab (335 applets)
+
+- Virtual /dev/* & /proc/self/fd/* support in bb_win32_open/fopen/dup/dup2/read/
+  write/close: /dev/null -> NUL, /dev/tty -> CONIN$/CONOUT$, /dev/stdin|stdout|
+  stderr & /dev/fd/N & /proc/self/fd/N -> _dup(N), /dev/zero & /dev/urandom &
+  /dev/random -> real CRT NUL-backed virtual fds (memset 0 / BCryptGenRandom)
+  with tag propagation across dup/dup2.
+- Real Win32 COM serial support in tcgetattr/tcsetattr (GetCommState/
+  SetCommState), cfsetspeed(), and tcsendbreak() (SetCommBreak/ClearCommBreak).
+- Fix mpstat & iostat (GetSystemInfo in get_cpu_count), ps -o etime
+  (monotonic_ms in get_uptime), native Win32 sysctl backend, and ssh on Win32
+  (HOME/USERPROFILE fallback, NTFS 0666 key mode guard, reader-thread +
+  socketpair stdin pump for pure WSAPoll).
+- Port and enable 11 cross-platform applets on Windows (324 -> 335 applets):
+  traceroute & traceroute6 (iphlpapi IcmpSendEcho/Icmp6SendEcho2), lpd, chat,
+  microcom, lspci (Win32 Registry PCI enum), who/users/w, crond, crontab.
+
+diff --git a/win32/include/win32_compat.h b/win32/include/win32_compat.h
+index d2baf9f..e628d30 100644
+--- a/win32/include/win32_compat.h
++++ b/win32/include/win32_compat.h
+@@ -585,6 +585,10 @@ int bb_win32_spawn_argv(const char *prog, char *const argv[], char *const envp[]
+ int bb_win32_self_exe(char *buf, size_t cap);
+ 
+ /* Win32 socket-aware POSIX I/O & BusyBox sh-backed system/popen */
++int bb_win32_open(const char *path, int flags, ...);
++FILE *bb_win32_fopen(const char *path, const char *mode);
++int bb_win32_dup(int oldfd);
++int bb_win32_dup2(int oldfd, int newfd);
+ ssize_t bb_win32_read(int fd, void *buf, size_t count);
+ ssize_t bb_win32_write(int fd, const void *buf, size_t count);
+ int bb_win32_close(int fd);
+@@ -598,6 +602,14 @@ int bb_win32_system(const char *cmd);
+ FILE *bb_win32_popen(const char *cmd, const char *mode);
+ int bb_win32_pclose(FILE *fp);
+ #ifndef BB_WIN32_COMPAT_IMPL
++# undef open
++# define open(...)          bb_win32_open(__VA_ARGS__)
++# undef fopen
++# define fopen(p, m)        bb_win32_fopen((p), (m))
++# undef dup
++# define dup(fd)            bb_win32_dup((fd))
++# undef dup2
++# define dup2(o, n)         bb_win32_dup2((o), (n))
+ # undef read
+ # define read(fd, buf, n)   bb_win32_read((fd), (buf), (n))
+ # undef write
+diff --git a/win32/include/termios.h b/win32/include/termios.h
+index 11c5f43..3c3323b 100644
+--- a/win32/include/termios.h
++++ b/win32/include/termios.h
+@@ -126,6 +126,8 @@ speed_t cfgetispeed(const struct termios *t);
+ speed_t cfgetospeed(const struct termios *t);
+ int cfsetispeed(struct termios *t, speed_t speed);
+ int cfsetospeed(struct termios *t, speed_t speed);
++int cfsetspeed(struct termios *t, speed_t speed);
++int tcsendbreak(int fd, int duration);
+ pid_t tcgetpgrp(int fd);
+ int tcsetpgrp(int fd, pid_t pgrp);
+ #endif
+diff --git a/libbb/win32_compat.c b/libbb/win32_compat.c
+index 8a7dd9c..31f3dd8 100644
+--- a/libbb/win32_compat.c
++++ b/libbb/win32_compat.c
+@@ -222,12 +222,6 @@ int bb_win32_pipe(int fds[2])
+ 	return _pipe(fds, 65536, _O_BINARY | _O_NOINHERIT);
+ }
+ 
+-int bb_win32_dup2(int oldfd, int newfd)
+-{
+-	/* MSVCRT _dup2 returns 0 on success; POSIX dup2 returns newfd. */
+-	return (_dup2(oldfd, newfd) == 0) ? newfd : -1;
+-}
+-
+ /* A symlink's own contents. REPARSE_DATA_BUFFER lives in the DDK headers,
+  * so the two layouts used here are spelled out. */
+ struct bb_reparse {
+@@ -690,7 +684,7 @@ int openat(int dirfd, const char *pathname, int flags, ...)
+ 	}
+ 	if (resolve_at_path(dirfd, pathname, buf, sizeof(buf)) != 0)
+ 		return -1;
+-	return _open(buf, flags | _O_BINARY, mode);
++	return bb_win32_open(buf, flags | _O_BINARY, mode);
+ }
+ 
+ int fstatat(int dirfd, const char *pathname, struct stat *st, int flags)
+@@ -1494,46 +1488,94 @@ int ioctl(int fd, unsigned long request, ...)
+ 	return -1;
+ }
+ 
++static DWORD speed_t_to_win32_baud(speed_t s)
++{
++	switch (s) {
++	case B300:     return 300;
++	case B600:     return 600;
++	case B1200:    return 1200;
++	case B2400:    return 2400;
++	case B4800:    return 4800;
++	case B9600:    return 9600;
++	case B19200:   return 19200;
++	case B38400:   return 38400;
++	case B57600:   return 57600;
++	case B115200:  return 115200;
++	case B230400:  return 230400;
++	case B460800:  return 460800;
++	case B921600:  return 921600;
++	default:       return 9600;
++	}
++}
++
+ int tcgetattr(int fd, struct termios *t)
+ {
+ 	HANDLE h = (HANDLE)_get_osfhandle(fd);
+ 	DWORD mode = 0;
++	DCB dcb;
+ 	if (!t) { errno = EFAULT; return -1; }
+-	if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) {
+-		errno = ENOTTY;
+-		return -1;
++	if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
++	if (GetConsoleMode(h, &mode)) {
++		memset(t, 0, sizeof(*t));
++		t->c_iflag = ICRNL;
++		t->c_oflag = OPOST | ONLCR;
++		t->c_cflag = CS8 | CREAD;
++		t->c_lflag = ((mode & ENABLE_LINE_INPUT) ? ICANON : 0)
++		           | ((mode & ENABLE_ECHO_INPUT) ? ECHO : 0)
++		           | ((mode & ENABLE_PROCESSED_INPUT) ? ISIG : 0);
++		t->c_cc[VINTR] = 3;
++		t->c_cc[VERASE] = 8;
++		t->c_cc[VEOF] = 4;
++		t->c_cc[VMIN] = 1;
++		t->c_ispeed = B115200;
++		t->c_ospeed = B115200;
++		return 0;
+ 	}
+-	memset(t, 0, sizeof(*t));
+-	t->c_iflag = ICRNL;
+-	t->c_oflag = OPOST | ONLCR;
+-	t->c_cflag = CS8 | CREAD;
+-	t->c_lflag = ((mode & ENABLE_LINE_INPUT) ? ICANON : 0)
+-	           | ((mode & ENABLE_ECHO_INPUT) ? ECHO : 0)
+-	           | ((mode & ENABLE_PROCESSED_INPUT) ? ISIG : 0);
+-	t->c_cc[VINTR] = 3;
+-	t->c_cc[VERASE] = 8;
+-	t->c_cc[VEOF] = 4;
+-	t->c_cc[VMIN] = 1;
+-	t->c_ispeed = B115200;
+-	t->c_ospeed = B115200;
+-	return 0;
++	memset(&dcb, 0, sizeof(dcb));
++	dcb.DCBlength = sizeof(dcb);
++	if (GetCommState(h, &dcb)) {
++		memset(t, 0, sizeof(*t));
++		t->c_cflag = CS8 | CREAD | CLOCAL;
++		t->c_ispeed = B9600;
++		t->c_ospeed = B9600;
++		return 0;
++	}
++	errno = ENOTTY;
++	return -1;
+ }
+ 
+ int tcsetattr(int fd, int optional_actions, const struct termios *t)
+ {
+ 	HANDLE h = (HANDLE)_get_osfhandle(fd);
+ 	DWORD mode = 0;
++	DCB dcb;
+ 	(void)optional_actions;
+ 	if (!t) { errno = EFAULT; return -1; }
+-	if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) {
+-		errno = ENOTTY;
+-		return -1;
++	if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
++	if (GetConsoleMode(h, &mode)) {
++		if (t->c_lflag & ICANON) mode |= ENABLE_LINE_INPUT; else mode &= ~ENABLE_LINE_INPUT;
++		if (t->c_lflag & ECHO)   mode |= ENABLE_ECHO_INPUT; else mode &= ~ENABLE_ECHO_INPUT;
++		if (t->c_lflag & ISIG)   mode |= ENABLE_PROCESSED_INPUT; else mode &= ~ENABLE_PROCESSED_INPUT;
++		SetConsoleMode(h, mode);
++		return 0;
+ 	}
+-	if (t->c_lflag & ICANON) mode |= ENABLE_LINE_INPUT; else mode &= ~ENABLE_LINE_INPUT;
+-	if (t->c_lflag & ECHO)   mode |= ENABLE_ECHO_INPUT; else mode &= ~ENABLE_ECHO_INPUT;
+-	if (t->c_lflag & ISIG)   mode |= ENABLE_PROCESSED_INPUT; else mode &= ~ENABLE_PROCESSED_INPUT;
+-	SetConsoleMode(h, mode);
+-	return 0;
++	memset(&dcb, 0, sizeof(dcb));
++	dcb.DCBlength = sizeof(dcb);
++	if (GetCommState(h, &dcb)) {
++		COMMTIMEOUTS ct;
++		dcb.BaudRate = speed_t_to_win32_baud(t->c_ospeed ? t->c_ospeed : t->c_ispeed);
++		dcb.ByteSize = 8;
++		dcb.Parity = (t->c_cflag & PARENB) ? ((t->c_cflag & PARODD) ? ODDPARITY : EVENPARITY) : NOPARITY;
++		dcb.StopBits = (t->c_cflag & CSTOPB) ? TWOSTOPBITS : ONESTOPBIT;
++		dcb.fBinary = 1;
++		SetCommState(h, &dcb);
++		memset(&ct, 0, sizeof(ct));
++		ct.ReadIntervalTimeout = MAXDWORD;
++		SetCommTimeouts(h, &ct);
++		return 0;
++	}
++	errno = ENOTTY;
++	return -1;
+ }
+ 
+ int tcdrain(int fd) { (void)fd; return 0; }
+@@ -1541,10 +1583,23 @@ int tcflush(int fd, int q)
+ {
+ 	HANDLE h = (HANDLE)_get_osfhandle(fd);
+ 	(void)q;
+-	if (h != INVALID_HANDLE_VALUE) FlushConsoleInputBuffer(h);
++	if (h != INVALID_HANDLE_VALUE) {
++		FlushConsoleInputBuffer(h);
++		PurgeComm(h, PURGE_RXCLEAR | PURGE_TXCLEAR);
++	}
+ 	return 0;
+ }
+ int tcflow(int fd, int action) { (void)fd; (void)action; return 0; }
++int tcsendbreak(int fd, int duration)
++{
++	HANDLE h = (HANDLE)_get_osfhandle(fd);
++	if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
++	if (SetCommBreak(h)) {
++		Sleep(duration > 0 ? (DWORD)duration * 250U : 250U);
++		ClearCommBreak(h);
++	}
++	return 0;
++}
+ void cfmakeraw(struct termios *t)
+ {
+ 	if (!t) return;
+@@ -1558,6 +1613,7 @@ speed_t cfgetispeed(const struct termios *t) { return t ? t->c_ispeed : B115200;
+ speed_t cfgetospeed(const struct termios *t) { return t ? t->c_ospeed : B115200; }
+ int cfsetispeed(struct termios *t, speed_t s) { if (t) t->c_ispeed = s; return 0; }
+ int cfsetospeed(struct termios *t, speed_t s) { if (t) t->c_ospeed = s; return 0; }
++int cfsetspeed(struct termios *t, speed_t s) { if (t) { t->c_ispeed = s; t->c_ospeed = s; } return 0; }
+ pid_t tcgetpgrp(int fd) { (void)fd; return (pid_t)GetCurrentProcessId(); }
+ int tcsetpgrp(int fd, pid_t pgrp) { (void)fd; (void)pgrp; return 0; }
+ 
+@@ -1792,9 +1848,182 @@ int bb_win32_accept(int s, struct sockaddr *addr, socklen_t *len)
+ 	return (int)(intptr_t)c;
+ }
+ 
++/* Virtual /dev/zero & /dev/urandom tracking (backed by real NUL CRT fds so fstat/lseek work) */
++#define WIN32_MAX_VFDS 64
++#define WIN32_VFD_ZERO    1
++#define WIN32_VFD_URANDOM 2
++static struct { int fd; int kind; } win32_vfds[WIN32_MAX_VFDS];
++static SRWLOCK win32_vfd_lock = SRWLOCK_INIT;
++static volatile LONG win32_vfd_count = 0;
++
++static void bb_win32_track_vfd(int fd, int kind)
++{
++	int i;
++	if (fd < 0) return;
++	AcquireSRWLockExclusive(&win32_vfd_lock);
++	for (i = 0; i < WIN32_MAX_VFDS; i++) {
++		if (win32_vfds[i].kind == 0) {
++			win32_vfds[i].fd = fd;
++			win32_vfds[i].kind = kind;
++			InterlockedIncrement(&win32_vfd_count);
++			break;
++		}
++	}
++	ReleaseSRWLockExclusive(&win32_vfd_lock);
++}
++
++static int bb_win32_get_vfd(int fd)
++{
++	int i, kind = 0;
++	if (fd < 0 || win32_vfd_count <= 0) return 0;
++	AcquireSRWLockShared(&win32_vfd_lock);
++	for (i = 0; i < WIN32_MAX_VFDS; i++) {
++		if (win32_vfds[i].kind && win32_vfds[i].fd == fd) {
++			kind = win32_vfds[i].kind;
++			break;
++		}
++	}
++	ReleaseSRWLockShared(&win32_vfd_lock);
++	return kind;
++}
++
++static void bb_win32_untrack_vfd(int fd)
++{
++	int i;
++	if (fd < 0 || win32_vfd_count <= 0) return;
++	AcquireSRWLockExclusive(&win32_vfd_lock);
++	for (i = 0; i < WIN32_MAX_VFDS; i++) {
++		if (win32_vfds[i].kind && win32_vfds[i].fd == fd) {
++			win32_vfds[i].kind = 0;
++			win32_vfds[i].fd = -1;
++			InterlockedDecrement(&win32_vfd_count);
++			break;
++		}
++	}
++	ReleaseSRWLockExclusive(&win32_vfd_lock);
++}
++
++static int bb_win32_parse_dev_fd(const char *path)
++{
++	const char *p = NULL;
++	char *end = NULL;
++	long v;
++	if (strcmp(path, "/dev/stdin") == 0)  return 0;
++	if (strcmp(path, "/dev/stdout") == 0) return 1;
++	if (strcmp(path, "/dev/stderr") == 0) return 2;
++	if (strncmp(path, "/dev/fd/", 8) == 0) p = path + 8;
++	else if (strncmp(path, "/proc/self/fd/", 14) == 0) p = path + 14;
++	if (!p || !*p) return -1;
++	v = strtol(p, &end, 10);
++	if (!end || *end != '\0' || v < 0 || v > 4096) return -1;
++	return (int)v;
++}
++
++int bb_win32_open(const char *path, int flags, ...)
++{
++	int mode = 0;
++	if (flags & _O_CREAT) {
++		va_list ap;
++		va_start(ap, flags);
++		mode = va_arg(ap, int);
++		va_end(ap);
++	}
++	if (path && path[0] == '/') {
++		int dfd;
++		if (strcmp(path, "/dev/null") == 0)
++			return _open("NUL", flags | _O_BINARY, mode);
++		if (strcmp(path, "/dev/tty") == 0) {
++			const char *con = ((flags & 3) == _O_WRONLY) ? "CONOUT$" : "CONIN$";
++			return _open(con, flags | _O_BINARY, mode);
++		}
++		if (strcmp(path, "/dev/zero") == 0) {
++			int fd = _open("NUL", _O_RDWR | _O_BINARY);
++			if (fd >= 0) bb_win32_track_vfd(fd, WIN32_VFD_ZERO);
++			return fd;
++		}
++		if (strcmp(path, "/dev/urandom") == 0 || strcmp(path, "/dev/random") == 0) {
++			int fd = _open("NUL", _O_RDWR | _O_BINARY);
++			if (fd >= 0) bb_win32_track_vfd(fd, WIN32_VFD_URANDOM);
++			return fd;
++		}
++		dfd = bb_win32_parse_dev_fd(path);
++		if (dfd >= 0)
++			return _dup(dfd);
++	}
++	return _open(path, flags | _O_BINARY, mode);
++}
++
++FILE *bb_win32_fopen(const char *path, const char *mode)
++{
++	if (path && path[0] == '/') {
++		int dfd;
++		if (strcmp(path, "/dev/null") == 0)
++			return fopen("NUL", mode);
++		if (strcmp(path, "/dev/tty") == 0) {
++			const char *con = (mode && (strchr(mode, 'w') || strchr(mode, 'a'))) ? "CONOUT$" : "CONIN$";
++			return fopen(con, mode);
++		}
++		dfd = bb_win32_parse_dev_fd(path);
++		if (dfd >= 0) {
++			int nfd = _dup(dfd);
++			if (nfd < 0) return NULL;
++			return _fdopen(nfd, mode);
++		}
++	}
++	return fopen(path, mode);
++}
++
++int bb_win32_dup(int oldfd)
++{
++	int vkind = bb_win32_get_vfd(oldfd);
++	int nfd = _dup(oldfd);
++	if (nfd >= 0 && vkind)
++		bb_win32_track_vfd(nfd, vkind);
++	return nfd;
++}
++
++int bb_win32_dup2(int oldfd, int newfd)
++{
++	int vkind = bb_win32_get_vfd(oldfd);
++	int r;
++	if (oldfd == newfd)
++		return newfd;
++	bb_win32_untrack_vfd(newfd);
++	if (newfd >= 0 && newfd < 3 && oldfd >= 0 && oldfd < 3
++	 && win32_stdio_sock[oldfd] != INVALID_SOCKET) {
++		win32_stdio_sock[newfd] = win32_stdio_sock[oldfd];
++	} else if (newfd >= 0 && newfd < 3) {
++		win32_stdio_sock[newfd] = INVALID_SOCKET;
++	}
++	r = _dup2(oldfd, newfd);
++	if (r >= 0) {
++		if (vkind)
++			bb_win32_track_vfd(newfd, vkind);
++		return newfd;
++	}
++	return -1;
++}
++
+ ssize_t bb_win32_read(int fd, void *buf, size_t count)
+ {
+ 	SOCKET s = INVALID_SOCKET;
++	int vkind = bb_win32_get_vfd(fd);
++	if (vkind == WIN32_VFD_ZERO) {
++		memset(buf, 0, count);
++		return (ssize_t)count;
++	}
++	if (vkind == WIN32_VFD_URANDOM) {
++		size_t done = 0;
++		while (done < count) {
++			ULONG chunk = (ULONG)((count - done) > 0x1000000U ? 0x1000000U : (count - done));
++			if (BCryptGenRandom(NULL, (PUCHAR)buf + done, chunk, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
++				errno = EIO;
++				return done ? (ssize_t)done : -1;
++			}
++			done += chunk;
++		}
++		return (ssize_t)done;
++	}
+ 	if (bb_win32_is_sock(fd))
+ 		s = (SOCKET)(intptr_t)fd;
+ 	else if (fd >= 0 && fd < 3 && win32_stdio_sock[fd] != INVALID_SOCKET)
+@@ -1814,6 +2043,8 @@ ssize_t bb_win32_read(int fd, void *buf, size_t count)
+ ssize_t bb_win32_write(int fd, const void *buf, size_t count)
+ {
+ 	SOCKET s = INVALID_SOCKET;
++	if (bb_win32_get_vfd(fd) != 0)
++		return (ssize_t)count;
+ 	if (bb_win32_is_sock(fd))
+ 		s = (SOCKET)(intptr_t)fd;
+ 	else if (fd >= 0 && fd < 3 && win32_stdio_sock[fd] != INVALID_SOCKET)
+@@ -1839,6 +2070,7 @@ int bb_win32_close(int fd)
+ 		}
+ 		return 0;
+ 	}
++	bb_win32_untrack_vfd(fd);
+ 	if (fd >= 0 && fd < 3 && win32_stdio_sock[fd] != INVALID_SOCKET)
+ 		win32_stdio_sock[fd] = INVALID_SOCKET;
+ 	return _close(fd);
+diff --git a/libbb/get_cpu_count.c b/libbb/get_cpu_count.c
+index 93b958d..65d953e 100644
+--- a/libbb/get_cpu_count.c
++++ b/libbb/get_cpu_count.c
+@@ -9,6 +9,9 @@
+ #include "libbb.h"
+ #if defined(__APPLE__) || defined(__FreeBSD__)
+ # include <sys/sysctl.h>
++#elif defined(_WIN32)
++# include <win32_net_prelude.h>
++# include <windows.h>
+ #endif
+ 
+ /* Does str start with "cpu"? */
+@@ -30,6 +33,10 @@ unsigned FAST_FUNC get_cpu_count(void)
+ 	if (sysctlbyname("hw.ncpu", &ncpu, &len, NULL, 0) == 0 && ncpu > 0)
+ 		return (unsigned)ncpu;
+ 	return 1;
++#elif defined(_WIN32)
++	SYSTEM_INFO si;
++	GetSystemInfo(&si);
++	return si.dwNumberOfProcessors > 0 ? (unsigned)si.dwNumberOfProcessors : 1;
+ #else
+ 	FILE *fp;
+ 	char line[256];
+diff --git a/procps/ps.c b/procps/ps.c
+index ace19ab..229801b 100644
+--- a/procps/ps.c
++++ b/procps/ps.c
+@@ -126,6 +126,8 @@ static unsigned long get_uptime(void)
+ 	if (sysinfo(&info) < 0)
+ 		return 0;
+ 	return info.uptime;
++#elif defined(_WIN32)
++	return (unsigned long)(monotonic_ms() / 1000ULL);
+ #elif 1
+ 	unsigned long uptime;
+ 	char buf[sizeof(uptime)*3 + 2];
+diff --git a/procps/sysctl.c b/procps/sysctl.c
+index 84c5be4..f2ba67e 100644
+--- a/procps/sysctl.c
++++ b/procps/sysctl.c
+@@ -41,6 +41,11 @@
+ //usage:       "sysctl [-n] [-e] -A\n"
+ 
+ #include "libbb.h"
++#ifdef _WIN32
++# include <win32_net_prelude.h>
++# include <windows.h>
++# include <sys/utsname.h>
++#endif
+ 
+ enum {
+ 	FLAG_SHOW_KEYS       = 1 << 0,
+@@ -308,6 +313,115 @@ static int sysctl_handle_preload_file(const char *filename)
+ 	return 0;
+ }
+ 
++#ifdef _WIN32
++struct w32_kv {
++	const char *key;
++	char val[256];
++};
++
++static int sysctl_win32_collect(struct w32_kv *kv, int cap)
++{
++	int n = 0;
++	struct utsname u;
++	SYSTEM_INFO si;
++	MEMORYSTATUSEX ms;
++	char host[256] = "";
++	DWORD hsz = sizeof(host);
++
++	memset(&u, 0, sizeof(u));
++	uname(&u);
++	GetSystemInfo(&si);
++	memset(&ms, 0, sizeof(ms));
++	ms.dwLength = sizeof(ms);
++	GlobalMemoryStatusEx(&ms);
++	GetComputerNameA(host, &hsz);
++
++#define ADD_KV(K, FMT, ...) do { \
++	if (n < cap) { \
++		kv[n].key = (K); \
++		snprintf(kv[n].val, sizeof(kv[n].val), (FMT), __VA_ARGS__); \
++		n++; \
++	} \
++} while (0)
++	ADD_KV("kernel.ostype", "%s", u.sysname[0] ? u.sysname : "Windows");
++	ADD_KV("kernel.osrelease", "%s", u.release[0] ? u.release : "10.0");
++	ADD_KV("kernel.version", "%s", u.version[0] ? u.version : "Windows");
++	ADD_KV("kernel.hostname", "%s", host[0] ? host : u.nodename);
++	ADD_KV("kernel.domainname", "%s", "(none)");
++	ADD_KV("kernel.uptime", "%llu", (unsigned long long)(GetTickCount64() / 1000ULL));
++	ADD_KV("hw.machine", "%s", u.machine[0] ? u.machine : "x86_64");
++	ADD_KV("hw.ncpu", "%lu", (unsigned long)(si.dwNumberOfProcessors ? si.dwNumberOfProcessors : 1));
++	ADD_KV("hw.pagesize", "%lu", (unsigned long)(si.dwPageSize ? si.dwPageSize : 4096));
++	ADD_KV("hw.physmem", "%llu", (unsigned long long)ms.ullTotalPhys);
++	ADD_KV("hw.availmem", "%llu", (unsigned long long)ms.ullAvailPhys);
++	ADD_KV("vm.page_size", "%lu", (unsigned long)(si.dwPageSize ? si.dwPageSize : 4096));
++	ADD_KV("vm.total_virtual", "%llu", (unsigned long long)ms.ullTotalPageFile);
++	ADD_KV("vm.avail_virtual", "%llu", (unsigned long long)ms.ullAvailPageFile);
++	ADD_KV("net.ipv4.ip_local_port_range", "%s", "49152 65535");
++#undef ADD_KV
++	return n;
++}
++
++static void sysctl_win32_print(const struct w32_kv *kv)
++{
++	if (option_mask32 & FLAG_QUIET)
++		return;
++	if (option_mask32 & FLAG_SHOW_KEYS)
++		printf("%s = %s\n", kv->key, kv->val);
++	else
++		printf("%s\n", kv->val);
++}
++
++static int sysctl_win32_main(int opt, char **argv)
++{
++	struct w32_kv kvs[24];
++	int n = sysctl_win32_collect(kvs, (int)ARRAY_SIZE(kvs));
++	int i, retval = 0;
++
++	if (opt & (FLAG_TABLE_FORMAT | FLAG_SHOW_ALL)) {
++		for (i = 0; i < n; i++)
++			sysctl_win32_print(&kvs[i]);
++		return 0;
++	}
++	if (opt & FLAG_PRELOAD_FILE) {
++		bb_simple_error_msg("sysctl -p is read-only on Windows");
++		return 0;
++	}
++	while (*argv) {
++		char *arg = xstrdup(*argv++);
++		char *eq = strchr(arg, '=');
++		char *p;
++		int matched = 0;
++		for (p = arg; *p && *p != '='; p++)
++			if (*p == '/') *p = '.';
++		if (eq) {
++			if (option_mask32 & FLAG_SHOW_KEY_ERRORS)
++				bb_error_msg("setting key '%.*s' is not supported on Windows", (int)(eq - arg), arg);
++			retval = EXIT_FAILURE;
++			free(arg);
++			continue;
++		}
++		{
++			size_t alen = strlen(arg);
++			for (i = 0; i < n; i++) {
++				if (strcmp(kvs[i].key, arg) == 0
++				 || (strncmp(kvs[i].key, arg, alen) == 0 && kvs[i].key[alen] == '.')) {
++					sysctl_win32_print(&kvs[i]);
++					matched = 1;
++				}
++			}
++		}
++		if (!matched) {
++			if (option_mask32 & FLAG_SHOW_KEY_ERRORS)
++				bb_error_msg("error: '%s' is an unknown key", arg);
++			retval = EXIT_FAILURE;
++		}
++		free(arg);
++	}
++	return retval;
++}
++#endif
++
+ int sysctl_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int sysctl_main(int argc UNUSED_PARAM, char **argv)
+ {
+@@ -318,6 +432,9 @@ int sysctl_main(int argc UNUSED_PARAM, char **argv)
+ 	argv += optind;
+ 	opt ^= (FLAG_SHOW_KEYS | FLAG_SHOW_KEY_ERRORS);
+ 	option_mask32 = opt;
++#ifdef _WIN32
++	return sysctl_win32_main(opt, argv);
++#endif
+ 
+ 	if (opt & FLAG_PRELOAD_FILE) {
+ 		int cur_dir_fd;
+diff --git a/networking/ssh.c b/networking/ssh.c
+index 6286aba..b6850e1 100644
+--- a/networking/ssh.c
++++ b/networking/ssh.c
+@@ -1276,6 +1276,15 @@ static int kh_match_hashed(const char *spec, const char *target)
+ 	return mbedtls_ct_memcmp(got, want, 20) == 0;
+ }
+ 
++static const char *ssh_home(void)
++{
++	const char *h = getenv("HOME");
++#ifdef _WIN32
++	if (!h || !h[0]) h = getenv("USERPROFILE");
++#endif
++	return (h && h[0]) ? h : "/";
++}
++
+ static void check_known_host(const unsigned char *blob, unsigned blen, const char *host, int port)
+ {
+ 	char full[256], bracketed[272];
+@@ -1296,7 +1305,7 @@ static void check_known_host(const unsigned char *blob, unsigned blen, const cha
+ 	else
+ 		snprintf(bracketed, sizeof(bracketed), "%s", host);
+ 
+-	path = concat_path_file(getenv("HOME") ? getenv("HOME") : "/", ".ssh/known_hosts");
++	path = concat_path_file(ssh_home(), ".ssh/known_hosts");
+ 	fp = fopen(path, "r");
+ 	if (fp) {
+ 		while (fgets(line, sizeof(line), fp)) {
+@@ -1390,7 +1399,7 @@ static void check_known_host(const unsigned char *blob, unsigned blen, const cha
+ 			/* Trust on first use, the way ssh does it: record the key so the next
+ 			 * connection verifies it, and any later change is fatal. Without this
+ 			 * the TOFU check can never fire, which is worse than no check. */
+-			char *sshdir = concat_path_file(getenv("HOME") ? getenv("HOME") : "/", ".ssh");
++			char *sshdir = concat_path_file(ssh_home(), ".ssh");
+ 			char *line2 = xasprintf("%s %s %s\n", bracketed, hk_alg, b64);
+ 			int f;
+ 
+@@ -2549,6 +2558,7 @@ static void load_identity(const char *path, int optional)
+ 		 * A *default* identity is skipped with a warning (OpenSSH's behaviour)
+ 		 * so a stale 0644 key does not shadow a usable one; an explicit -i
+ 		 * is a hard error. */
++#ifndef _WIN32
+ 		if (st.st_mode & 0077) {
+ 			if (optional) {
+ 				close(f);
+@@ -2560,6 +2570,7 @@ static void load_identity(const char *path, int optional)
+ 			    "chmod 600 it, or re-convert with ssh-keygen -m PEM",
+ 			    path, (unsigned)(st.st_mode & 0777));
+ 		}
++#endif
+ 		buf = xmalloc((size_t)st.st_size + 1);
+ 		got = full_read(f, buf, (size_t)st.st_size);
+ 		close(f);
+@@ -2914,6 +2925,29 @@ static void term_size(unsigned *cols, unsigned *rows)
+ 	}
+ }
+ 
++#ifdef _WIN32
++struct ssh_w32_in_arg {
++	int rfd;
++	int wfd;
++};
++
++static int ssh_w32_in_pump(void *arg)
++{
++	struct ssh_w32_in_arg *a = (struct ssh_w32_in_arg *)arg;
++	char buf[4096];
++	for (;;) {
++		ssize_t n = read(a->rfd, buf, sizeof(buf));
++		if (n <= 0)
++			break;
++		if (full_write(a->wfd, buf, (size_t)n) != n)
++			break;
++	}
++	close(a->wfd);
++	free(a);
++	return 0;
++}
++#endif
++
+ /* Run one session channel: a remote command (cmd != NULL -> "exec") or an
+  * interactive login shell (cmd == NULL -> "shell"), optionally over a pty. */
+ static void do_exec(const char *cmd, int want_pty)
+@@ -2926,6 +2960,25 @@ static void do_exec(const char *cmd, int want_pty)
+ 	unsigned remote_win = 0;
+ 	int in_fd = STDIN_FILENO;
+ 	smallint in_open = want_pty ? 1 : !isatty(in_fd);
++#ifdef _WIN32
++	void *in_thr = NULL;
++	int in_sp[2] = { -1, -1 };
++	if (in_open && socketpair(AF_UNIX, SOCK_STREAM, 0, in_sp) == 0) {
++		struct ssh_w32_in_arg *a = xmalloc(sizeof(*a));
++		a->rfd = in_fd;
++		a->wfd = in_sp[1];
++		in_thr = bb_win32_thread_start(ssh_w32_in_pump, a);
++		if (in_thr) {
++			in_fd = in_sp[0];
++			bb_win32_thread_detach(in_thr);
++		} else {
++			free(a);
++			close(in_sp[0]);
++			close(in_sp[1]);
++			in_sp[0] = in_sp[1] = -1;
++		}
++	}
++#endif
+ 
+ 	wb_u8(&b, MSG_CHANNEL_OPEN);
+ 	wb_cstr(&b, "session");
+@@ -3914,6 +3967,9 @@ int ssh_main(int argc UNUSED_PARAM, char **argv)
+ 			const char *home = getenv("HOME");
+ 			int ni;
+ 
++#ifdef _WIN32
++			if (!home || !home[0]) home = getenv("USERPROFILE");
++#endif
+ 			if (!home || !home[0]) home = "/root";
+ 			for (ni = 0; names[ni] && !id_loaded; ni++) {
+ 				char *p = xasprintf("%s/.ssh/%s", home, names[ni]);
+diff --git a/networking/traceroute.c b/networking/traceroute.c
+index 767f537..c904145 100644
+--- a/networking/traceroute.c
++++ b/networking/traceroute.c
+@@ -305,6 +305,243 @@
+ 
+ #define TRACEROUTE_SO_DEBUG 0
+ 
++#if defined(_WIN32)
++#include "libbb.h"
++#include <win32_net_prelude.h>
++#ifndef VOID
++# define VOID void
++#endif
++#ifndef FAR
++# define FAR
++#endif
++#include <windows.h>
++#include <iphlpapi.h>
++#include <icmpapi.h>
++#undef VOID
++#undef FAR
++
++static int win32_traceroute_main(int force_v6, char **argv)
++{
++	int numeric = 0;
++	int first_ttl = 1;
++	int max_ttl = 30;
++	int nprobes = 3;
++	int wait_ms = 3000;
++	int pause_ms = 0;
++	int datalen = 38;
++	int want_v6 = force_v6;
++	const char *host = NULL;
++	struct addrinfo hints, *res = NULL;
++	char dst_str[INET6_ADDRSTRLEN] = "";
++
++	argv++;
++	while (*argv) {
++		const char *a = *argv;
++		if (a[0] == '-' && a[1]) {
++			if (strcmp(a, "-n") == 0) numeric = 1;
++			else if (strcmp(a, "-4") == 0) want_v6 = 0;
++			else if (strcmp(a, "-6") == 0) want_v6 = 1;
++			else if (strcmp(a, "-f") == 0 && argv[1]) first_ttl = xatou_range(*++argv, 1, 255);
++			else if (strcmp(a, "-m") == 0 && argv[1]) max_ttl = xatou_range(*++argv, 1, 255);
++			else if (strcmp(a, "-q") == 0 && argv[1]) nprobes = xatou_range(*++argv, 1, 10);
++			else if (strcmp(a, "-w") == 0 && argv[1]) wait_ms = xatou_range(*++argv, 1, 60) * 1000;
++			else if (strcmp(a, "-z") == 0 && argv[1]) pause_ms = xatou_range(*++argv, 0, 10000);
++			else if ((strcmp(a, "-p") == 0 || strcmp(a, "-t") == 0 || strcmp(a, "-s") == 0 || strcmp(a, "-i") == 0) && argv[1])
++				argv++;
++			else if (strcmp(a, "-I") == 0 || strcmp(a, "-F") == 0 || strcmp(a, "-l") == 0 || strcmp(a, "-r") == 0 || strcmp(a, "-v") == 0)
++				;
++			else if (strcmp(a, "--") == 0) { argv++; break; }
++			else bb_show_usage();
++		} else if (!host) {
++			host = a;
++		} else {
++			datalen = xatou_range(a, 1, 32768);
++		}
++		argv++;
++	}
++	if (!host && *argv) host = *argv;
++	if (!host) bb_show_usage();
++	if (first_ttl > max_ttl) max_ttl = first_ttl;
++
++	memset(&hints, 0, sizeof(hints));
++	hints.ai_family = want_v6 ? AF_INET6 : AF_INET;
++	if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) {
++		if (!force_v6 && !want_v6) {
++			hints.ai_family = AF_UNSPEC;
++			if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res)
++				bb_error_msg_and_die("bad address '%s'", host);
++		} else {
++			bb_error_msg_and_die("bad address '%s'", host);
++		}
++	}
++
++	if (res->ai_family == AF_INET6) {
++		struct sockaddr_in6 *dst6 = (struct sockaddr_in6 *)res->ai_addr;
++		struct sockaddr_in6 src6;
++		HANDLE hicmp = Icmp6CreateFile();
++		char *sendbuf;
++		DWORD reply_sz;
++		void *replybuf;
++		int ttl;
++
++		inet_ntop(AF_INET6, &dst6->sin6_addr, dst_str, sizeof(dst_str));
++		if (hicmp == INVALID_HANDLE_VALUE) {
++			freeaddrinfo(res);
++			bb_simple_perror_msg_and_die("Icmp6CreateFile");
++		}
++		printf("traceroute to %s (%s), %d hops max, %d byte packets\n",
++			host, dst_str, max_ttl, datalen);
++		memset(&src6, 0, sizeof(src6));
++		src6.sin6_family = AF_INET6;
++		sendbuf = xmalloc(datalen);
++		memset(sendbuf, 0x42, datalen);
++		reply_sz = sizeof(ICMPV6_ECHO_REPLY) + datalen + 64;
++		replybuf = xmalloc(reply_sz);
++
++		for (ttl = first_ttl; ttl <= max_ttl; ttl++) {
++			IP_OPTION_INFORMATION ipopt;
++			int probe, reached = 0;
++			char last_ip[INET6_ADDRSTRLEN] = "";
++
++			printf("%2d ", ttl);
++			fflush_all();
++			memset(&ipopt, 0, sizeof(ipopt));
++			ipopt.Ttl = (UCHAR)ttl;
++			for (probe = 0; probe < nprobes; probe++) {
++				DWORD nr = Icmp6SendEcho2(hicmp, NULL, NULL, NULL,
++					&src6, dst6, sendbuf, (WORD)datalen, &ipopt,
++					replybuf, reply_sz, (DWORD)wait_ms);
++				if (nr > 0) {
++					PICMPV6_ECHO_REPLY rep = (PICMPV6_ECHO_REPLY)replybuf;
++					if (rep->Status == IP_SUCCESS || rep->Status == IP_TTL_EXPIRED_TRANSIT
++					 || rep->Status == IP_TTL_EXPIRED_REASSEM) {
++						char hop_ip[INET6_ADDRSTRLEN] = "";
++						struct in6_addr ha;
++						memcpy(&ha, rep->Address.sin6_addr, sizeof(ha));
++						inet_ntop(AF_INET6, &ha, hop_ip, sizeof(hop_ip));
++						if (strcmp(hop_ip, last_ip) != 0) {
++							safe_strncpy(last_ip, hop_ip, sizeof(last_ip));
++							printf(" %s", hop_ip);
++						}
++						printf("  %lu ms", (unsigned long)rep->RoundTripTime);
++						if (rep->Status == IP_SUCCESS || memcmp(&ha, &dst6->sin6_addr, sizeof(ha)) == 0)
++							reached = 1;
++					} else {
++						printf(" *");
++					}
++				} else {
++					printf(" *");
++				}
++				fflush_all();
++				if (pause_ms > 0 && probe + 1 < nprobes)
++					Sleep((DWORD)pause_ms);
++			}
++			bb_putchar('\n');
++			if (reached) break;
++		}
++		IcmpCloseHandle(hicmp);
++		free(sendbuf);
++		free(replybuf);
++	} else {
++		struct sockaddr_in *dst4 = (struct sockaddr_in *)res->ai_addr;
++		HANDLE hicmp = IcmpCreateFile();
++		char *sendbuf;
++		DWORD reply_sz;
++		void *replybuf;
++		int ttl;
++
++		inet_ntop(AF_INET, &dst4->sin_addr, dst_str, sizeof(dst_str));
++		if (hicmp == INVALID_HANDLE_VALUE) {
++			freeaddrinfo(res);
++			bb_simple_perror_msg_and_die("IcmpCreateFile");
++		}
++		printf("traceroute to %s (%s), %d hops max, %d byte packets\n",
++			host, dst_str, max_ttl, datalen);
++		sendbuf = xmalloc(datalen);
++		memset(sendbuf, 0x42, datalen);
++		reply_sz = sizeof(ICMP_ECHO_REPLY) + datalen + 64;
++		replybuf = xmalloc(reply_sz);
++
++		for (ttl = first_ttl; ttl <= max_ttl; ttl++) {
++			IP_OPTION_INFORMATION ipopt;
++			int probe, reached = 0;
++			IPAddr last_addr = 0;
++			int have_last = 0;
++
++			printf("%2d ", ttl);
++			fflush_all();
++			memset(&ipopt, 0, sizeof(ipopt));
++			ipopt.Ttl = (UCHAR)ttl;
++			for (probe = 0; probe < nprobes; probe++) {
++				DWORD nr = IcmpSendEcho(hicmp, dst4->sin_addr.s_addr,
++					sendbuf, (WORD)datalen, &ipopt,
++					replybuf, reply_sz, (DWORD)wait_ms);
++				if (nr > 0) {
++					PICMP_ECHO_REPLY rep = (PICMP_ECHO_REPLY)replybuf;
++					if (rep->Status == IP_SUCCESS || rep->Status == IP_TTL_EXPIRED_TRANSIT
++					 || rep->Status == IP_TTL_EXPIRED_REASSEM) {
++						if (!have_last || rep->Address != last_addr) {
++							char hop_ip[INET_ADDRSTRLEN] = "";
++							struct in_addr ia;
++							ia.s_addr = rep->Address;
++							inet_ntop(AF_INET, &ia, hop_ip, sizeof(hop_ip));
++							last_addr = rep->Address;
++							have_last = 1;
++							if (!numeric) {
++								struct sockaddr_in sa;
++								char hbuf[NI_MAXHOST];
++								memset(&sa, 0, sizeof(sa));
++								sa.sin_family = AF_INET;
++								sa.sin_addr = ia;
++								if (getnameinfo((struct sockaddr *)&sa, sizeof(sa),
++										hbuf, sizeof(hbuf), NULL, 0, NI_NAMEREQD) == 0)
++									printf(" %s (%s)", hbuf, hop_ip);
++								else
++									printf(" %s (%s)", hop_ip, hop_ip);
++							} else {
++								printf(" %s", hop_ip);
++							}
++						}
++						printf("  %lu ms", (unsigned long)rep->RoundTripTime);
++						if (rep->Status == IP_SUCCESS || rep->Address == dst4->sin_addr.s_addr)
++							reached = 1;
++					} else {
++						printf(" *");
++					}
++				} else {
++					printf(" *");
++				}
++				fflush_all();
++				if (pause_ms > 0 && probe + 1 < nprobes)
++					Sleep((DWORD)pause_ms);
++			}
++			bb_putchar('\n');
++			if (reached) break;
++		}
++		IcmpCloseHandle(hicmp);
++		free(sendbuf);
++		free(replybuf);
++	}
++
++	freeaddrinfo(res);
++	return 0;
++}
++
++#if ENABLE_TRACEROUTE
++int traceroute_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int traceroute_main(int argc UNUSED_PARAM, char **argv)
++{
++	return win32_traceroute_main(0, argv);
++}
++#endif
++#if ENABLE_TRACEROUTE6
++int traceroute6_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int traceroute6_main(int argc UNUSED_PARAM, char **argv)
++{
++	return win32_traceroute_main(1, argv);
++}
++#endif
++#else /* !_WIN32 */
+ #include <net/if.h>
+ #include <arpa/inet.h>
+ #include <netinet/in.h>
+@@ -1296,3 +1533,4 @@ int traceroute6_main(int argc UNUSED_PARAM, char **argv)
+ 	return common_traceroute_main(OPT_IPV6, argv);
+ }
+ #endif
++#endif /* !_WIN32 */
+diff --git a/printutils/lpd.c b/printutils/lpd.c
+index c67d547..36d55bb 100644
+--- a/printutils/lpd.c
++++ b/printutils/lpd.c
+@@ -201,8 +201,17 @@ int lpd_main(int argc UNUSED_PARAM, char **argv)
+ 			}
+ 			// helper should not talk over network.
+ 			// this call reopens stdio fds to "/dev/null".
++#ifdef _WIN32
++			{
++				int nullfd = open("/dev/null", O_RDWR);
++				int rc = bb_win32_spawn_argv(argv[0], argv, NULL, nullfd, nullfd, nullfd, 1, NULL);
++				if (nullfd >= 0) close(nullfd);
++				return rc < 0 ? 127 : rc;
++			}
++#else
+ 			bb_daemon_helper(DAEMON_DEVNULL_STDIO);
+ 			BB_EXECVP_or_die(argv);
++#endif
+ 		}
+ 
+ 		// validate input.
+@@ -244,7 +253,11 @@ int lpd_main(int argc UNUSED_PARAM, char **argv)
+ 			// spooling mode: dump both files
+ 			// job in flight has mode 0200 "only writable"
+ 			sane(fname);
++#ifdef _WIN32
++			fd = open3_or_warn(fname, O_CREAT | O_WRONLY | O_TRUNC | O_EXCL, 0600);
++#else
+ 			fd = open3_or_warn(fname, O_CREAT | O_WRONLY | O_TRUNC | O_EXCL, 0200);
++#endif
+ 			if (fd < 0)
+ 				goto err_exit;
+ 			filenames[s[0] - 2] = xstrdup(fname);
+diff --git a/miscutils/microcom.c b/miscutils/microcom.c
+index 99db207..16b6cdb 100644
+--- a/miscutils/microcom.c
++++ b/miscutils/microcom.c
+@@ -108,7 +108,19 @@ int microcom_main(int argc UNUSED_PARAM, char **argv)
+ 	bb_got_signal = 1;
+ 
+ 	// open device
++#ifdef _WIN32
++	{
++		char devbuf[64];
++		const char *dev = argv[0];
++		if (strncasecmp(dev, "COM", 3) == 0 && isdigit((unsigned char)dev[3])) {
++			snprintf(devbuf, sizeof(devbuf), "\\\\.\\%s", dev);
++			dev = devbuf;
++		}
++		sfd = open_or_warn(dev, O_RDWR | O_NOCTTY | O_NONBLOCK);
++	}
++#else
+ 	sfd = open_or_warn(argv[0], O_RDWR | O_NOCTTY | O_NONBLOCK);
++#endif
+ 	if (sfd < 0)
+ 		goto done;
+ 	fcntl(sfd, F_SETFL, O_RDWR);
+@@ -117,8 +129,15 @@ int microcom_main(int argc UNUSED_PARAM, char **argv)
+ 	xget1(sfd, &tio, &tiosfd);
+ 	// set device speed
+ 	cfsetspeed(&tio, tty_value_to_baud(speed));
++#ifdef _WIN32
++	if (tcsetattr(sfd, TCSAFLUSH, &tio) != 0 && errno != ENOTTY) {
++		bb_perror_msg("can't tcsetattr for %s", argv[0]);
++		goto done;
++	}
++#else
+ 	if (xset1(sfd, &tio, argv[0]))
+ 		goto done;
++#endif
+ 
+ 	// put stdin to "raw mode" (if stdin is a TTY),
+ 	// handle one character at a time
+diff --git a/util-linux/lspci.c b/util-linux/lspci.c
+index 7888930..b157969 100644
+--- a/util-linux/lspci.c
++++ b/util-linux/lspci.c
+@@ -28,12 +28,115 @@
+ //usage:     "\n	-k	Show driver"
+ 
+ #include "libbb.h"
++#ifdef _WIN32
++# include <win32_net_prelude.h>
++# include <windows.h>
++#endif
+ 
+ enum {
+ 	OPT_m = (1 << 0),
+ 	OPT_k = (1 << 1),
+ };
+ 
++#ifdef _WIN32
++static unsigned parse_hex_tag(const char *s, const char *tag)
++{
++	const char *p = strstr(s, tag);
++	if (!p) return 0;
++	p += strlen(tag);
++	return (unsigned)strtoul(p, NULL, 16);
++}
++
++static int lspci_win32(void)
++{
++	HKEY h_pci = NULL;
++	DWORD idx = 0;
++	char dev_key[256];
++	DWORD dev_len;
++
++	if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Enum\\PCI",
++			0, KEY_READ, &h_pci) != ERROR_SUCCESS) {
++		return EXIT_SUCCESS;
++	}
++	for (idx = 0; ; idx++) {
++		HKEY h_dev = NULL;
++		DWORD inst_idx = 0;
++		char inst_key[256];
++		DWORD inst_len;
++		unsigned vid, did, subsys, svid, sdid;
++
++		dev_len = sizeof(dev_key);
++		if (RegEnumKeyExA(h_pci, idx, dev_key, &dev_len, NULL, NULL, NULL, NULL) != ERROR_SUCCESS)
++			break;
++		vid = parse_hex_tag(dev_key, "VEN_");
++		did = parse_hex_tag(dev_key, "DEV_");
++		subsys = parse_hex_tag(dev_key, "SUBSYS_");
++		sdid = (subsys >> 16) & 0xffffU;
++		svid = subsys & 0xffffU;
++
++		if (RegOpenKeyExA(h_pci, dev_key, 0, KEY_READ, &h_dev) != ERROR_SUCCESS)
++			continue;
++		for (inst_idx = 0; ; inst_idx++) {
++			HKEY h_inst = NULL;
++			char svc[128] = "", desc[256] = "", cls[128] = "";
++			char slot[32];
++			DWORD sz, type, bus = 0, addr = 0;
++			unsigned pci_class = 0;
++
++			inst_len = sizeof(inst_key);
++			if (RegEnumKeyExA(h_dev, inst_idx, inst_key, &inst_len, NULL, NULL, NULL, NULL) != ERROR_SUCCESS)
++				break;
++			if (RegOpenKeyExA(h_dev, inst_key, 0, KEY_READ, &h_inst) != ERROR_SUCCESS)
++				continue;
++			sz = sizeof(bus);
++			RegQueryValueExA(h_inst, "BusNumber", NULL, &type, (LPBYTE)&bus, &sz);
++			sz = sizeof(addr);
++			RegQueryValueExA(h_inst, "Address", NULL, &type, (LPBYTE)&addr, &sz);
++			sz = sizeof(svc) - 1;
++			if (RegQueryValueExA(h_inst, "Service", NULL, &type, (LPBYTE)svc, &sz) == ERROR_SUCCESS)
++				svc[sz] = '\0';
++			sz = sizeof(desc) - 1;
++			if (RegQueryValueExA(h_inst, "DeviceDesc", NULL, &type, (LPBYTE)desc, &sz) == ERROR_SUCCESS)
++				desc[sz] = '\0';
++			sz = sizeof(cls) - 1;
++			if (RegQueryValueExA(h_inst, "Class", NULL, &type, (LPBYTE)cls, &sz) == ERROR_SUCCESS)
++				cls[sz] = '\0';
++			{
++				char comp[512] = "";
++				sz = sizeof(comp) - 1;
++				if (RegQueryValueExA(h_inst, "CompatibleIDs", NULL, &type, (LPBYTE)comp, &sz) == ERROR_SUCCESS) {
++					comp[sz] = '\0';
++					pci_class = parse_hex_tag(comp, "CC_");
++					if (pci_class > 0xffffU) pci_class >>= 8;
++				}
++			}
++			RegCloseKey(h_inst);
++
++			snprintf(slot, sizeof(slot), "%02x:%02x.%x",
++				(unsigned)(bus & 0xff), (unsigned)((addr >> 16) & 0x1f), (unsigned)(addr & 0x7));
++			if (option_mask32 & OPT_m) {
++				printf("%s \"Class %04x\" \"%04x\" \"%04x\" \"%04x\" \"%04x\"",
++					slot, pci_class, vid, did, svid, sdid);
++				if ((option_mask32 & OPT_k) && svc[0])
++					printf(" \"%s\"", svc);
++			} else {
++				const char *label = strrchr(desc, ';');
++				label = label ? label + 1 : (desc[0] ? desc : cls);
++				printf("%s Class %04x: %04x:%04x", slot, pci_class, vid, did);
++				if (label && label[0])
++					printf(" %s", label);
++				if ((option_mask32 & OPT_k) && svc[0])
++					printf(" [%s]", svc);
++			}
++			bb_putchar('\n');
++		}
++		RegCloseKey(h_dev);
++	}
++	RegCloseKey(h_pci);
++	return EXIT_SUCCESS;
++}
++#endif
++
+ /*
+  * PCI_SLOT_NAME PCI_CLASS: PCI_VID:PCI_DID [PCI_SUBSYS_VID:PCI_SUBSYS_DID] [DRIVER]
+  */
+@@ -109,6 +212,9 @@ int lspci_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int lspci_main(int argc UNUSED_PARAM, char **argv)
+ {
+ 	getopt32(argv, "m" /*non-compat:*/ "k" /*ignored:*/ "nv");
++#ifdef _WIN32
++	return lspci_win32();
++#endif
+ 
+ 	recursive_action("/sys/bus/pci/devices",
+ 			ACTION_RECURSE,
+diff --git a/coreutils/who.c b/coreutils/who.c
+index 6f96f72..7ea3583 100644
+--- a/coreutils/who.c
++++ b/coreutils/who.c
+@@ -17,7 +17,6 @@
+ //config:config WHO
+ //config:	bool "who (5.6 kb)"
+ //config:	default y
+-//config:	depends on FEATURE_UTMP
+ //config:	help
+ //config:	Print users currently logged on.
+ //config:
+@@ -25,14 +24,12 @@
+ //config:config W
+ //config:	bool "w (5.5 kb)"
+ //config:	default y
+-//config:	depends on FEATURE_UTMP
+ //config:	help
+ //config:	Print users currently logged on.
+ //config:
+ //config:config USERS
+ //config:	bool "users (3.6 kb)"
+ //config:	default y
+-//config:	depends on FEATURE_UTMP
+ //config:	help
+ //config:	Print users currently logged on.
+ 
+@@ -85,6 +82,10 @@
+ //usage:     "\n	-H	Print column headers"
+ 
+ #include "libbb.h"
++#ifdef _WIN32
++# include <win32_net_prelude.h>
++# include <windows.h>
++#endif
+ 
+ static void idle_string(char *str6, time_t t)
+ {
+@@ -119,6 +120,26 @@ int who_main(int argc UNUSED_PARAM, char **argv)
+ 	if ((opt & 2) || do_w) /* -H or we are w */
+ 		puts("USER\t\tTTY\t\tIDLE\tTIME\t\t HOST");
+ 
++#ifdef _WIN32
++	{
++		char uname_buf[128] = "user";
++		char host_buf[128] = "";
++		DWORD usz = sizeof(uname_buf), hsz = sizeof(host_buf);
++		time_t boot_t;
++
++		GetUserNameA(uname_buf, &usz);
++		GetComputerNameA(host_buf, &hsz);
++		if (do_users) {
++			puts(uname_buf);
++			return EXIT_SUCCESS;
++		}
++		boot_t = time(NULL) - (time_t)(GetTickCount64() / 1000ULL);
++		printf("%-15s %-15s %-7s %-16.16s %s\n",
++			uname_buf, "console", "00:00",
++			ctime(&boot_t) + 4, host_buf);
++		return EXIT_SUCCESS;
++	}
++#elif ENABLE_FEATURE_UTMP
+ 	setutxent();
+ 	while ((ut = getutxent()) != NULL) {
+ 		if (ut->ut_user[0]
+@@ -166,5 +187,9 @@ int who_main(int argc UNUSED_PARAM, char **argv)
+ 		bb_putchar('\n');
+ 	if (ENABLE_FEATURE_CLEAN_UP)
+ 		endutxent();
++#else
++	(void)ut;
++	(void)fmt;
++#endif
+ 	return EXIT_SUCCESS;
+ }
+diff --git a/miscutils/crond.c b/miscutils/crond.c
+index 6a384fd..7cf3640 100644
+--- a/miscutils/crond.c
++++ b/miscutils/crond.c
+@@ -713,6 +713,26 @@ fork_job(const char *user, int mailFd, CronLine *line, bool run_sendmail)
+ 	set_env_vars(pas, shell, NULL); /* don't use crontab's PATH for sendmail */
+ 
+ 	sv_logmode = logmode;
++#ifdef _WIN32
++	{
++		char *argv_sh[4];
++		int in_fd = (run_sendmail && mailFd >= 0) ? mailFd : -1;
++		int out_fd = (!run_sendmail && mailFd >= 0) ? mailFd : -1;
++		int err_fd = (!run_sendmail && mailFd >= 0) ? mailFd : -1;
++		argv_sh[0] = (char *)prog;
++		if (!run_sendmail) {
++			argv_sh[1] = (char *)"-c";
++			argv_sh[2] = line->cl_cmd;
++			argv_sh[3] = NULL;
++		} else {
++			argv_sh[1] = (char *)"-ti";
++			argv_sh[2] = NULL;
++		}
++		fflush_all();
++		if (bb_win32_spawn_argv(prog, argv_sh, NULL, in_fd, out_fd, err_fd, 0, &pid) != 0)
++			pid = -1;
++	}
++#else
+ 	pid = vfork();
+ 	if (pid == 0) {
+ 		/* CHILD */
+@@ -736,6 +756,7 @@ fork_job(const char *user, int mailFd, CronLine *line, bool run_sendmail)
+ 		logmode |= LOGMODE_STDIO;
+ 		bb_error_msg_and_die("can't execute '%s' for user %s", prog, user);
+ 	}
++#endif
+ 	logmode = sv_logmode;
+ 
+ 	if (pid < 0) {
+@@ -857,6 +878,18 @@ static pid_t start_one_job(const char *user, CronLine *line)
+ 	set_env_vars(pas, shell, line->cl_path);
+ 
+ 	/* Fork as the user in question and run program */
++#ifdef _WIN32
++	{
++		char *argv_sh[4];
++		argv_sh[0] = (char *)shell;
++		argv_sh[1] = (char *)"-c";
++		argv_sh[2] = line->cl_cmd;
++		argv_sh[3] = NULL;
++		fflush_all();
++		if (bb_win32_spawn_argv(shell, argv_sh, NULL, -1, -1, -1, 0, &pid) != 0)
++			pid = -1;
++	}
++#else
+ 	pid = vfork();
+ 	if (pid == 0) {
+ 		/* CHILD */
+@@ -868,6 +901,7 @@ static pid_t start_one_job(const char *user, CronLine *line)
+ 		execl(shell, shell, "-c", line->cl_cmd, (char *) NULL);
+ 		bb_error_msg_and_die("can't execute '%s' for user %s", shell, user);
+ 	}
++#endif
+ 	if (pid < 0) {
+ 		bb_simple_perror_msg("vfork");
+  err:
+@@ -1048,11 +1082,13 @@ int crond_main(int argc UNUSED_PARAM, char **argv)
+ 	);
+ 	/* both -d N and -l N set the same variable: G.log_level */
+ 
++#ifndef _WIN32
+ 	if (!(opts & OPT_f)) {
+ 		/* close stdin, stdout, stderr.
+ 		 * close unused descriptors - don't need them. */
+ 		bb_daemonize_or_rexec(DAEMON_CLOSE_EXTRA_FDS, argv);
+ 	}
++#endif
+ 
+ 	if (!(opts & OPT_d) && G.log_filename == NULL) {
+ 		/* logging to syslog */
+diff --git a/miscutils/crontab.c b/miscutils/crontab.c
+index 1111f4d..23bcaa9 100644
+--- a/miscutils/crontab.c
++++ b/miscutils/crontab.c
+@@ -43,6 +43,22 @@
+ static void edit_file(const struct passwd *pas, const char *file)
+ {
+ 	const char *ptr;
++#ifdef _WIN32
++	char *ed_argv[3];
++	(void)pas;
++	ptr = getenv("VISUAL");
++	if (!ptr) {
++		ptr = getenv("EDITOR");
++		if (!ptr)
++			ptr = "vi";
++	}
++	ed_argv[0] = (char *)ptr;
++	ed_argv[1] = (char *)file;
++	ed_argv[2] = NULL;
++	fflush_all();
++	if (bb_win32_spawn_argv(ptr, ed_argv, NULL, -1, -1, -1, 1, NULL) < 0)
++		bb_perror_msg_and_die("can't execute '%s'", ptr);
++#else
+ 	pid_t pid;
+ 
+ 	pid = xvfork();
+@@ -66,6 +82,7 @@ static void edit_file(const struct passwd *pas, const char *file)
+ 
+ 	BB_EXECLP(ptr, ptr, file, NULL);
+ 	bb_perror_msg_and_die("can't execute '%s'", ptr);
++#endif
+ }
+ 
+ int crontab_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;

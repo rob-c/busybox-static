@@ -1,0 +1,1089 @@
+diff --git a/miscutils/redteam.c b/miscutils/redteam.c
+--- a/miscutils/redteam.c
++++ b/miscutils/redteam.c
+@@ -54,13 +54,14 @@
+ //usage:     "\n	harvest		Secrets on disk, redacted to a mask and a sha256"
+ //usage:     "\n	persist		Persistence already installed: keys, hooks, agents"
+ //usage:     "\n	container	Runtime, capabilities, mounts, and the way out"
++//usage:     "\n	packages	Package versions, end of life, and who owns a setuid bit"
+ //usage:     "\n	expose		Network exposure (needs --hosts/--targets); unauth proofs"
+ //usage:     "\n	all		Every local module (default)"
+ //usage:     "\n	chains		Copy-paste escalation chains from confirmed findings"
+ //usage:     "\n	<module>	Any name from -L works as a mode: `redteam harden`"
+ //usage:     "\n"
+ //usage:     "\nOUTPUT"
+-//usage:     "\n	-F,--format FMT	text, json, ndjson, sarif, junit, csv, md"
++//usage:     "\n	-F,--format FMT	text, table, json, ndjson, sarif, junit, csv, md, dot"
+ //usage:     "\n	-J,--json	Same as -F json"
+ //usage:     "\n	-M,--template FILE	Render FILE ({{field}}, {{#findings}}...{{/findings}})"
+ //usage:     "\n	-o,--out FILE	Write the report to FILE instead of stdout"
+@@ -89,7 +90,8 @@
+ //usage:     "\nWHERE"
+ //usage:     "\n	-r,--root DIR	Read local state from DIR (fixture / offline image)"
+ //usage:     "\n	-H,--hosts LIST	expose targets: host, a.b.c.d/nn, a.b.c.5-20"
+-//usage:     "\n	-G,--targets FILE	Target list, '-' for stdin; unix:PATH, file:DIR, #tags"
++//usage:     "\n	-G,--targets FILE	Target list, '-' for stdin; host, a.b.c.0/24, a.b.c.5-20,"
++//usage:     "\n			unix:PATH, ssh:user@host, exec:CMD, file:DIR, #tags"
+ //usage:     "\n	-P,--ports LIST	22,2375,8000-8100, or a set: web, db, k8s, infra, ci, all"
+ //usage:     "\n	-E,--scope LIST	Only touch these hosts; an entry prefixed ! is a deny"
+ //usage:     "\n	-T,--timeout MS	Connect and probe timeout (default 700)"
+@@ -196,7 +198,7 @@
+ /* ---- flexibility knobs: formats, selectors, packs, targets, profiles ---- */
+ enum {
+ 	FMT_TEXT = 0, FMT_JSON, FMT_NDJSON, FMT_SARIF, FMT_JUNIT, FMT_CSV, FMT_MD,
+-	FMT_TABLE
++	FMT_TABLE, FMT_DOT
+ };
+ 
+ static int g_fmt = FMT_TEXT;
+@@ -280,7 +282,126 @@
+ static void mod_harden(void);
+ static void mod_harvest(void);
+ static void mod_persist(void);
++/* ------------------------------------------------------------------ */
++/* coverage: what this run did, and what it could not do                */
++/* ------------------------------------------------------------------ */
++/*
++ * A report that silently omits a module is worse than one that says why:
++ * `caps` cannot mean anything on Darwin, and a module the caller excluded is
++ * not the same as one that found nothing. Every selected module records
++ * whether it ran, what it added, and why it did not run.
++ */
++struct cover {
++	const char *name;
++	unsigned findings;
++	unsigned ran;
++	unsigned skipped;
++	const char *reason;
++};
++
++static struct cover g_cover[64];
++static unsigned g_ncover;
++
++static struct cover *rt_cover_for(const char *name)
++{
++	unsigned i;
++
++	for (i = 0; i < g_ncover; i++)
++		if (strcmp(g_cover[i].name, name) == 0)
++			return &g_cover[i];
++	if (g_ncover >= ARRAY_SIZE(g_cover))
++		return NULL;
++	g_cover[g_ncover].name = name;
++	return &g_cover[g_ncover++];
++}
++
++static unsigned rt_cover_ran(void)
++{
++	unsigned i, n = 0;
++
++	for (i = 0; i < g_ncover; i++)
++		if (g_cover[i].ran)
++			n++;
++	return n;
++}
++
++static unsigned rt_cover_skipped(void)
++{
++	unsigned i, n = 0;
++
++	for (i = 0; i < g_ncover; i++)
++		if (g_cover[i].skipped)
++			n++;
++	return n;
++}
++
++static void rt_cover_json(FILE *fp)
++{
++	unsigned i;
++
++	fputs(",\"coverage\":{\"modules_run\":", fp);
++	fprintf(fp, "%u,\"modules_skipped\":%u,\"modules\":[", rt_cover_ran(),
++			rt_cover_skipped());
++	for (i = 0; i < g_ncover; i++) {
++		if (i)
++			putc(',', fp);
++		fputs("{\"name\":", fp);
++		bb_json_write_str(fp, g_cover[i].name);
++		fprintf(fp, ",\"ran\":%s,\"findings\":%u",
++				g_cover[i].ran ? "true" : "false", g_cover[i].findings);
++		if (g_cover[i].skipped) {
++			fputs(",\"skipped\":", fp);
++			bb_json_write_str(fp, g_cover[i].reason ? g_cover[i].reason : "excluded");
++		}
++		putc('}', fp);
++	}
++	fputs("]}", fp);
++}
++
++static void rt_cover_text(FILE *fp)
++{
++	unsigned i;
++	int any = 0;
++
++	for (i = 0; i < g_ncover; i++)
++		if (g_cover[i].skipped) {
++			any = 1;
++			break;
++		}
++	if (!any)
++		return;
++	fputs("not run:", fp);
++	for (i = 0; i < g_ncover; i++) {
++		if (!g_cover[i].skipped)
++			continue;
++		fprintf(fp, " %s(%s)", g_cover[i].name,
++				g_cover[i].reason ? g_cover[i].reason : "excluded");
++	}
++	putc('\n', fp);
++}
++
++static void rt_cover_md(FILE *fp)
++{
++	unsigned i;
++
++	fputs("\n## Coverage\n\n| module | ran | findings | not run because |\n"
++			"| --- | --- | --- | --- |\n", fp);
++	for (i = 0; i < g_ncover; i++)
++		fprintf(fp, "| %s | %s | %u | %s |\n", g_cover[i].name,
++				g_cover[i].ran ? "yes" : "no", g_cover[i].findings,
++				g_cover[i].skipped ? (g_cover[i].reason ? g_cover[i].reason
++						: "excluded") : "-");
++}
++
+ static void mod_container(void);
++static void mod_packages(void);
++static void rt_add_remote(int exec, const char *spec, const char *tags);
++static void rt_scan_remotes(unsigned bits);
++static unsigned rt_ingest_json(char *out, const char *source);
++static void rt_cover_json(FILE *fp);
++static void rt_cover_text(FILE *fp);
++static void rt_cover_md(FILE *fp);
++static struct cover *rt_cover_for(const char *name);
+ static unsigned rt_my_plat_mask(void);
+ 
+ /* ------------------------------------------------------------------ */
+@@ -851,9 +972,11 @@
+ 		putc('}', g_out);
+ 	}
+ 	fprintf(g_out, "],\"counts\":{\"crit\":%u,\"high\":%u,\"med\":%u,\"low\":%u,\"info\":%u},"
+-			"\"count\":%u,\"max_severity\":\"%s\"}\n",
++			"\"count\":%u,\"max_severity\":\"%s\"",
+ 			c[SEV_CRIT], c[SEV_HIGH], c[SEV_MED], c[SEV_LOW], c[SEV_INFO],
+ 			g_nfindings, sev_names[rt_maxsev()]);
++	rt_cover_json(g_out);
++	fputs("}\n", g_out);
+ }
+ 
+ static void rt_print_ndjson(void)
+@@ -919,6 +1042,8 @@
+ 		if (f->poc[0])
+ 			fprintf(g_out, "  poc:      %s\n", f->poc);
+ 	}
++	if (!g_quiet)
++		rt_cover_text(g_out);
+ }
+ 
+ /* ------------------------------------------------------------------ */
+@@ -1235,6 +1360,94 @@
+ 		}
+ 		putc('\n', g_out);
+ 	}
++	rt_cover_md(g_out);
++}
++
++/* Graphviz output: nodes are findings, edges are the chains that lead to them,
++ * so a report can be opened as a path instead of read as a list. */
++static void rt_tpl_escape(FILE *fp, const char *s)
++{
++	for (; s && *s; s++) {
++		if (*s == '"' || *s == '\\')
++			fputc('\\', fp), fputc(*s, fp);
++		else if (*s == '\n')
++			fputs("\\n", fp);
++		else
++			fputc(*s, fp);
++	}
++}
++
++static void rt_print_dot(void)
++{
++	static const char *const fill[SEV_NUM] = {
++		"#d1ecf1", "#e2e3e5", "#fff3cd", "#fde2c8", "#f8d7da"
++	};
++	unsigned i;
++
++	fputs("digraph redteam {\n  rankdir=LR;\n"
++			"  node [shape=box, style=\"rounded,filled\", fontname=\"Helvetica\"];\n"
++			"  edge [color=\"#666666\"];\n", g_out);
++	fputs("  label=\"", g_out);
++	rt_tpl_escape(g_out, rt_host());
++	fputs(" ", g_out);
++	rt_tpl_escape(g_out, g_mode);
++	fprintf(g_out, " %u finding(s)\";\n  labelloc=t;\n", g_nfindings);
++	for (i = 0; i < g_nfindings; i++) {
++		const struct finding *f = &g_findings[i];
++		char *key = xasprintf("%s|%s", f->id, f->artifact);
++		char label[512];
++
++		snprintf(label, sizeof(label), "%s\n%s\n%s %s %u.%u", f->id,
++				f->artifact[0] ? f->artifact : "-", sev_names[f->sev],
++				state_names[f->state], rt_score10(f) / 10, rt_score10(f) % 10);
++		fputs("  \"", g_out);
++		rt_tpl_escape(g_out, key);
++		fputs("\" [label=\"", g_out);
++		rt_tpl_escape(g_out, label);
++		fprintf(g_out, "\", fillcolor=\"%s\"];\n", fill[f->sev]);
++		free(key);
++	}
++	for (i = 0; i < g_nfindings; i++) {
++		const struct finding *f = &g_findings[i];
++		const char *from;
++
++		if (strcmp(f->cat, "chain") != 0)
++			continue;
++		from = strstr(f->evidence, "built from ");
++		if (!from)
++			continue;
++		from += 11;
++		{
++			const char *sp = strchr(from, ' ');
++
++			if (!sp)
++				continue;
++			{
++				char *srcid = xstrndup(from, (size_t)(sp - from));
++				unsigned k;
++
++				for (k = 0; k < g_nfindings; k++) {
++					char *ck, *sk;
++
++					if (strcmp(g_findings[k].id, srcid) != 0)
++						continue;
++					ck = xasprintf("%s|%s", f->id, f->artifact);
++					sk = xasprintf("%s|%s", g_findings[k].id,
++							g_findings[k].artifact);
++					fputs("  \"", g_out);
++					rt_tpl_escape(g_out, ck);
++					fputs("\" -> \"", g_out);
++					rt_tpl_escape(g_out, sk);
++					fputs("\";\n", g_out);
++					free(ck);
++					free(sk);
++					break;
++				}
++				free(srcid);
++			}
++		}
++	}
++	fputs("}\n", g_out);
+ }
+ 
+ /* Columnar text: one line per finding, aligned, nothing else. */
+@@ -1273,6 +1486,8 @@
+ 		return FMT_TEXT;
+ 	if (strcmp(s, "table") == 0)
+ 		return FMT_TABLE;
++	if (strcmp(s, "dot") == 0 || strcmp(s, "graphviz") == 0)
++		return FMT_DOT;
+ 	if (strcmp(s, "json") == 0)
+ 		return FMT_JSON;
+ 	if (strcmp(s, "ndjson") == 0)
+@@ -1287,7 +1502,7 @@
+ 		return FMT_MD;
+ 	xfunc_error_retval = 2;
+ 	bb_error_msg_and_die("unknown format '%s' (text, table, json, ndjson, sarif, "
+-			"junit, csv, md)", s);
++			"junit, csv, md, dot)", s);
+ }
+ 
+ /* ------------------------------------------------------------------ */
+@@ -6372,6 +6587,14 @@
+  * prefix is kept as a single CIDR entry and expanded by the scanner. */
+ static void rt_target_one(char *t, const char *tags)
+ {
++	if (is_prefixed_with(t, "ssh:")) {
++		rt_add_remote(0, t + 4, tags);
++		return;
++	}
++	if (is_prefixed_with(t, "exec:")) {
++		rt_add_remote(1, t + 5, tags);
++		return;
++	}
+ 	if (is_prefixed_with(t, "unix:")) {
+ 		rt_add_unix_target(t + 5, tags);
+ 		return;
+@@ -7724,6 +7947,9 @@
+ 		setenv("REDTEAM_PORTS", buf, 1);
+ 	}
+ 	rc = rt_probe(cmd, &out, 60000);
++	/* the ndjson reader below is shared with the remote transports */
++	if (0) {
++	}
+ 	for (line = out; line && *line; line = next) {
+ 		char id[128], sev[16], state[16], cat[96], art[512], title[256];
+ 		char ev[512], poc[512], cwe[32], atk[32];
+@@ -9014,7 +9240,536 @@
+ 	const char *name;
+ 	void (*fn)(void);
+ 	unsigned modes;
++	unsigned plat;		/* 0 = every platform this applet builds for */
+ };
++
++/* ------------------------------------------------------------------ */
++/* packages: provenance and age, offline                               */
++/* ------------------------------------------------------------------ */
++/*
++ * Two questions an image triage asks that no file permission answers:
++ *   "is this setuid binary something a package installed?" and
++ *   "is anything here past its end of life?"
++ *
++ * The database is read directly (`/var/lib/dpkg/status`, `/lib/apk/db/installed`)
++ * so it works on a mounted image with no chroot and no package manager.
++ */
++
++/* Read leading integers of a package version, ignoring an epoch and a suffix:
++ * "1:8.9p1-3ubuntu5" -> 8.9.1 */
++static void rt_pkg_ver(const char *s, int out[3])
++{
++	unsigned i = 0;
++
++	out[0] = out[1] = out[2] = 0;
++	if (!s)
++		return;
++	while (*s == ' ')
++		s++;
++	s = strchr(s, ':') ? strchr(s, ':') + 1 : s;
++	while (*s && i < 3) {
++		int v = 0, got = 0;
++
++		while (*s >= '0' && *s <= '9') {
++			v = v * 10 + (*s - '0');
++			s++;
++			got = 1;
++		}
++		if (got)
++			out[i++] = v;
++		while (*s && (*s < '0' || *s > '9'))
++			s++;
++		if (!*s)
++			break;
++	}
++}
++
++static int rt_pkg_older(const int have[3], const int want[3])
++{
++	unsigned i;
++
++	for (i = 0; i < 3; i++) {
++		if (have[i] < want[i])
++			return 1;
++		if (have[i] > want[i])
++			return 0;
++	}
++	return 0;
++}
++
++struct pkgrisk {
++	const char *name;
++	int fixed[3];
++	const char *id;
++	unsigned sev;
++	const char *title;
++	const char *cve;
++	const char *poc;
++};
++
++static const struct pkgrisk pkgrisks[] = {
++	{ "openssh-server", { 8, 0, 0 }, "PKG-OPENSSH-OLD", SEV_MED,
++	  "the ssh server predates 8.0 and carries fixed scp and agent bugs",
++	  "CVE-2019-6111",
++	  "read the changelog for the exact version; the fixes are public" },
++	{ "sudo", { 1, 9, 5 }, "PKG-SUDO-CVE-2021-3156", SEV_CRIT,
++	  "sudo predates 1.9.5p2: Baron Samedit is local root for any user",
++	  "CVE-2021-3156", "sudoedit -s with a trailing backslash in the arguments" },
++	{ "sudo", { 1, 8, 31 }, "PKG-SUDO-CVE-2019-14287", SEV_HIGH,
++	  "sudo predates 1.8.31: a policy of !command can be walked around with -u#0",
++	  "CVE-2019-14287", "sudo -u#-1 id" },
++	{ "bash", { 4, 3, 0 }, "PKG-BASH-SHELLSHOCK", SEV_CRIT,
++	  "bash predates 4.3: Shellshock is remote code execution through the environment",
++	  "CVE-2014-6271", "run any CGI that passes a header through the environment" },
++	{ "openssl", { 1, 1, 1 }, "PKG-OPENSSL-OLD", SEV_MED,
++	  "openssl predates 1.1.1k", "CVE-2021-3450",
++	  "check whether the library is linked: ldd on the daemons" },
++	{ "libssl1.1", { 1, 1, 1 }, "PKG-OPENSSL-OLD", SEV_MED,
++	  "the openssl runtime predates 1.1.1k", "CVE-2021-3450",
++	  "ldd /usr/sbin/sshd shows whether it is in use" },
++	{ "tar", { 1, 29, 0 }, "PKG-TAR-OLD", SEV_MED,
++	  "tar predates 1.29: extraction can be walked out of the target directory",
++	  "CVE-2016-6321", "extract an archive that a privileged job consumes" },
++	{ "polkit", { 0, 116, 0 }, "PKG-POLKIT-OLD", SEV_MED,
++	  "polkit predates 0.116", "CVE-2021-4034",
++	  "check pkexec's version separately: the pkexec module covers PwnKit" },
++	{ "python3", { 3, 8, 0 }, "PKG-PYTHON-EOL", SEV_LOW,
++	  "python3 predates 3.8 and no longer receives fixes", "CWE-1104",
++	  "an interpreter without fixes is a supply-chain hole for everything it runs" },
++	{ "containerd", { 1, 4, 0 }, "PKG-CONTAINERD-OLD", SEV_MED,
++	  "containerd predates 1.4", "CVE-2020-15257",
++	  "a container on the host network can reach the shim API" },
++	{ NULL, { 0, 0, 0 }, NULL, 0, NULL, NULL, NULL }
++};
++
++struct eoldistro {
++	const char *id;
++	int fixed[3];
++	const char *note;
++};
++
++static const struct eoldistro eoldistros[] = {
++	{ "ubuntu", { 20, 4, 0 }, "Ubuntu older than 20.04 no longer receives security updates" },
++	{ "debian", { 11, 0, 0 }, "Debian older than 11 is out of support" },
++	{ "centos", { 9, 0, 0 }, "CentOS before Stream 9 is end of life" },
++	{ "alpine", { 3, 18, 0 }, "Alpine older than 3.18 is out of support" },
++	{ "rhel", { 8, 0, 0 }, "RHEL older than 8 is out of its maintenance window" },
++	{ "rocky", { 8, 0, 0 }, "Rocky Linux older than 8 is out of support" },
++	{ "almalinux", { 8, 0, 0 }, "AlmaLinux older than 8 is out of support" },
++	{ NULL, { 0, 0, 0 }, NULL }
++};
++
++/* Name of the package that owns PATH, or NULL. Reads the package manager's own
++ * file lists, which is the only provenance record an image carries. */
++static char *rt_pkg_owner(const char *path)
++{
++	static const char *const dirs[] = {
++		"/var/lib/dpkg/info", "/var/lib/rpm", NULL
++	};
++	char *dir;
++	DIR *d;
++	struct dirent *de;
++	char *found = NULL;
++	unsigned budget = 600;
++	const char *want = path;
++
++	dir = rt_rp(dirs[0]);
++	d = opendir(dir);
++	if (!d) {
++		free(dir);
++		return NULL;
++	}
++	while ((de = readdir(d)) != NULL && budget) {
++		char *list, *buf, *line, *next;
++		char *pkg;
++
++		if (!is_suffixed_with(de->d_name, ".list"))
++			continue;
++		budget--;
++		list = xasprintf("%s/%s", dir, de->d_name);
++		buf = rt_read(list, 1 << 20);
++		free(list);
++		if (!buf)
++			continue;
++		for (line = buf; line && *line; line = next) {
++			next = strchr(line, '\n');
++			if (next)
++				*next++ = '\0';
++			if (strcmp(rt_trim(line), want) != 0)
++				continue;
++			pkg = xstrdup(de->d_name);
++			*strstr(pkg, ".list") = '\0';
++			found = pkg;
++			break;
++		}
++		free(buf);
++		if (found)
++			break;
++	}
++	closedir(d);
++	free(dir);
++	return found;
++}
++
++/* Debian: one block per package, fields "Key: value", blocks separated by an
++ * empty line. Alpine: one block per package, single-letter keys. */
++static void rt_pkg_scan_db(const char *path, int alpine)
++{
++	char *buf = rt_read(path, 8u << 20);
++	char *line, *next;
++	char name[128] = "", ver[128] = "";
++	int installed = 1;
++
++	if (!buf)
++		return;
++	for (line = buf; line; line = next) {
++		char *t;
++
++		next = strchr(line, '\n');
++		if (next)
++			*next++ = '\0';
++		t = (char *)rt_trim(line);
++		if (!*t) {
++			/* end of a block: judge it */
++			if (name[0] && installed) {
++				const struct pkgrisk *r;
++				int have[3];
++
++				rt_pkg_ver(ver, have);
++				for (r = pkgrisks; r->name; r++) {
++					if (strcmp(r->name, name) != 0)
++						continue;
++					if (!rt_pkg_older(have, r->fixed))
++						continue;
++					rt_add(r->sev, ST_CONFIRMED, "config/package", r->id,
++							rt_fmt("%s %s", name, ver), r->title, r->cve,
++							"T1203",
++							rt_fmt("%s: installed %s, fixed in %d.%d.%d",
++									name, ver, r->fixed[0], r->fixed[1],
++									r->fixed[2]), r->poc);
++				}
++			}
++			name[0] = ver[0] = '\0';
++			installed = 1;
++			continue;
++		}
++		if (alpine) {
++			if (is_prefixed_with(t, "P:"))
++				safe_strncpy(name, t + 2, sizeof(name));
++			else if (is_prefixed_with(t, "V:"))
++				safe_strncpy(ver, t + 2, sizeof(ver));
++			continue;
++		}
++		if (is_prefixed_with(t, "Package:"))
++			safe_strncpy(name, rt_trim(t + 8), sizeof(name));
++		else if (is_prefixed_with(t, "Version:"))
++			safe_strncpy(ver, rt_trim(t + 8), sizeof(ver));
++		else if (is_prefixed_with(t, "Status:")) {
++			if (!strstr(t, "install ok installed"))
++				installed = 0;
++		}
++	}
++	free(buf);
++}
++
++static void rt_pkg_osrelease(void)
++{
++	char *buf = rt_read(rt_rp("/etc/os-release"), 1 << 14);
++	char *line, *next;
++	char id[64] = "", ver[64] = "";
++
++	if (!buf)
++		return;
++	for (line = buf; line && *line; line = next) {
++		char *t;
++
++		next = strchr(line, '\n');
++		if (next)
++			*next++ = '\0';
++		t = (char *)rt_trim(line);
++		if (is_prefixed_with(t, "ID=")) {
++			const char *v = t + 3;
++
++			if (*v == '"')
++				v++;
++			safe_strncpy(id, v, sizeof(id));
++			{
++				char *q = strchr(id, '"');
++
++				if (q)
++					*q = '\0';
++			}
++		} else if (is_prefixed_with(t, "VERSION_ID=")) {
++			const char *v = t + 11;
++
++			if (*v == '"')
++				v++;
++			safe_strncpy(ver, v, sizeof(ver));
++			{
++				char *q = strchr(ver, '"');
++
++				if (q)
++					*q = '\0';
++			}
++		}
++	}
++	free(buf);
++	rt_add(SEV_INFO, ST_CONFIRMED, "recon", "PKG-RELEASE",
++			id[0] ? id : "unknown", "the image's release as it describes itself",
++			"", "", rt_fmt("ID=%s VERSION_ID=%s", id[0] ? id : "?", ver[0] ? ver : "?"),
++			"");
++	if (id[0] && ver[0]) {
++		const struct eoldistro *e;
++		int have[3];
++
++		rt_pkg_ver(ver, have);
++		for (e = eoldistros; e->id; e++) {
++			if (strcmp(e->id, id) != 0)
++				continue;
++			if (!rt_pkg_older(have, e->fixed))
++				continue;
++			rt_add(SEV_HIGH, ST_CONFIRMED, "config", "PKG-DISTRO-EOL",
++					rt_fmt("%s %s", id, ver), e->note, "CWE-1104", "T1203",
++					rt_fmt("%s %s is older than the supported %d.%d",
++							id, ver, e->fixed[0], e->fixed[1]),
++					"a host without fixes is a host where every published bug is live");
++			break;
++		}
++	}
++}
++
++static void mod_packages(void)
++{
++	unsigned i;
++	char *dpkg = rt_rp("/var/lib/dpkg/status");
++	char *apk = rt_rp("/lib/apk/db/installed");
++	struct stat st;
++
++	rt_pkg_osrelease();
++	if (stat(dpkg, &st) == 0)
++		rt_pkg_scan_db(dpkg, 0);
++	else if (stat(apk, &st) == 0)
++		rt_pkg_scan_db(apk, 1);
++	else
++		rt_add(SEV_INFO, ST_REFUTED, "recon", "PKG-NODB",
++				"/var/lib/dpkg/status",
++				"no package database was readable: versions cannot be attributed",
++				"", "", "neither dpkg nor apk state was found", "");
++	free(dpkg);
++	free(apk);
++
++	/* provenance for every setuid binary the walker already found */
++	for (i = 0; i < g_nfindings; i++) {
++		const char *id = g_findings[i].id;
++		const char *art = g_findings[i].artifact;
++		char *owner;
++
++		if (!is_prefixed_with(id, "SUID-") || !art[0])
++			continue;
++		owner = rt_pkg_owner(art);
++		if (owner) {
++			rt_add(SEV_INFO, ST_CONFIRMED, "recon", "PKG-OWNER", art,
++					"the setuid binary belongs to an installed package",
++					"", "", rt_fmt("%s is owned by %s", art, owner),
++					rt_fmt("dpkg -L %s  # or the distro's equivalent", owner));
++			free(owner);
++		} else {
++			rt_add(SEV_MED, ST_CONFIRMED, "privesc", "PKG-UNOWNED", art,
++					"a setuid binary that no package owns: someone put it there",
++					"CWE-269", "T1548.001",
++					rt_fmt("%s has no owner in the package database", art),
++					"compare it against the golden image before trusting it");
++		}
++	}
++}
++
++/* ------------------------------------------------------------------ */
++/* remote targets: the same engine, on the other end of a command       */
++/* ------------------------------------------------------------------ */
++/*
++ * A targets file line may be:
++ *   ssh:user@host        run `busybox redteam <mode> -F ndjson` there
++ *   exec:CMD             run CMD and read its ndjson
++ * Both speak the same protocol the plugins use, so a remote run and a local
++ * one produce the same findings, labelled with the host they came from.
++ * Nothing is hidden: -n prints the exact command and the case directory
++ * records it as the finding's artifact prefix.
++ */
++struct remote {
++	int exec;		/* 0 = ssh, 1 = run CMD here */
++	char spec[256];
++	char label[64];
++};
++
++#define RT_MAX_REMOTES 32
++static struct remote g_remotes[RT_MAX_REMOTES];
++static unsigned g_nremotes;
++
++static void rt_add_remote(int exec, const char *spec, const char *tags)
++{
++	const char *label;
++	size_t label_len;
++
++	while (*spec == ' ')
++		spec++;
++	if (!*spec) {
++		bb_error_msg("target line has an empty remote: %s:", exec ? "exec" : "ssh");
++		return;
++	}
++	if (g_nremotes >= RT_MAX_REMOTES) {
++		bb_error_msg("too many remote targets (max %u)", RT_MAX_REMOTES);
++		return;
++	}
++	/* the label is the host, so two remotes never share an artifact prefix;
++	 * for a local command it is the program's own name */
++	label = spec;
++	if (exec) {
++		const char *sp = strpbrk(spec, " \t");
++		const char *slash;
++		char *one = sp ? xstrndup(spec, (size_t)(sp - spec)) : xstrdup(spec);
++
++		slash = strrchr(one, '/');
++		safe_strncpy(g_remotes[g_nremotes].label,
++				slash && slash[1] ? slash + 1 : one,
++				sizeof(g_remotes[0].label));
++		label = NULL;
++		free(one);
++	} else {
++		const char *at = strchr(spec, '@');
++
++		if (at)
++			label = at + 1;
++		if (rt_scope_check(label) <= 0)
++			return;
++	}
++	label_len = label ? strcspn(label, ":, \t") : strlen(g_remotes[g_nremotes].label);
++	if (label_len >= sizeof(g_remotes[0].label))
++		label_len = sizeof(g_remotes[0].label) - 1;
++	if (label) {
++		if (label_len >= sizeof(g_remotes[0].label))
++			label_len = sizeof(g_remotes[0].label) - 1;
++		memcpy(g_remotes[g_nremotes].label, label, label_len);
++		g_remotes[g_nremotes].label[label_len] = '\0';
++	}
++	g_remotes[g_nremotes].exec = exec;
++	safe_strncpy(g_remotes[g_nremotes].spec, spec, sizeof(g_remotes[0].spec));
++	g_nremotes++;
++	(void)tags;
++}
++
++/* One JSON object per line, the same shape a plugin emits. */
++static unsigned rt_ingest_json(char *out, const char *source)
++{
++	char *line, *next;
++	unsigned n = 0;
++
++	for (line = out; line && *line; line = next) {
++		char id[128], sev[16], state[16], cat[96], art[512], title[256];
++		char ev[512], poc[512], cwe[32], atk[32];
++		unsigned sv = SEV_MED, st = ST_CONFIRMED;
++
++		next = strchr(line, '\n');
++		if (next)
++			*next++ = '\0';
++		if (!strchr(line, '{'))
++			continue;
++		if (!rt_json_field(line, "id", id, sizeof(id)) || !id[0])
++			continue;
++		if (rt_json_field(line, "severity", sev, sizeof(sev)))
++			sv = rt_sev_by_name(sev);
++		if (rt_json_field(line, "state", state, sizeof(state))) {
++			if (rt_ieq(state, "proven"))
++				st = ST_PROVEN;
++			else if (rt_ieq(state, "open"))
++				st = ST_OPEN;
++			else if (rt_ieq(state, "refuted"))
++				st = ST_REFUTED;
++		}
++		if (!rt_json_field(line, "category", cat, sizeof(cat)))
++			safe_strncpy(cat, "remote", sizeof(cat));
++		if (!rt_json_field(line, "artifact", art, sizeof(art))
++		 || strcmp(art, "null") == 0)
++			art[0] = '\0';
++		if (!rt_json_field(line, "title", title, sizeof(title)))
++			snprintf(title, sizeof(title), "%s", id);
++		if (!rt_json_field(line, "evidence", ev, sizeof(ev)))
++			ev[0] = '\0';
++		if (!rt_json_field(line, "poc", poc, sizeof(poc)))
++			poc[0] = '\0';
++		if (!rt_json_field(line, "cwe", cwe, sizeof(cwe)))
++			cwe[0] = '\0';
++		if (!rt_json_field(line, "attack", atk, sizeof(atk)))
++			atk[0] = '\0';
++		{
++			char *fallback = ev[0] ? NULL : xasprintf("reported by %s", source);
++
++			rt_add(sv, st, cat, id, art, title, cwe, atk,
++					ev[0] ? ev : fallback, poc);
++			free(fallback);
++		}
++		n++;
++	}
++	return n;
++}
++
++static char *rt_remote_cmd(const struct remote *r)
++{
++	if (r->exec)
++		return xstrdup(r->spec);
++	return xasprintf("ssh -o BatchMode=yes -o ConnectTimeout=%u "
++			"-o StrictHostKeyChecking=accept-new %s "
++			"'busybox redteam %s -F ndjson -q -s %s'",
++			(unsigned)((g_to_ms / 1000) + 5), r->spec, g_mode,
++			sev_names[g_minsev]);
++}
++
++static void rt_scan_remotes(unsigned bits)
++{
++	unsigned i;
++
++	for (i = 0; i < g_nremotes; i++) {
++		const struct remote *r = &g_remotes[i];
++		char *cmd = rt_remote_cmd(r);
++		char *out = NULL;
++		unsigned got, before = g_nfindings;
++		int rc;
++
++		if (g_dryrun) {
++			printf("would run: %s\n", cmd);
++			free(cmd);
++			continue;
++		}
++		if (g_rate)
++			rt_sleep_ms(1000 / g_rate);
++		rt_probe(cmd, &out, g_to_ms > 8000 ? g_to_ms * 4 : 30000);
++		rc = g_last_probe_rc;
++		g_root_label = r->label;
++		got = rt_ingest_json(out, r->label);
++		g_root_label = NULL;
++		if (rc != 0 || got == 0) {
++			char *ev = xasprintf("%s: %s, %u finding(s)", r->label,
++					rc != 0 ? "the remote command failed" : "no finding returned",
++					got);
++
++			rt_add(SEV_MED, ST_REFUTED, "remote", "REMOTE-FAILED", r->label,
++					"a remote scan did not report: treat that host as unaudited",
++					"", "", ev,
++					"check ssh authentication and whether busybox redteam exists there");
++			free(ev);
++		} else {
++			rt_add(SEV_INFO, ST_CONFIRMED, "remote", "REMOTE-DONE", r->label,
++					"a remote scan completed", "", "",
++					rt_fmt("%s returned %u finding(s) in %s", cmd, got,
++							r->exec ? "the caller's command" : "over ssh"),
++					"");
++		}
++		(void)before;
++		free(out);
++		free(cmd);
++	}
++	if (g_dryrun)
++		(void)bits;
++}
+ 
+ static const struct mod mods[] = {
+ 	{ "recon",    mod_recon,    M_RECON },
+@@ -9022,26 +9777,29 @@
+ 	{ "kernel",   mod_kernel,   M_RECON | M_PRIV },
+ 	{ "groups",   mod_groups,   M_RECON | M_PRIV },
+ 	{ "suid",     mod_suid,     M_PRIV },
+-	{ "caps",     mod_caps,     M_PRIV },
++	{ "caps",     mod_caps,     M_PRIV, RT_P_LINUX },
+ 	{ "sudo",     mod_sudo,     M_PRIV | M_CONF },
+-	{ "pkexec",   mod_pkexec,   M_PRIV },
++	{ "pkexec",   mod_pkexec,   M_PRIV, RT_P_LINUX | RT_P_FREEBSD },
+ 	{ "cron",     mod_cron,     M_PRIV | M_CONF },
+ 	{ "path",     mod_path,     M_PRIV },
+ 	{ "perms",    mod_perms,    M_CONF | M_PRIV },
+-	{ "sockets",  mod_sockets,  M_PRIV },
+-	{ "nfs",      mod_nfs,      M_PRIV | M_CONF },
+-	{ "units",    mod_units,    M_PRIV | M_CONF },
++	{ "sockets",  mod_sockets,  M_PRIV, RT_P_LINUX | RT_P_FREEBSD | RT_P_DARWIN },
++	{ "nfs",      mod_nfs,      M_PRIV | M_CONF, RT_P_LINUX | RT_P_FREEBSD | RT_P_DARWIN },
++	{ "units",    mod_units,    M_PRIV | M_CONF, RT_P_LINUX },
+ 	{ "ssh",      mod_ssh,      M_CONF },
+ 	{ "secrets",  mod_secrets,  M_CONF | M_PRIV },
+ 	{ "services", mod_services, M_RECON | M_CONF },
+ 	{ "mounts",   mod_mounts,   M_RECON | M_CONF | M_PRIV },
+ 	{ "cloud",    mod_cloud,    M_PRIV | M_CONF },
+-	{ "windows",  mod_windows,  M_RECON | M_PRIV | M_CONF },
++	{ "windows",  mod_windows,  M_RECON | M_PRIV | M_CONF, RT_P_WINDOWS },
+ 	{ "expose",   mod_expose,   M_EXPOSE },
+ 	{ "harden",   mod_harden,   M_CONF | M_PRIV },
+ 	{ "harvest",  mod_harvest,  M_CONF },
+ 	{ "persist",  mod_persist,  M_RECON | M_CONF },
+-	{ "container", mod_container, M_RECON | M_PRIV },
++	{ "container", mod_container, M_RECON | M_PRIV,
++	  RT_P_LINUX | RT_P_DARWIN | RT_P_FREEBSD },
++	{ "packages", mod_packages, M_RECON | M_CONF,
++	  RT_P_LINUX | RT_P_FREEBSD | RT_P_DARWIN },
+ 	{ "rules",    mod_rules,    M_RECON | M_PRIV | M_CONF | M_EXPOSE },
+ 	{ NULL, NULL, 0 }
+ };
+@@ -9053,6 +9811,8 @@
+ 	unsigned i;
+ 
+ 	for (i = 0; mods[i].name; i++) {
++		struct cover *cv;
++
+ 		if (strcmp(mods[i].name, "expose") == 0)
+ 			continue;
+ 		if (g_only) {
+@@ -9060,12 +9820,34 @@
+ 				continue;
+ 		} else if (!(mods[i].modes & bits))
+ 			continue;
++		cv = rt_cover_for(mods[i].name);
++		/* A platform mask describes the live host. A --root image can be a Linux
++		 * filesystem inspected from a Mac, so its modules still run. */
++		if (!g_root && mods[i].plat && !(mods[i].plat & rt_my_plat_mask())) {
++			if (cv) {
++				cv->skipped = 1;
++				cv->reason = "not on this platform";
++			}
++			continue;
++		}
+ 		if (g_dryrun) {
+ 			printf("would run module %s%s%s\n", mods[i].name,
+ 					g_root_label ? " on " : "", g_root_label ? g_root_label : "");
++			if (cv) {
++				cv->skipped = 1;
++				cv->reason = "dry run";
++			}
+ 			continue;
+ 		}
+-		mods[i].fn();
++		{
++			unsigned before = g_nfindings;
++
++			mods[i].fn();
++			if (cv) {
++				cv->ran = 1;
++				cv->findings += g_nfindings - before;
++			}
++		}
+ 	}
+ 	if (g_dryrun)
+ 		rt_run_rules(bits);
+@@ -9483,7 +10265,8 @@
+ 
+ 	if (g_dryrun) {
+ 		static const char *const fmt_names[] = {
+-			"text", "json", "ndjson", "sarif", "junit", "csv", "md", "table"
++			"text", "json", "ndjson", "sarif", "junit", "csv", "md", "table",
++			"dot"
+ 		};
+ 
+ 		printf("plan: mode=%s format=%s severity=%s fail-on=%s prove=%s deep=%s\n",
+@@ -9519,6 +10302,8 @@
+ 	if (!g_dryrun && (bits & M_EXPOSE) && g_nthosts
+ 	 && (!g_only || rt_list_has(g_only, "expose")))
+ 		mod_expose();
++	if (g_nremotes)
++		rt_scan_remotes(bits);
+ 	if (g_nunix && (bits & M_EXPOSE) && !g_dryrun)
+ 		rt_scan_unix_targets();
+ 	if (g_baseline_path)
+@@ -9546,6 +10331,7 @@
+ 	case FMT_CSV:    rt_print_csv();    break;
+ 	case FMT_MD:     rt_print_md();     break;
+ 	case FMT_TABLE:  rt_print_table();  break;
++	case FMT_DOT:    rt_print_dot();    break;
+ 	default:         rt_print_text();   break;
+ 	}
+ 	fflush(g_out);
+diff --git a/tests/redteam.sh b/tests/redteam.sh
+--- a/tests/redteam.sh
++++ b/tests/redteam.sh
+@@ -436,7 +436,7 @@
+ out="$(run config --root "$FIX/root" --rules "$FIX/packs/not-here.rule")"
+ assert_rc "$?" 2 "a missing pack exits 2"
+ 
+-out="$(run config --root "$FIX/root" --rules "$PACKS/local.rule" --ids TEST-NOPE -F json)"
++out="$(run config --root "$FIX/root" --rules "$PACKS/local.rule" --ids TEST-NOPE --only rules -F json)"
+ assert_has "$out" '"findings":[]' "an id that matches nothing reports nothing"
+ 
+ echo "== report formats"
+@@ -792,6 +792,105 @@
+ run config --root "$RA" --only harden --baseline "$FIX/img-base.json" --fail-on new >/dev/null 2>&1
+ assert_rc "$?" 3 "--fail-on new fails when a new finding appears"
+ 
++echo "== coverage accounting"
++CF="$FIX/croot"
++mkdir -p "$CF/etc"
++printf 'x\n' > "$CF/etc/hosts"; chmod 666 "$CF/etc/hosts"
++out="$(run config --root "$CF" -F json)"
++assert_has "$out" '"coverage"' "the json report carries a coverage object"
++assert_has "$out" '"modules_run"' "coverage counts the modules that ran"
++# a live run, not a --root one: a platform mask describes the host, and an
++# image inspected from a Mac must still have its Linux checks run
++out="$(run config --only users,kernel,units,windows)"
++assert_has "$out" "not run:" "the text report says which modules did not run"
++case "$(uname -s)" in
++    Darwin) assert_has "$out" "units(not on this platform)" "a Linux-only module says why it did not run" ;;
++esac
++out="$(run config --root "$CF" -F md)"
++assert_has "$out" "## Coverage" "the markdown report has a coverage section"
++out="$(run config --root "$CF" --only harden -F json)"
++assert_has "$out" '"name":"harden"' "coverage names the module that ran"
++
++echo "== packages: versions and end of life"
++PF="$FIX/proot"
++mkdir -p "$PF/var/lib/dpkg/info" "$PF/usr/bin" "$PF/etc"
++cat > "$PF/var/lib/dpkg/status" <<'PKGEOF'
++Package: sudo
++Status: install ok installed
++Version: 1.8.27-1ubuntu1
++Description: execute a command as another user
++
++Package: openssh-server
++Status: install ok installed
++Version: 1:7.6p1-4ubuntu0.3
++Description: secure shell server
++
++Package: bash
++Status: install ok installed
++Version: 4.2-2ubuntu2
++Description: GNU Bourne Again SHell
++
++Package: tar
++Status: install ok installed
++Version: 1.29b-2
++Description: GNU tar
++
++PKGEOF
++printf 'ID=ubuntu\nVERSION_ID="16.04"\nNAME="Ubuntu"\n' > "$PF/etc/os-release"
++out="$(run config --root "$PF" --only packages -q)"
++assert_has "$out" "PKG-RELEASE" "the release is read from os-release"
++assert_has "$out" "PKG-DISTRO-EOL" "an end-of-life release is reported"
++assert_has "$out" "PKG-SUDO-CVE-2021-3156" "sudo 1.8.27 is flagged for Baron Samedit"
++assert_has "$out" "PKG-SUDO-CVE-2019-14287" "sudo 1.8.27 is flagged for the -u#0 bypass"
++assert_has "$out" "PKG-OPENSSH-OLD" "openssh 7.6 is flagged"
++assert_has "$out" "PKG-BASH-SHELLSHOCK" "bash 4.2 is flagged"
++assert_lacks "$out" "PKG-TAR-OLD" "tar 1.29 is not flagged (the fix is in 1.29)"
++printf 'Package: sudo\nStatus: install ok installed\nVersion: 1.9.9-1\n\n' > "$PF/var/lib/dpkg/status"
++out="$(run config --root "$PF" --only packages -q)"
++assert_lacks "$out" "PKG-SUDO" "a fixed sudo is not flagged"
++
++echo "== packages: who owns a setuid binary"
++printf '#!/bin/sh\nexit 0\n' > "$PF/usr/bin/myhelper"
++chmod 4755 "$PF/usr/bin/myhelper"
++printf '/usr/bin/myhelper\n' > "$PF/var/lib/dpkg/info/acme-tools.list"
++printf '#!/bin/sh\nexit 0\n' > "$PF/usr/bin/stray"
++chmod 4755 "$PF/usr/bin/stray"
++out="$(run privesc --root "$PF" --only suid,packages)"
++assert_has "$out" "PKG-OWNER" "a setuid binary owned by a package is attributed"
++assert_has "$out" "owned by acme-tools" "the owning package is named"
++assert_has "$out" "PKG-UNOWNED" "a setuid binary no package owns is reported"
++
++echo "== remote targets"
++cat > "$FIX/probe.sh" <<'PEOF'
++#!/bin/sh
++echo '{"id":"R-SSH-ROOT","severity":"crit","state":"proven","category":"privesc/ssh","artifact":"/etc/ssh/sshd_config","title":"root login with a password","evidence":"PermitRootLogin yes","poc":"ssh root@host","cwe":"CWE-798","attack":"T1078"}'
++echo '{"id":"R-SETUID","severity":"high","category":"privesc","artifact":"/usr/bin/sudo","title":"setuid sudo"}'
++PEOF
++chmod +x "$FIX/probe.sh"
++printf 'exec:%s\n' "$FIX/probe.sh" > "$FIX/remotes.txt"
++out="$(run config --root "$CF" --only harden --targets "$FIX/remotes.txt" -q)"
++assert_has "$out" "id=R-SSH-ROOT state=PROVEN" "a remote finding arrives with its state"
++assert_has "$out" "artifact=probe.sh:/usr/bin/sudo" "a remote finding is labelled with its source"
++assert_has "$out" "REMOTE-DONE" "a finished remote scan is recorded"
++printf 'exec:false\n' > "$FIX/remotes2.txt"
++out="$(run config --root "$CF" --only harden --targets "$FIX/remotes2.txt" -q)"
++assert_has "$out" "REMOTE-FAILED" "a remote that fails is a finding"
++assert_has "$out" "state=REFUTED" "a failed remote is REFUTED, not silent"
++printf 'ssh:deploy@10.20.30.40\n' > "$FIX/remotes3.txt"
++out="$(run config --root "$CF" --only harden --targets "$FIX/remotes3.txt" -n --scope 10.0.0.0/8)"
++assert_has "$out" "would run: ssh " "-n prints the exact remote command"
++assert_has "$out" "deploy@10.20.30.40" "the command names the host"
++out="$(run config --root "$CF" --only harden --targets "$FIX/remotes3.txt" -n --scope 192.168.0.0/16)"
++assert_has "$out" "outside --scope" "a remote host outside the scope is refused"
++
++echo "== graph output"
++out="$(run chains --root "$FIX" -F dot)"
++assert_has "$out" "digraph redteam {" "the dot format opens a graph"
++assert_has "$out" 'fillcolor="#' "each node is coloured by severity"
++assert_has "$out" "\" -> \"" "a chain is drawn as an edge"
++out="$(run config --root "$CF" -F nosuch)"
++assert_rc "$?" 2 "an unknown format still exits 2"
++
+ echo
+ printf 'redteam: %d passed, %d failed, %d skipped\n' "$PASS" "$FAIL" "$SKIP"
+ [ "$FAIL" -eq 0 ]

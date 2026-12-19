@@ -1,6 +1,14 @@
+---
+title: "What busybox-static does better than stock BusyBox and system tools"
+kind: architecture
+summary: "Measured head-to-head against stock BusyBox and macOS/Linux system tools: latency, flag parity, embedded engines, the 0.10 LLM toolbelt, and honest boundaries where dedicated tools still win."
+tags: [capabilities, benchmarks, comparison, reference, toolbelt]
+updated: 2026-12-19T00:00:00.000Z
+---
+
 # What `busybox-static` Does Better Than Stock BusyBox & System Tools
 
-`busybox-static` (v0.9.0, upstream BusyBox `1.39.0.git` + patches `0001`–`0058`) is a single, self-contained binary — **459 applets on Linux** (fully static musl ELF, `0 NEEDED`, runs in `FROM scratch`) and **310 applets on macOS** (Mach-O linked against `/usr/lib/libSystem.B.dylib` alone, 5 dyld initializers, lazy-loaded `IOKit`/`CoreFoundation`).
+`busybox-static` (v0.11.0, upstream BusyBox `1.39.0.git` + patches `0001`–`0178`) ships across **four platforms** — **544 applets on Linux** (fully static musl ELF, `0 NEEDED`, runs in `FROM scratch`), **397 applets on macOS** (Mach-O linked against `/usr/lib/libSystem.B.dylib` alone, 5 dyld initializers, lazy-loaded `IOKit`/`CoreFoundation`), **396 applets on FreeBSD**, and **378 applets on Windows** (PE32+, standard Windows OS DLLs only) — each paired with an optional **~11 MB on-demand tree-sitter grammar sidecar** (`libbb_grammars.{so,dylib,dll}`, with Linux's sidecar also `0 NEEDED`).
 
 Unlike stock BusyBox (optimized for embedded flash size with `-Oz` and stripped short-only flags) and unlike stock macOS/Linux system utilities (fragmented BSD vs GNU flags, slow Perl/Python wrappers, no structured JSON/timeline/AST/atomic-edit contracts), this build is tuned for **low latency**, **cross-platform parity**, and **agent/automation reliability**.
 
@@ -8,16 +16,16 @@ Unlike stock BusyBox (optimized for embedded flash size with `-Oz` and stripped 
 
 ## 1. At a Glance: Where This Build Wins
 
-| Dimension | Stock BusyBox | Stock macOS (`/usr/bin`, BSD) | Minimal Linux / Container | `busybox-static` 0.9.0 |
+| Dimension | Stock BusyBox | Stock macOS (`/usr/bin`, BSD) | Minimal Linux / Container | `busybox-static` 0.11.0 |
 |---|---|---|---|---|
-| **Single-file footprint** | Linux-only; no Darwin port | Hundreds of separate binaries | Dozens of packages (`coreutils`, `jq`, `python3`, `sqlite3`, `zstd`, `curl`) | **1 binary** (~15 MB), 0 external runtime deps on Linux, `libSystem.B.dylib` only on macOS |
+| **Cross-platform footprint** | Linux-only | Hundreds of separate binaries | Dozens of packages (`coreutils`, `jq`, `python3`, `sqlite3`, `zstd`, `curl`) | **~7.5–8.5 MB binary** across Linux, macOS, FreeBSD, and Windows + optional **~11 MB** on-demand grammar sidecar (`0 NEEDED` on both static Linux binary and sidecar; `libSystem.B.dylib` only on macOS) |
 | **macOS ↔ Linux flag parity** | N/A | BSD `sed -i ''`, BSD `date -r`, BSD `stat -f`, no GNU long opts | GNU flags, differs from macOS | **Identical flags & behavior** on both OSes, incl. **415 GNU long options** across 77 applets |
 | **Compiler & startup tuning** | `-Oz`, `-finline-limit=0`, no builtins | Mixed C/Perl/Python; heavy framework init | Mixed dynamic libs | **`-O2`** (`-mcpu=apple-m1` on Darwin arm64), **`-O3`** vendor libs, **5 dyld initializers** |
 | **Shell loop & `sh -c` speed** | `fork()` + `execve()` every command | `fork()` + `execve()` every command (~90 ms for 20× `true`) | `fork()` + `execve()` | **In-process `NOFORK` + `EV_EXIT` self-exec** without shadowing `PATH` (**6.6 ms** for 20× `true`, **13.7× faster** than `/bin/sh`) |
 | **SHA-256 hashing (ARM64)** | Portable C loop (~100 ms / 15 MB) | `/usr/bin/shasum` (Perl, ~68 ms / 15 MB) | OpenSSL / coreutils (separate pkg) | **ARMv8 NEON HW SHA-256** (**14.3 ms / 15 MB**, **4.7× faster** than `/usr/bin/shasum`) |
 | **`sed -n 'A,Bp'` line slicing** | Reads entire file to EOF | BSD `sed` reads entire file to EOF | GNU `sed` reads to EOF unless `;Bq` added | **Automatic early exit** at upper line bound (**5.2 ms** vs 13.0 ms on 100k lines, O(stop_line)) |
 | **Structured data & scripting** | None (awk/sed only) | Python 3 (~35–46 ms startup); no `jq`/`yq`/`toml`/`zstd` | Requires installing `jq`, `yq`, `python3`, `sqlite3` | Built-in **`json` (+ gron), `yaml`, `toml`, `xml`, `dotenv`, `csv`, `sqlite` 3.49.1, `lua` 5.4.7** (5 ms one-shot; **35 µs/req** in `--server` mode) |
-| **Code intelligence** | None | None | Requires external language servers / ripgrep / tree-sitter CLI | Built-in **tree-sitter 0.25.3 (14 languages)**: `ast`, `index` (SQLite FTS5), `outline`, `codestat`, plus **PCRE2 10.45** `search` |
+| **Code intelligence** | None | None | Requires external language servers / ripgrep / tree-sitter CLI | Built-in **tree-sitter 0.25.3 (53 languages, lazy-loaded)**: `ast`, `index` (SQLite FTS5), `outline`, `codestat`, plus **PCRE2 10.45** `search` and the 0.10 toolbelt (`rg`, `fd`, `bat`, `jq`, `yq`, `git`, `curl`, `duckdb` — verified against the upstream binaries) |
 | **Supervised execution & PTYs** | Basic `timeout` (exits 128+N, leaks grandchildren) | No `timeout` in base macOS | GNU `timeout` (no timelines, no idle-CPU watchdog, no artifact store) | **`run` / `log` / `job` / `waitfor`**: process-group kill, deferred reaper watchdog, `--pty`, ns timelines, `--idle-timeout` with live PGID CPU resets, event-driven `kqueue`/`inotify` waits |
 | **Safe, atomic file edits** | None (`sed -i` is unguarded, non-atomic) | `sed -i ''` (unguarded) | `sed -i` (unguarded) | **`peek` + `replace` + `writefile` + `checkpoint` + `snapshot`**: whole-file SHA-256 CAS under `flock`, multi-file preflight-all-then-commit, atomic temp+rename, unified diffs & rollback |
 | **Docker / VirtioFS awareness** | 4 KB buffers, double `lstat()`, WAL stalls | N/A | Standard 4 KB–8 KB buffers, WAL stalls on bind mounts | **`bb_is_fuse_path()`**: 64 KB copy buffers, `d_type`-first dirwalks, non-WAL SQLite journal on VirtioFS (**2× faster** cold `index build`) |
@@ -61,7 +69,7 @@ All macOS numbers below were measured on Apple Silicon (`darwin-arm64`) using `b
 
 Stock BusyBox is Linux-only, compiles for minimal flash size (`-Oz`), rejects most GNU long options, lacks bashisms agents expect, and has several subtle bugs on modern toolchains and macOS. `busybox-static` resolves all of these:
 
-1. **First-class macOS (Darwin) port with 310 applets and 1 dylib:**
+1. **First-class macOS (Darwin) port with 356 applets and 1 dylib:**
    - Ported the Linux `/proc`, `mntent`, `sysinfo`, `netlink`, `statfs`, and `ppoll` layers cleanly to native macOS APIs (`sysctl(KERN_PROC_ALL)` + `KERN_PROCARGS2`, `getmntinfo(3)`, `host_statistics64`, `libproc`, `getifaddrs` + `PF_ROUTE`, `DKIOCGETBLOCKCOUNT`, and lazy `dlopen()` of `IOKit`/`CoreFoundation`).
    - Result: `ps`, `pgrep`, `pkill`, `pstree`, `pidof`, `killall`, `top`, `vmstat`, `mpstat`, `iostat`, `lsblk`, `lsof`, `fuser`, `free`, `uptime`, `df`, `mount`, `fdisk -l`, `ifconfig`, `route`, `ip`, `ping`, `watch`, `fallocate`, `readahead`, `nproc`, and `stat -f` all work natively on macOS while linking **only `/usr/lib/libSystem.B.dylib`** (5 dyld initializers).
    - Fixed upstream bugs (`archival/rpm.c` aarch64 `INIT_PAGESIZE` build break, `unzip -l` Zip64 central-directory sizes, `hush` ETX segfault, `chpst`/`envdir` NUL-byte segfault, `killall5 -0` unsafe `SIGSTOP`, `ash` quoted-heredoc `0x81` `CTLESC` corruption, and Darwin `GETOPT_RESET()` `optreset = 1`).
@@ -101,7 +109,7 @@ Stock `cat`/`sed -i` give you no optimistic concurrency control, no multi-file a
 - **`patchapply`**, **`patchcheck`**, **`diffstat`**, **`plan`**: Structural patch validation, dry-run/apply, diff summaries, and lightweight task checklists.
 
 ### 4.3 Code Intelligence & Search (Zero External Dependencies)
-- **`outline` & `ast`** (tree-sitter 0.25.3, **14 languages**: C, C++, Python, JS, TS, TSX, Go, Rust, Bash, Java, JSON, YAML, HTML, CSS):
+- **`outline` & `ast`** (tree-sitter 0.25.3, **53 languages** — lazy-loaded per file type; `busybox ast langs` lists them):
   - `outline FILE` — fast tree-sitter symbol table with line numbers, kinds, byte offsets, and whole-file `sha256:` version stamp (23 ms on a 5,031-line C file)
   - `ast def FILE SYMBOL` — exact symbol body preserving indentation, decorators, `export`/`const`, `Class.method` / `Class::method` scoping, and close-match suggestions on miss
   - `ast query` — tree-sitter S-expression queries
@@ -110,6 +118,7 @@ Stock `cat`/`sed -i` give you no optimistic concurrency control, no multi-file a
 - **`index`**: Persistent SQLite FTS5 + tree-sitter repository symbol/content index (`build`, `sym`, `search`, `stats`) with `(mtime, size)` incremental skipping and VirtioFS-aware journaling.
 - **`search`**: Fast recursive code search with `.gitignore` awareness, `d_type` dirwalk, and **PCRE2 10.45** (`-P`).
 - **`files`**, **`outline`**, **`codestat`** (fast LOC/comment/blank breakdown by language).
+- **The 0.10 toolbelt, in-binary:** `rg` (ripgrep-compatible: `--json` NDJSON, globs, language types, PCRE2 by default, `-U` multiline, `--passthru`), `fd` (`-t/-e/-E/-S`, `-x/-X` placeholder expansion), `bat`, `sd`, `fzf`, `scc`, `gron`, `difft`, `ast-grep`, `just`, `mlr`, `ninja` (samurai), `jq` (jqlang 1.7.1 + `bb.jq`), `yq`, `curl` (Mbed TLS), `duckdb`, and native **`git`** (libgit2 1.9.7: full local/remote workflow, HTTPS/HTTP/SSH, hooks, signing, rebase/worktree/submodule, 61/61 parity checks) — replacing the external binaries agents usually install, verified by `tests/rg-fd-parity.sh` (230 differential cases against the upstream Rust binaries).
 
 ### 4.4 Structured Data, Embedded Engines & Modern Crypto/Compression
 - **Data formats**: `json` (query `-g .path`, validate, `--set`/`--delete`, `--gron`/`--ungron` flat greppable paths), `yaml` (libyaml 0.2.5, query/edit), `toml` (query/edit), `xml` (XML/HTML CSS selectors & XPath-lite), `dotenv`, `csv`, `column -t`, `codec` (`url-encode`/`url-decode`/`url-parse`, `b64url`, `jwt`, `hmac`), `semver` (`parse`/`compare`/`sort`/`satisfies`).
@@ -117,6 +126,38 @@ Stock `cat`/`sed -i` give you no optimistic concurrency control, no multi-file a
 - **Embedded SQLite 3.49.1 (`sqlite`)**: Full SQL engine with JSON1 and FTS5, CSV/JSON/table output modes, and 16 MB cache — identical in macOS and `FROM scratch` Linux containers.
 - **Native zstd 1.5.7 & Zip**: `zstd`, `unzstd`, `zstdcat`, `tar --zstd` / `tar -I zstd`, and `zip` (creation + extraction alongside `unzip`).
 - **Verified TLS (Mbed TLS 3.6.3 LTS)**: `http` client, `waitfor --https`, and `cert` X.509 certificate inspector with real TLS verification — no external `curl` or `openssl` required.
+
+### 4.5 Hardened Networking & Incident Response
+
+Every wire-facing parser has a hostile-input corpus (scripted malicious
+peers, wired into `tests/net-tools.sh`), and the IR gap list is built in:
+
+- **`ssh` / `sshd`**: minimal SSH-2 client and server sharing one hardened
+  transport — strict KEX (Terrapin-safe), no SHA-1/CBC/ssh-rsa, TOFU
+  known_hosts, sandboxed by default, interop-verified against OpenSSH and
+  asyncssh.
+- **`dig +trace`**: iterative delegation walk from the root hints (or from
+  `@server`), referrals with glue, glueless-NS fallback, depth-capped
+  against lying chains — verified against the real root servers plus a
+  13-case hostile corpus.
+- **`traceroute` / `traceroute6 -S`**: mtr-style per-hop stats (loss %,
+  last/avg/best/worst RTT) over the classic probe machinery.
+- **`pscan -B`**: port scan with passive banner grab and multi-host sweep.
+- **`sniff -F/-T`**: pcap capture/decode plus offline TCP stream reassembly
+  (retransmit-dedupe, gap markers), top-talkers, DNS/HTTP/LLDP decode.
+- **`iperf`**: TCP/UDP throughput pair; UDP is bitrate-paced with
+  sequence-number loss reporting, and both sides print agreeing byte counts.
+- **`ndp`**: IPv6 arping — raw-socket neighbor solicitations to the
+  solicited-node multicast, MAC from the advertisement.
+- **`mdns`**: dns-sd style probe (QU-bit questions, bounded decompressing
+  name decoder, `-u` directed mode), deduped answer printing.
+- **`conntrack`** (Linux): `/proc/net/nf_conntrack` dump, one flow per line
+  in the original direction, with `-p/-s/-d` filters.
+- **`arping`, `arp`, `ether-wake`** (Linux) enabled with per-target gating;
+  `dnsq`, `sntp`, `netlog`, `dial`/`catch`, `proxy` round out the kit.
+
+Raw-socket tools (`traceroute`, `ndp`, and live `sniff` capture) need root;
+unprivileged runs fail with a clear, single-line refusal.
 
 ---
 

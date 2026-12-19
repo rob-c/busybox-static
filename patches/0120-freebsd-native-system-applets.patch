@@ -1,0 +1,1460 @@
+--- a/libbb/procps.c
++++ b/libbb/procps.c
+@@ -66,6 +66,7 @@
+ 
+ #define PROCPS_BUFSIZE 1024
+ 
++#if !defined(__APPLE__) && !defined(__FreeBSD__)
+ static int read_to_buf(const char *filename, void *buf)
+ {
+ 	int fd;
+@@ -81,7 +82,6 @@
+ 	return ret;
+ }
+ 
+-#if !defined(__APPLE__)
+ static procps_status_t* FAST_FUNC alloc_procps_scan(void)
+ {
+ 	procps_status_t* sp = xzalloc(sizeof(procps_status_t));
+@@ -187,7 +187,7 @@
+ }
+ #endif
+ 
+-#if ENABLE_FEATURE_TOPMEM
++#if ENABLE_FEATURE_TOPMEM && !defined(__APPLE__) && !defined(__FreeBSD__)
+ static NOINLINE void procps_read_smaps(pid_t pid, procps_status_t *sp)
+ {
+ 	// There is A LOT of /proc/PID/smaps data on a big system.
+@@ -270,7 +270,7 @@
+ }
+ #endif
+ 
+-#if !defined(__APPLE__)
++#if !defined(__APPLE__) && !defined(__FreeBSD__)
+ procps_status_t* FAST_FUNC procps_scan(procps_status_t* sp, int flags)
+ {
+ 	if (!sp)
+@@ -911,5 +911,140 @@
+ 	free(sp.argv0);
+ 	return 0;
+ }
+-#endif /* __APPLE__ */
++#elif defined(__FreeBSD__)
++#include <sys/sysctl.h>
++#include <sys/user.h>
+ 
++static struct {
++	struct kinfo_proc *procs;
++	int count;
++	int idx;
++} fbsd_it;
++
++static void fbsd_stop_iter(void)
++{
++	free(fbsd_it.procs);
++	fbsd_it.procs = NULL;
++	fbsd_it.count = 0;
++	fbsd_it.idx = 0;
++}
++
++static int fbsd_start_iter(void)
++{
++	int mib[3] = { CTL_KERN, KERN_PROC, KERN_PROC_PROC };
++	size_t size = 0;
++
++	fbsd_stop_iter();
++	if (sysctl(mib, 3, NULL, &size, NULL, 0) != 0 || size == 0)
++		return 0;
++	size += 64 * sizeof(struct kinfo_proc);
++	fbsd_it.procs = xmalloc(size);
++	if (sysctl(mib, 3, fbsd_it.procs, &size, NULL, 0) != 0) {
++		fbsd_stop_iter();
++		return 0;
++	}
++	fbsd_it.count = (int)(size / sizeof(struct kinfo_proc));
++	fbsd_it.idx = 0;
++	return fbsd_it.count > 0;
++}
++
++static void fbsd_fill_argv(procps_status_t *sp, unsigned pid)
++{
++	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ARGS, (int)pid };
++	size_t size = 0;
++	char *buf;
++
++	free(sp->argv0);
++	sp->argv0 = NULL;
++	sp->argv_len = 0;
++	if (sysctl(mib, 4, NULL, &size, NULL, 0) != 0 || size == 0)
++		return;
++	if (size > 2048) size = 2048;
++	buf = xmalloc(size + 1);
++	if (sysctl(mib, 4, buf, &size, NULL, 0) != 0 || size == 0) {
++		free(buf);
++		return;
++	}
++	buf[size] = '\0';
++	sp->argv0 = buf;
++	sp->argv_len = (unsigned)size;
++}
++
++procps_status_t* FAST_FUNC alloc_procps_scan(void)
++{
++	return xzalloc(sizeof(procps_status_t));
++}
++
++void FAST_FUNC free_procps_scan(procps_status_t* sp)
++{
++	if (!sp) return;
++	free(sp->argv0);
++	free(sp->exe);
++	free(sp);
++	fbsd_stop_iter();
++}
++
++procps_status_t* FAST_FUNC procps_scan(procps_status_t* sp, int flags)
++{
++	const struct kinfo_proc *kp;
++	unsigned long page_kb = (unsigned long)(getpagesize() >> 10);
++	unsigned hz = bb_clk_tck();
++
++	if (!sp) sp = alloc_procps_scan();
++	if (!fbsd_it.procs && !fbsd_start_iter()) {
++		free_procps_scan(sp);
++		return NULL;
++	}
++	if (fbsd_it.idx >= fbsd_it.count) {
++		free_procps_scan(sp);
++		return NULL;
++	}
++	kp = &fbsd_it.procs[fbsd_it.idx++];
++	sp->pid = kp->ki_pid;
++	sp->ppid = kp->ki_ppid;
++	sp->pgid = kp->ki_pgid;
++	sp->sid = kp->ki_sid;
++	sp->uid = kp->ki_uid;
++	sp->gid = kp->ki_rgid;
++	switch (kp->ki_stat) {
++	case SRUN:   sp->state[0] = 'R'; break;
++	case SSLEEP: case SWAIT: case SLOCK: sp->state[0] = 'S'; break;
++	case SSTOP:  sp->state[0] = 'T'; break;
++	case SZOMB:  sp->state[0] = 'Z'; break;
++	case SIDL:   sp->state[0] = 'I'; break;
++	default:     sp->state[0] = '?'; break;
++	}
++	sp->state[1] = '\0';
++	safe_strncpy(sp->comm, kp->ki_comm, COMM_LEN);
++	sp->vsz = (unsigned long)(kp->ki_size >> 10);
++	sp->rss = (unsigned long)(kp->ki_rssize * (page_kb ? page_kb : 4));
++	sp->utime = (unsigned long)((kp->ki_runtime / 1000000ULL) * (hz ? hz : 100));
++	sp->stime = 0;
++	free(sp->exe);
++	sp->exe = NULL;
++	(void)flags;
++	fbsd_fill_argv(sp, sp->pid);
++	if (sp->argv0 && sp->argv0[0])
++		sp->exe = xstrdup(sp->argv0);
++	return sp;
++}
++
++int FAST_FUNC read_cmdline(char *buf, int col, unsigned pid, const char *comm)
++{
++	procps_status_t sp;
++	int len;
++	memset(&sp, 0, sizeof(sp));
++	(void)comm;
++	fbsd_fill_argv(&sp, pid);
++	if (!sp.argv0) return -1;
++	len = (int)sp.argv_len;
++	if (len > col - 1) len = col - 1;
++	memcpy(buf, sp.argv0, len);
++	buf[len] = '\0';
++	while (--len > 0)
++		if (buf[len] == '\0') buf[len] = ' ';
++	free(sp.argv0);
++	return 0;
++}
++#endif /* __APPLE__ / __FreeBSD__ */
++
+--- a/procps/free.c
++++ b/procps/free.c
+@@ -78,6 +78,7 @@
+ 	return make_human_readable_str(d, g->mem_unit, G_unit);
+ }
+ 
++#if !defined(__APPLE__) && !defined(__FreeBSD__)
+ /* NOINLINE reduces main() stack usage, which makes code smaller (on x86 at least) */
+ static NOINLINE unsigned int parse_meminfo(struct globals *g)
+ {
+@@ -104,6 +105,7 @@
+ 
+ 	return seen_cached_and_available_and_reclaimable == 0;
+ }
++#endif
+ 
+ int free_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int free_main(int argc UNUSED_PARAM, char **argv IF_NOT_DESKTOP(UNUSED_PARAM))
+@@ -151,14 +153,15 @@
+ 
+ 	sysinfo(&info);
+ 	/* Extract cached and memavailable from /proc/meminfo and convert to mem_units */
+-#if defined(__APPLE__)
+-	/* No /proc/meminfo on Darwin.  "buff/cache" must be the same quantity
+-	 * vmstat's "cache" and top's "cached" show, i.e. buffers (wired+purgeable,
+-	 * which sysinfo() calls bufferram) plus the reclaimable page cache
+-	 * (inactive+purgeable), or the three tools disagree about the same machine. */
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ 	G.mem_unit = (info.mem_unit ? info.mem_unit : 1);
+ 	available = info.freeram;
++# if defined(__APPLE__)
+ 	cached = info.bufferram + bb_darwin_cached_bytes();
++# else
++	cached = info.bufferram + bb_freebsd_cached_bytes();
++	available = info.freeram + bb_freebsd_cached_bytes();
++# endif
+ 	cached_plus_free = cached + info.freeram;
+ 	seen_available = 1;
+ #else
+@@ -182,6 +185,7 @@
+ 		scale(&G, cached),                       //buff/cache
+ 		scale(&G, available)                     //available
+ 	);
++#if !defined(__APPLE__) && !defined(__FreeBSD__)
+ 	/* On kernels < 3.14, MemAvailable is not provided.
+ 	 * Show alternate, more meaningful busy/free numbers by counting
+ 	 * buffer cache as free memory. */
+@@ -192,6 +196,9 @@
+ 			scale(&G, cached_plus_free)                  //free
+ 		);
+ 	}
++#else
++	(void)seen_available;
++#endif
+ #if BB_MMU
+ 	printf("Swap:  ");
+ 	printf("%12s%12s%12s\n",
+--- a/procps/lsof.c
++++ b/procps/lsof.c
+@@ -90,13 +90,54 @@
+ 	return EXIT_SUCCESS;
+ }
+ 
+-#else /* !__APPLE__ */
++#elif defined(__FreeBSD__)
++#include <sys/sysctl.h>
++#include <sys/user.h>
+ 
++static const char *lsof_exe(procps_status_t *p)
++{
++	return p->exe ? p->exe : (p->argv0 ? p->argv0 : p->comm);
++}
++
+ int lsof_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int lsof_main(int argc UNUSED_PARAM, char **argv UNUSED_PARAM)
+ {
+ 	procps_status_t *proc = NULL;
++	pid_t self = getpid();
+ 
++	while ((proc = procps_scan(proc, PSSCAN_PID | PSSCAN_ARGV0)) != NULL) {
++		int fmib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_FILEDESC, (int)proc->pid };
++		size_t fsz = 0;
++		char *fbuf, *p, *end;
++
++		if (proc->pid == 0 || proc->pid == (unsigned)self)
++			continue;
++		if (sysctl(fmib, 4, NULL, &fsz, NULL, 0) != 0 || fsz == 0)
++			continue;
++		fbuf = xmalloc(fsz);
++		if (sysctl(fmib, 4, fbuf, &fsz, NULL, 0) == 0) {
++			for (p = fbuf, end = fbuf + fsz; p < end; ) {
++				struct kinfo_file *kf = (struct kinfo_file *)p;
++				if (kf->kf_structsize <= 0) break;
++				if (kf->kf_type == KF_TYPE_VNODE && kf->kf_fd >= 0 && kf->kf_path[0]) {
++					printf("%d\t%s\t%d\t%s\n",
++						(int)proc->pid, lsof_exe(proc), kf->kf_fd, kf->kf_path);
++				}
++				p += kf->kf_structsize;
++			}
++		}
++		free(fbuf);
++	}
++	return EXIT_SUCCESS;
++}
++
++#else /* !__APPLE__ && !__FreeBSD__ */
++
++int lsof_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int lsof_main(int argc UNUSED_PARAM, char **argv UNUSED_PARAM)
++{
++	procps_status_t *proc = NULL;
++
+ 	while ((proc = procps_scan(proc, PSSCAN_PID|PSSCAN_EXE)) != NULL) {
+ 		char name[sizeof("/proc/%u/fd/0123456789") + sizeof(int)*3];
+ 		unsigned baseofs;
+--- a/procps/mpstat.c
++++ b/procps/mpstat.c
+@@ -172,6 +172,7 @@
+ 	return G.cpu_bitmap[cpu >> 3] & (1 << (cpu & 7));
+ }
+ 
++#if !defined(__APPLE__) && !defined(__FreeBSD__)
+ static void write_irqcpu_stats(struct stats_irqcpu *per_cpu_stats[],
+ 		int total_irqs,
+ 		data_t itv,
+@@ -273,6 +274,7 @@
+ 		bb_putchar('\n');
+ 	}
+ }
++#endif
+ 
+ static data_t get_per_cpu_interval(const struct stats_cpu *scc,
+ 		const struct stats_cpu *scp)
+@@ -414,6 +416,7 @@
+ 		}
+ 	}
+ 
++#if !defined(__APPLE__) && !defined(__FreeBSD__)
+ 	if (display_opt(D_IRQ_CPU)) {
+ 		write_irqcpu_stats(G.st_irqcpu, G.irqcpu_nr,
+ 				itv,
+@@ -429,6 +432,7 @@
+ 				prev_str, current_str
+ 		);
+ 	}
++#endif
+ }
+ 
+ /*
+@@ -514,8 +518,63 @@
+ 	if (now.tv_sec > boot.tv_sec)
+ 		*uptime = (data_t)(now.tv_sec - boot.tv_sec) * G.hz;
+ }
+-#endif /* __APPLE__ */
++#elif defined(__FreeBSD__)
++#include <sys/sysctl.h>
++#include <sys/resource.h>
++
++static void mpstat_cpu_freebsd(struct stats_cpu *cpu, data_t *up, data_t *up0)
++{
++	size_t sz = 0;
++	long *cp;
++	int ncpu, i;
++	data_t tot = 0;
++
++	if (sysctlbyname("kern.cp_times", NULL, &sz, NULL, 0) != 0 || sz == 0)
++		bb_error_msg_and_die("can't read CPU statistics");
++	cp = xmalloc(sz);
++	if (sysctlbyname("kern.cp_times", cp, &sz, NULL, 0) != 0) {
++		free(cp);
++		bb_error_msg_and_die("can't read CPU statistics");
++	}
++	ncpu = (int)(sz / (sizeof(long) * CPUSTATES));
++	if (ncpu > G.cpu_nr) ncpu = G.cpu_nr;
++	else if (ncpu > 0) G.cpu_nr = ncpu;
++	memset(cpu, 0, sizeof(*cpu) * (G.cpu_nr + 1));
++	for (i = 0; i < ncpu; i++) {
++		struct stats_cpu *c = &cpu[i + 1];
++		long *row = &cp[i * CPUSTATES];
++		data_t sum;
++		c->cpu_user   = (data_t)row[CP_USER];
++		c->cpu_nice   = (data_t)row[CP_NICE];
++		c->cpu_system = (data_t)row[CP_SYS];
++		c->cpu_irq    = (data_t)row[CP_INTR];
++		c->cpu_idle   = (data_t)row[CP_IDLE];
++		sum = c->cpu_user + c->cpu_nice + c->cpu_system + c->cpu_irq + c->cpu_idle;
++		tot += sum;
++		if (i == 0) *up0 = sum;
++		cpu[0].cpu_user   += c->cpu_user;
++		cpu[0].cpu_nice   += c->cpu_nice;
++		cpu[0].cpu_system += c->cpu_system;
++		cpu[0].cpu_irq    += c->cpu_irq;
++		cpu[0].cpu_idle   += c->cpu_idle;
++	}
++	*up = tot;
++	free(cp);
++}
+ 
++static void mpstat_uptime_freebsd(data_t *uptime)
++{
++	struct timeval boot, now;
++	size_t len = sizeof(boot);
++	int mib[2] = { CTL_KERN, KERN_BOOTTIME };
++	*uptime = 0;
++	if (sysctl(mib, 2, &boot, &len, NULL, 0) != 0) return;
++	gettimeofday(&now, NULL);
++	if (now.tv_sec > boot.tv_sec)
++		*uptime = (data_t)(now.tv_sec - boot.tv_sec) * G.hz;
++}
++#endif /* __APPLE__ / __FreeBSD__ */
++
+ /*
+  * Read CPU statistics
+  */
+@@ -524,7 +583,10 @@
+ #if defined(__APPLE__)
+ 	mpstat_cpu_darwin(cpu, up, up0);
+ 	return;
+-#endif
++#elif defined(__FreeBSD__)
++	mpstat_cpu_freebsd(cpu, up, up0);
++	return;
++#else
+ 	FILE *fp;
+ 	char buf[1024];
+ 
+@@ -582,6 +644,7 @@
+ 		}
+ 	}
+ 	fclose(fp);
++#endif
+ }
+ 
+ /*
+@@ -589,9 +652,9 @@
+  */
+ static void get_irqs_from_stat(struct stats_irq *irq UNUSED_PARAM)
+ {
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ 	return;
+-#endif
++#else
+ 	FILE *fp;
+ 	char buf[1024];
+ 
+@@ -606,6 +669,7 @@
+ 	}
+ 
+ 	fclose(fp);
++#endif
+ }
+ 
+ /*
+@@ -615,9 +679,9 @@
+ 		struct stats_irqcpu *per_cpu_stats[] UNUSED_PARAM,
+ 		int irqs_per_cpu UNUSED_PARAM, int current UNUSED_PARAM)
+ {
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ 	return;
+-#endif
++#else
+ 	FILE *fp;
+ 	struct stats_irq *irq_i;
+ 	struct stats_irqcpu *ic;
+@@ -710,6 +774,7 @@
+ 		ic->irq_name[0] = '\0'; /* False interrupt */
+ 		irq++;
+ 	}
++#endif
+ }
+ 
+ static void get_uptime(data_t *uptime)
+@@ -717,7 +782,10 @@
+ #if defined(__APPLE__)
+ 	mpstat_uptime_darwin(uptime);
+ 	return;
+-#endif
++#elif defined(__FreeBSD__)
++	mpstat_uptime_freebsd(uptime);
++	return;
++#else
+ 	FILE *fp;
+ 	char buf[sizeof(long)*3 * 2 + 4]; /* enough for long.long */
+ 	unsigned long uptime_sec, decimal;
+@@ -730,6 +798,7 @@
+ 	}
+ 
+ 	fclose(fp);
++#endif
+ }
+ 
+ static void get_localtime(struct tm *tm)
+@@ -883,9 +952,9 @@
+  */
+ static int get_irqcpu_nr(const char *f UNUSED_PARAM, int max_irqs UNUSED_PARAM)
+ {
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ 	return 0;
+-#endif
++#else
+ 	FILE *fp;
+ 	char *line;
+ 	unsigned linelen;
+@@ -911,6 +980,7 @@
+ 	free(line);
+ 
+ 	return irq;
++#endif
+ }
+ 
+ //usage:#define mpstat_trivial_usage
+--- a/procps/ports.c
++++ b/procps/ports.c
+@@ -30,6 +30,10 @@
+ #if defined(__APPLE__)
+ # include <libproc.h>
+ # include <sys/proc_info.h>
++#elif defined(__FreeBSD__)
++# include <sys/param.h>
++# include <sys/sysctl.h>
++# include <sys/user.h>
+ #endif
+ #include "libbb.h"
+ #include "json_write.h"
+@@ -180,6 +184,85 @@
+ 		}
+ 	}
+ }
++#elif defined(__FreeBSD__)
++static void collect_sockets(void)
++{
++	int mib[3] = { CTL_KERN, KERN_PROC, KERN_PROC_PROC };
++	size_t sz = 0;
++	struct kinfo_proc *procs;
++	unsigned nprocs, i;
++
++	if (sysctl(mib, 3, NULL, &sz, NULL, 0) != 0 || sz == 0)
++		return;
++	sz += 64 * sizeof(*procs);
++	procs = xmalloc(sz);
++	if (sysctl(mib, 3, procs, &sz, NULL, 0) != 0) {
++		free(procs);
++		return;
++	}
++	nprocs = (unsigned)(sz / sizeof(*procs));
++	for (i = 0; i < nprocs; i++) {
++		int pid = (int)procs[i].ki_pid;
++		int fmib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_FILEDESC, pid };
++		size_t fsz = 0;
++		char *fbuf, *p, *end;
++		char cwd[PATH_MAX] = "";
++
++		if (pid <= 0) continue;
++		if (filter_pid >= 0 && pid != filter_pid) continue;
++		if (sysctl(fmib, 4, NULL, &fsz, NULL, 0) != 0 || fsz == 0) continue;
++		fbuf = xmalloc(fsz);
++		if (sysctl(fmib, 4, fbuf, &fsz, NULL, 0) != 0) { free(fbuf); continue; }
++		/* First pass: grab cwd */
++		for (p = fbuf, end = fbuf + fsz; p < end; ) {
++			struct kinfo_file *kf = (struct kinfo_file *)p;
++			if (kf->kf_structsize <= 0) break;
++			if (kf->kf_fd == KF_FD_TYPE_CWD && kf->kf_path[0])
++				safe_strncpy(cwd, kf->kf_path, sizeof(cwd));
++			p += kf->kf_structsize;
++		}
++		for (p = fbuf, end = fbuf + fsz; p < end; ) {
++			struct kinfo_file *kf = (struct kinfo_file *)p;
++			int fam, stype;
++			const char *proto, *state;
++			char addr[INET6_ADDRSTRLEN] = "";
++			unsigned port = 0, pport = 0;
++			if (kf->kf_structsize <= 0) break;
++			p += kf->kf_structsize;
++			if (kf->kf_type != KF_TYPE_SOCKET) continue;
++			fam = kf->kf_sock_domain;
++			stype = kf->kf_sock_type;
++			if (fam != AF_INET && fam != AF_INET6) continue;
++			if (stype != SOCK_STREAM && stype != SOCK_DGRAM) continue;
++			if (fam == AF_INET) {
++				const struct sockaddr_in *sa = (const struct sockaddr_in *)&kf->kf_sa_local;
++				const struct sockaddr_in *pa = (const struct sockaddr_in *)&kf->kf_sa_peer;
++				port = ntohs(sa->sin_port);
++				pport = ntohs(pa->sin_port);
++				inet_ntop(AF_INET, &sa->sin_addr, addr, sizeof(addr));
++			} else {
++				const struct sockaddr_in6 *sa = (const struct sockaddr_in6 *)&kf->kf_sa_local;
++				const struct sockaddr_in6 *pa = (const struct sockaddr_in6 *)&kf->kf_sa_peer;
++				port = ntohs(sa->sin6_port);
++				pport = ntohs(pa->sin6_port);
++				inet_ntop(AF_INET6, &sa->sin6_addr, addr, sizeof(addr));
++			}
++			if (stype == SOCK_STREAM) {
++				proto = (fam == AF_INET6) ? "tcp6" : "tcp";
++				state = (pport == 0) ? "LISTEN" : "ESTABLISHED";
++				if (pport != 0 && !show_all) continue;
++				if (port == 0 && !show_all) continue;
++			} else {
++				proto = (fam == AF_INET6) ? "udp6" : "udp";
++				state = "BOUND";
++				if (port == 0 && !show_all) continue;
++			}
++			add_sock(proto, addr, port, state, pid, procs[i].ki_comm, cwd[0] ? cwd : NULL);
++		}
++		free(fbuf);
++	}
++	free(procs);
++}
+ #else /* Linux /proc */
+ struct ino_owner {
+ 	unsigned long ino;
+--- a/procps/procinfo.c
++++ b/procps/procinfo.c
+@@ -31,6 +31,9 @@
+ #ifdef __APPLE__
+ # include <libproc.h>
+ # include <sys/proc_info.h>
++#elif defined(__FreeBSD__)
++# include <sys/sysctl.h>
++# include <sys/user.h>
+ #endif
+ 
+ #ifdef __linux__
+@@ -230,6 +233,52 @@
+ 					out->fds[out->nfds++] = xstrdup(desc);
+ 				}
+ 				free(fds);
++			}
++		}
++		return 0;
++	}
++#elif defined(__FreeBSD__)
++	{
++		int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid };
++		struct kinfo_proc kp;
++		size_t sz = sizeof(kp);
++		memset(&kp, 0, sizeof(kp));
++		if (sysctl(mib, 4, &kp, &sz, NULL, 0) != 0 || sz == 0)
++			return -1;
++		out->ppid = kp.ki_ppid;
++		out->pgid = kp.ki_pgid;
++		safe_strncpy(out->comm, kp.ki_comm, sizeof(out->comm));
++		out->rss_kb = (unsigned long long)kp.ki_rssize * (unsigned long long)(getpagesize() / 1024);
++		out->cpu_ms = (unsigned long long)(kp.ki_runtime / 1000ULL);
++		{
++			int fmib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_FILEDESC, (int)pid };
++			size_t fsz = 0;
++			if (sysctl(fmib, 4, NULL, &fsz, NULL, 0) == 0 && fsz > 0) {
++				char *fbuf = xmalloc(fsz);
++				if (sysctl(fmib, 4, fbuf, &fsz, NULL, 0) == 0) {
++					char *p = fbuf, *end = fbuf + fsz;
++					while (p < end) {
++						struct kinfo_file *kf = (struct kinfo_file *)p;
++						if (kf->kf_structsize <= 0) break;
++						if (kf->kf_fd == KF_FD_TYPE_CWD && kf->kf_path[0])
++							safe_strncpy(out->cwd, kf->kf_path, sizeof(out->cwd));
++						if (want_fds && kf->kf_fd >= 0 && out->nfds < 256) {
++							char desc[PATH_MAX + 32];
++							if (kf->kf_type == KF_TYPE_VNODE && kf->kf_path[0])
++								snprintf(desc, sizeof(desc), "%d:file:%s", kf->kf_fd, kf->kf_path);
++							else if (kf->kf_type == KF_TYPE_SOCKET)
++								snprintf(desc, sizeof(desc), "%d:socket", kf->kf_fd);
++							else if (kf->kf_type == KF_TYPE_PIPE)
++								snprintf(desc, sizeof(desc), "%d:pipe", kf->kf_fd);
++							else
++								snprintf(desc, sizeof(desc), "%d:fd", kf->kf_fd);
++							out->fds = xrealloc_vector(out->fds, 4, out->nfds);
++							out->fds[out->nfds++] = xstrdup(desc);
++						}
++						p += kf->kf_structsize;
++					}
++				}
++				free(fbuf);
+ 			}
+ 		}
+ 		return 0;
+@@ -331,6 +380,21 @@
+ 		all = xmalloc((size_t)cap * sizeof(pid_t));
+ 		nall = (unsigned)proc_listallpids(all, cap * (int)sizeof(pid_t));
+ 	}
++#elif defined(__FreeBSD__)
++	{
++		int mib[3] = { CTL_KERN, KERN_PROC, KERN_PROC_PROC };
++		size_t sz = 0;
++		if (sysctl(mib, 3, NULL, &sz, NULL, 0) == 0 && sz > 0) {
++			struct kinfo_proc *kp = xmalloc(sz + 64 * sizeof(*kp));
++			size_t cap = sz + 64 * sizeof(*kp);
++			if (sysctl(mib, 3, kp, &cap, NULL, 0) == 0) {
++				unsigned cnt = (unsigned)(cap / sizeof(*kp)), k;
++				all = xmalloc((cnt ? cnt : 1) * sizeof(pid_t));
++				for (k = 0; k < cnt; k++) all[nall++] = kp[k].ki_pid;
++			}
++			free(kp);
++		}
++	}
+ #elif defined(__linux__)
+ 	DIR *d = opendir("/proc");
+ 	struct dirent *de;
+--- a/procps/ps.c
++++ b/procps/ps.c
+@@ -121,7 +121,7 @@
+ #if ENABLE_FEATURE_PS_TIME || ENABLE_FEATURE_PS_LONG
+ static unsigned long get_uptime(void)
+ {
+-#ifdef __linux__
++#if defined(__linux__) || defined(__FreeBSD__)
+ 	struct sysinfo info;
+ 	if (sysinfo(&info) < 0)
+ 		return 0;
+--- a/procps/top.c
++++ b/procps/top.c
+@@ -281,6 +281,7 @@
+ 	return inverted ? -cmp_val : cmp_val;
+ }
+ 
++#if !defined(__APPLE__) && !defined(__FreeBSD__)
+ static NOINLINE int read_cpu_jiffy(FILE *fp, jiffy_counts_t *p_jif)
+ {
+ #if !ENABLE_FEATURE_TOP_SMP_CPU
+@@ -305,6 +306,7 @@
+ 
+ 	return ret;
+ }
++#endif
+ 
+ #if defined(__APPLE__)
+ /*
+@@ -386,14 +388,46 @@
+ 	}
+ #endif
+ }
+-#endif /* __APPLE__ */
++#elif defined(__FreeBSD__)
++#include <sys/sysctl.h>
++#include <sys/resource.h>
++
++static void fbsd_jif_from_cp(jiffy_counts_t *j, const long *cp)
++{
++	j->usr     = (unsigned long long)cp[CP_USER];
++	j->nic     = (unsigned long long)cp[CP_NICE];
++	j->sys     = (unsigned long long)cp[CP_SYS];
++	j->irq     = (unsigned long long)cp[CP_INTR];
++	j->idle    = (unsigned long long)cp[CP_IDLE];
++	j->iowait  = 0;
++	j->softirq = 0;
++	j->steal   = 0;
++	j->total   = j->usr + j->nic + j->sys + j->irq + j->idle;
++	j->busy    = j->total - j->idle;
++}
++
++static void get_jiffy_counts_freebsd(void)
++{
++	long cp[CPUSTATES];
++	size_t len = sizeof(cp);
++
++	prev_jif = cur_jif;
++	if (sysctlbyname("kern.cp_time", cp, &len, NULL, 0) == 0)
++		fbsd_jif_from_cp(&cur_jif, cp);
++	if (prev_jif.total == 0)
++		prev_jif = cur_jif;
++}
++#endif /* __APPLE__ / __FreeBSD__ */
+ 
+ static void get_jiffy_counts(void)
+ {
+ #if defined(__APPLE__)
+ 	get_jiffy_counts_darwin();
+ 	return;
+-#endif
++#elif defined(__FreeBSD__)
++	get_jiffy_counts_freebsd();
++	return;
++#else
+ 	FILE* fp = xfopen_for_read("stat");
+ 
+ 	/* We need to parse cumulative counts even if SMP CPU display is on,
+@@ -443,6 +477,7 @@
+ 	}
+ #endif
+ 	fclose(fp);
++#endif
+ }
+ 
+ static void do_stats(void)
+@@ -697,14 +732,32 @@
+ 		meminfo[MI_SWAPFREE]  = (unsigned long)(xsw.xsu_avail >> 10);
+ 	}
+ }
+-#endif /* __APPLE__ */
++#elif defined(__FreeBSD__)
++#include "sysinfo_compat.h"
+ 
++static void parse_meminfo_freebsd(unsigned long meminfo[MI_MAX])
++{
++	struct sysinfo si;
++	memset(meminfo, 0, sizeof(meminfo[0]) * MI_MAX);
++	sysinfo(&si);
++	meminfo[MI_MEMTOTAL]  = (unsigned long)(si.totalram >> 10);
++	meminfo[MI_MEMFREE]   = (unsigned long)(si.freeram >> 10);
++	meminfo[MI_BUFFERS]   = (unsigned long)(si.bufferram >> 10);
++	meminfo[MI_CACHED]    = (unsigned long)(bb_freebsd_cached_bytes() >> 10);
++	meminfo[MI_SWAPTOTAL] = (unsigned long)(si.totalswap >> 10);
++	meminfo[MI_SWAPFREE]  = (unsigned long)(si.freeswap >> 10);
++}
++#endif /* __APPLE__ / __FreeBSD__ */
++
+ static void parse_meminfo(unsigned long meminfo[MI_MAX])
+ {
+ #if defined(__APPLE__)
+ 	parse_meminfo_darwin(meminfo);
+ 	return;
+-#endif
++#elif defined(__FreeBSD__)
++	parse_meminfo_freebsd(meminfo);
++	return;
++#else
+ 	static const char fields[] ALIGN1 =
+ 		"MemTotal\0"
+ 		"MemFree\0"
+@@ -735,6 +788,7 @@
+ 			meminfo[i] = strtoul(c+1, NULL, 10);
+ 	}
+ 	fclose(f);
++#endif
+ }
+ 
+ static void cmdline_to_line_buf_and_print(unsigned offset, unsigned pid, const char *comm)
+@@ -770,7 +824,7 @@
+ 
+ 	/* Read load average as a string */
+ 	buf = stpcpy(G.line_buf, "Load average: ");
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ 	{
+ 		double load[3] = { 0, 0, 0 };
+ 		if (getloadavg(load, 3) > 0)
+@@ -1387,7 +1441,7 @@
+ 	}
+ #endif
+ 
+-#if !defined(__APPLE__)
++#if !defined(__APPLE__) && !defined(__FreeBSD__)
+ 	xchdir("/proc");
+ #endif
+ 
+--- a/procps/vmstat.c
++++ b/procps/vmstat.c
+@@ -167,6 +167,7 @@
+ 	return 1;
+ }
+ 
++#if !defined(__APPLE__) && !defined(__FreeBSD__)
+ /* Compares two fromspec strings for equality.
+  * A fromspec can be a C string, or be terminated inclusively with
+  * a byte 1..31. */
+@@ -200,6 +201,7 @@
+ 	}
+ 	return -1;
+ }
++#endif
+ 
+ /*
+  * Reads current system state into the data array elements corresponding
+@@ -285,7 +287,30 @@
+ 		/* data[15..17] iowait/steal/guest stay 0 */
+ 	}
+ }
+-#endif /* __APPLE__ */
++#elif defined(__FreeBSD__)
++#include <sys/sysctl.h>
++#include <sys/resource.h>
++#include "sysinfo_compat.h"
++
++static void load_row_freebsd(data_t data[NCOLS])
++{
++	struct sysinfo si;
++	long cp[CPUSTATES];
++	size_t len = sizeof(cp);
++
++	memset(data, 0, NCOLS * sizeof(data[0]));
++	sysinfo(&si);
++	data[2] = (data_t)((si.totalswap - si.freeswap) / 1024);
++	data[3] = (data_t)(si.freeram / 1024);
++	data[4] = (data_t)(si.bufferram / 1024);
++	data[5] = (data_t)(bb_freebsd_cached_bytes() / 1024);
++	if (sysctlbyname("kern.cp_time", cp, &len, NULL, 0) == 0) {
++		data[12] = (data_t)(cp[CP_USER] + cp[CP_NICE]);
++		data[13] = (data_t)(cp[CP_SYS] + cp[CP_INTR]);
++		data[14] = (data_t)cp[CP_IDLE];
++	}
++}
++#else
+ 
+ static void load_row_proc(data_t data[NCOLS])
+ {
+@@ -426,6 +451,7 @@
+ 	data[5] = Cached + SReclaimable;
+ #endif
+ }
++#endif /* !__APPLE__ */
+ 
+ /* Modify, format and print a row of data values */
+ static void print_row(const data_t data[NCOLS],
+@@ -545,6 +571,8 @@
+ {
+ #if defined(__APPLE__)
+ 	load_row_darwin(data);
++#elif defined(__FreeBSD__)
++	load_row_freebsd(data);
+ #else
+ 	load_row_proc(data);
+ #endif
+--- a/networking/ifconfig.c
++++ b/networking/ifconfig.c
+@@ -97,9 +97,9 @@
+ 
+ #include "libbb.h"
+ 
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ /*
+- * Darwin port.  Everything after the #else is the Linux rtnetlink/ioctl
++ * BSD/Darwin port.  Everything after the #else is the Linux rtnetlink/ioctl
+  * implementation, which cannot compile here (no ifr_netmask / ifr_ifindex /
+  * ifr_hwaddr, no SIOCGIFINDEX).
+  *
+@@ -120,6 +120,7 @@
+  * Linux build does.
+  */
+ #include <sys/sockio.h>
++#include <net/if.h>
+ #include <net/if_dl.h>
+ #include <netinet/in.h>
+ #include <arpa/inet.h>
+--- a/networking/interface.c
++++ b/networking/interface.c
+@@ -35,7 +35,7 @@
+ #include <net/if.h>
+ #include <net/if_arp.h>
+ 
+-#if !defined(__APPLE__)
++#if !defined(__APPLE__) && !defined(__FreeBSD__)
+ #ifdef HAVE_NET_ETHERNET_H
+ # include <net/ethernet.h>
+ #endif
+@@ -1082,9 +1082,9 @@
+ 
+ #endif /* !__APPLE__ */
+ 
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ /*
+- * Darwin port: if_readlist() and friends speak rtnetlink, which does not exist
++ * BSD/Darwin port: if_readlist() and friends speak rtnetlink, which does not exist
+  * here.  getifaddrs(3) gives everything the printer needs in one pass: the
+  * flag word, one sockaddr per address family, and ifa_data pointing at a
+  * struct if_data with the metrics (mtu, bytes, packets, errors).
+@@ -1099,7 +1099,9 @@
+  */
+ #include <ifaddrs.h>
+ #include <net/if_dl.h>
++#if defined(__APPLE__)
+ #include <net/if_var.h>
++#endif
+ 
+ static void darwin_print_flags(int flags)
+ {
+@@ -1112,7 +1114,9 @@
+ 		{ IFF_DEBUG,       "DEBUG"       },
+ 		{ IFF_LOOPBACK,    "LOOPBACK"    },
+ 		{ IFF_POINTOPOINT, "POINTOPOINT" },
++#ifdef IFF_NOTRAILERS
+ 		{ IFF_NOTRAILERS,  "NOTRAILERS"  },
++#endif
+ 		{ IFF_RUNNING,     "RUNNING"     },
+ 		{ IFF_NOARP,       "NOARP"       },
+ 		{ IFF_PROMISC,     "PROMISC"     },
+@@ -1262,7 +1266,7 @@
+ 
+ int FAST_FUNC display_interfaces(char *ifname)
+ {
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ 	return darwin_display_interfaces(ifname);
+ #else
+ 	struct interface *ife;
+@@ -1292,7 +1296,7 @@
+ #endif /* !__APPLE__ */
+ }
+ 
+-#if ENABLE_FEATURE_HWIB && !defined(__APPLE__)
++#if ENABLE_FEATURE_HWIB && !defined(__APPLE__) && !defined(__FreeBSD__)
+ /* Input an Infiniband address and convert to binary. */
+ int FAST_FUNC in_ib(const char *bufp, struct sockaddr *sap)
+ {
+--- a/networking/ip.c
++++ b/networking/ip.c
+@@ -370,9 +370,9 @@
+ //usage:	"ip rule list|add|del SELECTOR ACTION"
+ #include "libbb.h"
+ 
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ /*
+- * Read-only Darwin port.  busybox's ip delegates to libiproute, which is
++ * Read-only Darwin/FreeBSD port.  busybox's ip delegates to libiproute, which is
+  * rtnetlink throughout, so the whole thing is compiled out below and replaced
+  * by three printers built on the same two sources as ifconfig and route:
+  *
+@@ -384,8 +384,11 @@
+  * `ip route | grep default`, which is what scripts actually use.
+  */
+ #include <ifaddrs.h>
++#include <net/if.h>
+ #include <net/if_dl.h>
++#if defined(__APPLE__)
+ #include <net/if_var.h>
++#endif
+ #include <net/route.h>
+ #include <sys/sysctl.h>
+ #include <sys/sockio.h>
+--- a/networking/ping.c
++++ b/networking/ping.c
+@@ -129,7 +129,7 @@
+ #include <netinet/ip_icmp.h>
+ #include "libbb.h"
+ 
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ /* BSD names for the Linux ICMP types, and no struct iphdr */
+ #include <netinet/ip_icmp.h>
+ #define ICMP_DEST_UNREACH   ICMP_UNREACH
+@@ -142,10 +142,12 @@
+ #define ICMP_INFO_REPLY     ICMP_IREQREPLY
+ #define ICMP_ADDRESS        ICMP_MASKREQ
+ #define ICMP_ADDRESSREPLY   ICMP_MASKREPLY
++#if defined(__APPLE__)
+ #define iphdr ip
+ /* struct ip carries ip_hl / ip_ttl instead of ihl / ttl */
+ #define ihl ip_hl
+ #define ttl ip_ttl
++#endif
+ /* BSD uses the protocol number as the socket level name */
+ #define SOL_IPV6 IPPROTO_IPV6
+ #endif
+--- a/networking/route.c
++++ b/networking/route.c
+@@ -34,10 +34,12 @@
+ 
+ //kbuild:lib-$(CONFIG_ROUTE) += route.o
+ 
++#include <sys/types.h>
++#include <sys/socket.h>
+ #include <net/route.h>
+ #include <net/if.h>
+ 
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ #include <net/if_dl.h>	/* sockaddr_dl: link-layer gateways */
+ /* macOS <net/route.h> has no RTF_REINSTATE and none of the Linux-only IPv6
+  * flag bits.  The values only need to be distinct: nothing is passed to a
+@@ -180,7 +182,7 @@
+ 
+ /* Add or delete a route, depending on action. */
+ 
+-#if !defined(__APPLE__)
++#if !defined(__APPLE__) && !defined(__FreeBSD__)
+ static NOINLINE void INET_setroute(int action, char **args)
+ {
+ 	/* char buffer instead of bona-fide struct avoids aliasing warning */
+@@ -369,7 +371,7 @@
+ 
+ #endif /* !__APPLE__ */
+ 
+-#if ENABLE_FEATURE_IPV6 && !defined(__APPLE__)
++#if ENABLE_FEATURE_IPV6 && !defined(__APPLE__) && !defined(__FreeBSD__)
+ 
+ static NOINLINE void INET6_setroute(int action, char **args)
+ {
+@@ -473,7 +475,7 @@
+ }
+ #endif /* !__APPLE__ */
+ 
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ /*
+  * Darwin route add/delete.
+  *
+@@ -694,7 +696,7 @@
+ 	}
+ }
+ 
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ /*
+  * Darwin port.  /proc/net/route does not exist; the table comes from
+  * sysctl(NET_RT_DUMP) over PF_ROUTE, one variable-length struct rt_msghdr per
+--- a/util-linux/fdisk.c
++++ b/util-linux/fdisk.c
+@@ -99,8 +99,11 @@
+ # define _LARGEFILE64_SOURCE
+ #endif
+ #include <assert.h>             /* assert */
+-#if defined(__APPLE__)
+-# include <sys/disk.h>          /* DKIOCGETBLOCK{SIZE,COUNT} */
++#if defined(__APPLE__) || defined(__FreeBSD__)
++# include <sys/disk.h>
++# if defined(__FreeBSD__)
++#  include <sys/sysctl.h>
++# endif
+ #else
+ /* on Linux this pulls in <linux/fs.h>, i.e. BLKGETSIZE / BLKRRPART */
+ # include <sys/mount.h>
+@@ -511,6 +514,17 @@
+ 		xlseek(fd, 0, SEEK_SET);
+ 		return (uint64_t)sz >> 9;
+ 	}
++#elif defined(__FreeBSD__)
++	{
++		off_t msz = 0;
++		if (ioctl(fd, DIOCGMEDIASIZE, &msz) == 0 && msz > 0)
++			return (uint64_t)msz >> 9;
++	}
++	{
++		off_t sz = xlseek(fd, 0, SEEK_END);
++		xlseek(fd, 0, SEEK_SET);
++		return (uint64_t)sz >> 9;
++	}
+ #else
+ 	const char *how;
+ 	uint64_t sz64;
+@@ -2062,6 +2076,7 @@
+ 	dos_print_disklabel();
+ }
+ 
++#if !defined(__APPLE__) && !defined(__FreeBSD__)
+ static int
+ is_ide_cdrom_or_tape(const char *device)
+ {
+@@ -2095,6 +2110,7 @@
+ 		fclose(procf);
+ 	return is_ide;
+ }
++#endif
+ 
+ static void
+ open_list_and_close(const char *device, int user_specified)
+@@ -2104,9 +2120,11 @@
+ 	disk_device = device;
+ 	if (setjmp(listingbuf))
+ 		return;
++#if !defined(__APPLE__) && !defined(__FreeBSD__)
+ 	if (!user_specified)
+ 		if (is_ide_cdrom_or_tape(device))
+ 			return;
++#endif
+ 
+ 	// Open disk_device, save file descriptor to dev_fd
+ 	errno = 0;
+@@ -2134,6 +2152,7 @@
+ 	close_dev_fd();
+ }
+ 
++#if !defined(__APPLE__) && !defined(__FreeBSD__)
+ /* Is it a whole disk? The digit check is still useful
+    for Xen devices for example. */
+ static int is_whole_disk(const char *disk)
+@@ -2157,6 +2176,7 @@
+ 
+ 	return 1;
+ }
++#endif
+ 
+ /* for fdisk -l: try all things in /proc/partitions
+    that look like a partition name (do not end in a digit) */
+@@ -2190,6 +2210,23 @@
+ 		open_list_and_close(devname, 0);
+ 	}
+ 	closedir(dir);
++#elif defined(__FreeBSD__)
++	{
++		size_t sz = 0;
++		if (sysctlbyname("kern.disks", NULL, &sz, NULL, 0) == 0 && sz > 0) {
++			char *buf = xmalloc(sz + 1);
++			if (sysctlbyname("kern.disks", buf, &sz, NULL, 0) == 0) {
++				char *tok;
++				buf[sz] = '\0';
++				for (tok = strtok(buf, " \t\n"); tok; tok = strtok(NULL, " \t\n")) {
++					char devname[128];
++					snprintf(devname, sizeof(devname), "/dev/%s", tok);
++					open_list_and_close(devname, 0);
++				}
++			}
++			free(buf);
++		}
++	}
+ #else
+ 	FILE *procpt;
+ 	char line[100], ptname[100], devname[120];
+--- a/util-linux/lsblk.c
++++ b/util-linux/lsblk.c
+@@ -101,6 +101,7 @@
+ 	return &G.list[G.count++];
+ }
+ 
++#if !defined(__APPLE__) && !defined(__FreeBSD__)
+ static char *get_mountpoints(const char *majmin)
+ {
+ 	unsigned len;
+@@ -262,6 +263,7 @@
+ 	/* WRONG: free(majmin); */
+ //	return !majmin; /* 1 if no PATH/dev was seen */
+ }
++#endif
+ 
+ static int compare_devices(const void *a, const void *b)
+ {
+@@ -386,10 +388,53 @@
+ 
+ 	fflush_stdout_and_exit(EXIT_SUCCESS);
+ }
+-#endif /* __APPLE__ */
+-
+-#if !defined(__APPLE__)
++#elif defined(__FreeBSD__)
++#include <sys/sysctl.h>
++#include <sys/disk.h>
++#include <sys/mount.h>
++
+ int lsblk_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int lsblk_main(int argc UNUSED_PARAM, char **argv UNUSED_PARAM)
++{
++	size_t sz = 0;
++	struct statfs *mnts = NULL;
++	int nmnts = getmntinfo(&mnts, MNT_NOWAIT);
++
++	printf("%-12s %8s %-6s %s\n", "NAME", "SIZE", "TYPE", "MOUNTPOINT");
++	if (sysctlbyname("kern.disks", NULL, &sz, NULL, 0) == 0 && sz > 0) {
++		char *buf = xmalloc(sz + 1);
++		if (sysctlbyname("kern.disks", buf, &sz, NULL, 0) == 0) {
++			char *tok;
++			buf[sz] = '\0';
++			for (tok = strtok(buf, " \t\n"); tok; tok = strtok(NULL, " \t\n")) {
++				char devp[128], szbuf[32] = "0B";
++				const char *mp = "";
++				int fd, k;
++				snprintf(devp, sizeof(devp), "/dev/%s", tok);
++				fd = open(devp, O_RDONLY);
++				if (fd >= 0) {
++					off_t msz = 0;
++					if (ioctl(fd, DIOCGMEDIASIZE, &msz) == 0 && msz > 0)
++						safe_strncpy(szbuf, make_human_readable_str((unsigned long long)msz, 1, 0), sizeof(szbuf));
++					close(fd);
++				}
++				for (k = 0; k < nmnts; k++) {
++					if (strncmp(mnts[k].f_mntfromname, devp, strlen(devp)) == 0) {
++						mp = mnts[k].f_mntonname;
++						break;
++					}
++				}
++				printf("%-12s %8s %-6s %s\n", tok, szbuf, "disk", mp);
++			}
++		}
++		free(buf);
++	}
++	fflush_stdout_and_exit(EXIT_SUCCESS);
++}
++#endif /* __APPLE__ / __FreeBSD__ */
++
++#if !defined(__APPLE__) && !defined(__FreeBSD__)
++int lsblk_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int lsblk_main(int argc UNUSED_PARAM, char **argv)
+ {
+ 	unsigned i;
+--- a/util-linux/mount.c
++++ b/util-linux/mount.c
+@@ -188,11 +188,11 @@
+ #if ENABLE_FEATURE_SYSLOG
+ # include <syslog.h>
+ #endif
+-#ifndef __APPLE__
++#if !defined(__APPLE__) && !defined(__FreeBSD__)
+ # include <sys/mount.h>
+ #endif
+ 
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ /*
+  * Darwin port, read-only: there is no MS_* flag set in <sys/mount.h> and
+  * mount(2)/umount(2) take different arguments, so this applet lists the
+@@ -787,6 +787,7 @@
+ 		if (rc == 0)
+ 			goto mtab; // success
+ 
++#if ENABLE_FEATURE_MOUNT_HELPERS
+ 		// mount failed, try helper program
+ 		// mount.<mnt_type>
+ 		if (HELPERS_ALLOWED && mp->mnt_type) {
+@@ -811,6 +812,7 @@
+ 				goto mtab; // success
+ 			errno = errno_save;
+ 		}
++#endif
+ 
+ 		// Should we retry read-only mount?
+ 		if (vfsflags & MS_RDONLY)
+@@ -834,6 +836,7 @@
+ 	// If the mount was successful, and we're maintaining an old-style
+ 	// mtab file by hand, add the new entry to it now.
+  mtab:
++#if ENABLE_FEATURE_MTAB_SUPPORT
+ 	if (USE_MTAB && !rc && !(vfsflags & MS_REMOUNT)) {
+ 		char *fsname;
+ 		FILE *mountTable = setmntent(bb_path_mtab_file, "a+");
+@@ -867,11 +870,9 @@
+ 		mp->mnt_freq = mp->mnt_passno = 0;
+ 
+ 		// Write and close
+-#if ENABLE_FEATURE_MTAB_SUPPORT
+ 		if (vfsflags & MS_MOVE)
+ 			update_mtab_entry_on_move(mp);
+ 		else
+-#endif
+ 			addmntent(mountTable, mp);
+ 		endmntent(mountTable);
+ 
+@@ -881,6 +882,7 @@
+ 		}
+ 	}
+  ret:
++#endif
+ 	return rc;
+ }
+ 
+@@ -1985,6 +1987,7 @@
+ //      squashfs: Unknown parameter 'sizelimit'
+ // will result if loopback mount option "sizelimit=NNN" is not removed
+ // and squashfs sees it in option string).
++#if ENABLE_FEATURE_MOUNT_LOOP
+ static unsigned long long cut_out_ull_opt(char *opts, const char *name_eq)
+ {
+ 	unsigned long long ret = 0;
+@@ -2029,6 +2032,7 @@
+ 		overlapping_strcpy(opt, end + 1);
+ 	}
+ }
++#endif
+ 
+ // Mount one directory.  Handles CIFS, NFS, loopback, autobind, and filesystem
+ // type detection.  Returns 0 for success, nonzero for failure.
+@@ -2050,8 +2054,9 @@
+ 	if (mp->mnt_type && strcmp(mp->mnt_type, "auto") == 0)
+ 		mp->mnt_type = NULL;
+ 
++#if ENABLE_FEATURE_MOUNT_HELPERS
+ 	// Might this be a virtual filesystem?
+-	if (ENABLE_FEATURE_MOUNT_HELPERS && strchr(mp->mnt_fsname, '#')) {
++	if (strchr(mp->mnt_fsname, '#')) {
+ 		char *args[35];
+ 		char *s;
+ 		int n;
+@@ -2078,6 +2083,7 @@
+ 		rc = spawn_and_wait(args);
+ 		goto report_error;
+ 	}
++#endif
+ 
+ 	// Might this be an CIFS filesystem?
+ 	if (ENABLE_FEATURE_MOUNT_CIFS
+@@ -2172,12 +2178,13 @@
+ 	// a synthetic filesystem like proc or sysfs.)
+ 	// (We use stat, not lstat, in order to allow
+ 	// mount symlink_to_file_or_blkdev dir)
++#if ENABLE_FEATURE_MOUNT_LOOP
+ 	if (stat(mp->mnt_fsname, &st) == 0
+ 	 && !(vfsflags & (MS_REMOUNT | MS_BIND | MS_MOVE))
+ 	) {
+ 		// Do we need to allocate a loopback device for it?
+ //FIXME: "automatic -o loop mount" behavior is not compatible with util-linux?
+-		if (ENABLE_FEATURE_MOUNT_LOOP && S_ISREG(st.st_mode)) {
++		if (S_ISREG(st.st_mode)) {
+ 			unsigned long long offset;
+ 			unsigned long long sizelimit;
+ 
+@@ -2212,6 +2219,9 @@
+ 			}
+ 		}
+ 	}
++#else
++	(void)st;
++#endif
+ 
+ 	// If we know the fstype (or don't need to), jump straight
+ 	// to the actual mount.
+@@ -2247,16 +2257,20 @@
+ 		}
+ 	}
+ 
++#if ENABLE_FEATURE_MOUNT_LOOP
+ 	// If mount failed, clean up loop file (if any).
+ 	// (Newer kernels which support LO_FLAGS_AUTOCLEAR should not need this,
+ 	// merely "close(loopfd)" should do it?)
+-	if (ENABLE_FEATURE_MOUNT_LOOP && rc && loopFile) {
++	if (rc && loopFile) {
+ 		del_loop(mp->mnt_fsname);
+ 		if (ENABLE_FEATURE_CLEAN_UP) {
+ 			free(loopFile);
+ 			/* No, "rc != 0" needs it: free(mp->mnt_fsname); */
+ 		}
+ 	}
++#else
++	(void)loopFile;
++#endif
+ 
+  report_error:
+ 	if (ENABLE_FEATURE_CLEAN_UP)
+--- a/util-linux/umount.c
++++ b/util-linux/umount.c
+@@ -64,19 +64,26 @@
+ #ifdef HAVE_MNTENT_H
+ # include <mntent.h>
+ #endif
+-#ifndef __APPLE__
++#if !defined(__APPLE__) && !defined(__FreeBSD__)
+ # include <sys/mount.h>
+ #endif
+ #ifndef MNT_DETACH
+ # define MNT_DETACH 0x00000002
+ #endif
+ 
+-#if defined(__APPLE__)
+-/* Read-only Darwin build: listing uses getmntinfo(3) through
+- * libbb/mntent.c; unmounting is done by the system mount(8). */
+-# define MNT_FORCE       0x00000001
+-# define MS_RDONLY      (1 << 0)
+-# define MS_REMOUNT     (1 << 5)
++#if defined(__APPLE__) || defined(__FreeBSD__)
++# if defined(__FreeBSD__)
++#  include <sys/mount.h>
++static const int fbsd_mnt_force = MNT_FORCE;
++#  undef MNT_FORCE
++#  define MNT_FORCE      0x00000001
++#  define MS_RDONLY      MNT_RDONLY
++#  define MS_REMOUNT     MNT_UPDATE
++# else
++#  define MNT_FORCE      0x00000001
++#  define MS_RDONLY      (1 << 0)
++#  define MS_REMOUNT     (1 << 5)
++# endif
+ static struct mntent *getmntent_r(FILE *stream, struct mntent *result,
+ 		char *buffer UNUSED_PARAM, int bufsize UNUSED_PARAM)
+ {
+@@ -86,16 +93,21 @@
+ 	return memcpy(result, ment, sizeof(*ment));
+ }
+ 
+-static int darwin_umount_stub(const char *target UNUSED_PARAM)
++static int bsd_umount_stub(const char *target UNUSED_PARAM)
+ {
+-	/* quiet: the caller already prints "can't unmount %s: <errno>" */
+ 	errno = ENOSYS;
+ 	return -1;
+ }
+-# define umount(t)      darwin_umount_stub(t)
+-# define umount2(t, f)  darwin_umount_stub(t)
+-# define mount(a, b, c, d, e) darwin_umount_stub(a)
+-#endif /* __APPLE__ */
++# if defined(__FreeBSD__)
++#  define umount(t)      unmount((t), 0)
++#  define umount2(t, f)  unmount((t), ((f) & MNT_FORCE) ? fbsd_mnt_force : 0)
++#  define mount(a, b, c, d, e) bsd_umount_stub(a)
++# else
++#  define umount(t)      bsd_umount_stub(t)
++#  define umount2(t, f)  bsd_umount_stub(t)
++#  define mount(a, b, c, d, e) bsd_umount_stub(a)
++# endif
++#endif /* __APPLE__ || __FreeBSD__ */
+ 
+ #if defined(__dietlibc__)
+ // TODO: This does not belong here.

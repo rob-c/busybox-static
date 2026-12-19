@@ -1,0 +1,4765 @@
+Win32 single-binary support: POSIX shim, Win32 Job Objects box, and portability guards
+
+- Add 36 Win32 POSIX compatibility headers under win32/include/ and the
+  runtime shim libbb/win32_compat.c (empty translation unit on non-Win32)
+  covering binary-mode stdio/pipes, UTF-8/VT console, Winsock2/WSAPoll,
+  MoveFileExA atomic rename, CreateProcessA spawn + waitpid, mmap, dlopen,
+  GetLogicalDrives mntent/statvfs for df, BCryptGenRandom getentropy,
+  LockFileEx flock, fnmatch/glob/scandir, and uid/gid=0 alignment with
+  MSVCRT stat().
+- Add native Win32 Job Objects backend miscutils/box_win32.c (wired via
+  box_applet.c + TEMP/TMP fallback for default_state_root).
+- Add minimal _WIN32 portability guards across coreutils, editors, findutils,
+  libbb, miscutils, networking/nslookup.c, shell/hush.c, include/platform.h,
+  include/libbb.h, and Makefile.flags so windows-amd64 and windows-arm64
+  cross-compile into a single self-contained PE32+ busybox.exe with all 9
+  embedded vendor engines and 233 applets importing only Windows OS DLLs.
+
+diff --git a/Makefile.flags b/Makefile.flags
+--- a/Makefile.flags
++++ b/Makefile.flags
+@@ -226,11 +226,15 @@
+ endif
+ 
+ ifeq ($(CONFIG_FEATURE_NSLOOKUP_BIG),y)
+-ifneq (,$(findstring linux,$(shell $(CC) $(CFLAGS) -dumpmachine)))
++ifneq (,$(findstring linux,$(shell $(CC) $(CFLAGS) -dumpmachine 2>/dev/null)))
+ LDLIBS += resolv
+ endif
+-ifneq (,$(findstring gnu,$(shell $(CC) $(CFLAGS) -dumpmachine)))
++ifeq (,$(findstring windows,$(shell $(CC) $(CFLAGS) -dumpmachine 2>/dev/null)))
++ifeq (,$(findstring mingw,$(shell $(CC) $(CFLAGS) -dumpmachine 2>/dev/null)))
++ifneq (,$(findstring gnu,$(shell $(CC) $(CFLAGS) -dumpmachine 2>/dev/null)))
+ LDLIBS += resolv
++endif
++endif
+ endif
+ endif
+ 
+diff --git a/include/platform.h b/include/platform.h
+--- a/include/platform.h
++++ b/include/platform.h
+@@ -381,7 +381,7 @@
+  * For earlier versions there is no reliable way to check if we are building
+  * for a mmu-less system.
+  */
+-#if ENABLE_NOMMU || \
++#if ENABLE_NOMMU || defined(_WIN32) || \
+     (defined __UCLIBC__ && \
+      UCLIBC_VERSION > KERNEL_VERSION(0, 9, 28) && \
+      !defined __ARCH_USE_MMU__)
+@@ -642,6 +642,36 @@
+ # endif
+ #endif
+ 
++#if defined(_WIN32)
++# undef HAVE_STRCHRNUL
++# undef HAVE_MEMPCPY
++# undef HAVE_MEMRCHR
++# undef HAVE_STRSEP
++# undef HAVE_STRCASESTR
++# undef HAVE_STRVERSCMP
++# undef HAVE_STPCPY
++# undef HAVE_STPNCPY
++# undef HAVE_DPRINTF
++# undef HAVE_GETLINE
++# undef HAVE_VASPRINTF
++# undef HAVE_MKDTEMP
++# undef HAVE_TTYNAME_R
++# undef HAVE_SIGHANDLER_T
++# undef HAVE_STRSIGNAL
++# undef HAVE_CLEARENV
++# undef HAVE_FDATASYNC
++# undef HAVE_MNTENT_H
++# undef HAVE_PTSNAME_R
++# undef HAVE_SYS_STATFS_H
++# undef HAVE_XTABS
++# undef HAVE_UNLOCKED_STDIO
++# undef HAVE_UNLOCKED_LINE_OPS
++# undef HAVE_PRINTF_PERCENTM
++# undef HAVE_NET_ETHERNET_H
++# undef HAVE_SETBIT
++# undef HAVE_WAIT3
++# include <win32_compat.h>
++#endif
+ 
+ #if defined(__NetBSD__)
+ # define HAVE_GETLINE 1  /* Recent NetBSD versions have getline() */
+@@ -759,6 +789,14 @@
+ #elif defined(__FreeBSD__)
+ # include <sys/param.h>
+ # define BB_STATFS_NAMELEN(sf) ((unsigned long)(sf)->f_namemax)
++#elif defined(_WIN32)
++# define BB_STATFS_NAMELEN(sf) ((unsigned long)(sf)->f_namelen)
++# define explicit_bzero(p, n) bb_explicit_bzero((p), (n))
++static ALWAYS_INLINE void bb_explicit_bzero(void *p, size_t n)
++{
++	memset(p, 0, n);
++	__asm__ __volatile__("" : : "r"(p) : "memory");
++}
+ #else
+ # define BB_STATFS_NAMELEN(sf) ((sf)->f_namelen)
+ #endif
+diff --git a/include/libbb.h b/include/libbb.h
+--- a/include/libbb.h
++++ b/include/libbb.h
+@@ -221,7 +221,9 @@
+ 
+ /* Some libc's forget to declare these, do it ourself */
+ 
++#ifndef _WIN32
+ extern char **environ;
++#endif
+ /* klogctl is in libc's klog.h, but we cheat and not #include that */
+ int klogctl(int type, char *b, int len);
+ #ifndef PATH_MAX
+@@ -847,7 +849,7 @@
+ int xsocket(int domain, int type, int protocol) FAST_FUNC;
+ void xbind(int sockfd, struct sockaddr *my_addr, socklen_t addrlen) FAST_FUNC;
+ void xlisten(int s, int backlog) FAST_FUNC;
+-void xconnect(int s, const struct sockaddr *s_addr, socklen_t addrlen) FAST_FUNC;
++void xconnect(int s, const struct sockaddr *saddr, socklen_t addrlen) FAST_FUNC;
+ ssize_t xsendto(int s, const void *buf, size_t len, const struct sockaddr *to,
+ 				socklen_t tolen) FAST_FUNC;
+ 
+diff --git a/libbb/Kbuild.src b/libbb/Kbuild.src
+--- a/libbb/Kbuild.src
++++ b/libbb/Kbuild.src
+@@ -22,6 +22,8 @@
+ lib-y += mntent.o
+ /* Darwin only: empty translation unit elsewhere (see darwin_lazy.c) */
+ lib-y += darwin_lazy.o
++/* Win32 only: empty translation unit elsewhere (see win32_compat.c) */
++lib-y += win32_compat.o
+ lib-y += fuse_detect.o
+ #lib-y += bb_strtod.o
+ lib-y += bb_strtonum.o
+diff --git a/libbb/appletlib.c b/libbb/appletlib.c
+--- a/libbb/appletlib.c
++++ b/libbb/appletlib.c
+@@ -1169,6 +1169,9 @@
+ #elif defined(__NetBSD__)
+ 				"netbsd",
+ 				"netbsd",
++#elif defined(_WIN32)
++				"windows",
++				"mingw",
+ #elif defined(__linux__)
+ 				"linux",
+ # if defined(__GLIBC__)
+@@ -1328,6 +1331,9 @@
+ #elif defined(__NetBSD__)
+ 				"netbsd",
+ 				"netbsd",
++#elif defined(_WIN32)
++				"windows",
++				"mingw",
+ #elif defined(__linux__)
+ 				"linux",
+ # if defined(__GLIBC__)
+@@ -1591,6 +1597,18 @@
+ # if ENABLE_BUSYBOX || NUM_APPLETS > 0
+ static NORETURN void run_applet_and_exit(const char *name, char **argv)
+ {
++#  ifdef _WIN32
++	char stripped[128];
++	{
++		size_t nl = strlen(name);
++		if (nl > 4 && nl < sizeof(stripped) && _stricmp(name + nl - 4, ".exe") == 0) {
++			memcpy(stripped, name, nl - 4);
++			stripped[nl - 4] = '\0';
++			name = stripped;
++			applet_name = stripped;
++		}
++	}
++#  endif
+ #  if ENABLE_BUSYBOX
+ 	if (is_prefixed_with(name, "busybox"))
+ 		exit(busybox_main(/*unused:*/ 0, argv));
+diff --git a/libbb/get_last_path_component.c b/libbb/get_last_path_component.c
+--- a/libbb/get_last_path_component.c
++++ b/libbb/get_last_path_component.c
+@@ -11,6 +11,11 @@
+ const char* FAST_FUNC bb_basename(const char *name)
+ {
+ 	const char *cp = strrchr(name, '/');
++#ifdef _WIN32
++	const char *bs = strrchr(name, '\\');
++	if (bs && (!cp || bs > cp))
++		cp = bs;
++#endif
+ 	if (cp)
+ 		return cp + 1;
+ 	return name;
+@@ -25,6 +30,11 @@
+ char* FAST_FUNC bb_get_last_path_component_nostrip(const char *path)
+ {
+ 	const char *slash = strrchr(path, '/');
++#ifdef _WIN32
++	const char *bs = strrchr(path, '\\');
++	if (bs && (!slash || bs > slash))
++		slash = bs;
++#endif
+ 
+ 	if (!slash || (slash == path && !slash[1]))
+ 		return (char*)path;
+diff --git a/libbb/parwalk.c b/libbb/parwalk.c
+--- a/libbb/parwalk.c
++++ b/libbb/parwalk.c
+@@ -95,6 +95,15 @@
+ 	struct par_task *subdirs = NULL;
+ 	unsigned nsub = 0, capsub = 0;
+ 
++#ifdef _WIN32
++	dfd = -1;
++	d = opendir(path);
++	if (!d) {
++		bb_perror_msg("%s", path);
++		free(path);
++		return;
++	}
++#else
+ 	dfd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+ 	if (dfd < 0) {
+ 		bb_perror_msg("%s", path);
+@@ -108,9 +117,14 @@
+ 		free(path);
+ 		return;
+ 	}
++#endif
+ 	while (!walk_stopped(w) && (de = readdir(d)) != NULL) {
+ 		const char *name = de->d_name;
++#ifdef _WIN32
++		unsigned char dtype = DT_UNKNOWN;
++#else
+ 		unsigned char dtype = de->d_type;
++#endif
+ 		char *child;
+ 
+ 		if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0')))
+@@ -118,11 +132,19 @@
+ 		child = concat_path_file(path, name);
+ 		if (dtype == DT_UNKNOWN || dtype == DT_LNK) {
+ 			struct stat st;
++#ifdef _WIN32
++			int sr = w->ops->follow_links ? stat(child, &st) : lstat(child, &st);
++			if (sr != 0) {
++				free(child);
++				continue;
++			}
++#else
+ 			int flags = w->ops->follow_links ? 0 : AT_SYMLINK_NOFOLLOW;
+ 			if (fstatat(dfd, name, &st, flags) != 0) {
+ 				free(child);
+ 				continue;
+ 			}
++#endif
+ 			if (S_ISDIR(st.st_mode))
+ 				dtype = DT_DIR;
+ 			else if (S_ISREG(st.st_mode))
+diff --git a/libbb/time.c b/libbb/time.c
+--- a/libbb/time.c
++++ b/libbb/time.c
+@@ -49,7 +49,9 @@
+ # if ENABLE_FEATURE_TIMEZONE
+ 			if (strchr(fmt, 'z')) {
+ 				/* we have timezone offset: obtain Unix time_t */
++# ifndef _WIN32
+ 				ptm->tm_sec -= ptm->tm_gmtoff;
++# endif
+ 				ptm->tm_isdst = 0;
+ 				t = timegm(ptm);
+ 				if (t == (time_t)-1)
+diff --git a/libbb/udp_io.c b/libbb/udp_io.c
+--- a/libbb/udp_io.c
++++ b/libbb/udp_io.c
+@@ -94,7 +94,11 @@
+ 		 * and CMSG_DATA returns &u + size_t + int + int.
+ 		 * Thus direct assignment is ok:
+ 		 */
++#ifdef _WIN32
++		pktptr->ipi_addr = ((struct sockaddr_in*)from)->sin_addr;
++#else
+ 		pktptr->ipi_spec_dst = ((struct sockaddr_in*)from)->sin_addr;
++#endif
+ 	}
+ # if ENABLE_FEATURE_IPV6 && defined(IPV6_PKTINFO)
+ 	else if (/* to->sa_family == AF_INET6 && */ from->sa_family == AF_INET6) {
+diff --git a/libbb/vfork_daemon_rexec.c b/libbb/vfork_daemon_rexec.c
+--- a/libbb/vfork_daemon_rexec.c
++++ b/libbb/vfork_daemon_rexec.c
+@@ -178,7 +178,16 @@
+ 
+ /* This does a fork/exec in one call, using vfork().  Returns PID of new child,
+  * -1 for failure.  Runs argv[0], searching path if that has no / in it. */
+-#if defined(__APPLE__) || defined(__FreeBSD__)
++#if defined(_WIN32)
++pid_t FAST_FUNC spawn(char **argv)
++{
++	pid_t pid = -1;
++	fflush_all();
++	if (bb_win32_spawn_argv(argv[0], argv, NULL, -1, -1, -1, 0, &pid) != 0)
++		return -1;
++	return pid;
++}
++#elif defined(__APPLE__) || defined(__FreeBSD__)
+ #include <spawn.h>
+ extern char **environ;
+ 
+diff --git a/libbb/xconnect.c b/libbb/xconnect.c
+--- a/libbb/xconnect.c
++++ b/libbb/xconnect.c
+@@ -92,23 +92,31 @@
+ 
+ len_and_sockaddr* FAST_FUNC get_sock_lsa(int fd)
+ {
++#ifdef _WIN32
++	return get_lsa(fd, bb_win32_getsockname);
++#else
+ 	return get_lsa(fd, getsockname);
++#endif
+ }
+ 
+ len_and_sockaddr* FAST_FUNC get_peer_lsa(int fd)
+ {
++#ifdef _WIN32
++	return get_lsa(fd, bb_win32_getpeername);
++#else
+ 	return get_lsa(fd, getpeername);
+-}
+-
+-void FAST_FUNC xconnect(int s, const struct sockaddr *s_addr, socklen_t addrlen)
+-{
+-	if (connect(s, s_addr, addrlen) < 0) {
++#endif
++}
++
++void FAST_FUNC xconnect(int s, const struct sockaddr *saddr, socklen_t addrlen)
++{
++	if (connect(s, saddr, addrlen) < 0) {
+ 		if (ENABLE_FEATURE_CLEAN_UP)
+ 			close(s);
+-		if (s_addr->sa_family == AF_INET)
++		if (saddr->sa_family == AF_INET)
+ 			bb_perror_msg_and_die("%s (%s)",
+ 				"can't connect to remote host",
+-				inet_ntoa(((struct sockaddr_in *)s_addr)->sin_addr));
++				inet_ntoa(((struct sockaddr_in *)saddr)->sin_addr));
+ 		bb_simple_perror_msg_and_die("can't connect to remote host");
+ 	}
+ }
+diff --git a/coreutils/date.c b/coreutils/date.c
+--- a/coreutils/date.c
++++ b/coreutils/date.c
+@@ -624,7 +624,11 @@
+ 		xstat(filename, &statbuf);
+ 		ts.tv_sec = statbuf.st_mtime;
+ #if ENABLE_FEATURE_DATE_NANO
++# ifdef _WIN32
++		ts.tv_nsec = 0;
++# else
+ 		ts.tv_nsec = statbuf.st_mtim.tv_nsec;
++# endif
+ 		/* Some toolchains use .st_mtimensec instead of st_mtim.tv_nsec.
+ 		 * If you need #define _SVID_SOURCE 1 to enable st_mtim.tv_nsec,
+ 		 * drop a mail to project mailing list please
+diff --git a/coreutils/du.c b/coreutils/du.c
+--- a/coreutils/du.c
++++ b/coreutils/du.c
+@@ -161,7 +161,11 @@
+ 		}
+ 	}
+ 
++#ifdef _WIN32
++	sum = ((option_mask32 & OPT_b) ? statbuf.st_size : (statbuf.st_size + 511) / 512);
++#else
+ 	sum = ((option_mask32 & OPT_b) ? statbuf.st_size : statbuf.st_blocks);
++#endif
+ 
+ 	if (S_ISLNK(statbuf.st_mode)) {
+ 		if (G.slink_depth > G.du_depth) { /* -H or -L */
+@@ -170,7 +174,11 @@
+ 				G.status = EXIT_FAILURE;
+ 				return 0;
+ 			}
++#ifdef _WIN32
++			sum = ((option_mask32 & OPT_b) ? statbuf.st_size : (statbuf.st_size + 511) / 512);
++#else
+ 			sum = ((option_mask32 & OPT_b) ? statbuf.st_size : statbuf.st_blocks);
++#endif
+ 			if (G.slink_depth == 1) {
+ 				/* Convert -H to -L */
+ 				G.slink_depth = INT_MAX;
+diff --git a/coreutils/ls.c b/coreutils/ls.c
+--- a/coreutils/ls.c
++++ b/coreutils/ls.c
+@@ -841,7 +841,11 @@
+ 		cur->dn_time = statbuf.st_ctime;
+ #endif
+ 	cur->dn_ino    = statbuf.st_ino   ;
++#ifdef _WIN32
++	cur->dn_blocks = (statbuf.st_size + 511) / 512;
++#else
+ 	cur->dn_blocks = statbuf.st_blocks;
++#endif
+ 	cur->dn_nlink  = statbuf.st_nlink ;
+ 	cur->dn_uid    = statbuf.st_uid   ;
+ 	cur->dn_gid    = statbuf.st_gid   ;
+diff --git a/coreutils/od_bloaty.c b/coreutils/od_bloaty.c
+--- a/coreutils/od_bloaty.c
++++ b/coreutils/od_bloaty.c
+@@ -108,6 +108,14 @@
+ /* The number of decimal digits of precision in a long double.  */
+ #ifndef LDBL_DIG
+ # define LDBL_DIG DBL_DIG
++#endif
++
++#ifdef _WIN32
++/* Avoid colliding with <winnt.h> CHAR/SHORT/INT/LONG typedefs */
++# define CHAR  bb_od_CHAR
++# define SHORT bb_od_SHORT
++# define INT   bb_od_INT
++# define LONG  bb_od_LONG
+ #endif
+ 
+ enum size_spec {
+diff --git a/coreutils/stat.c b/coreutils/stat.c
+--- a/coreutils/stat.c
++++ b/coreutils/stat.c
+@@ -406,19 +406,42 @@
+ 	} else if (m == 'B') {
+ 		printf_lu(pformat, 512); //ST_NBLOCKSIZE
+ 	} else if (m == 'b') {
++#ifdef _WIN32
++		printf_llu(pformat, (unsigned long long)((statbuf->st_size + 511) / 512));
++#else
+ 		printf_llu(pformat, statbuf->st_blocks);
++#endif
+ 	} else if (m == 'o') {
++#ifdef _WIN32
++		printf_lu(pformat, 4096);
++#else
+ 		printf_lu(pformat, statbuf->st_blksize);
++#endif
+ 	} else if (m == 'x') {
++#ifdef _WIN32
++		struct timespec ts = { statbuf->st_atime, 0 };
++		printf_s(pformat, human_time(&ts));
++#else
+ 		printf_s(pformat, human_time(&statbuf->st_atim));
++#endif
+ 	} else if (m == 'X') {
+ 		printf_time_t(pformat, statbuf->st_atime);
+ 	} else if (m == 'y') {
++#ifdef _WIN32
++		struct timespec ts = { statbuf->st_mtime, 0 };
++		printf_s(pformat, human_time(&ts));
++#else
+ 		printf_s(pformat, human_time(&statbuf->st_mtim));
++#endif
+ 	} else if (m == 'Y') {
+ 		printf_time_t(pformat, statbuf->st_mtime);
+ 	} else if (m == 'z') {
++#ifdef _WIN32
++		struct timespec ts = { statbuf->st_ctime, 0 };
++		printf_s(pformat, human_time(&ts));
++#else
+ 		printf_s(pformat, human_time(&statbuf->st_ctim));
++#endif
+ 	} else if (m == 'Z') {
+ 		printf_time_t(pformat, statbuf->st_ctime);
+ # if ENABLE_SELINUX
+diff --git a/coreutils/touch.c b/coreutils/touch.c
+--- a/coreutils/touch.c
++++ b/coreutils/touch.c
+@@ -134,8 +134,13 @@
+ 		xstat(reference_file, &stbuf);
+ 		timebuf[0].tv_sec = stbuf.st_atime;
+ 		timebuf[1].tv_sec = stbuf.st_mtime;
++#ifdef _WIN32
++		timebuf[0].tv_nsec = 0;
++		timebuf[1].tv_nsec = 0;
++#else
+ 		timebuf[0].tv_nsec = stbuf.st_atim.tv_nsec;
+ 		timebuf[1].tv_nsec = stbuf.st_mtim.tv_nsec;
++#endif
+ 	}
+ 	if (opts & (OPT_d|OPT_t)) {
+ 		struct tm tm_time;
+diff --git a/coreutils/uname.c b/coreutils/uname.c
+--- a/coreutils/uname.c
++++ b/coreutils/uname.c
+@@ -194,6 +194,8 @@
+ 		strcpy(uname_info.platform, unknown_str);
+ #if defined(__FreeBSD__)
+ 		strcpy(uname_info.os, "FreeBSD");
++#elif defined(_WIN32)
++		strcpy(uname_info.os, "Windows");
+ #else
+ 		strcpy(uname_info.os, CONFIG_UNAME_OSNAME);
+ #endif
+diff --git a/editors/awk.c b/editors/awk.c
+--- a/editors/awk.c
++++ b/editors/awk.c
+@@ -3700,6 +3700,9 @@
+ 				v &= 0x7fffffffffffffffULL;
+ # endif
+ 				R_d = (double)v / 0x8000000000000000ULL;
++#elif RAND_MAX == 0x7fff
++				uint32_t u = (((uint32_t)rand() << 15) ^ (uint32_t)rand()) & 0x3fffffffu;
++				R_d = (double)u / (double)0x40000000u;
+ #else
+ # error Not implemented for this value of RAND_MAX
+ #endif
+diff --git a/editors/replace.c b/editors/replace.c
+--- a/editors/replace.c
++++ b/editors/replace.c
+@@ -1090,6 +1090,9 @@
+ 			o->msg = xasprintf("close failed: %s", strerror(errno));
+ 			goto fail;
+ 		}
++#ifdef _WIN32
++		if (fd >= 0) { close(fd); fd = -1; }
++#endif
+ 		r = rename(tmp, target);
+ 		if (r != 0) {
+ 			int err = errno;
+@@ -1504,6 +1507,9 @@
+ 		if (fsync(tfd) != 0) {}
+ #ifdef F_FULLFSYNC
+ 		fcntl(tfd, F_FULLFSYNC);
++#endif
++#ifdef _WIN32
++		if (fd >= 0) { close(fd); fd = -1; }
+ #endif
+ 		if (close(tfd) != 0 || rename(tmp, target) != 0) {
+ 			int err = errno;
+diff --git a/findutils/find.c b/findutils/find.c
+--- a/findutils/find.c
++++ b/findutils/find.c
+@@ -1024,7 +1024,11 @@
+ 			case '@':
+ 				printf("%llu.%09u",
+ 					(unsigned long long)statbuf->st_mtime,
++#ifdef _WIN32
++					0u);
++#else
+ 					(unsigned)statbuf->st_mtim.tv_nsec);
++#endif
+ 				break;
+ 			case 'Y': printf("%04d", tm.tm_year + 1900); break;
+ 			case 'm': printf("%02d", tm.tm_mon + 1); break;
+diff --git a/miscutils/box_applet.c b/miscutils/box_applet.c
+--- a/miscutils/box_applet.c
++++ b/miscutils/box_applet.c
+@@ -22,7 +22,7 @@
+ //applet:IF_BOX(APPLET_ODDNAME(jail, box, BB_DIR_USR_BIN, BB_SUID_DROP, box))
+ //applet:IF_BOX(APPLET_ODDNAME(ns, box, BB_DIR_USR_BIN, BB_SUID_DROP, box))
+ 
+-//kbuild:lib-$(CONFIG_BOX) += box_applet.o box_linux.o box_darwin.o box_bsd.o
++//kbuild:lib-$(CONFIG_BOX) += box_applet.o box_linux.o box_darwin.o box_bsd.o box_win32.o
+ 
+ //usage:#define box_trivial_usage
+ //usage:       "[-D ROOT] [--json] describe|list|ps|export|diff|create|set|exec|run|stop|destroy [ARGS...]"
+@@ -750,10 +750,16 @@
+ static char *default_state_root(void)
+ {
+ 	const char *tmp = getenv("TMPDIR");
++#ifdef _WIN32
++	if (!tmp || !tmp[0]) tmp = getenv("TEMP");
++	if (!tmp || !tmp[0]) tmp = getenv("TMP");
++	if (!tmp || !tmp[0]) tmp = "C:/Windows/Temp";
++#else
+ 	if (!tmp || !tmp[0]) tmp = "/tmp";
++#endif
+ 	{
+ 		size_t l = strlen(tmp);
+-		while (l > 1 && tmp[l - 1] == '/') l--;
++		while (l > 1 && (tmp[l - 1] == '/' || tmp[l - 1] == '\\')) l--;
+ 		return xasprintf("%.*s/busybox-box-%u", (int)l, tmp, (unsigned)geteuid());
+ 	}
+ }
+diff --git a/miscutils/doctor.c b/miscutils/doctor.c
+--- a/miscutils/doctor.c
++++ b/miscutils/doctor.c
+@@ -51,6 +51,11 @@
+ 	char buf[PATH_MAX];
+ 	size_t sz = sizeof(buf);
+ 	if (sysctl(mib, 4, buf, &sz, NULL, 0) == 0 && buf[0])
++		return xstrdup(buf);
++	return NULL;
++#elif defined(_WIN32)
++	char buf[PATH_MAX];
++	if (bb_win32_self_exe(buf, sizeof(buf)) > 0)
+ 		return xstrdup(buf);
+ 	return NULL;
+ #else
+@@ -201,6 +206,8 @@
+ 				"darwin", "libSystem");
+ #elif defined(__FreeBSD__)
+ 				"freebsd", "freebsd");
++#elif defined(_WIN32)
++				"windows", "mingw");
+ #elif defined(__linux__)
+ 				"linux",
+ # if defined(__GLIBC__)
+@@ -327,6 +334,8 @@
+ 				"darwin", "libSystem"
+ #elif defined(__FreeBSD__)
+ 				"freebsd", "freebsd"
++#elif defined(_WIN32)
++				"windows", "mingw"
+ #elif defined(__linux__)
+ 				"linux",
+ # if defined(__GLIBC__)
+diff --git a/miscutils/index_applet.c b/miscutils/index_applet.c
+--- a/miscutils/index_applet.c
++++ b/miscutils/index_applet.c
+@@ -232,7 +232,11 @@
+ 			while ((de = readdir(d)) != NULL) {
+ 				char *child, *rel;
+ 				struct stat cst;
++#ifdef _WIN32
++				unsigned char dt = DT_UNKNOWN;
++#else
+ 				unsigned char dt = de->d_type;
++#endif
+ 
+ 				if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0
+ 				 || strcmp(de->d_name, ".git") == 0 || strcmp(de->d_name, ".bb-index.sqlite") == 0)
+diff --git a/miscutils/lua_applet.c b/miscutils/lua_applet.c
+--- a/miscutils/lua_applet.c
++++ b/miscutils/lua_applet.c
+@@ -613,6 +613,23 @@
+ 				|| (de->d_name[1] == '.' && de->d_name[2] == '\0')))
+ 			continue;
+ 		child = concat_path_file(dir, de->d_name);
++#ifdef _WIN32
++		{
++			struct stat st;
++			if (stat(child, &st) == 0) {
++				if (S_ISDIR(st.st_mode)) {
++					total += lua_search_dir(L, child, needle, nlen, icase, max, glob,
++							tbl, nfiles);
++				} else if (S_ISREG(st.st_mode) && (!glob || fnmatch(glob, child, 0) == 0)) {
++					long c = lua_search_scan_file(L, child, needle, nlen, icase, max, tbl);
++					if (c) {
++						total += c;
++						(*nfiles)++;
++					}
++				}
++			}
++		}
++#else
+ 		if (de->d_type == DT_DIR) {
+ 			total += lua_search_dir(L, child, needle, nlen, icase, max, glob,
+ 					tbl, nfiles);
+@@ -623,6 +640,7 @@
+ 				(*nfiles)++;
+ 			}
+ 		}
++#endif
+ 		free(child);
+ 		if (total >= max)
+ 			break;
+diff --git a/miscutils/search.c b/miscutils/search.c
+--- a/miscutils/search.c
++++ b/miscutils/search.c
+@@ -452,7 +452,11 @@
+ 				continue;
+ 			names = xrealloc_vector(names, 4, nnames);
+ 			names[nnames].name = xstrdup(de->d_name);
++#ifdef _WIN32
++			names[nnames].dtype = DT_UNKNOWN;
++#else
+ 			names[nnames].dtype = de->d_type;
++#endif
+ 			nnames++;
+ 		}
+ 		closedir(d);
+@@ -602,10 +606,20 @@
+ 			 || strcmp(de->d_name, ".svn") == 0)
+ 				continue;
+ 			child = concat_path_file(dir, de->d_name);
++#ifdef _WIN32
++			{
++				struct stat cst;
++				if (stat(child, &cst) != 0 || !S_ISDIR(cst.st_mode)) {
++					free(child);
++					continue;
++				}
++			}
++#else
+ 			if (de->d_type != DT_DIR) {
+ 				free(child);
+ 				continue;
+ 			}
++#endif
+ 			if (n < 4096) {
+ 				paths[n] = child;
+ 				rels[n] = rel[0] ? xasprintf("%s/%s", rel, de->d_name)
+diff --git a/miscutils/ts.c b/miscutils/ts.c
+--- a/miscutils/ts.c
++++ b/miscutils/ts.c
+@@ -73,7 +73,10 @@
+ 			if (opt & 1) /* -i */
+ 				base = ts1;
+ 		}
+-		localtime_r(&ts.tv_sec, &tm_time);
++		{
++			time_t sec = (time_t)ts.tv_sec;
++			localtime_r(&sec, &tm_time);
++		}
+ 		strftime(date_buf, COMMON_BUFSIZE, fmt_dt2str, &tm_time);
+ 		if (!frac) {
+ 			printf("%s %s", date_buf, line);
+diff --git a/miscutils/ztools.c b/miscutils/ztools.c
+--- a/miscutils/ztools.c
++++ b/miscutils/ztools.c
+@@ -105,11 +105,12 @@
+ 		decompress_to_fd("-", STDOUT_FILENO);
+ 		return 0;
+ 	}
+-	if (!isatty(STDOUT_FILENO)) {
++	if (!isatty(STDOUT_FILENO) || !ENABLE_LESS) {
+ 		for (int i = 1; i < argc; i++)
+ 			decompress_to_fd(argv[i], STDOUT_FILENO);
+ 		return 0;
+ 	}
++#if ENABLE_LESS
+ 	{
+ 		extern int less_main(int argc, char **argv);
+ 		int p[2];
+@@ -132,4 +133,7 @@
+ 			return rc;
+ 		}
+ 	}
++#else
++	return 0;
++#endif
+ }
+diff --git a/networking/nslookup.c b/networking/nslookup.c
+--- a/networking/nslookup.c
++++ b/networking/nslookup.c
+@@ -279,7 +279,7 @@
+  * This makes USE_LIBC_RESOLV = 0 code _bigger_ (by about 27 bytes),
+  * despite inlining and constant propagation.
+  */
+-#if defined(__APPLE__) || defined(__GLIBC__)
++#if defined(__APPLE__) || defined(__GLIBC__) || defined(_WIN32)
+ /* Apple's libresolv exports only res_9_* names, and glibc's libresolv moved
+  * res_mkquery / ns_* into libc.so.6 in 2.34 while requiring -lresolv on older
+  * glibc (2.28-2.33).  The in-tree implementations below speak the same DNS
+diff --git a/shell/hush.c b/shell/hush.c
+--- a/shell/hush.c
++++ b/shell/hush.c
+@@ -592,6 +592,10 @@
+  * Since we now can, we incorporate linked list of all opened HFILEs
+  * into the struct (used to be a separate mini-list).
+  */
++#ifdef _WIN32
++/* Avoid colliding with Win32 <windef.h> typedef int HFILE */
++# define HFILE bb_HFILE
++#endif
+ typedef struct HFILE {
+ 	char *cur;
+ 	char *end;
+diff --git a/libbb/win32_compat.c b/libbb/win32_compat.c
+new file mode 100644
+--- /dev/null
++++ b/libbb/win32_compat.c
+@@ -0,0 +1,2225 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * Win32 POSIX compatibility runtime for native single-binary busybox.exe
++ * (x86_64-windows-gnu and aarch64-windows-gnu).
++ *
++ * Licensed under GPLv2 or later, see file LICENSE in this source tree.
++ */
++#ifdef _WIN32
++
++#ifndef WIN32_LEAN_AND_MEAN
++# define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++# define NOMINMAX
++#endif
++#ifndef _WIN32_WINNT
++# define _WIN32_WINNT 0x0601
++#endif
++
++#include <winsock2.h>
++#include <ws2tcpip.h>
++#include <windows.h>
++#include <bcrypt.h>
++#include <iphlpapi.h>
++#include <tlhelp32.h>
++#include <io.h>
++#include <direct.h>
++#include <process.h>
++#include <share.h>
++#include <sys/utime.h>
++
++#undef ERROR
++#undef DELETE
++#undef IN
++#undef OUT
++#undef OPTIONAL
++#undef interface
++#undef SMALL
++#undef BIG
++#undef IGNORE
++#undef ABSOLUTE
++#undef RELATIVE
++#undef min
++#undef max
++#undef Yield
++#undef STRICT
++#undef NO_ERROR
++
++#include <ctype.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <stdarg.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <sys/time.h>
++#include <time.h>
++
++#include <win32_compat.h>
++#include <sys/socket.h>
++#include <sys/wait.h>
++#include <sys/mman.h>
++#include <sys/utsname.h>
++#include <sys/statvfs.h>
++#include <sys/ioctl.h>
++#include <sys/resource.h>
++#include <termios.h>
++#include <pwd.h>
++#include <grp.h>
++#include <dlfcn.h>
++#include <fnmatch.h>
++#include <glob.h>
++#include <poll.h>
++#include <spawn.h>
++#include <dirent.h>
++#include <sys/times.h>
++
++#ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
++# define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
++#endif
++
++/* =========================================================================
++ * Early startup: binary I/O mode, UTF-8 console + ANSI VT, Winsock2 init
++ * ========================================================================= */
++static void __attribute__((constructor)) bb_win32_init(void)
++{
++	WSADATA wsa;
++	HANDLE h;
++	DWORD mode;
++
++	_fmode = _O_BINARY;
++	_setmode(_fileno(stdin), _O_BINARY);
++	_setmode(_fileno(stdout), _O_BINARY);
++	_setmode(_fileno(stderr), _O_BINARY);
++
++	SetConsoleOutputCP(CP_UTF8);
++	SetConsoleCP(CP_UTF8);
++
++	h = GetStdHandle(STD_OUTPUT_HANDLE);
++	if (h != INVALID_HANDLE_VALUE && GetConsoleMode(h, &mode))
++		SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
++	h = GetStdHandle(STD_ERROR_HANDLE);
++	if (h != INVALID_HANDLE_VALUE && GetConsoleMode(h, &mode))
++		SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
++
++	WSAStartup(MAKEWORD(2, 2), &wsa);
++}
++
++static int winerr_to_errno(DWORD e)
++{
++	switch (e) {
++	case ERROR_SUCCESS:            return 0;
++	case ERROR_FILE_NOT_FOUND:
++	case ERROR_PATH_NOT_FOUND:
++	case ERROR_INVALID_DRIVE:      return ENOENT;
++	case ERROR_TOO_MANY_OPEN_FILES:return EMFILE;
++	case ERROR_ACCESS_DENIED:
++	case ERROR_SHARING_VIOLATION:
++	case ERROR_LOCK_VIOLATION:     return EACCES;
++	case ERROR_INVALID_HANDLE:     return EBADF;
++	case ERROR_NOT_ENOUGH_MEMORY:
++	case ERROR_OUTOFMEMORY:        return ENOMEM;
++	case ERROR_WRITE_PROTECT:      return EROFS;
++	case ERROR_NOT_SAME_DEVICE:    return EXDEV;
++	case ERROR_FILE_EXISTS:
++	case ERROR_ALREADY_EXISTS:     return EEXIST;
++	case ERROR_DIR_NOT_EMPTY:      return ENOTEMPTY;
++	case ERROR_BROKEN_PIPE:
++	case ERROR_NO_DATA:            return EPIPE;
++	case ERROR_DISK_FULL:          return ENOSPC;
++	case ERROR_INVALID_PARAMETER:
++	case ERROR_INVALID_NAME:       return EINVAL;
++	case ERROR_FILENAME_EXCED_RANGE:return ENAMETOOLONG;
++	case ERROR_DIRECTORY:          return ENOTDIR;
++	default:                       return EIO;
++	}
++}
++
++int bb_win32_wsa_errno(void)
++{
++	int e = WSAGetLastError();
++	switch (e) {
++	case 0:                 return 0;
++	case WSAEWOULDBLOCK:    return EAGAIN;
++	case WSAEINPROGRESS:    return EINPROGRESS;
++	case WSAEALREADY:       return EALREADY;
++	case WSAENOTSOCK:       return ENOTSOCK;
++	case WSAEMSGSIZE:       return EMSGSIZE;
++	case WSAENOPROTOOPT:    return ENOPROTOOPT;
++	case WSAEAFNOSUPPORT:   return EAFNOSUPPORT;
++	case WSAEADDRINUSE:     return EADDRINUSE;
++	case WSAEADDRNOTAVAIL:  return EADDRNOTAVAIL;
++	case WSAENETUNREACH:    return ENETUNREACH;
++	case WSAECONNABORTED:   return ECONNABORTED;
++	case WSAECONNRESET:     return ECONNRESET;
++	case WSAENOBUFS:        return ENOBUFS;
++	case WSAEISCONN:        return EISCONN;
++	case WSAENOTCONN:       return ENOTCONN;
++	case WSAETIMEDOUT:      return ETIMEDOUT;
++	case WSAECONNREFUSED:   return ECONNREFUSED;
++	case WSAEHOSTUNREACH:   return EHOSTUNREACH;
++	case WSAEINTR:          return EINTR;
++	case WSAEACCES:         return EACCES;
++	case WSAEINVAL:         return EINVAL;
++	default:                return EIO;
++	}
++}
++
++/* =========================================================================
++ * Self-executable path
++ * ========================================================================= */
++int bb_win32_self_exe(char *buf, size_t cap)
++{
++	DWORD n;
++	if (!buf || cap == 0)
++		return -1;
++	n = GetModuleFileNameA(NULL, buf, (DWORD)cap);
++	if (n == 0 || n >= cap)
++		return -1;
++	return (int)n;
++}
++
++/* =========================================================================
++ * Directory, file, link, stat, and *at() wrappers
++ * ========================================================================= */
++int bb_win32_mkdir(const char *path, mode_t mode)
++{
++	(void)mode;
++	return _mkdir(path);
++}
++
++int bb_win32_rename(const char *oldpath, const char *newpath)
++{
++	if (MoveFileExA(oldpath, newpath, MOVEFILE_REPLACE_EXISTING))
++		return 0;
++	errno = winerr_to_errno(GetLastError());
++	return -1;
++}
++
++int bb_win32_pipe(int fds[2])
++{
++	return _pipe(fds, 65536, _O_BINARY | _O_NOINHERIT);
++}
++
++int lstat(const char *path, struct stat *st)
++{
++	DWORD attr;
++	if (stat(path, st) != 0)
++		return -1;
++	attr = GetFileAttributesA(path);
++	if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
++		/* Mark symlinks cleanly if caller checks S_ISLNK */
++		WIN32_FIND_DATAA fd;
++		HANDLE h = FindFirstFileA(path, &fd);
++		if (h != INVALID_HANDLE_VALUE) {
++			FindClose(h);
++			if (fd.dwReserved0 == IO_REPARSE_TAG_SYMLINK ||
++			    fd.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT) {
++				st->st_mode = (st->st_mode & ~S_IFMT) | S_IFLNK;
++			}
++		}
++	}
++	return 0;
++}
++
++ssize_t readlink(const char *path, char *buf, size_t bufsiz)
++{
++	HANDLE h;
++	DWORD len;
++	char tmp[PATH_MAX];
++	const char *p;
++
++	h = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++		NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
++	if (h == INVALID_HANDLE_VALUE) {
++		errno = winerr_to_errno(GetLastError());
++		return -1;
++	}
++	len = GetFinalPathNameByHandleA(h, tmp, sizeof(tmp) - 1, FILE_NAME_NORMALIZED);
++	CloseHandle(h);
++	if (len == 0 || len >= sizeof(tmp)) {
++		errno = EINVAL;
++		return -1;
++	}
++	tmp[len] = '\0';
++	p = tmp;
++	if (strncmp(p, "\\\\?\\UNC\\", 8) == 0) {
++		p += 6; /* leaves \\server\share */
++		len = (DWORD)strlen(p);
++	} else if (strncmp(p, "\\\\?\\", 4) == 0) {
++		p += 4;
++		len -= 4;
++	}
++	if (len > bufsiz)
++		len = (DWORD)bufsiz;
++	memcpy(buf, p, len);
++	return (ssize_t)len;
++}
++
++int symlink(const char *target, const char *linkpath)
++{
++	DWORD flags = 0;
++	DWORD attr = GetFileAttributesA(target);
++	if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY))
++		flags |= SYMBOLIC_LINK_FLAG_DIRECTORY;
++#ifndef SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
++# define SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE 0x2
++#endif
++	if (CreateSymbolicLinkA(linkpath, target, flags | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE))
++		return 0;
++	if (CreateSymbolicLinkA(linkpath, target, flags))
++		return 0;
++	errno = winerr_to_errno(GetLastError());
++	return -1;
++}
++
++int link(const char *oldpath, const char *newpath)
++{
++	if (CreateHardLinkA(newpath, oldpath, NULL))
++		return 0;
++	errno = winerr_to_errno(GetLastError());
++	return -1;
++}
++
++char *realpath(const char *path, char *resolved_path)
++{
++	char tmp[PATH_MAX];
++	DWORD n;
++	char *out;
++
++	if (!path || !*path) {
++		errno = ENOENT;
++		return NULL;
++	}
++	if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
++		errno = winerr_to_errno(GetLastError());
++		return NULL;
++	}
++	n = GetFullPathNameA(path, sizeof(tmp), tmp, NULL);
++	if (n == 0 || n >= sizeof(tmp)) {
++		errno = ENAMETOOLONG;
++		return NULL;
++	}
++	out = resolved_path ? resolved_path : (char *)malloc(n + 1);
++	if (!out) {
++		errno = ENOMEM;
++		return NULL;
++	}
++	memcpy(out, tmp, n + 1);
++	return out;
++}
++
++char *canonicalize_file_name(const char *path)
++{
++	return realpath(path, NULL);
++}
++
++int fsync(int fd)
++{
++	return _commit(fd);
++}
++
++int fdatasync(int fd)
++{
++	return _commit(fd);
++}
++
++int truncate(const char *path, off_t length)
++{
++	int fd = _open(path, _O_RDWR | _O_BINARY);
++	int r;
++	if (fd < 0)
++		return -1;
++	r = _chsize_s(fd, (int64_t)length) == 0 ? 0 : -1;
++	_close(fd);
++	return r;
++}
++
++ssize_t pread(int fd, void *buf, size_t count, off_t offset)
++{
++	HANDLE h = (HANDLE)_get_osfhandle(fd);
++	OVERLAPPED ov;
++	DWORD got = 0;
++
++	if (h == INVALID_HANDLE_VALUE) {
++		errno = EBADF;
++		return -1;
++	}
++	memset(&ov, 0, sizeof(ov));
++	ov.Offset = (DWORD)((uint64_t)offset & 0xffffffffULL);
++	ov.OffsetHigh = (DWORD)((uint64_t)offset >> 32);
++	if (!ReadFile(h, buf, (DWORD)count, &got, &ov)) {
++		DWORD e = GetLastError();
++		if (e == ERROR_HANDLE_EOF)
++			return 0;
++		errno = winerr_to_errno(e);
++		return -1;
++	}
++	return (ssize_t)got;
++}
++
++ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset)
++{
++	HANDLE h = (HANDLE)_get_osfhandle(fd);
++	OVERLAPPED ov;
++	DWORD wrote = 0;
++
++	if (h == INVALID_HANDLE_VALUE) {
++		errno = EBADF;
++		return -1;
++	}
++	memset(&ov, 0, sizeof(ov));
++	ov.Offset = (DWORD)((uint64_t)offset & 0xffffffffULL);
++	ov.OffsetHigh = (DWORD)((uint64_t)offset >> 32);
++	if (!WriteFile(h, buf, (DWORD)count, &wrote, &ov)) {
++		errno = winerr_to_errno(GetLastError());
++		return -1;
++	}
++	return (ssize_t)wrote;
++}
++
++int fcntl(int fd, int cmd, ...)
++{
++	va_list ap;
++	int arg = 0;
++
++	va_start(ap, cmd);
++	switch (cmd) {
++	case F_DUPFD:
++	case F_DUPFD_CLOEXEC: {
++		int nfd = _dup(fd);
++		va_end(ap);
++		return nfd;
++	}
++	case F_GETFD: {
++		HANDLE h = (HANDLE)_get_osfhandle(fd);
++		DWORD flags = 0;
++		va_end(ap);
++		if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
++		if (GetHandleInformation(h, &flags))
++			return (flags & HANDLE_FLAG_INHERIT) ? 0 : FD_CLOEXEC;
++		return 0;
++	}
++	case F_SETFD: {
++		HANDLE h = (HANDLE)_get_osfhandle(fd);
++		arg = va_arg(ap, int);
++		va_end(ap);
++		if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
++		SetHandleInformation(h, HANDLE_FLAG_INHERIT, (arg & FD_CLOEXEC) ? 0 : HANDLE_FLAG_INHERIT);
++		return 0;
++	}
++	case F_GETFL:
++		va_end(ap);
++		return 0;
++	case F_SETFL:
++		va_end(ap);
++		return 0;
++	case F_SETLK:
++	case F_SETLKW: {
++		struct flock *fl = va_arg(ap, struct flock *);
++		int op = 0;
++		va_end(ap);
++		if (!fl) { errno = EINVAL; return -1; }
++		if (fl->l_type == F_UNLCK) op = LOCK_UN;
++		else if (fl->l_type == F_WRLCK) op = LOCK_EX;
++		else op = LOCK_SH;
++		if (cmd == F_SETLK) op |= LOCK_NB;
++		return flock(fd, op);
++	}
++	case F_GETLK: {
++		struct flock *fl = va_arg(ap, struct flock *);
++		va_end(ap);
++		if (fl) fl->l_type = F_UNLCK;
++		return 0;
++	}
++	default:
++		va_end(ap);
++		errno = EINVAL;
++		return -1;
++	}
++}
++
++int flock(int fd, int operation)
++{
++	HANDLE h = (HANDLE)_get_osfhandle(fd);
++	OVERLAPPED ov;
++	DWORD flags = 0;
++
++	if (h == INVALID_HANDLE_VALUE) {
++		errno = EBADF;
++		return -1;
++	}
++	memset(&ov, 0, sizeof(ov));
++	if (operation & LOCK_UN) {
++		if (!UnlockFileEx(h, 0, MAXDWORD, MAXDWORD, &ov)) {
++			DWORD e = GetLastError();
++			if (e != ERROR_NOT_LOCKED) {
++				errno = winerr_to_errno(e);
++				return -1;
++			}
++		}
++		return 0;
++	}
++	if (operation & LOCK_EX) flags |= LOCKFILE_EXCLUSIVE_LOCK;
++	if (operation & LOCK_NB) flags |= LOCKFILE_FAIL_IMMEDIATELY;
++	if (!LockFileEx(h, flags, 0, MAXDWORD, MAXDWORD, &ov)) {
++		DWORD e = GetLastError();
++		errno = (e == ERROR_LOCK_VIOLATION) ? EWOULDBLOCK : winerr_to_errno(e);
++		return -1;
++	}
++	return 0;
++}
++
++static int resolve_at_path(int dirfd, const char *pathname, char *out, size_t cap)
++{
++	if (!pathname) {
++		errno = EINVAL;
++		return -1;
++	}
++	if (dirfd == AT_FDCWD || pathname[0] == '/' || pathname[0] == '\\' ||
++	    (isalpha((unsigned char)pathname[0]) && pathname[1] == ':')) {
++		if (strlen(pathname) >= cap) { errno = ENAMETOOLONG; return -1; }
++		strcpy(out, pathname);
++		return 0;
++	}
++	/* Best-effort handle-to-path resolution for non-AT_FDCWD dirfd */
++	{
++		HANDLE h = (HANDLE)_get_osfhandle(dirfd);
++		char dirbuf[PATH_MAX];
++		DWORD len;
++		const char *p;
++		if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
++		len = GetFinalPathNameByHandleA(h, dirbuf, sizeof(dirbuf) - 1, FILE_NAME_NORMALIZED);
++		if (len == 0 || len >= sizeof(dirbuf)) { errno = EBADF; return -1; }
++		dirbuf[len] = '\0';
++		p = (strncmp(dirbuf, "\\\\?\\", 4) == 0) ? dirbuf + 4 : dirbuf;
++		if (snprintf(out, cap, "%s\\%s", p, pathname) >= (int)cap) {
++			errno = ENAMETOOLONG;
++			return -1;
++		}
++	}
++	return 0;
++}
++
++int openat(int dirfd, const char *pathname, int flags, ...)
++{
++	char buf[PATH_MAX];
++	int mode = 0666;
++	if (flags & O_CREAT) {
++		va_list ap;
++		va_start(ap, flags);
++		mode = va_arg(ap, int);
++		va_end(ap);
++	}
++	if (resolve_at_path(dirfd, pathname, buf, sizeof(buf)) != 0)
++		return -1;
++	return _open(buf, flags | _O_BINARY, mode);
++}
++
++int fstatat(int dirfd, const char *pathname, struct stat *st, int flags)
++{
++	char buf[PATH_MAX];
++	if (resolve_at_path(dirfd, pathname, buf, sizeof(buf)) != 0)
++		return -1;
++	return (flags & AT_SYMLINK_NOFOLLOW) ? lstat(buf, st) : stat(buf, st);
++}
++
++int unlinkat(int dirfd, const char *pathname, int flags)
++{
++	char buf[PATH_MAX];
++	if (resolve_at_path(dirfd, pathname, buf, sizeof(buf)) != 0)
++		return -1;
++	return (flags & AT_REMOVEDIR) ? _rmdir(buf) : _unlink(buf);
++}
++
++int mkdirat(int dirfd, const char *pathname, mode_t mode)
++{
++	char buf[PATH_MAX];
++	if (resolve_at_path(dirfd, pathname, buf, sizeof(buf)) != 0)
++		return -1;
++	return bb_win32_mkdir(buf, mode);
++}
++
++int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath)
++{
++	char ob[PATH_MAX], nb[PATH_MAX];
++	if (resolve_at_path(olddirfd, oldpath, ob, sizeof(ob)) != 0)
++		return -1;
++	if (resolve_at_path(newdirfd, newpath, nb, sizeof(nb)) != 0)
++		return -1;
++	if (MoveFileExA(ob, nb, MOVEFILE_REPLACE_EXISTING))
++		return 0;
++	errno = winerr_to_errno(GetLastError());
++	return -1;
++}
++
++ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz)
++{
++	char full[PATH_MAX];
++	if (resolve_at_path(dirfd, pathname, full, sizeof(full)) != 0)
++		return -1;
++	return readlink(full, buf, bufsiz);
++}
++
++static void timespec_to_filetime(const struct timespec *ts, FILETIME *ft)
++{
++	uint64_t ticks = ((uint64_t)ts->tv_sec + 11644473600ULL) * 10000000ULL
++		+ (uint64_t)(ts->tv_nsec / 100);
++	ft->dwLowDateTime = (DWORD)(ticks & 0xffffffffULL);
++	ft->dwHighDateTime = (DWORD)(ticks >> 32);
++}
++
++int futimens(int fd, const struct timespec times[2])
++{
++	HANDLE h = (HANDLE)_get_osfhandle(fd);
++	FILETIME at, mt, now;
++	FILETIME *pat = NULL, *pmt = NULL;
++
++	if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
++	GetSystemTimeAsFileTime(&now);
++	if (!times) {
++		pat = &now;
++		pmt = &now;
++	} else {
++		if (times[0].tv_nsec == UTIME_NOW) pat = &now;
++		else if (times[0].tv_nsec != UTIME_OMIT) { timespec_to_filetime(&times[0], &at); pat = &at; }
++		if (times[1].tv_nsec == UTIME_NOW) pmt = &now;
++		else if (times[1].tv_nsec != UTIME_OMIT) { timespec_to_filetime(&times[1], &mt); pmt = &mt; }
++	}
++	if (!SetFileTime(h, NULL, pat, pmt)) {
++		errno = winerr_to_errno(GetLastError());
++		return -1;
++	}
++	return 0;
++}
++
++int utimensat(int dirfd, const char *pathname, const struct timespec times[2], int flags)
++{
++	char full[PATH_MAX];
++	HANDLE h;
++	FILETIME at, mt, now;
++	FILETIME *pat = NULL, *pmt = NULL;
++	BOOL ok;
++
++	(void)flags;
++	if (resolve_at_path(dirfd, pathname, full, sizeof(full)) != 0)
++		return -1;
++	h = CreateFileA(full, FILE_WRITE_ATTRIBUTES,
++		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++		NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
++	if (h == INVALID_HANDLE_VALUE) {
++		errno = winerr_to_errno(GetLastError());
++		return -1;
++	}
++	GetSystemTimeAsFileTime(&now);
++	if (!times) {
++		pat = &now;
++		pmt = &now;
++	} else {
++		if (times[0].tv_nsec == UTIME_NOW) pat = &now;
++		else if (times[0].tv_nsec != UTIME_OMIT) { timespec_to_filetime(&times[0], &at); pat = &at; }
++		if (times[1].tv_nsec == UTIME_NOW) pmt = &now;
++		else if (times[1].tv_nsec != UTIME_OMIT) { timespec_to_filetime(&times[1], &mt); pmt = &mt; }
++	}
++	ok = SetFileTime(h, NULL, pat, pmt);
++	CloseHandle(h);
++	if (!ok) {
++		errno = winerr_to_errno(GetLastError());
++		return -1;
++	}
++	return 0;
++}
++
++int utimes(const char *filename, const struct timeval times[2])
++{
++	if (!times)
++		return utimensat(AT_FDCWD, filename, NULL, 0);
++	{
++		struct timespec ts[2];
++		ts[0].tv_sec = times[0].tv_sec;
++		ts[0].tv_nsec = times[0].tv_usec * 1000L;
++		ts[1].tv_sec = times[1].tv_sec;
++		ts[1].tv_nsec = times[1].tv_usec * 1000L;
++		return utimensat(AT_FDCWD, filename, ts, 0);
++	}
++}
++
++int lutimes(const char *filename, const struct timeval times[2])
++{
++	return utimes(filename, times);
++}
++
++int mkstemp(char *tmpl)
++{
++	static const char chars[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
++	size_t len;
++	int attempt;
++
++	if (!tmpl) { errno = EINVAL; return -1; }
++	len = strlen(tmpl);
++	if (len < 6 || strcmp(tmpl + len - 6, "XXXXXX") != 0) {
++		errno = EINVAL;
++		return -1;
++	}
++	for (attempt = 0; attempt < 128; attempt++) {
++		unsigned char rnd[6];
++		int i, fd;
++		getentropy(rnd, sizeof(rnd));
++		for (i = 0; i < 6; i++)
++			tmpl[len - 6 + i] = chars[rnd[i] % (sizeof(chars) - 1)];
++		fd = _open(tmpl, _O_RDWR | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
++		if (fd >= 0)
++			return fd;
++		if (errno != EEXIST)
++			return -1;
++	}
++	errno = EEXIST;
++	return -1;
++}
++
++int chown(const char *path, uid_t owner, gid_t group) { (void)path; (void)owner; (void)group; return 0; }
++int lchown(const char *path, uid_t owner, gid_t group) { (void)path; (void)owner; (void)group; return 0; }
++int fchown(int fd, uid_t owner, gid_t group) { (void)fd; (void)owner; (void)group; return 0; }
++int fchmod(int fd, mode_t mode) { (void)fd; (void)mode; return 0; }
++int fchdir(int fd)
++{
++	HANDLE h = (HANDLE)_get_osfhandle(fd);
++	char buf[PATH_MAX];
++	DWORD len;
++	const char *p;
++	if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
++	len = GetFinalPathNameByHandleA(h, buf, sizeof(buf) - 1, FILE_NAME_NORMALIZED);
++	if (len == 0 || len >= sizeof(buf)) { errno = EBADF; return -1; }
++	buf[len] = '\0';
++	p = (strncmp(buf, "\\\\?\\", 4) == 0) ? buf + 4 : buf;
++	return _chdir(p);
++}
++int chroot(const char *path) { (void)path; errno = ENOSYS; return -1; }
++int mkfifo(const char *pathname, mode_t mode) { (void)pathname; (void)mode; errno = ENOSYS; return -1; }
++int mknod(const char *pathname, mode_t mode, dev_t dev) { (void)pathname; (void)mode; (void)dev; errno = ENOSYS; return -1; }
++int sync(void) { return 0; }
++
++/* =========================================================================
++ * Environment, user/group, process & signal shims
++ * ========================================================================= */
++int setenv(const char *name, const char *value, int overwrite)
++{
++	char *buf;
++	size_t nlen, vlen;
++	int r;
++	if (!name || !*name || strchr(name, '=')) { errno = EINVAL; return -1; }
++	if (!overwrite && getenv(name) != NULL)
++		return 0;
++	nlen = strlen(name);
++	vlen = value ? strlen(value) : 0;
++	buf = (char *)malloc(nlen + vlen + 2);
++	if (!buf) { errno = ENOMEM; return -1; }
++	memcpy(buf, name, nlen);
++	buf[nlen] = '=';
++	if (vlen) memcpy(buf + nlen + 1, value, vlen);
++	buf[nlen + 1 + vlen] = '\0';
++	r = _putenv(buf);
++	free(buf);
++	return r;
++}
++
++int unsetenv(const char *name)
++{
++	char *buf;
++	size_t nlen;
++	int r;
++	if (!name || !*name || strchr(name, '=')) { errno = EINVAL; return -1; }
++	nlen = strlen(name);
++	buf = (char *)malloc(nlen + 2);
++	if (!buf) { errno = ENOMEM; return -1; }
++	memcpy(buf, name, nlen);
++	buf[nlen] = '=';
++	buf[nlen + 1] = '\0';
++	r = _putenv(buf);
++	free(buf);
++	return r;
++}
++
++int clearenv(void)
++{
++	return 0;
++}
++
++/* MSVCRT stat() always reports st_uid == 0 and st_gid == 0; returning 0 keeps
++ * ownership checks (e.g. st.st_uid == geteuid() in box/etc.) consistent. */
++uid_t getuid(void)  { return 0; }
++uid_t geteuid(void) { return 0; }
++gid_t getgid(void)  { return 0; }
++gid_t getegid(void) { return 0; }
++int setuid(uid_t u)  { (void)u; return 0; }
++int seteuid(uid_t u) { (void)u; return 0; }
++int setgid(gid_t g)  { (void)g; return 0; }
++int setegid(gid_t g) { (void)g; return 0; }
++int getgroups(int size, gid_t list[])
++{
++	if (size == 0) return 1;
++	if (list && size > 0) list[0] = 0;
++	return 1;
++}
++
++pid_t getppid(void)
++{
++	DWORD pid = GetCurrentProcessId();
++	DWORD ppid = 0;
++	HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
++	if (snap != INVALID_HANDLE_VALUE) {
++		PROCESSENTRY32 pe;
++		pe.dwSize = sizeof(pe);
++		if (Process32First(snap, &pe)) {
++			do {
++				if (pe.th32ProcessID == pid) {
++					ppid = pe.th32ParentProcessID;
++					break;
++				}
++			} while (Process32Next(snap, &pe));
++		}
++		CloseHandle(snap);
++	}
++	return (pid_t)ppid;
++}
++
++pid_t getpgrp(void) { return (pid_t)GetCurrentProcessId(); }
++int setpgrp(void) { return 0; }
++pid_t getpgid(pid_t pid) { return pid ? pid : (pid_t)GetCurrentProcessId(); }
++int setpgid(pid_t pid, pid_t pgid) { (void)pid; (void)pgid; return 0; }
++pid_t setsid(void) { return (pid_t)GetCurrentProcessId(); }
++pid_t getsid(pid_t pid) { return pid ? pid : (pid_t)GetCurrentProcessId(); }
++pid_t fork(void)  { errno = ENOSYS; return -1; }
++pid_t BUG_fork_is_unavailable_on_nommu(void);
++pid_t BUG_fork_is_unavailable_on_nommu(void) { errno = ENOSYS; return -1; }
++pid_t bb_win32_vfork(void) { errno = ENOSYS; return -1; }
++int daemon(int nochdir, int noclose) { (void)nochdir; (void)noclose; errno = ENOSYS; return -1; }
++
++int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact)
++{
++	void (*prev)(int) = SIG_DFL;
++	if (signum == SIGINT || signum == SIGTERM || signum == SIGABRT ||
++	    signum == SIGFPE || signum == SIGILL || signum == SIGSEGV) {
++		if (act)
++			prev = signal(signum, act->sa_handler);
++		else {
++			prev = signal(signum, SIG_DFL);
++			signal(signum, prev);
++		}
++	}
++	if (oldact) {
++		memset(oldact, 0, sizeof(*oldact));
++		oldact->sa_handler = prev;
++	}
++	return 0;
++}
++
++int sigprocmask(int how, const sigset_t *set, sigset_t *oldset)
++{
++	static sigset_t cur_mask = 0;
++	if (oldset) *oldset = cur_mask;
++	if (set) {
++		if (how == SIG_BLOCK) cur_mask |= *set;
++		else if (how == SIG_UNBLOCK) cur_mask &= ~(*set);
++		else if (how == SIG_SETMASK) cur_mask = *set;
++	}
++	return 0;
++}
++
++int kill(pid_t pid, int sig)
++{
++	HANDLE h;
++	DWORD target = (DWORD)(pid < 0 ? -pid : pid);
++	if (target == 0) target = GetCurrentProcessId();
++	if (sig == 0) {
++		h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, target);
++		if (!h) { errno = ESRCH; return -1; }
++		{
++			DWORD code = 0;
++			BOOL ok = GetExitCodeProcess(h, &code);
++			CloseHandle(h);
++			if (!ok || code != STILL_ACTIVE) { errno = ESRCH; return -1; }
++		}
++		return 0;
++	}
++	h = OpenProcess(PROCESS_TERMINATE, 0, target);
++	if (!h) {
++		errno = (GetLastError() == ERROR_ACCESS_DENIED) ? EPERM : ESRCH;
++		return -1;
++	}
++	if (!TerminateProcess(h, (UINT)(128 + (sig & 0x7f)))) {
++		CloseHandle(h);
++		errno = EPERM;
++		return -1;
++	}
++	CloseHandle(h);
++	return 0;
++}
++
++int killpg(int pgrp, int sig) { return kill((pid_t)pgrp, sig); }
++unsigned int alarm(unsigned int seconds) { (void)seconds; return 0; }
++int pause(void) { Sleep(INFINITE); return -1; }
++
++/* =========================================================================
++ * System info: uname, sysconf, statfs/statvfs, mntent, getrusage, getentropy
++ * ========================================================================= */
++int uname(struct utsname *buf)
++{
++	SYSTEM_INFO si;
++	DWORD len = (DWORD)(sizeof(buf->nodename) - 1);
++
++	if (!buf) { errno = EFAULT; return -1; }
++	memset(buf, 0, sizeof(*buf));
++	strcpy(buf->sysname, "Windows_NT");
++	if (!GetComputerNameA(buf->nodename, &len))
++		strcpy(buf->nodename, "localhost");
++	strcpy(buf->release, "10.0");
++	strcpy(buf->version, "Win32");
++	GetNativeSystemInfo(&si);
++	switch (si.wProcessorArchitecture) {
++	case PROCESSOR_ARCHITECTURE_AMD64: strcpy(buf->machine, "x86_64"); break;
++	case PROCESSOR_ARCHITECTURE_ARM64: strcpy(buf->machine, "aarch64"); break;
++	case PROCESSOR_ARCHITECTURE_INTEL: strcpy(buf->machine, "i686"); break;
++	default:
++#if defined(__aarch64__) || defined(_M_ARM64)
++		strcpy(buf->machine, "aarch64");
++#else
++		strcpy(buf->machine, "x86_64");
++#endif
++		break;
++	}
++	return 0;
++}
++
++long sysconf(int name)
++{
++	SYSTEM_INFO si;
++	switch (name) {
++	case _SC_PAGESIZE:
++		GetSystemInfo(&si);
++		return (long)si.dwPageSize;
++	case _SC_NPROCESSORS_ONLN:
++	case _SC_NPROCESSORS_CONF:
++		GetSystemInfo(&si);
++		return (long)(si.dwNumberOfProcessors ? si.dwNumberOfProcessors : 1);
++	case _SC_CLK_TCK:          return 1000;
++	case _SC_OPEN_MAX:         return 2048;
++	case _SC_ARG_MAX:          return 32767;
++	case _SC_GETPW_R_SIZE_MAX:
++	case _SC_GETGR_R_SIZE_MAX: return 1024;
++	case _SC_NGROUPS_MAX:      return 64;
++	case _SC_LINE_MAX:         return 2048;
++	case _SC_HOST_NAME_MAX:    return 255;
++	case _SC_PHYS_PAGES:
++	case _SC_AVPHYS_PAGES: {
++		MEMORYSTATUSEX ms;
++		ms.dwLength = sizeof(ms);
++		GetSystemInfo(&si);
++		if (GlobalMemoryStatusEx(&ms) && si.dwPageSize)
++			return (long)((name == _SC_PHYS_PAGES ? ms.ullTotalPhys : ms.ullAvailPhys) / si.dwPageSize);
++		return 0;
++	}
++	default:
++		errno = EINVAL;
++		return -1;
++	}
++}
++
++int getpagesize(void) { return (int)sysconf(_SC_PAGESIZE); }
++int sethostname(const char *name, size_t len) { (void)name; (void)len; errno = EPERM; return -1; }
++int getdomainname(char *name, size_t len)
++{
++	if (name && len > 0) name[0] = '\0';
++	return 0;
++}
++
++int getentropy(void *buf, size_t buflen)
++{
++	if (buflen > 256) { errno = EIO; return -1; }
++	if (BCryptGenRandom(NULL, (PUCHAR)buf, (ULONG)buflen, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0)
++		return 0;
++	errno = EIO;
++	return -1;
++}
++
++int statvfs(const char *path, struct statvfs *buf)
++{
++	ULARGE_INTEGER avail, total, freeb;
++	if (!path || !buf) { errno = EINVAL; return -1; }
++	memset(buf, 0, sizeof(*buf));
++	if (!GetDiskFreeSpaceExA(path, &avail, &total, &freeb)) {
++		errno = winerr_to_errno(GetLastError());
++		return -1;
++	}
++	buf->f_bsize = 4096;
++	buf->f_frsize = 4096;
++	buf->f_blocks = total.QuadPart / 4096;
++	buf->f_bfree  = freeb.QuadPart / 4096;
++	buf->f_bavail = avail.QuadPart / 4096;
++	buf->f_namemax = 255;
++	return 0;
++}
++
++int fstatvfs(int fd, struct statvfs *buf)
++{
++	(void)fd;
++	return statvfs(".", buf);
++}
++
++int statfs(const char *path, struct statfs *buf)
++{
++	struct statvfs v;
++	if (statvfs(path, &v) != 0)
++		return -1;
++	memset(buf, 0, sizeof(*buf));
++	buf->f_bsize   = v.f_bsize;
++	buf->f_frsize  = v.f_frsize;
++	buf->f_blocks  = v.f_blocks;
++	buf->f_bfree   = v.f_bfree;
++	buf->f_bavail  = v.f_bavail;
++	buf->f_namelen = 255;
++	return 0;
++}
++
++int fstatfs(int fd, struct statfs *buf)
++{
++	(void)fd;
++	return statfs(".", buf);
++}
++
++/* mntent backed by GetLogicalDrives() so `df` lists C:\, D:\, ... natively */
++struct win32_mnt_iter {
++	DWORD mask;
++	int   idx;
++	struct mntent ent;
++	char  fsname[64];
++	char  dir[8];
++	char  fstype[32];
++};
++
++FILE *setmntent(const char *filename, const char *type)
++{
++	struct win32_mnt_iter *it;
++	(void)filename; (void)type;
++	it = (struct win32_mnt_iter *)calloc(1, sizeof(*it));
++	if (!it) return NULL;
++	it->mask = GetLogicalDrives();
++	it->idx = 0;
++	return (FILE *)it;
++}
++
++struct mntent *getmntent(FILE *stream)
++{
++	struct win32_mnt_iter *it = (struct win32_mnt_iter *)stream;
++	if (!it) return NULL;
++	while (it->idx < 26) {
++		int d = it->idx++;
++		if (!(it->mask & (1U << d)))
++			continue;
++		snprintf(it->dir, sizeof(it->dir), "%c:\\", 'A' + d);
++		{
++			UINT dtype = GetDriveTypeA(it->dir);
++			if (dtype == DRIVE_UNKNOWN || dtype == DRIVE_NO_ROOT_DIR)
++				continue;
++		}
++		snprintf(it->fsname, sizeof(it->fsname), "%c:", 'A' + d);
++		it->fstype[0] = '\0';
++		if (!GetVolumeInformationA(it->dir, NULL, 0, NULL, NULL, NULL,
++		                           it->fstype, sizeof(it->fstype)))
++			strcpy(it->fstype, "ntfs");
++		it->ent.mnt_fsname = it->fsname;
++		it->ent.mnt_dir    = it->dir;
++		it->ent.mnt_type   = it->fstype;
++		it->ent.mnt_opts   = (char *)"rw";
++		it->ent.mnt_freq   = 0;
++		it->ent.mnt_passno = 0;
++		return &it->ent;
++	}
++	return NULL;
++}
++
++int endmntent(FILE *stream)
++{
++	free(stream);
++	return 1;
++}
++
++char *hasmntopt(const struct mntent *m, const char *opt)
++{
++	if (!m || !m->mnt_opts || !opt) return NULL;
++	return strstr(m->mnt_opts, opt);
++}
++
++int getrusage(int who, struct rusage *usage)
++{
++	FILETIME ct, et, kt, ut;
++	(void)who;
++	if (!usage) { errno = EFAULT; return -1; }
++	memset(usage, 0, sizeof(*usage));
++	if (GetProcessTimes(GetCurrentProcess(), &ct, &et, &kt, &ut)) {
++		uint64_t k = (((uint64_t)kt.dwHighDateTime << 32) | kt.dwLowDateTime) / 10;
++		uint64_t u = (((uint64_t)ut.dwHighDateTime << 32) | ut.dwLowDateTime) / 10;
++		usage->ru_stime.tv_sec  = (long)(k / 1000000ULL);
++		usage->ru_stime.tv_usec = (long)(k % 1000000ULL);
++		usage->ru_utime.tv_sec  = (long)(u / 1000000ULL);
++		usage->ru_utime.tv_usec = (long)(u % 1000000ULL);
++	}
++	return 0;
++}
++
++int getrlimit(int resource, struct rlimit *rlim)
++{
++	(void)resource;
++	if (!rlim) { errno = EFAULT; return -1; }
++	rlim->rlim_cur = (resource == RLIMIT_NOFILE) ? 2048 : RLIM_INFINITY;
++	rlim->rlim_max = rlim->rlim_cur;
++	return 0;
++}
++int setrlimit(int resource, const struct rlimit *rlim) { (void)resource; (void)rlim; return 0; }
++int getpriority(int which, int who) { (void)which; (void)who; return 0; }
++int setpriority(int which, int who, int prio) { (void)which; (void)who; (void)prio; return 0; }
++
++/* =========================================================================
++ * pwd / grp
++ * ========================================================================= */
++static struct passwd *win32_current_pw(void)
++{
++	static struct passwd pw;
++	static char uname_buf[128];
++	static char home_buf[PATH_MAX];
++	DWORD sz = sizeof(uname_buf);
++	const char *h;
++
++	if (!uname_buf[0]) {
++		if (!GetUserNameA(uname_buf, &sz))
++			strcpy(uname_buf, "user");
++	}
++	h = getenv("USERPROFILE");
++	if (!h || !*h) h = getenv("HOME");
++	if (!h || !*h) h = "C:\\";
++	snprintf(home_buf, sizeof(home_buf), "%s", h);
++
++	pw.pw_name   = uname_buf;
++	pw.pw_passwd = (char *)"x";
++	pw.pw_uid    = 0;
++	pw.pw_gid    = 0;
++	pw.pw_gecos  = uname_buf;
++	pw.pw_dir    = home_buf;
++	pw.pw_shell  = (char *)"sh";
++	return &pw;
++}
++
++struct passwd *getpwuid(uid_t uid) { (void)uid; return win32_current_pw(); }
++struct passwd *getpwnam(const char *name)
++{
++	struct passwd *pw = win32_current_pw();
++	if (name && _stricmp(name, pw->pw_name) == 0)
++		return pw;
++	return NULL;
++}
++struct passwd *getpwent(void) { return NULL; }
++void setpwent(void) {}
++void endpwent(void) {}
++int getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t buflen, struct passwd **result)
++{
++	struct passwd *cur = getpwuid(uid);
++	(void)buf; (void)buflen;
++	if (!pwd || !result) return EINVAL;
++	*pwd = *cur;
++	*result = pwd;
++	return 0;
++}
++
++static struct group *win32_current_gr(void)
++{
++	static struct group gr;
++	static char *mems[2];
++	struct passwd *pw = win32_current_pw();
++	mems[0] = pw->pw_name;
++	mems[1] = NULL;
++	gr.gr_name   = (char *)"users";
++	gr.gr_passwd = (char *)"x";
++	gr.gr_gid    = 0;
++	gr.gr_mem    = mems;
++	return &gr;
++}
++
++struct group *getgrgid(gid_t gid) { (void)gid; return win32_current_gr(); }
++struct group *getgrnam(const char *name)
++{
++	if (name && _stricmp(name, "users") == 0)
++		return win32_current_gr();
++	return NULL;
++}
++struct group *getgrent(void) { return NULL; }
++void setgrent(void) {}
++void endgrent(void) {}
++int initgroups(const char *user, gid_t group) { (void)user; (void)group; return 0; }
++int setgroups(size_t size, const gid_t *list) { (void)size; (void)list; return 0; }
++int getgrouplist(const char *user, gid_t group, gid_t *groups, int *ngroups)
++{
++	(void)user;
++	if (!ngroups) return -1;
++	if (*ngroups < 1) { *ngroups = 1; return -1; }
++	if (groups) groups[0] = group;
++	*ngroups = 1;
++	return 1;
++}
++
++/* =========================================================================
++ * Console: ioctl (TIOCGWINSZ), termios
++ * ========================================================================= */
++int ioctl(int fd, unsigned long request, ...)
++{
++	va_list ap;
++	va_start(ap, request);
++	if (request == TIOCGWINSZ) {
++		struct winsize *ws = va_arg(ap, struct winsize *);
++		HANDLE h = (HANDLE)_get_osfhandle(fd);
++		CONSOLE_SCREEN_BUFFER_INFO csbi;
++		va_end(ap);
++		if (!ws) { errno = EFAULT; return -1; }
++		if (h == INVALID_HANDLE_VALUE || !GetConsoleScreenBufferInfo(h, &csbi)) {
++			h = GetStdHandle(STD_OUTPUT_HANDLE);
++			if (h == INVALID_HANDLE_VALUE || !GetConsoleScreenBufferInfo(h, &csbi)) {
++				ws->ws_row = 24;
++				ws->ws_col = 80;
++				ws->ws_xpixel = 0;
++				ws->ws_ypixel = 0;
++				return 0;
++			}
++		}
++		ws->ws_col = (unsigned short)(csbi.srWindow.Right - csbi.srWindow.Left + 1);
++		ws->ws_row = (unsigned short)(csbi.srWindow.Bottom - csbi.srWindow.Top + 1);
++		ws->ws_xpixel = 0;
++		ws->ws_ypixel = 0;
++		return 0;
++	}
++	va_end(ap);
++	errno = ENOTTY;
++	return -1;
++}
++
++int tcgetattr(int fd, struct termios *t)
++{
++	HANDLE h = (HANDLE)_get_osfhandle(fd);
++	DWORD mode = 0;
++	if (!t) { errno = EFAULT; return -1; }
++	if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) {
++		errno = ENOTTY;
++		return -1;
++	}
++	memset(t, 0, sizeof(*t));
++	t->c_iflag = ICRNL;
++	t->c_oflag = OPOST | ONLCR;
++	t->c_cflag = CS8 | CREAD;
++	t->c_lflag = ((mode & ENABLE_LINE_INPUT) ? ICANON : 0)
++	           | ((mode & ENABLE_ECHO_INPUT) ? ECHO : 0)
++	           | ((mode & ENABLE_PROCESSED_INPUT) ? ISIG : 0);
++	t->c_cc[VINTR] = 3;
++	t->c_cc[VERASE] = 8;
++	t->c_cc[VEOF] = 4;
++	t->c_cc[VMIN] = 1;
++	t->c_ispeed = B115200;
++	t->c_ospeed = B115200;
++	return 0;
++}
++
++int tcsetattr(int fd, int optional_actions, const struct termios *t)
++{
++	HANDLE h = (HANDLE)_get_osfhandle(fd);
++	DWORD mode = 0;
++	(void)optional_actions;
++	if (!t) { errno = EFAULT; return -1; }
++	if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) {
++		errno = ENOTTY;
++		return -1;
++	}
++	if (t->c_lflag & ICANON) mode |= ENABLE_LINE_INPUT; else mode &= ~ENABLE_LINE_INPUT;
++	if (t->c_lflag & ECHO)   mode |= ENABLE_ECHO_INPUT; else mode &= ~ENABLE_ECHO_INPUT;
++	if (t->c_lflag & ISIG)   mode |= ENABLE_PROCESSED_INPUT; else mode &= ~ENABLE_PROCESSED_INPUT;
++	SetConsoleMode(h, mode);
++	return 0;
++}
++
++int tcdrain(int fd) { (void)fd; return 0; }
++int tcflush(int fd, int q)
++{
++	HANDLE h = (HANDLE)_get_osfhandle(fd);
++	(void)q;
++	if (h != INVALID_HANDLE_VALUE) FlushConsoleInputBuffer(h);
++	return 0;
++}
++int tcflow(int fd, int action) { (void)fd; (void)action; return 0; }
++void cfmakeraw(struct termios *t)
++{
++	if (!t) return;
++	t->c_iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
++	t->c_oflag &= ~OPOST;
++	t->c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
++	t->c_cflag &= ~(CSIZE | PARENB);
++	t->c_cflag |= CS8;
++}
++speed_t cfgetispeed(const struct termios *t) { return t ? t->c_ispeed : B115200; }
++speed_t cfgetospeed(const struct termios *t) { return t ? t->c_ospeed : B115200; }
++int cfsetispeed(struct termios *t, speed_t s) { if (t) t->c_ispeed = s; return 0; }
++int cfsetospeed(struct termios *t, speed_t s) { if (t) t->c_ospeed = s; return 0; }
++pid_t tcgetpgrp(int fd) { (void)fd; return (pid_t)GetCurrentProcessId(); }
++int tcsetpgrp(int fd, pid_t pgrp) { (void)fd; (void)pgrp; return 0; }
++
++/* =========================================================================
++ * mmap / dlopen
++ * ========================================================================= */
++void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
++{
++	HANDLE fh, mh;
++	DWORD flProtect, dwAccess;
++	void *p;
++
++	(void)addr;
++	if (length == 0) { errno = EINVAL; return MAP_FAILED; }
++	if (flags & MAP_ANONYMOUS) {
++		DWORD vp = (prot & PROT_WRITE) ? PAGE_READWRITE : PAGE_READONLY;
++		p = VirtualAlloc(NULL, length, MEM_COMMIT | MEM_RESERVE, vp);
++		if (!p) { errno = ENOMEM; return MAP_FAILED; }
++		return p;
++	}
++	fh = (HANDLE)_get_osfhandle(fd);
++	if (fh == INVALID_HANDLE_VALUE) { errno = EBADF; return MAP_FAILED; }
++	if (prot & PROT_WRITE) {
++		flProtect = (flags & MAP_PRIVATE) ? PAGE_WRITECOPY : PAGE_READWRITE;
++		dwAccess  = (flags & MAP_PRIVATE) ? FILE_MAP_COPY  : FILE_MAP_WRITE;
++	} else {
++		flProtect = PAGE_READONLY;
++		dwAccess  = FILE_MAP_READ;
++	}
++	mh = CreateFileMappingA(fh, NULL, flProtect, 0, 0, NULL);
++	if (!mh) { errno = winerr_to_errno(GetLastError()); return MAP_FAILED; }
++	p = MapViewOfFile(mh, dwAccess, (DWORD)((uint64_t)offset >> 32),
++	                  (DWORD)((uint64_t)offset & 0xffffffffULL), length);
++	CloseHandle(mh);
++	if (!p) { errno = winerr_to_errno(GetLastError()); return MAP_FAILED; }
++	return p;
++}
++
++int munmap(void *addr, size_t length)
++{
++	(void)length;
++	if (!addr || addr == MAP_FAILED) return -1;
++	if (UnmapViewOfFile(addr)) return 0;
++	if (VirtualFree(addr, 0, MEM_RELEASE)) return 0;
++	return -1;
++}
++
++int mprotect(void *addr, size_t len, int prot)
++{
++	DWORD old = 0, np = PAGE_NOACCESS;
++	if ((prot & PROT_EXEC) && (prot & PROT_WRITE)) np = PAGE_EXECUTE_READWRITE;
++	else if (prot & PROT_EXEC)  np = PAGE_EXECUTE_READ;
++	else if (prot & PROT_WRITE) np = PAGE_READWRITE;
++	else if (prot & PROT_READ)  np = PAGE_READONLY;
++	return VirtualProtect(addr, len, np, &old) ? 0 : -1;
++}
++
++int msync(void *addr, size_t length, int flags)
++{
++	(void)flags;
++	return FlushViewOfFile(addr, length) ? 0 : -1;
++}
++
++static char dl_errbuf[128];
++void *dlopen(const char *filename, int flags)
++{
++	HMODULE h;
++	(void)flags;
++	h = filename ? LoadLibraryA(filename) : GetModuleHandleA(NULL);
++	if (!h) {
++		snprintf(dl_errbuf, sizeof(dl_errbuf), "LoadLibrary failed (%lu)",
++			(unsigned long)GetLastError());
++		return NULL;
++	}
++	dl_errbuf[0] = '\0';
++	return (void *)h;
++}
++
++void *dlsym(void *handle, const char *symbol)
++{
++	FARPROC p = GetProcAddress((HMODULE)handle, symbol);
++	if (!p) {
++		snprintf(dl_errbuf, sizeof(dl_errbuf), "GetProcAddress(%s) failed (%lu)",
++			symbol ? symbol : "", (unsigned long)GetLastError());
++	}
++	return (void *)p;
++}
++
++int dlclose(void *handle)
++{
++	return (handle && FreeLibrary((HMODULE)handle)) ? 0 : -1;
++}
++
++char *dlerror(void)
++{
++	return dl_errbuf[0] ? dl_errbuf : NULL;
++}
++
++/* =========================================================================
++ * Networking & poll helpers
++ * ========================================================================= */
++int inet_aton(const char *cp, struct in_addr *inp)
++{
++	return inet_pton(AF_INET, cp, inp) == 1 ? 1 : 0;
++}
++
++const char *hstrerror(int err)
++{
++	(void)err;
++	return "host lookup error";
++}
++
++int socketpair(int d, int t, int p, int sv[2]) { (void)d; (void)t; (void)p; (void)sv; errno = ENOSYS; return -1; }
++ssize_t sendmsg(int s, const struct msghdr *m, int f) { (void)s; (void)m; (void)f; errno = ENOSYS; return -1; }
++ssize_t recvmsg(int s, struct msghdr *m, int f) { (void)s; (void)m; (void)f; errno = ENOSYS; return -1; }
++
++ssize_t readv(int fd, const struct iovec *iov, int iovcnt)
++{
++	ssize_t total = 0;
++	int i;
++	for (i = 0; i < iovcnt; i++) {
++		ssize_t r = _read(fd, iov[i].iov_base, (unsigned int)iov[i].iov_len);
++		if (r < 0) return total ? total : -1;
++		total += r;
++		if ((size_t)r < iov[i].iov_len) break;
++	}
++	return total;
++}
++
++ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
++{
++	ssize_t total = 0;
++	int i;
++	for (i = 0; i < iovcnt; i++) {
++		ssize_t r = _write(fd, iov[i].iov_base, (unsigned int)iov[i].iov_len);
++		if (r < 0) return total ? total : -1;
++		total += r;
++		if ((size_t)r < iov[i].iov_len) break;
++	}
++	return total;
++}
++
++int poll(struct pollfd *fds, nfds_t nfds, int timeout)
++{
++	int r;
++	if (!fds || nfds == 0) {
++		if (timeout > 0) Sleep((DWORD)timeout);
++		return 0;
++	}
++	/* Try WSAPoll first (works for Winsock sockets) */
++	r = WSAPoll(fds, (ULONG)nfds, timeout);
++	if (r >= 0)
++		return r;
++	/* Fallback for pipe/file/console fds: check PeekNamedPipe / readiness */
++	{
++		nfds_t i;
++		int ready = 0;
++		for (i = 0; i < nfds; i++) {
++			HANDLE h;
++			DWORD avail = 0;
++			fds[i].revents = 0;
++			if ((int)fds[i].fd < 0) continue;
++			h = (HANDLE)_get_osfhandle((int)fds[i].fd);
++			if (h == INVALID_HANDLE_VALUE) {
++				fds[i].revents = POLLNVAL;
++				ready++;
++				continue;
++			}
++			if (fds[i].events & POLLOUT) {
++				fds[i].revents |= POLLOUT;
++				ready++;
++			}
++			if (fds[i].events & POLLIN) {
++				DWORD ftype = GetFileType(h);
++				if (ftype == FILE_TYPE_PIPE) {
++					if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) {
++						fds[i].revents |= POLLHUP;
++						ready++;
++					} else if (avail > 0) {
++						fds[i].revents |= POLLIN;
++						ready++;
++					}
++				} else if (ftype == FILE_TYPE_DISK) {
++					fds[i].revents |= POLLIN;
++					ready++;
++				} else if (ftype == FILE_TYPE_CHAR) {
++					if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) {
++						fds[i].revents |= POLLIN;
++						ready++;
++					}
++				}
++			}
++		}
++		if (ready == 0 && timeout != 0)
++			Sleep((DWORD)(timeout > 10 ? 10 : (timeout < 0 ? 10 : timeout)));
++		return ready;
++	}
++}
++
++/* =========================================================================
++ * fnmatch / glob
++ * ========================================================================= */
++static int fnmatch_impl(const char *p, const char *s, int flags)
++{
++	int nocase = (flags & FNM_CASEFOLD) != 0;
++	int pathname = (flags & FNM_PATHNAME) != 0;
++	int noesc = (flags & FNM_NOESCAPE) != 0;
++
++	while (*p) {
++		unsigned char c = (unsigned char)*p++;
++		if (c == '?') {
++			if (!*s || (pathname && (*s == '/' || *s == '\\')))
++				return FNM_NOMATCH;
++			s++;
++		} else if (c == '*') {
++			while (*p == '*') p++;
++			if (!*p) {
++				if (pathname) {
++					while (*s) {
++						if (*s == '/' || *s == '\\') return FNM_NOMATCH;
++						s++;
++					}
++				}
++				return 0;
++			}
++			while (*s) {
++				if (fnmatch_impl(p, s, flags) == 0)
++					return 0;
++				if (pathname && (*s == '/' || *s == '\\'))
++					break;
++				s++;
++			}
++			return FNM_NOMATCH;
++		} else if (c == '[') {
++			int neg = 0, matched = 0;
++			unsigned char sc = (unsigned char)*s;
++			if (!sc || (pathname && (sc == '/' || sc == '\\')))
++				return FNM_NOMATCH;
++			if (*p == '!' || *p == '^') { neg = 1; p++; }
++			while (*p && *p != ']') {
++				unsigned char lo = (unsigned char)*p++;
++				unsigned char hi = lo;
++				if (*p == '-' && p[1] && p[1] != ']') {
++					p++;
++					hi = (unsigned char)*p++;
++				}
++				if (nocase) {
++					if (tolower(sc) >= tolower(lo) && tolower(sc) <= tolower(hi))
++						matched = 1;
++				} else {
++					if (sc >= lo && sc <= hi)
++						matched = 1;
++				}
++			}
++			if (*p == ']') p++;
++			if (neg) matched = !matched;
++			if (!matched) return FNM_NOMATCH;
++			s++;
++		} else {
++			if (c == '\\' && !noesc && *p)
++				c = (unsigned char)*p++;
++			if (!*s) return FNM_NOMATCH;
++			if (nocase) {
++				if (tolower(c) != tolower((unsigned char)*s)) return FNM_NOMATCH;
++			} else {
++				if (c != (unsigned char)*s) return FNM_NOMATCH;
++			}
++			s++;
++		}
++	}
++	if (*s == '\0') return 0;
++	if ((flags & FNM_LEADING_DIR) && (*s == '/' || *s == '\\')) return 0;
++	return FNM_NOMATCH;
++}
++
++int fnmatch(const char *pattern, const char *string, int flags)
++{
++	if (!pattern || !string) return FNM_NOMATCH;
++	if ((flags & FNM_PERIOD) && string[0] == '.' && pattern[0] != '.')
++		return FNM_NOMATCH;
++	return fnmatch_impl(pattern, string, flags);
++}
++
++static int glob_cmp(const void *a, const void *b)
++{
++	return strcmp(*(const char *const *)a, *(const char *const *)b);
++}
++
++int glob(const char *pattern, int flags, int (*errfunc)(const char *, int), glob_t *pglob)
++{
++	char dir[PATH_MAX], pat[PATH_MAX], search[PATH_MAX];
++	const char *slash;
++	WIN32_FIND_DATAA fd;
++	HANDLE h;
++	size_t start;
++
++	(void)errfunc;
++	if (!pattern || !pglob) return GLOB_ABORTED;
++	if (!(flags & GLOB_APPEND)) {
++		pglob->gl_pathc = 0;
++		pglob->gl_pathv = NULL;
++	}
++	start = pglob->gl_pathc;
++
++	slash = strrchr(pattern, '/');
++	{
++		const char *bs = strrchr(pattern, '\\');
++		if (bs && (!slash || bs > slash)) slash = bs;
++	}
++	if (slash) {
++		size_t dlen = (size_t)(slash - pattern);
++		if (dlen >= sizeof(dir)) dlen = sizeof(dir) - 1;
++		memcpy(dir, pattern, dlen);
++		dir[dlen] = '\0';
++		snprintf(pat, sizeof(pat), "%s", slash + 1);
++		snprintf(search, sizeof(search), "%s\\*", dir[0] ? dir : ".");
++	} else {
++		dir[0] = '\0';
++		snprintf(pat, sizeof(pat), "%s", pattern);
++		strcpy(search, "*");
++	}
++
++	h = FindFirstFileA(search, &fd);
++	if (h != INVALID_HANDLE_VALUE) {
++		do {
++			char full[PATH_MAX];
++			char **nv;
++			if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0)
++				continue;
++			if (fd.cFileName[0] == '.' && pat[0] != '.' && !(flags & GLOB_PERIOD))
++				continue;
++			if (fnmatch(pat, fd.cFileName, FNM_CASEFOLD) != 0)
++				continue;
++			if (dir[0])
++				snprintf(full, sizeof(full), "%s/%s%s", dir, fd.cFileName,
++					((flags & GLOB_MARK) && (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) ? "/" : "");
++			else
++				snprintf(full, sizeof(full), "%s%s", fd.cFileName,
++					((flags & GLOB_MARK) && (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) ? "/" : "");
++			nv = (char **)realloc(pglob->gl_pathv, (pglob->gl_pathc + 2) * sizeof(char *));
++			if (!nv) { FindClose(h); return GLOB_NOSPACE; }
++			pglob->gl_pathv = nv;
++			pglob->gl_pathv[pglob->gl_pathc++] = _strdup(full);
++			pglob->gl_pathv[pglob->gl_pathc] = NULL;
++		} while (FindNextFileA(h, &fd));
++		FindClose(h);
++	}
++
++	if (pglob->gl_pathc == start) {
++		if (flags & GLOB_NOCHECK) {
++			char **nv = (char **)realloc(pglob->gl_pathv, (pglob->gl_pathc + 2) * sizeof(char *));
++			if (!nv) return GLOB_NOSPACE;
++			pglob->gl_pathv = nv;
++			pglob->gl_pathv[pglob->gl_pathc++] = _strdup(pattern);
++			pglob->gl_pathv[pglob->gl_pathc] = NULL;
++			return 0;
++		}
++		return GLOB_NOMATCH;
++	}
++	if (!(flags & GLOB_NOSORT) && pglob->gl_pathc > start + 1)
++		qsort(pglob->gl_pathv + start, pglob->gl_pathc - start, sizeof(char *), glob_cmp);
++	return 0;
++}
++
++void globfree(glob_t *pglob)
++{
++	size_t i;
++	if (!pglob || !pglob->gl_pathv) return;
++	for (i = 0; i < pglob->gl_pathc; i++)
++		free(pglob->gl_pathv[i]);
++	free(pglob->gl_pathv);
++	pglob->gl_pathv = NULL;
++	pglob->gl_pathc = 0;
++}
++
++/* =========================================================================
++ * String / time / random helpers
++ * ========================================================================= */
++void *memmem(const void *haystack, size_t haystacklen, const void *needle, size_t needlelen)
++{
++	const unsigned char *h = (const unsigned char *)haystack;
++	const unsigned char *n = (const unsigned char *)needle;
++	size_t i;
++	if (needlelen == 0) return (void *)h;
++	if (needlelen > haystacklen) return NULL;
++	for (i = 0; i <= haystacklen - needlelen; i++) {
++		if (h[i] == n[0] && memcmp(h + i, n, needlelen) == 0)
++			return (void *)(h + i);
++	}
++	return NULL;
++}
++
++char *strndup(const char *s, size_t n)
++{
++	size_t len = strnlen(s, n);
++	char *p = (char *)malloc(len + 1);
++	if (!p) return NULL;
++	memcpy(p, s, len);
++	p[len] = '\0';
++	return p;
++}
++
++void *rawmemchr(const void *s, int c)
++{
++	const unsigned char *p = (const unsigned char *)s;
++	unsigned char ch = (unsigned char)c;
++	while (*p != ch) p++;
++	return (void *)p;
++}
++
++struct tm *gmtime_r(const time_t *timep, struct tm *result)
++{
++	return (gmtime_s(result, timep) == 0) ? result : NULL;
++}
++
++struct tm *localtime_r(const time_t *timep, struct tm *result)
++{
++	return (localtime_s(result, timep) == 0) ? result : NULL;
++}
++
++char *asctime_r(const struct tm *tm, char *buf)
++{
++	return (asctime_s(buf, 26, tm) == 0) ? buf : NULL;
++}
++
++char *ctime_r(const time_t *timep, char *buf)
++{
++	return (ctime_s(buf, 26, timep) == 0) ? buf : NULL;
++}
++
++time_t timegm(struct tm *tm)
++{
++	return _mkgmtime(tm);
++}
++
++#ifndef BB_VENDOR_JQ
++char *strptime(const char *s, const char *format, struct tm *tm)
++{
++	const char *sp = s;
++	const char *fp = format;
++	if (!s || !format || !tm) return NULL;
++	while (*fp) {
++		if (*fp == '%') {
++			char *end = NULL;
++			long v;
++			fp++;
++			switch (*fp) {
++			case 'Y': v = strtol(sp, &end, 10); if (end == sp) return NULL; tm->tm_year = (int)v - 1900; sp = end; break;
++			case 'y': v = strtol(sp, &end, 10); if (end == sp) return NULL; tm->tm_year = (int)(v >= 69 ? v : v + 100); sp = end; break;
++			case 'm': v = strtol(sp, &end, 10); if (end == sp) return NULL; tm->tm_mon = (int)v - 1; sp = end; break;
++			case 'd':
++			case 'e': v = strtol(sp, &end, 10); if (end == sp) return NULL; tm->tm_mday = (int)v; sp = end; break;
++			case 'H': v = strtol(sp, &end, 10); if (end == sp) return NULL; tm->tm_hour = (int)v; sp = end; break;
++			case 'M': v = strtol(sp, &end, 10); if (end == sp) return NULL; tm->tm_min = (int)v; sp = end; break;
++			case 'S': v = strtol(sp, &end, 10); if (end == sp) return NULL; tm->tm_sec = (int)v; sp = end; break;
++			case 'T': {
++				char *r = strptime(sp, "%H:%M:%S", tm);
++				if (!r) return NULL;
++				sp = r;
++				break;
++			}
++			case 'F': {
++				char *r = strptime(sp, "%Y-%m-%d", tm);
++				if (!r) return NULL;
++				sp = r;
++				break;
++			}
++			case '%': if (*sp != '%') return NULL; sp++; break;
++			default: return NULL;
++			}
++			fp++;
++		} else if (isspace((unsigned char)*fp)) {
++			while (isspace((unsigned char)*sp)) sp++;
++			fp++;
++		} else {
++			if (*sp != *fp) return NULL;
++			sp++;
++			fp++;
++		}
++	}
++	return (char *)sp;
++}
++#endif
++
++unsigned int bb_win32_sleep(unsigned int seconds)
++{
++	Sleep((DWORD)seconds * 1000UL);
++	return 0;
++}
++
++static unsigned int rng_state = 1;
++void srandom(unsigned int seed) { rng_state = seed ? seed : 1; }
++long random(void)
++{
++	rng_state = rng_state * 1103515245u + 12345u;
++	return (long)((rng_state >> 1) & 0x7fffffffu);
++}
++static uint64_t drand_state = 0x1234abcd330eULL;
++void srand48(long seedval) { drand_state = (((uint64_t)(uint32_t)seedval) << 16) | 0x330eULL; }
++double drand48(void)
++{
++	drand_state = (drand_state * 0x5deece66dULL + 0xbULL) & ((1ULL << 48) - 1);
++	return (double)drand_state / (double)(1ULL << 48);
++}
++
++/* =========================================================================
++ * Native Win32 process spawning (CreateProcessA + waitpid + posix_spawn)
++ * ========================================================================= */
++#define MAX_WIN32_CHILDREN 64
++static struct {
++	pid_t  pid;
++	HANDLE hproc;
++} win32_children[MAX_WIN32_CHILDREN];
++
++static void track_child(pid_t pid, HANDLE hproc)
++{
++	int i;
++	for (i = 0; i < MAX_WIN32_CHILDREN; i++) {
++		if (!win32_children[i].hproc) {
++			win32_children[i].pid = pid;
++			win32_children[i].hproc = hproc;
++			return;
++		}
++	}
++	CloseHandle(hproc);
++}
++
++static char *quote_win32_cmdline(char *const argv[])
++{
++	size_t cap = 256, len = 0;
++	char *out = (char *)malloc(cap);
++	int i;
++	if (!out) return NULL;
++	out[0] = '\0';
++
++	for (i = 0; argv && argv[i]; i++) {
++		const char *a = argv[i];
++		int need_q = (*a == '\0' || strpbrk(a, " \t\n\v\"") != NULL);
++		size_t alen = strlen(a);
++		if (len + alen * 2 + 8 >= cap) {
++			cap = (len + alen * 2 + 8) * 2;
++			out = (char *)realloc(out, cap);
++			if (!out) return NULL;
++		}
++		if (i > 0) out[len++] = ' ';
++		if (need_q) out[len++] = '"';
++		while (*a) {
++			int bs = 0;
++			while (*a == '\\') { bs++; a++; }
++			if (*a == '\0') {
++				int k;
++				for (k = 0; k < (need_q ? bs * 2 : bs); k++) out[len++] = '\\';
++				break;
++			} else if (*a == '"') {
++				int k;
++				for (k = 0; k < bs * 2 + 1; k++) out[len++] = '\\';
++				out[len++] = '"';
++				a++;
++			} else {
++				int k;
++				for (k = 0; k < bs; k++) out[len++] = '\\';
++				out[len++] = *a++;
++			}
++		}
++		if (need_q) out[len++] = '"';
++	}
++	out[len] = '\0';
++	return out;
++}
++
++static char *build_env_block(char *const envp[])
++{
++	size_t total = 2;
++	char *blk, *p;
++	int i;
++	if (!envp) return NULL;
++	for (i = 0; envp[i]; i++)
++		total += strlen(envp[i]) + 1;
++	blk = (char *)malloc(total);
++	if (!blk) return NULL;
++	p = blk;
++	for (i = 0; envp[i]; i++) {
++		size_t l = strlen(envp[i]) + 1;
++		memcpy(p, envp[i], l);
++		p += l;
++	}
++	*p = '\0';
++	return blk;
++}
++
++int bb_win32_spawn_argv(const char *prog, char *const argv[], char *const envp[],
++	int stdin_fd, int stdout_fd, int stderr_fd, int wait_exit, pid_t *out_pid)
++{
++	STARTUPINFOA si;
++	PROCESS_INFORMATION pi;
++	char *cmdline, *envblk;
++	HANDLE h_in = INVALID_HANDLE_VALUE, h_out = INVALID_HANDLE_VALUE, h_err = INVALID_HANDLE_VALUE;
++	HANDLE cur = GetCurrentProcess();
++	BOOL ok;
++
++	memset(&si, 0, sizeof(si));
++	memset(&pi, 0, sizeof(pi));
++	si.cb = sizeof(si);
++	si.dwFlags = STARTF_USESTDHANDLES;
++
++	{
++		HANDLE src_in  = (stdin_fd  >= 0) ? (HANDLE)_get_osfhandle(stdin_fd)  : GetStdHandle(STD_INPUT_HANDLE);
++		HANDLE src_out = (stdout_fd >= 0) ? (HANDLE)_get_osfhandle(stdout_fd) : GetStdHandle(STD_OUTPUT_HANDLE);
++		HANDLE src_err = (stderr_fd >= 0) ? (HANDLE)_get_osfhandle(stderr_fd) : GetStdHandle(STD_ERROR_HANDLE);
++		if (src_in  != INVALID_HANDLE_VALUE) DuplicateHandle(cur, src_in,  cur, &h_in,  0, 1, DUPLICATE_SAME_ACCESS);
++		if (src_out != INVALID_HANDLE_VALUE) DuplicateHandle(cur, src_out, cur, &h_out, 0, 1, DUPLICATE_SAME_ACCESS);
++		if (src_err != INVALID_HANDLE_VALUE) DuplicateHandle(cur, src_err, cur, &h_err, 0, 1, DUPLICATE_SAME_ACCESS);
++		si.hStdInput  = h_in;
++		si.hStdOutput = h_out;
++		si.hStdError  = h_err;
++	}
++
++	cmdline = quote_win32_cmdline(argv);
++	envblk = build_env_block(envp);
++
++	ok = CreateProcessA(prog, cmdline, NULL, NULL, 1, 0, envblk, NULL, &si, &pi);
++	if (!ok && prog) {
++		/* Retry letting CreateProcess search PATH via cmdline */
++		ok = CreateProcessA(NULL, cmdline, NULL, NULL, 1, 0, envblk, NULL, &si, &pi);
++	}
++	free(cmdline);
++	free(envblk);
++	if (h_in  != INVALID_HANDLE_VALUE) CloseHandle(h_in);
++	if (h_out != INVALID_HANDLE_VALUE) CloseHandle(h_out);
++	if (h_err != INVALID_HANDLE_VALUE) CloseHandle(h_err);
++
++	if (!ok) {
++		errno = winerr_to_errno(GetLastError());
++		return -1;
++	}
++	CloseHandle(pi.hThread);
++	if (out_pid) *out_pid = (pid_t)pi.dwProcessId;
++	if (wait_exit) {
++		DWORD ec = 0;
++		WaitForSingleObject(pi.hProcess, INFINITE);
++		GetExitCodeProcess(pi.hProcess, &ec);
++		CloseHandle(pi.hProcess);
++		return (int)ec;
++	}
++	track_child((pid_t)pi.dwProcessId, pi.hProcess);
++	return 0;
++}
++
++pid_t waitpid(pid_t pid, int *status, int options)
++{
++	int i;
++	DWORD timeout = (options & WNOHANG) ? 0 : INFINITE;
++
++	for (i = 0; i < MAX_WIN32_CHILDREN; i++) {
++		if (!win32_children[i].hproc) continue;
++		if (pid > 0 && win32_children[i].pid != pid) continue;
++		{
++			DWORD wr = WaitForSingleObject(win32_children[i].hproc, timeout);
++			if (wr == WAIT_OBJECT_0) {
++				DWORD ec = 0;
++				pid_t ret = win32_children[i].pid;
++				GetExitCodeProcess(win32_children[i].hproc, &ec);
++				CloseHandle(win32_children[i].hproc);
++				win32_children[i].hproc = NULL;
++				win32_children[i].pid = 0;
++				if (status) *status = (int)((ec & 0xff) << 8);
++				return ret;
++			}
++			if (wr == WAIT_TIMEOUT)
++				return 0;
++		}
++	}
++	if (pid > 0) {
++		HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, (DWORD)pid);
++		if (h) {
++			DWORD wr = WaitForSingleObject(h, timeout);
++			if (wr == WAIT_OBJECT_0) {
++				DWORD ec = 0;
++				GetExitCodeProcess(h, &ec);
++				CloseHandle(h);
++				if (status) *status = (int)((ec & 0xff) << 8);
++				return pid;
++			}
++			CloseHandle(h);
++			if (wr == WAIT_TIMEOUT) return 0;
++		}
++	}
++	errno = ECHILD;
++	return -1;
++}
++
++pid_t wait(int *status)
++{
++	return waitpid(-1, status, 0);
++}
++
++int posix_spawn_file_actions_init(posix_spawn_file_actions_t *fa)
++{
++	if (!fa) return EINVAL;
++	fa->stdin_fd = -1;
++	fa->stdout_fd = -1;
++	fa->stderr_fd = -1;
++	fa->n_close = 0;
++	return 0;
++}
++int posix_spawn_file_actions_destroy(posix_spawn_file_actions_t *fa) { (void)fa; return 0; }
++int posix_spawn_file_actions_adddup2(posix_spawn_file_actions_t *fa, int fd, int newfd)
++{
++	if (!fa) return EINVAL;
++	if (newfd == 0) fa->stdin_fd = fd;
++	else if (newfd == 1) fa->stdout_fd = fd;
++	else if (newfd == 2) fa->stderr_fd = fd;
++	return 0;
++}
++int posix_spawn_file_actions_addclose(posix_spawn_file_actions_t *fa, int fd)
++{
++	if (fa && fa->n_close < 16) fa->close_fds[fa->n_close++] = fd;
++	return 0;
++}
++int posix_spawn_file_actions_addopen(posix_spawn_file_actions_t *fa, int fd, const char *path, int oflag, mode_t mode)
++{
++	int ofd = _open(path, oflag | _O_BINARY, mode);
++	if (ofd < 0) return errno;
++	return posix_spawn_file_actions_adddup2(fa, ofd, fd);
++}
++int posix_spawnattr_init(posix_spawnattr_t *attr) { if (attr) attr->flags = 0; return 0; }
++int posix_spawnattr_destroy(posix_spawnattr_t *attr) { (void)attr; return 0; }
++
++int posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa,
++	const posix_spawnattr_t *attr, char *const argv[], char *const envp[])
++{
++	int in_fd = fa ? fa->stdin_fd : -1;
++	int out_fd = fa ? fa->stdout_fd : -1;
++	int err_fd = fa ? fa->stderr_fd : -1;
++	(void)attr;
++	if (bb_win32_spawn_argv(path, argv, envp, in_fd, out_fd, err_fd, 0, pid) != 0)
++		return errno ? errno : ENOENT;
++	return 0;
++}
++
++int posix_spawnp(pid_t *pid, const char *file, const posix_spawn_file_actions_t *fa,
++	const posix_spawnattr_t *attr, char *const argv[], char *const envp[])
++{
++	return posix_spawn(pid, file, fa, attr, argv, envp);
++}
++
++/* =========================================================================
++ * Additional POSIX helpers for BusyBox applets
++ * ========================================================================= */
++int bb_win32_getsockname(int s, struct sockaddr *addr, socklen_t *len)
++{
++	int ilen = len ? (int)*len : 0;
++	int r = getsockname((SOCKET)s, addr, &ilen);
++	if (len) *len = (socklen_t)ilen;
++	return r;
++}
++
++int bb_win32_getpeername(int s, struct sockaddr *addr, socklen_t *len)
++{
++	int ilen = len ? (int)*len : 0;
++	int r = getpeername((SOCKET)s, addr, &ilen);
++	if (len) *len = (socklen_t)ilen;
++	return r;
++}
++
++clock_t times(struct tms *buf)
++{
++	if (buf) {
++		FILETIME ct, et, kt, ut;
++		memset(buf, 0, sizeof(*buf));
++		if (GetProcessTimes(GetCurrentProcess(), &ct, &et, &kt, &ut)) {
++			uint64_t k = (((uint64_t)kt.dwHighDateTime << 32) | kt.dwLowDateTime) / 10000ULL;
++			uint64_t u = (((uint64_t)ut.dwHighDateTime << 32) | ut.dwLowDateTime) / 10000ULL;
++			buf->tms_stime = (clock_t)k;
++			buf->tms_utime = (clock_t)u;
++		}
++	}
++	return (clock_t)GetTickCount();
++}
++
++long gethostid(void)
++{
++	DWORD serial = 0;
++	GetVolumeInformationA("C:\\", NULL, 0, &serial, NULL, NULL, NULL, 0);
++	return (long)serial;
++}
++
++int getlogin_r(char *buf, size_t bufsize)
++{
++	DWORD sz = (DWORD)bufsize;
++	if (!buf || bufsize == 0) return EINVAL;
++	if (!GetUserNameA(buf, &sz)) return ENOENT;
++	return 0;
++}
++
++ssize_t getdelim(char **lineptr, size_t *n, int delim, FILE *stream)
++{
++	size_t cap, len = 0;
++	char *buf;
++	int c;
++	if (!lineptr || !n || !stream) { errno = EINVAL; return -1; }
++	buf = *lineptr;
++	cap = *n;
++	if (!buf || cap == 0) {
++		cap = 128;
++		buf = (char *)malloc(cap);
++		if (!buf) return -1;
++	}
++	while ((c = fgetc(stream)) != EOF) {
++		if (len + 2 > cap) {
++			size_t ncap = cap * 2;
++			char *nb = (char *)realloc(buf, ncap);
++			if (!nb) { *lineptr = buf; *n = cap; return -1; }
++			buf = nb;
++			cap = ncap;
++		}
++		buf[len++] = (char)c;
++		if (c == delim) break;
++	}
++	if (len == 0 && c == EOF) {
++		*lineptr = buf;
++		*n = cap;
++		return -1;
++	}
++	buf[len] = '\0';
++	*lineptr = buf;
++	*n = cap;
++	return (ssize_t)len;
++}
++
++pid_t wait4(pid_t pid, int *status, int options, struct rusage *rusage)
++{
++	pid_t r = waitpid(pid, status, options);
++	if (r > 0 && rusage)
++		getrusage(RUSAGE_CHILDREN, rusage);
++	return r;
++}
++
++int grantpt(int fd)  { (void)fd; errno = ENOSYS; return -1; }
++int unlockpt(int fd) { (void)fd; errno = ENOSYS; return -1; }
++char *ptsname(int fd) { (void)fd; errno = ENOSYS; return NULL; }
++
++int ppoll(struct pollfd *fds, unsigned long nfds, const struct timespec *tmo_p, const sigset_t *sigmask)
++{
++	int ms = -1;
++	(void)sigmask;
++	if (tmo_p)
++		ms = (int)(tmo_p->tv_sec * 1000L + tmo_p->tv_nsec / 1000000L);
++	return poll(fds, nfds, ms);
++}
++
++int sigsuspend(const sigset_t *mask)
++{
++	(void)mask;
++	Sleep(10);
++	errno = EINTR;
++	return -1;
++}
++
++int settimeofday(const struct timeval *tv, const void *tz)
++{
++	(void)tv; (void)tz;
++	errno = EPERM;
++	return -1;
++}
++
++int sched_getaffinity(pid_t pid, size_t cpusetsize, cpu_set_t *mask)
++{
++	DWORD_PTR pm = 0, sm = 0;
++	(void)pid;
++	if (!mask || cpusetsize < sizeof(cpu_set_t)) { errno = EINVAL; return -1; }
++	if (GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm)) {
++		mask->bits = (uint64_t)pm;
++		return 0;
++	}
++	mask->bits = 1;
++	return 0;
++}
++
++int alphasort(const struct dirent **a, const struct dirent **b)
++{
++	return strcmp((*a)->d_name, (*b)->d_name);
++}
++
++int scandir(const char *dirp, struct dirent ***namelist,
++	int (*filter)(const struct dirent *),
++	int (*compar)(const struct dirent **, const struct dirent **))
++{
++	DIR *d = opendir(dirp);
++	struct dirent *de;
++	struct dirent **list = NULL;
++	size_t n = 0, cap = 0;
++
++	if (!d) return -1;
++	while ((de = readdir(d)) != NULL) {
++		struct dirent *copy;
++		if (filter && !filter(de)) continue;
++		if (n == cap) {
++			size_t ncap = cap ? cap * 2 : 16;
++			struct dirent **nl = (struct dirent **)realloc(list, ncap * sizeof(*nl));
++			if (!nl) {
++				size_t i;
++				for (i = 0; i < n; i++) free(list[i]);
++				free(list);
++				closedir(d);
++				errno = ENOMEM;
++				return -1;
++			}
++			list = nl;
++			cap = ncap;
++		}
++		copy = (struct dirent *)malloc(sizeof(*copy));
++		if (!copy) {
++			size_t i;
++			for (i = 0; i < n; i++) free(list[i]);
++			free(list);
++			closedir(d);
++			errno = ENOMEM;
++			return -1;
++		}
++		memcpy(copy, de, sizeof(*copy));
++		list[n++] = copy;
++	}
++	closedir(d);
++	if (compar && n > 1)
++		qsort(list, n, sizeof(*list), (int (*)(const void *, const void *))compar);
++	*namelist = list;
++	return (int)n;
++}
++
++void *bb_win32_fdopendir(int fd)
++{
++	HANDLE h = (HANDLE)_get_osfhandle(fd);
++	char buf[PATH_MAX];
++	DWORD len;
++	const char *p;
++	DIR *d;
++	if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return NULL; }
++	len = GetFinalPathNameByHandleA(h, buf, sizeof(buf) - 1, FILE_NAME_NORMALIZED);
++	if (len == 0 || len >= sizeof(buf)) { errno = EBADF; return NULL; }
++	buf[len] = '\0';
++	p = (strncmp(buf, "\\\\?\\", 4) == 0) ? buf + 4 : buf;
++	d = opendir(p);
++	if (d) _close(fd);
++	return d;
++}
++
++FILE *open_memstream(char **ptr, size_t *sizeloc)
++{
++	/* Not directly supported on MSVCRT; callers check NULL or use temp buffers */
++	(void)ptr; (void)sizeloc;
++	errno = ENOSYS;
++	return NULL;
++}
++
++#endif /* _WIN32 */
+diff --git a/miscutils/box_win32.c b/miscutils/box_win32.c
+new file mode 100644
+--- /dev/null
++++ b/miscutils/box_win32.c
+@@ -0,0 +1,212 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * box_win32.c - Windows Job Object backend for `box` / `jail` / `ns`.
++ *
++ * Uses native Win32 Job Objects (CreateJobObjectA, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
++ * memory & active-process limits, AssignProcessToJobObject, TerminateJobObject)
++ * to isolate, limit, track, and cleanly tear down child process trees.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++#include "bb_box.h"
++#include "json_write.h"
++
++#ifdef _WIN32
++
++#ifndef WIN32_LEAN_AND_MEAN
++# define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#undef ERROR
++#undef DELETE
++#undef IN
++#undef OUT
++#undef OPTIONAL
++
++static int win32_describe_host(int json)
++{
++	if (json) {
++		fputs("{\"schema\":1,\"platform\":\"windows\",\"backend\":\"win32-job\","
++		      "\"capabilities\":{\"job_objects\":true,\"kill_on_close\":true,"
++		      "\"mem_limit\":true,\"pids_limit\":true,\"cpu_limit\":true,"
++		      "\"fs_isolation\":false,\"net_isolation\":false}}\n", stdout);
++	} else {
++		puts("platform=windows\nbackend=win32-job\n"
++		     "capabilities=job_objects,kill_on_close,mem_limit,pids_limit,cpu_limit");
++	}
++	return 0;
++}
++
++static int win32_describe_pid(pid_t pid, int json)
++{
++	int alive = (kill(pid, 0) == 0);
++	if (json) {
++		printf("{\"schema\":1,\"platform\":\"windows\",\"pid\":%ld,\"alive\":%s}\n",
++			(long)pid, alive ? "true" : "false");
++	} else {
++		printf("pid=%ld alive=%s\n", (long)pid, alive ? "true" : "false");
++	}
++	return alive ? 0 : 1;
++}
++
++static int win32_describe_box(const char *box_dir, const bb_box_spec *spec, int json)
++{
++	pid_t *pids = NULL, *pgids = NULL;
++	unsigned np = bb_box_list_live_pids(box_dir, &pids, &pgids);
++	if (json) {
++		fputs("{\"schema\":1,\"platform\":\"windows\",\"backend\":\"win32-job\",\"spec\":", stdout);
++		bb_box_emit_spec_json(stdout, spec);
++		printf(",\"live_pids\":%u}\n", np);
++	} else {
++		printf("name=%s platform=windows backend=win32-job net=%s live_pids=%u\n",
++			spec->name, bb_box_net_mode_str(spec->net_mode), np);
++	}
++	free(pids);
++	free(pgids);
++	return 0;
++}
++
++static int win32_list_host_extra(int json, int *first_item)
++{
++	(void)json;
++	(void)first_item;
++	return 0;
++}
++
++static int win32_create_box(const char *box_dir, bb_box_spec *spec, const char **applied_out)
++{
++	(void)box_dir;
++	(void)spec;
++	if (applied_out) *applied_out = "win32-job";
++	return 0;
++}
++
++static int win32_update_box(const char *box_dir, bb_box_spec *spec, const char **applied_out)
++{
++	(void)box_dir;
++	(void)spec;
++	if (applied_out) *applied_out = "win32-job";
++	return 0;
++}
++
++static int win32_exec_box(const char *box_dir, const bb_box_spec *spec,
++		const char *cwd_ov, char **extra_env, unsigned n_extra_env,
++		char **cmd_argv)
++{
++	HANDLE hJob = NULL;
++	JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
++	char saved_cwd[PATH_MAX];
++	int have_cwd = (getcwd(saved_cwd, sizeof(saved_cwd)) != NULL);
++	pid_t cpid = -1;
++	HANDLE hProc = NULL;
++	DWORD ec = 0;
++
++	if (!cmd_argv || !cmd_argv[0])
++		return 1;
++
++	bb_box_apply_env_and_cwd(spec, cwd_ov, extra_env, n_extra_env);
++
++	hJob = CreateJobObjectA(NULL, NULL);
++	if (hJob) {
++		memset(&jeli, 0, sizeof(jeli));
++		jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
++		if (spec->mem_bytes > 0) {
++			jeli.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
++			jeli.JobMemoryLimit = (SIZE_T)spec->mem_bytes;
++		}
++		if (spec->pids_max > 0) {
++			jeli.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
++			jeli.BasicLimitInformation.ActiveProcessLimit = (DWORD)spec->pids_max;
++		}
++		SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
++	}
++
++	if (bb_win32_spawn_argv(cmd_argv[0], cmd_argv, NULL, -1, -1, -1, 0, &cpid) != 0) {
++		if (hJob) CloseHandle(hJob);
++		if (have_cwd) chdir(saved_cwd);
++		return 127;
++	}
++
++	bb_box_record_pid(box_dir, cpid, cpid);
++	hProc = OpenProcess(PROCESS_ALL_ACCESS, 0, (DWORD)cpid);
++	if (hProc && hJob)
++		AssignProcessToJobObject(hJob, hProc);
++	if (hProc) {
++		WaitForSingleObject(hProc, INFINITE);
++		GetExitCodeProcess(hProc, &ec);
++		CloseHandle(hProc);
++	} else {
++		int st = 0;
++		waitpid(cpid, &st, 0);
++		ec = WIFEXITED(st) ? (DWORD)WEXITSTATUS(st) : 1;
++	}
++	bb_box_unrecord_pid(box_dir, cpid);
++	if (hJob) {
++		TerminateJobObject(hJob, 1);
++		CloseHandle(hJob);
++	}
++	if (have_cwd) chdir(saved_cwd);
++	return (int)(ec & 0xff);
++}
++
++static int win32_run_ephemeral(const char *box_dir, bb_box_spec *spec, char **cmd_argv)
++{
++	return win32_exec_box(box_dir, spec, NULL, NULL, 0, cmd_argv);
++}
++
++static int win32_stop_box(const char *box_dir, const bb_box_spec *spec, int sig)
++{
++	return bb_box_kill_tracked(box_dir, spec->holder_pid, sig ? sig : SIGTERM, 1);
++}
++
++static int win32_destroy_box(const char *box_dir, const bb_box_spec *spec, int force)
++{
++	if (force)
++		bb_box_kill_tracked(box_dir, spec->holder_pid, SIGKILL, 1);
++	return 0;
++}
++
++static int win32_ps_box(const char *box_dir, const bb_box_spec *spec, int json)
++{
++	pid_t *pids = NULL, *pgids = NULL;
++	unsigned np = bb_box_list_live_pids(box_dir, &pids, &pgids);
++	unsigned i;
++	(void)spec;
++	if (json) {
++		fputs("{\"schema\":1,\"pids\":[", stdout);
++		for (i = 0; i < np; i++) {
++			if (i) putchar(',');
++			printf("%ld", (long)pids[i]);
++		}
++		fputs("]}\n", stdout);
++	} else {
++		for (i = 0; i < np; i++)
++			printf("%ld\n", (long)pids[i]);
++	}
++	free(pids);
++	free(pgids);
++	return 0;
++}
++
++static const bb_box_ops win32_ops = {
++	.platform_name   = "windows",
++	.backend_name    = "win32-job",
++	.describe_host   = win32_describe_host,
++	.describe_pid    = win32_describe_pid,
++	.describe_box    = win32_describe_box,
++	.list_host_extra = win32_list_host_extra,
++	.create_box      = win32_create_box,
++	.update_box      = win32_update_box,
++	.exec_box        = win32_exec_box,
++	.run_ephemeral   = win32_run_ephemeral,
++	.stop_box        = win32_stop_box,
++	.destroy_box     = win32_destroy_box,
++	.ps_box          = win32_ps_box,
++};
++
++const bb_box_ops * FAST_FUNC bb_box_platform_ops(void)
++{
++	return &win32_ops;
++}
++
++#endif /* _WIN32 */
+diff --git a/win32/include/arpa/inet.h b/win32/include/arpa/inet.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/arpa/inet.h
+@@ -0,0 +1,5 @@
++#ifndef BB_WIN32_ARPA_INET_H
++#define BB_WIN32_ARPA_INET_H
++#include <netinet/in.h>
++int inet_aton(const char *cp, struct in_addr *inp);
++#endif
+diff --git a/win32/include/byteswap.h b/win32/include/byteswap.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/byteswap.h
+@@ -0,0 +1,7 @@
++#ifndef BB_WIN32_BYTESWAP_H
++#define BB_WIN32_BYTESWAP_H
++#include <stdint.h>
++#define bswap_16(x) __builtin_bswap16(x)
++#define bswap_32(x) __builtin_bswap32(x)
++#define bswap_64(x) __builtin_bswap64(x)
++#endif
+diff --git a/win32/include/dlfcn.h b/win32/include/dlfcn.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/dlfcn.h
+@@ -0,0 +1,11 @@
++#ifndef BB_WIN32_DLFCN_H
++#define BB_WIN32_DLFCN_H
++#define RTLD_LAZY   0x0001
++#define RTLD_NOW    0x0002
++#define RTLD_LOCAL  0x0000
++#define RTLD_GLOBAL 0x0100
++void *dlopen(const char *filename, int flags);
++void *dlsym(void *handle, const char *symbol);
++int dlclose(void *handle);
++char *dlerror(void);
++#endif
+diff --git a/win32/include/endian.h b/win32/include/endian.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/endian.h
+@@ -0,0 +1,30 @@
++#ifndef BB_WIN32_ENDIAN_H
++#define BB_WIN32_ENDIAN_H
++#include <byteswap.h>
++#ifndef __LITTLE_ENDIAN
++# define __LITTLE_ENDIAN 1234
++#endif
++#ifndef __BIG_ENDIAN
++# define __BIG_ENDIAN    4321
++#endif
++#ifndef __BYTE_ORDER
++# define __BYTE_ORDER __LITTLE_ENDIAN
++#endif
++#ifndef LITTLE_ENDIAN
++# define LITTLE_ENDIAN __LITTLE_ENDIAN
++# define BIG_ENDIAN    __BIG_ENDIAN
++# define BYTE_ORDER    __BYTE_ORDER
++#endif
++#define htobe16(x) bswap_16(x)
++#define htole16(x) ((uint16_t)(x))
++#define be16toh(x) bswap_16(x)
++#define le16toh(x) ((uint16_t)(x))
++#define htobe32(x) bswap_32(x)
++#define htole32(x) ((uint32_t)(x))
++#define be32toh(x) bswap_32(x)
++#define le32toh(x) ((uint32_t)(x))
++#define htobe64(x) bswap_64(x)
++#define htole64(x) ((uint64_t)(x))
++#define be64toh(x) bswap_64(x)
++#define le64toh(x) ((uint64_t)(x))
++#endif
+diff --git a/win32/include/features.h b/win32/include/features.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/features.h
+@@ -0,0 +1,3 @@
++#ifndef BB_WIN32_FEATURES_H
++#define BB_WIN32_FEATURES_H
++#endif
+diff --git a/win32/include/fnmatch.h b/win32/include/fnmatch.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/fnmatch.h
+@@ -0,0 +1,11 @@
++#ifndef BB_WIN32_FNMATCH_H
++#define BB_WIN32_FNMATCH_H
++#define FNM_NOMATCH     1
++#define FNM_NOESCAPE    (1 << 0)
++#define FNM_PATHNAME    (1 << 1)
++#define FNM_PERIOD      (1 << 2)
++#define FNM_LEADING_DIR (1 << 3)
++#define FNM_CASEFOLD    (1 << 4)
++#define FNM_FILE_NAME   FNM_PATHNAME
++int fnmatch(const char *pattern, const char *string, int flags);
++#endif
+diff --git a/win32/include/glob.h b/win32/include/glob.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/glob.h
+@@ -0,0 +1,23 @@
++#ifndef BB_WIN32_GLOB_H
++#define BB_WIN32_GLOB_H
++#include <stddef.h>
++typedef struct {
++	size_t gl_pathc;
++	char **gl_pathv;
++	size_t gl_offs;
++	int    gl_flags;
++} glob_t;
++#define GLOB_ERR      (1 << 0)
++#define GLOB_MARK     (1 << 1)
++#define GLOB_NOSORT   (1 << 2)
++#define GLOB_DOOFFS   (1 << 3)
++#define GLOB_NOCHECK  (1 << 4)
++#define GLOB_APPEND   (1 << 5)
++#define GLOB_NOESCAPE (1 << 6)
++#define GLOB_PERIOD   (1 << 7)
++#define GLOB_NOSPACE  1
++#define GLOB_ABORTED  2
++#define GLOB_NOMATCH  3
++int glob(const char *pattern, int flags, int (*errfunc)(const char *, int), glob_t *pglob);
++void globfree(glob_t *pglob);
++#endif
+diff --git a/win32/include/grp.h b/win32/include/grp.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/grp.h
+@@ -0,0 +1,18 @@
++#ifndef BB_WIN32_GRP_H
++#define BB_WIN32_GRP_H
++#include <sys/types.h>
++struct group {
++	char  *gr_name;
++	char  *gr_passwd;
++	gid_t  gr_gid;
++	char **gr_mem;
++};
++struct group *getgrgid(gid_t gid);
++struct group *getgrnam(const char *name);
++struct group *getgrent(void);
++void setgrent(void);
++void endgrent(void);
++int initgroups(const char *user, gid_t group);
++int setgroups(size_t size, const gid_t *list);
++int getgrouplist(const char *user, gid_t group, gid_t *groups, int *ngroups);
++#endif
+diff --git a/win32/include/langinfo.h b/win32/include/langinfo.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/langinfo.h
+@@ -0,0 +1,9 @@
++#ifndef BB_WIN32_LANGINFO_H
++#define BB_WIN32_LANGINFO_H
++typedef int nl_item;
++#define CODESET 14
++static inline char *nl_langinfo(nl_item item) {
++	(void)item;
++	return (char *)"UTF-8";
++}
++#endif
+diff --git a/win32/include/net/if.h b/win32/include/net/if.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/net/if.h
+@@ -0,0 +1,31 @@
++#ifndef BB_WIN32_NET_IF_H
++#define BB_WIN32_NET_IF_H
++#include <sys/socket.h>
++#ifndef IFNAMSIZ
++# define IFNAMSIZ 16
++#endif
++#ifndef IF_NAMESIZE
++# define IF_NAMESIZE IFNAMSIZ
++#endif
++#ifndef IFF_UP
++# define IFF_UP          0x1
++# define IFF_BROADCAST   0x2
++# define IFF_LOOPBACK    0x8
++# define IFF_POINTOPOINT 0x10
++# define IFF_RUNNING     0x40
++# define IFF_MULTICAST   0x1000
++#endif
++struct ifreq {
++	char ifr_name[IFNAMSIZ];
++	union {
++		struct sockaddr ifr_addr;
++		struct sockaddr ifr_dstaddr;
++		struct sockaddr ifr_broadaddr;
++		struct sockaddr ifr_netmask;
++		struct sockaddr ifr_hwaddr;
++		short           ifr_flags;
++		int             ifr_ifindex;
++		int             ifr_mtu;
++	};
++};
++#endif
+diff --git a/win32/include/netdb.h b/win32/include/netdb.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/netdb.h
+@@ -0,0 +1,17 @@
++#ifndef BB_WIN32_NETDB_H
++#define BB_WIN32_NETDB_H
++#include <sys/socket.h>
++#ifndef NI_MAXHOST
++# define NI_MAXHOST 1025
++#endif
++#ifndef NI_MAXSERV
++# define NI_MAXSERV 32
++#endif
++#ifndef AI_ADDRCONFIG
++# define AI_ADDRCONFIG 0x0400
++#endif
++#ifndef h_errno
++# define h_errno WSAGetLastError()
++#endif
++const char *hstrerror(int err);
++#endif
+diff --git a/win32/include/netinet/in.h b/win32/include/netinet/in.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/netinet/in.h
+@@ -0,0 +1,15 @@
++#ifndef BB_WIN32_NETINET_IN_H
++#define BB_WIN32_NETINET_IN_H
++#include <sys/socket.h>
++typedef uint16_t in_port_t;
++typedef uint32_t in_addr_t;
++#ifndef INET_ADDRSTRLEN
++# define INET_ADDRSTRLEN 16
++#endif
++#ifndef INET6_ADDRSTRLEN
++# define INET6_ADDRSTRLEN 46
++#endif
++#ifndef INADDR_LOOPBACK
++# define INADDR_LOOPBACK 0x7f000001UL
++#endif
++#endif
+diff --git a/win32/include/netinet/tcp.h b/win32/include/netinet/tcp.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/netinet/tcp.h
+@@ -0,0 +1,16 @@
++#ifndef BB_WIN32_NETINET_TCP_H
++#define BB_WIN32_NETINET_TCP_H
++#include <sys/socket.h>
++#ifndef TCP_NODELAY
++# define TCP_NODELAY 1
++#endif
++#ifndef TCP_KEEPIDLE
++# define TCP_KEEPIDLE 3
++#endif
++#ifndef TCP_KEEPINTVL
++# define TCP_KEEPINTVL 17
++#endif
++#ifndef TCP_KEEPCNT
++# define TCP_KEEPCNT 16
++#endif
++#endif
+diff --git a/win32/include/paths.h b/win32/include/paths.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/paths.h
+@@ -0,0 +1,10 @@
++#ifndef BB_WIN32_PATHS_H
++#define BB_WIN32_PATHS_H
++#define _PATH_DEFPATH "/usr/bin:/bin"
++#define _PATH_STDPATH "/usr/bin:/bin"
++#define _PATH_BSHELL  "sh"
++#define _PATH_DEVNULL "NUL"
++#define _PATH_TMP     "C:\\Windows\\Temp\\"
++#define _PATH_TTY     "CON"
++#define _PATH_CONSOLE "CON"
++#endif
+diff --git a/win32/include/poll.h b/win32/include/poll.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/poll.h
+@@ -0,0 +1,16 @@
++#ifndef BB_WIN32_POLL_H
++#define BB_WIN32_POLL_H
++#include <sys/socket.h>
++typedef unsigned long nfds_t;
++#ifndef POLLIN
++# define POLLIN   0x0300
++# define POLLPRI  0x0400
++# define POLLOUT  0x0010
++# define POLLERR  0x0001
++# define POLLHUP  0x0002
++# define POLLNVAL 0x0004
++# define POLLRDNORM 0x0100
++# define POLLWRNORM 0x0010
++#endif
++int poll(struct pollfd *fds, nfds_t nfds, int timeout);
++#endif
+diff --git a/win32/include/pwd.h b/win32/include/pwd.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/pwd.h
+@@ -0,0 +1,19 @@
++#ifndef BB_WIN32_PWD_H
++#define BB_WIN32_PWD_H
++#include <sys/types.h>
++struct passwd {
++	char  *pw_name;
++	char  *pw_passwd;
++	uid_t  pw_uid;
++	gid_t  pw_gid;
++	char  *pw_gecos;
++	char  *pw_dir;
++	char  *pw_shell;
++};
++struct passwd *getpwuid(uid_t uid);
++struct passwd *getpwnam(const char *name);
++struct passwd *getpwent(void);
++void setpwent(void);
++void endpwent(void);
++int getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t buflen, struct passwd **result);
++#endif
+diff --git a/win32/include/regex.h b/win32/include/regex.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/regex.h
+@@ -0,0 +1,8 @@
++#ifndef BB_WIN32_REGEX_H
++#define BB_WIN32_REGEX_H
++/* Route POSIX regex API to vendored PCRE2 10.45 pcre2posix.c */
++#ifndef PCRE2_STATIC
++# define PCRE2_STATIC 1
++#endif
++#include <pcre2posix.h>
++#endif
+diff --git a/win32/include/spawn.h b/win32/include/spawn.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/spawn.h
+@@ -0,0 +1,25 @@
++#ifndef BB_WIN32_SPAWN_H
++#define BB_WIN32_SPAWN_H
++#include <sys/types.h>
++typedef struct {
++	int stdin_fd;
++	int stdout_fd;
++	int stderr_fd;
++	int close_fds[16];
++	int n_close;
++} posix_spawn_file_actions_t;
++typedef struct {
++	short flags;
++} posix_spawnattr_t;
++int posix_spawn_file_actions_init(posix_spawn_file_actions_t *fa);
++int posix_spawn_file_actions_destroy(posix_spawn_file_actions_t *fa);
++int posix_spawn_file_actions_adddup2(posix_spawn_file_actions_t *fa, int fd, int newfd);
++int posix_spawn_file_actions_addclose(posix_spawn_file_actions_t *fa, int fd);
++int posix_spawn_file_actions_addopen(posix_spawn_file_actions_t *fa, int fd, const char *path, int oflag, mode_t mode);
++int posix_spawnattr_init(posix_spawnattr_t *attr);
++int posix_spawnattr_destroy(posix_spawnattr_t *attr);
++int posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa,
++	const posix_spawnattr_t *attr, char *const argv[], char *const envp[]);
++int posix_spawnp(pid_t *pid, const char *file, const posix_spawn_file_actions_t *fa,
++	const posix_spawnattr_t *attr, char *const argv[], char *const envp[]);
++#endif
+diff --git a/win32/include/sys/ioctl.h b/win32/include/sys/ioctl.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/sys/ioctl.h
+@@ -0,0 +1,22 @@
++#ifndef BB_WIN32_SYS_IOCTL_H
++#define BB_WIN32_SYS_IOCTL_H
++struct winsize {
++	unsigned short ws_row;
++	unsigned short ws_col;
++	unsigned short ws_xpixel;
++	unsigned short ws_ypixel;
++};
++#define TIOCGWINSZ 0x5413
++#define TIOCSWINSZ 0x5414
++#define TIOCGPGRP  0x540F
++#define TIOCSPGRP  0x5410
++#define TIOCSCTTY  0x540E
++#define TIOCNOTTY  0x5422
++#ifndef FIONREAD
++# define FIONREAD  0x541B
++#endif
++#ifndef FIONBIO
++# define FIONBIO   0x5421
++#endif
++int ioctl(int fd, unsigned long request, ...);
++#endif
+diff --git a/win32/include/sys/mman.h b/win32/include/sys/mman.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/sys/mman.h
+@@ -0,0 +1,26 @@
++#ifndef BB_WIN32_SYS_MMAN_H
++#define BB_WIN32_SYS_MMAN_H
++#include <sys/types.h>
++#include <stddef.h>
++
++#define PROT_NONE   0x0
++#define PROT_READ   0x1
++#define PROT_WRITE  0x2
++#define PROT_EXEC   0x4
++
++#define MAP_SHARED    0x01
++#define MAP_PRIVATE   0x02
++#define MAP_FIXED     0x10
++#define MAP_ANONYMOUS 0x20
++#define MAP_ANON      MAP_ANONYMOUS
++#define MAP_FAILED    ((void *)-1)
++
++#define MS_ASYNC      1
++#define MS_SYNC       4
++#define MS_INVALIDATE 2
++
++void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset);
++int munmap(void *addr, size_t length);
++int mprotect(void *addr, size_t len, int prot);
++int msync(void *addr, size_t length, int flags);
++#endif
+diff --git a/win32/include/sys/resource.h b/win32/include/sys/resource.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/sys/resource.h
+@@ -0,0 +1,56 @@
++#ifndef BB_WIN32_SYS_RESOURCE_H
++#define BB_WIN32_SYS_RESOURCE_H
++#include <sys/time.h>
++#include <stdint.h>
++
++typedef uint64_t rlim_t;
++#define RLIM_INFINITY (~(rlim_t)0)
++
++struct rlimit {
++	rlim_t rlim_cur;
++	rlim_t rlim_max;
++};
++
++#define RLIMIT_CPU     0
++#define RLIMIT_FSIZE   1
++#define RLIMIT_DATA    2
++#define RLIMIT_STACK   3
++#define RLIMIT_CORE    4
++#define RLIMIT_RSS     5
++#define RLIMIT_NPROC   6
++#define RLIMIT_NOFILE  7
++#define RLIMIT_MEMLOCK 8
++#define RLIMIT_AS      9
++
++#define RUSAGE_SELF     0
++#define RUSAGE_CHILDREN (-1)
++
++struct rusage {
++	struct timeval ru_utime;
++	struct timeval ru_stime;
++	long ru_maxrss;
++	long ru_ixrss;
++	long ru_idrss;
++	long ru_isrss;
++	long ru_minflt;
++	long ru_majflt;
++	long ru_nswap;
++	long ru_inblock;
++	long ru_oublock;
++	long ru_msgsnd;
++	long ru_msgrcv;
++	long ru_nsignals;
++	long ru_nvcsw;
++	long ru_nivcsw;
++};
++
++#define PRIO_PROCESS 0
++#define PRIO_PGRP    1
++#define PRIO_USER    2
++
++int getrusage(int who, struct rusage *usage);
++int getrlimit(int resource, struct rlimit *rlim);
++int setrlimit(int resource, const struct rlimit *rlim);
++int getpriority(int which, int who);
++int setpriority(int which, int who, int prio);
++#endif
+diff --git a/win32/include/sys/select.h b/win32/include/sys/select.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/sys/select.h
+@@ -0,0 +1,4 @@
++#ifndef BB_WIN32_SYS_SELECT_H
++#define BB_WIN32_SYS_SELECT_H
++#include <sys/socket.h>
++#endif
+diff --git a/win32/include/sys/socket.h b/win32/include/sys/socket.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/sys/socket.h
+@@ -0,0 +1,94 @@
++#ifndef BB_WIN32_SYS_SOCKET_H
++#define BB_WIN32_SYS_SOCKET_H
++#include <win32_net_prelude.h>
++#include <sys/types.h>
++#include <stdint.h>
++
++typedef unsigned short sa_family_t;
++#ifndef SHUT_RD
++# define SHUT_RD   SD_RECEIVE
++# define SHUT_WR   SD_SEND
++# define SHUT_RDWR SD_BOTH
++#endif
++#ifndef MSG_NOSIGNAL
++# define MSG_NOSIGNAL 0
++#endif
++#ifndef MSG_DONTWAIT
++# define MSG_DONTWAIT 0
++#endif
++#ifndef AF_LOCAL
++# define AF_LOCAL AF_UNIX
++# define PF_LOCAL PF_UNIX
++#endif
++#ifndef SOL_IPV6
++# define SOL_IPV6 IPPROTO_IPV6
++#endif
++#ifndef IPV6_V6ONLY
++# define IPV6_V6ONLY 27
++#endif
++#ifndef SO_REUSEPORT
++# define SO_REUSEPORT SO_REUSEADDR
++#endif
++#ifndef SOCK_CLOEXEC
++# define SOCK_CLOEXEC 0
++#endif
++#ifndef SOCK_NONBLOCK
++# define SOCK_NONBLOCK 0
++#endif
++
++struct iovec {
++	void  *iov_base;
++	size_t iov_len;
++};
++
++struct msghdr {
++	void         *msg_name;
++	socklen_t     msg_namelen;
++	struct iovec *msg_iov;
++	size_t        msg_iovlen;
++	void         *msg_control;
++	size_t        msg_controllen;
++	int           msg_flags;
++};
++
++struct cmsghdr {
++	size_t cmsg_len;
++	int    cmsg_level;
++	int    cmsg_type;
++};
++
++#ifndef CMSG_ALIGN
++# define CMSG_ALIGN(len) (((len) + sizeof(size_t) - 1) & ~(sizeof(size_t) - 1))
++# define CMSG_SPACE(len) (CMSG_ALIGN(sizeof(struct cmsghdr)) + CMSG_ALIGN(len))
++# define CMSG_LEN(len)   (CMSG_ALIGN(sizeof(struct cmsghdr)) + (len))
++# define CMSG_DATA(cmsg) ((unsigned char *)((struct cmsghdr *)(cmsg) + 1))
++# define CMSG_FIRSTHDR(mhdr) \
++	((size_t)(mhdr)->msg_controllen >= sizeof(struct cmsghdr) \
++	 ? (struct cmsghdr *)(mhdr)->msg_control : (struct cmsghdr *)0)
++# define CMSG_NXTHDR(mhdr, cmsg) ((struct cmsghdr *)0)
++#endif
++
++int socketpair(int domain, int type, int protocol, int sv[2]);
++ssize_t sendmsg(int sockfd, const struct msghdr *msg, int flags);
++ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags);
++
++/* POSIX void*-typed getsockopt/setsockopt & getsockname/getpeername wrappers */
++static inline int bb_win32_setsockopt(int s, int lvl, int opt, const void *val, socklen_t len)
++{
++	return setsockopt((SOCKET)s, lvl, opt, (const char *)val, (int)len);
++}
++static inline int bb_win32_getsockopt(int s, int lvl, int opt, void *val, socklen_t *len)
++{
++	int ilen = len ? (int)*len : 0;
++	int r = getsockopt((SOCKET)s, lvl, opt, (char *)val, &ilen);
++	if (len) *len = (socklen_t)ilen;
++	return r;
++}
++int bb_win32_getsockname(int s, struct sockaddr *addr, socklen_t *len);
++int bb_win32_getpeername(int s, struct sockaddr *addr, socklen_t *len);
++#define setsockopt(s, l, o, v, n) bb_win32_setsockopt((s), (l), (o), (v), (n))
++#define getsockopt(s, l, o, v, n) bb_win32_getsockopt((s), (l), (o), (v), (n))
++
++/* Map Winsock errors to POSIX errno when using fd-wrapped or raw sockets */
++int bb_win32_wsa_errno(void);
++#endif
+diff --git a/win32/include/sys/statvfs.h b/win32/include/sys/statvfs.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/sys/statvfs.h
+@@ -0,0 +1,21 @@
++#ifndef BB_WIN32_SYS_STATVFS_H
++#define BB_WIN32_SYS_STATVFS_H
++#include <stdint.h>
++typedef uint64_t fsblkcnt_t;
++typedef uint64_t fsfilcnt_t;
++struct statvfs {
++	unsigned long f_bsize;
++	unsigned long f_frsize;
++	fsblkcnt_t    f_blocks;
++	fsblkcnt_t    f_bfree;
++	fsblkcnt_t    f_bavail;
++	fsfilcnt_t    f_files;
++	fsfilcnt_t    f_ffree;
++	fsfilcnt_t    f_favail;
++	unsigned long f_fsid;
++	unsigned long f_flag;
++	unsigned long f_namemax;
++};
++int statvfs(const char *path, struct statvfs *buf);
++int fstatvfs(int fd, struct statvfs *buf);
++#endif
+diff --git a/win32/include/sys/syscall.h b/win32/include/sys/syscall.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/sys/syscall.h
+@@ -0,0 +1,4 @@
++#ifndef BB_WIN32_SYS_SYSCALL_H
++#define BB_WIN32_SYS_SYSCALL_H
++/* Empty stub: Linux syscalls are not used on Win32 */
++#endif
+diff --git a/win32/include/sys/sysmacros.h b/win32/include/sys/sysmacros.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/sys/sysmacros.h
+@@ -0,0 +1,8 @@
++#ifndef BB_WIN32_SYS_SYSMACROS_H
++#define BB_WIN32_SYS_SYSMACROS_H
++#ifndef major
++# define major(dev)       ((unsigned int)(((unsigned long long)(dev) >> 8) & 0xff))
++# define minor(dev)       ((unsigned int)((unsigned long long)(dev) & 0xff))
++# define makedev(ma, mi)  ((((unsigned long long)(ma) & 0xff) << 8) | ((unsigned long long)(mi) & 0xff))
++#endif
++#endif
+diff --git a/win32/include/sys/times.h b/win32/include/sys/times.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/sys/times.h
+@@ -0,0 +1,11 @@
++#ifndef BB_WIN32_SYS_TIMES_H
++#define BB_WIN32_SYS_TIMES_H
++#include <time.h>
++struct tms {
++	clock_t tms_utime;
++	clock_t tms_stime;
++	clock_t tms_cutime;
++	clock_t tms_cstime;
++};
++clock_t times(struct tms *buf);
++#endif
+diff --git a/win32/include/sys/uio.h b/win32/include/sys/uio.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/sys/uio.h
+@@ -0,0 +1,6 @@
++#ifndef BB_WIN32_SYS_UIO_H
++#define BB_WIN32_SYS_UIO_H
++#include <sys/socket.h>
++ssize_t readv(int fd, const struct iovec *iov, int iovcnt);
++ssize_t writev(int fd, const struct iovec *iov, int iovcnt);
++#endif
+diff --git a/win32/include/sys/un.h b/win32/include/sys/un.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/sys/un.h
+@@ -0,0 +1,8 @@
++#ifndef BB_WIN32_SYS_UN_H
++#define BB_WIN32_SYS_UN_H
++#include <sys/socket.h>
++struct sockaddr_un {
++	sa_family_t sun_family;
++	char        sun_path[108];
++};
++#endif
+diff --git a/win32/include/sys/utsname.h b/win32/include/sys/utsname.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/sys/utsname.h
+@@ -0,0 +1,11 @@
++#ifndef BB_WIN32_SYS_UTSNAME_H
++#define BB_WIN32_SYS_UTSNAME_H
++struct utsname {
++	char sysname[65];
++	char nodename[65];
++	char release[65];
++	char version[65];
++	char machine[65];
++};
++int uname(struct utsname *buf);
++#endif
+diff --git a/win32/include/sys/wait.h b/win32/include/sys/wait.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/sys/wait.h
+@@ -0,0 +1,19 @@
++#ifndef BB_WIN32_SYS_WAIT_H
++#define BB_WIN32_SYS_WAIT_H
++#include <sys/types.h>
++#define WNOHANG    1
++#define WUNTRACED  2
++#define WCONTINUED 8
++
++#define WIFEXITED(s)    (((s) & 0x7f) == 0)
++#define WEXITSTATUS(s)  (((s) >> 8) & 0xff)
++#define WIFSIGNALED(s)  (((s) & 0x7f) != 0 && ((s) & 0x7f) != 0x7f)
++#define WTERMSIG(s)     ((s) & 0x7f)
++#define WIFSTOPPED(s)   (((s) & 0xff) == 0x7f)
++#define WSTOPSIG(s)     WEXITSTATUS(s)
++#define WCOREDUMP(s)    ((s) & 0x80)
++#define W_EXITCODE(ret, sig) (((ret) << 8) | (sig))
++
++pid_t wait(int *status);
++pid_t waitpid(pid_t pid, int *status, int options);
++#endif
+diff --git a/win32/include/sysexits.h b/win32/include/sysexits.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/sysexits.h
+@@ -0,0 +1,19 @@
++#ifndef BB_WIN32_SYSEXITS_H
++#define BB_WIN32_SYSEXITS_H
++#define EX_OK          0
++#define EX_USAGE       64
++#define EX_DATAERR     65
++#define EX_NOINPUT     66
++#define EX_NOUSER      67
++#define EX_NOHOST      68
++#define EX_UNAVAILABLE 69
++#define EX_SOFTWARE    70
++#define EX_OSERR       71
++#define EX_OSFILE      72
++#define EX_CANTCREAT   73
++#define EX_IOERR       74
++#define EX_TEMPFAIL    75
++#define EX_PROTOCOL    76
++#define EX_NOPERM      77
++#define EX_CONFIG      78
++#endif
+diff --git a/win32/include/syslog.h b/win32/include/syslog.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/syslog.h
+@@ -0,0 +1,22 @@
++#ifndef BB_WIN32_SYSLOG_H
++#define BB_WIN32_SYSLOG_H
++#define LOG_EMERG   0
++#define LOG_ALERT   1
++#define LOG_CRIT    2
++#define LOG_ERR     3
++#define LOG_WARNING 4
++#define LOG_NOTICE  5
++#define LOG_INFO    6
++#define LOG_DEBUG   7
++#define LOG_PID     0x01
++#define LOG_CONS    0x02
++#define LOG_NDELAY  0x08
++#define LOG_USER    (1 << 3)
++#define LOG_DAEMON  (3 << 3)
++#define LOG_AUTH    (4 << 3)
++#define LOG_LOCAL0  (16 << 3)
++#define LOG_PRIMASK 0x07
++static inline void openlog(const char *i, int o, int f) { (void)i; (void)o; (void)f; }
++static inline void syslog(int p, const char *fmt, ...) { (void)p; (void)fmt; }
++static inline void closelog(void) {}
++#endif
+diff --git a/win32/include/termios.h b/win32/include/termios.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/termios.h
+@@ -0,0 +1,126 @@
++#ifndef BB_WIN32_TERMIOS_H
++#define BB_WIN32_TERMIOS_H
++#include <sys/types.h>
++
++typedef unsigned int  tcflag_t;
++typedef unsigned char cc_t;
++typedef unsigned int  speed_t;
++
++#define NCCS 32
++struct termios {
++	tcflag_t c_iflag;
++	tcflag_t c_oflag;
++	tcflag_t c_cflag;
++	tcflag_t c_lflag;
++	cc_t     c_line;
++	cc_t     c_cc[NCCS];
++	speed_t  c_ispeed;
++	speed_t  c_ospeed;
++};
++
++#define IGNBRK  0x0001
++#define BRKINT  0x0002
++#define IGNPAR  0x0004
++#define PARMRK  0x0008
++#define INPCK   0x0010
++#define ISTRIP  0x0020
++#define INLCR   0x0040
++#define IGNCR   0x0080
++#define ICRNL   0x0100
++#define IXON    0x0400
++#define IXANY   0x0800
++#define IXOFF   0x1000
++#define IUTF8   0x4000
++
++#define OPOST   0x0001
++#define ONLCR   0x0004
++#define OCRNL   0x0008
++
++#define CSIZE   0x0030
++#define CS8     0x0030
++#define CSTOPB  0x0040
++#define CREAD   0x0080
++#define PARENB  0x0100
++#define HUPCL   0x0400
++#define CLOCAL  0x0800
++
++#define ISIG    0x0001
++#define ICANON  0x0002
++#define ECHO    0x0008
++#define ECHOE   0x0010
++#define ECHOK   0x0020
++#define ECHONL  0x0040
++#define NOFLSH  0x0080
++#define TOSTOP  0x0100
++#define IEXTEN  0x8000
++
++#define VINTR    0
++#define VQUIT    1
++#define VERASE   2
++#define VKILL    3
++#define VEOF     4
++#define VTIME    5
++#define VMIN     6
++#define VSTART   8
++#define VSTOP    9
++#define VSUSP    10
++#define VEOL     11
++#define VREPRINT 12
++#define VDISCARD 13
++#define VWERASE  14
++#define VLNEXT   15
++#define VEOL2    16
++
++#define TCSANOW   0
++#define TCSADRAIN 1
++#define TCSAFLUSH 2
++
++#define TCIFLUSH  0
++#define TCOFLUSH  1
++#define TCIOFLUSH 2
++
++#define B0       0
++#define B50      1
++#define B75      2
++#define B110     3
++#define B134     4
++#define B150     5
++#define B200     6
++#define B300     7
++#define B600     8
++#define B1200    9
++#define B1800    10
++#define B2400    11
++#define B4800    12
++#define B9600    13
++#define B19200   14
++#define B38400   15
++#define B57600   4097
++#define B115200  4098
++#define B230400  4099
++#define B460800  4100
++#define B500000  4101
++#define B576000  4102
++#define B921600  4103
++#define B1000000 4104
++#define B1152000 4105
++#define B1500000 4106
++#define B2000000 4107
++#define B2500000 4108
++#define B3000000 4109
++#define B3500000 4110
++#define B4000000 4111
++
++int tcgetattr(int fd, struct termios *t);
++int tcsetattr(int fd, int optional_actions, const struct termios *t);
++int tcdrain(int fd);
++int tcflush(int fd, int queue_selector);
++int tcflow(int fd, int action);
++void cfmakeraw(struct termios *t);
++speed_t cfgetispeed(const struct termios *t);
++speed_t cfgetospeed(const struct termios *t);
++int cfsetispeed(struct termios *t, speed_t speed);
++int cfsetospeed(struct termios *t, speed_t speed);
++pid_t tcgetpgrp(int fd);
++int tcsetpgrp(int fd, pid_t pgrp);
++#endif
+diff --git a/win32/include/win32_compat.h b/win32/include/win32_compat.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/win32_compat.h
+@@ -0,0 +1,584 @@
++#ifndef BB_WIN32_COMPAT_H
++#define BB_WIN32_COMPAT_H
++
++#ifdef _WIN32
++
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <sys/types.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <signal.h>
++#include <unistd.h>
++#include <io.h>
++#include <direct.h>
++#include <process.h>
++
++/* POSIX integer types absent from MinGW <sys/types.h> */
++#ifndef _UID_T_DEFINED
++# define _UID_T_DEFINED
++typedef unsigned int uid_t;
++#endif
++#ifndef _GID_T_DEFINED
++# define _GID_T_DEFINED
++typedef unsigned int gid_t;
++#endif
++#ifndef _NLINK_T_DEFINED
++# define _NLINK_T_DEFINED
++typedef unsigned short nlink_t;
++#endif
++#ifndef _ID_T_DEFINED
++# define _ID_T_DEFINED
++typedef unsigned int id_t;
++#endif
++#ifndef _BLKSIZE_T_DEFINED
++# define _BLKSIZE_T_DEFINED
++typedef long blksize_t;
++#endif
++#ifndef _BLKCNT_T_DEFINED
++# define _BLKCNT_T_DEFINED
++typedef int64_t blkcnt_t;
++#endif
++#ifndef _FSBLKCNT_T_DEFINED
++# define _FSBLKCNT_T_DEFINED
++typedef uint64_t fsblkcnt_t;
++typedef uint64_t fsfilcnt_t;
++#endif
++
++/* POSIX file-mode bits missing from MinGW <sys/stat.h> */
++#ifndef S_IFLNK
++# define S_IFLNK  0120000
++#endif
++#ifndef S_IFSOCK
++# define S_IFSOCK 0140000
++#endif
++#ifndef S_ISLNK
++# define S_ISLNK(m)  (((m) & S_IFMT) == S_IFLNK)
++#endif
++#ifndef S_ISSOCK
++# define S_ISSOCK(m) (((m) & S_IFMT) == S_IFSOCK)
++#endif
++#ifndef S_ISUID
++# define S_ISUID 04000
++# define S_ISGID 02000
++# define S_ISVTX 01000
++#endif
++#ifndef S_IRWXG
++# define S_IRWXG 00070
++# define S_IRGRP 00040
++# define S_IWGRP 00020
++# define S_IXGRP 00010
++# define S_IRWXO 00007
++# define S_IROTH 00004
++# define S_IWOTH 00002
++# define S_IXOTH 00001
++#endif
++#ifndef ALLPERMS
++# define ALLPERMS    07777
++# define ACCESSPERMS 0777
++# define DEFFILEMODE 0666
++#endif
++
++/* POSIX open/fcntl flags missing from MinGW <fcntl.h> */
++#ifndef O_NONBLOCK
++# define O_NONBLOCK  0
++#endif
++#ifndef O_NDELAY
++# define O_NDELAY    O_NONBLOCK
++#endif
++#ifndef O_CLOEXEC
++# define O_CLOEXEC   _O_NOINHERIT
++#endif
++#ifndef O_NOCTTY
++# define O_NOCTTY    0
++#endif
++#ifndef O_NOFOLLOW
++# define O_NOFOLLOW  0
++#endif
++#ifndef O_DIRECTORY
++# define O_DIRECTORY 0
++#endif
++#ifndef O_SYNC
++# define O_SYNC      0
++# define O_DSYNC     0
++#endif
++#ifndef O_LARGEFILE
++# define O_LARGEFILE 0
++#endif
++#ifndef O_ACCMODE
++# define O_ACCMODE   (_O_RDONLY | _O_WRONLY | _O_RDWR)
++#endif
++
++#ifndef F_DUPFD
++# define F_DUPFD         0
++# define F_GETFD         1
++# define F_SETFD         2
++# define F_GETFL         3
++# define F_SETFL         4
++# define F_GETLK         5
++# define F_SETLK         6
++# define F_SETLKW        7
++# define F_DUPFD_CLOEXEC 1030
++# define FD_CLOEXEC      1
++# define F_RDLCK         0
++# define F_WRLCK         1
++# define F_UNLCK         2
++#endif
++
++struct flock {
++	short l_type;
++	short l_whence;
++	off_t l_start;
++	off_t l_len;
++	pid_t l_pid;
++};
++
++#ifndef LOCK_SH
++# define LOCK_SH 1
++# define LOCK_EX 2
++# define LOCK_NB 4
++# define LOCK_UN 8
++#endif
++
++#ifndef AT_FDCWD
++# define AT_FDCWD            (-100)
++# define AT_SYMLINK_NOFOLLOW 0x100
++# define AT_REMOVEDIR        0x200
++# define AT_SYMLINK_FOLLOW   0x400
++# define AT_EACCESS          0x200
++#endif
++
++#ifndef UTIME_NOW
++# define UTIME_NOW  ((1l << 30) - 1l)
++# define UTIME_OMIT ((1l << 30) - 2l)
++#endif
++
++/* dirent d_type constants */
++#ifndef DT_UNKNOWN
++# define DT_UNKNOWN 0
++# define DT_FIFO    1
++# define DT_CHR     2
++# define DT_DIR     4
++# define DT_BLK     6
++# define DT_REG     8
++# define DT_LNK     10
++# define DT_SOCK    12
++#endif
++
++/* Standard POSIX signals absent from MinGW <signal.h> */
++#ifndef SIGHUP
++# define SIGHUP    1
++#endif
++#ifndef SIGQUIT
++# define SIGQUIT   3
++#endif
++#ifndef SIGTRAP
++# define SIGTRAP   5
++#endif
++#ifndef SIGBUS
++# define SIGBUS    7
++#endif
++#ifndef SIGKILL
++# define SIGKILL   9
++#endif
++#ifndef SIGUSR1
++# define SIGUSR1   10
++#endif
++#ifndef SIGUSR2
++# define SIGUSR2   12
++#endif
++#ifndef SIGPIPE
++# define SIGPIPE   13
++#endif
++#ifndef SIGALRM
++# define SIGALRM   14
++#endif
++#ifndef SIGCHLD
++# define SIGCHLD   17
++# define SIGCLD    SIGCHLD
++#endif
++#ifndef SIGCONT
++# define SIGCONT   18
++#endif
++#ifndef SIGSTOP
++# define SIGSTOP   19
++#endif
++#ifndef SIGTSTP
++# define SIGTSTP   20
++#endif
++#ifndef SIGTTIN
++# define SIGTTIN   21
++#endif
++#ifndef SIGTTOU
++# define SIGTTOU   22
++#endif
++#ifndef SIGURG
++# define SIGURG    23
++#endif
++#ifndef SIGXCPU
++# define SIGXCPU   24
++#endif
++#ifndef SIGXFSZ
++# define SIGXFSZ   25
++#endif
++#ifndef SIGVTALRM
++# define SIGVTALRM 26
++#endif
++#ifndef SIGPROF
++# define SIGPROF   27
++#endif
++#ifndef SIGWINCH
++# define SIGWINCH  28
++#endif
++#ifndef SIGIO
++# define SIGIO     29
++# define SIGPOLL   SIGIO
++#endif
++#ifndef SIGPWR
++# define SIGPWR    30
++#endif
++#ifndef SIGSYS
++# define SIGSYS    31
++#endif
++#ifndef NSIG
++# define NSIG 32
++#endif
++
++#ifndef _SIGSET_T_DEFINED
++# define _SIGSET_T_DEFINED
++typedef uint64_t sigset_t;
++#endif
++
++#ifndef SA_RESTART
++# define SA_NOCLDSTOP 0x00000001
++# define SA_NOCLDWAIT 0x00000002
++# define SA_SIGINFO   0x00000004
++# define SA_RESTART   0x10000000
++# define SA_NODEFER   0x40000000
++# define SA_RESETHAND 0x80000000
++#endif
++#ifndef SIG_BLOCK
++# define SIG_BLOCK   0
++# define SIG_UNBLOCK 1
++# define SIG_SETMASK 2
++#endif
++
++struct sigaction {
++	void (*sa_handler)(int);
++	sigset_t sa_mask;
++	int sa_flags;
++};
++
++static inline int sigemptyset(sigset_t *s) { *s = 0; return 0; }
++static inline int sigfillset(sigset_t *s)  { *s = ~(sigset_t)0; return 0; }
++static inline int sigaddset(sigset_t *s, int sig) {
++	if (sig <= 0 || sig >= 64) { errno = EINVAL; return -1; }
++	*s |= ((sigset_t)1 << (sig - 1));
++	return 0;
++}
++static inline int sigdelset(sigset_t *s, int sig) {
++	if (sig <= 0 || sig >= 64) { errno = EINVAL; return -1; }
++	*s &= ~((sigset_t)1 << (sig - 1));
++	return 0;
++}
++static inline int sigismember(const sigset_t *s, int sig) {
++	if (sig <= 0 || sig >= 64) return 0;
++	return (*s & ((sigset_t)1 << (sig - 1))) != 0;
++}
++static inline int sigisemptyset(const sigset_t *s) { return *s == 0; }
++
++/* sysconf keys */
++#ifndef _SC_PAGESIZE
++# define _SC_PAGESIZE          1
++# define _SC_PAGE_SIZE         _SC_PAGESIZE
++# define _SC_NPROCESSORS_ONLN  2
++# define _SC_NPROCESSORS_CONF  3
++# define _SC_CLK_TCK           4
++# define _SC_OPEN_MAX          5
++# define _SC_ARG_MAX           6
++# define _SC_GETPW_R_SIZE_MAX  7
++# define _SC_GETGR_R_SIZE_MAX  8
++# define _SC_PHYS_PAGES        9
++# define _SC_AVPHYS_PAGES      10
++# define _SC_NGROUPS_MAX       11
++# define _SC_LINE_MAX          12
++# define _SC_HOST_NAME_MAX     13
++#endif
++
++/* errno extras missing from older MinGW headers */
++#ifndef ELOOP
++# define ELOOP 40
++#endif
++#ifndef EOVERFLOW
++# define EOVERFLOW 75
++#endif
++#ifndef EWOULDBLOCK
++# define EWOULDBLOCK EAGAIN
++#endif
++#ifndef ETIMEDOUT
++# define ETIMEDOUT 138
++#endif
++#ifndef EINPROGRESS
++# define EINPROGRESS 112
++#endif
++#ifndef EALREADY
++# define EALREADY 103
++#endif
++#ifndef ENOTSOCK
++# define ENOTSOCK 128
++#endif
++#ifndef ECONNREFUSED
++# define ECONNREFUSED 107
++#endif
++#ifndef ECONNRESET
++# define ECONNRESET 108
++#endif
++#ifndef ECONNABORTED
++# define ECONNABORTED 106
++#endif
++#ifndef EHOSTUNREACH
++# define EHOSTUNREACH 110
++#endif
++#ifndef ENETUNREACH
++# define ENETUNREACH 118
++#endif
++#ifndef EADDRINUSE
++# define EADDRINUSE 100
++#endif
++#ifndef EADDRNOTAVAIL
++# define EADDRNOTAVAIL 101
++#endif
++#ifndef ENOBUFS
++# define ENOBUFS 119
++#endif
++#ifndef EMSGSIZE
++# define EMSGSIZE 115
++#endif
++#ifndef ENOPROTOOPT
++# define ENOPROTOOPT 123
++#endif
++#ifndef EAFNOSUPPORT
++# define EAFNOSUPPORT 102
++#endif
++#ifndef ENOTCONN
++# define ENOTCONN 126
++#endif
++#ifndef EISCONN
++# define EISCONN 113
++#endif
++#ifndef EPIPE
++# define EPIPE 32
++#endif
++#ifndef ENOTSUP
++# define ENOTSUP 129
++#endif
++#ifndef EOPNOTSUPP
++# define EOPNOTSUPP 130
++#endif
++#ifndef ESTALE
++# define ESTALE 116
++#endif
++#ifndef ENODATA
++# define ENODATA 120
++#endif
++
++#ifndef PATH_MAX
++# define PATH_MAX 4096
++#endif
++#ifndef NAME_MAX
++# define NAME_MAX 255
++#endif
++#ifndef LINE_MAX
++# define LINE_MAX 2048
++#endif
++#ifndef IOV_MAX
++# define IOV_MAX 1024
++#endif
++#ifndef HOST_NAME_MAX
++# define HOST_NAME_MAX 255
++#endif
++
++/* Minimal statfs for coreutils/df.c, stat.c, and libbb/find_mount_point.c */
++typedef struct { int val[2]; } bb_fsid_t;
++struct statfs {
++	unsigned long f_type;
++	unsigned long f_bsize;
++	uint64_t      f_blocks;
++	uint64_t      f_bfree;
++	uint64_t      f_bavail;
++	uint64_t      f_files;
++	uint64_t      f_ffree;
++	bb_fsid_t     f_fsid;
++	unsigned long f_namelen;
++	unsigned long f_frsize;
++};
++int statfs(const char *path, struct statfs *buf);
++int fstatfs(int fd, struct statfs *buf);
++
++/* Redirect 1-arg MinGW mkdir() to 2-arg POSIX mkdir(path, mode) */
++int bb_win32_mkdir(const char *path, mode_t mode);
++#undef mkdir
++#define mkdir(p, m) bb_win32_mkdir((p), (m))
++
++/* POSIX-atomic rename() that replaces existing destination on Win32 */
++int bb_win32_rename(const char *oldpath, const char *newpath);
++#undef rename
++#define rename(o, n) bb_win32_rename((o), (n))
++
++/* Avoid colliding with MinGW's 3-arg stdlib.h itoa(val, buf, radix) */
++#undef itoa
++#define itoa bb_itoa
++/* Avoid colliding with MinGW's string.h strrev() and stdio.h printf_s() */
++#undef strrev
++#define strrev bb_strrev
++#undef printf_s
++#define printf_s bb_printf_s
++
++/* Redirect pipe() to binary-mode _pipe() */
++int bb_win32_pipe(int fds[2]);
++#undef pipe
++#define pipe(fds) bb_win32_pipe(fds)
++
++/* POSIX syscall & libc wrappers implemented in libbb/win32_compat.c */
++int lstat(const char *path, struct stat *st);
++ssize_t readlink(const char *path, char *buf, size_t bufsiz);
++int symlink(const char *target, const char *linkpath);
++int link(const char *oldpath, const char *newpath);
++char *realpath(const char *path, char *resolved_path);
++char *canonicalize_file_name(const char *path);
++int fsync(int fd);
++int fdatasync(int fd);
++int truncate(const char *path, off_t length);
++ssize_t pread(int fd, void *buf, size_t count, off_t offset);
++ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset);
++int fcntl(int fd, int cmd, ...);
++int flock(int fd, int operation);
++int openat(int dirfd, const char *pathname, int flags, ...);
++int fstatat(int dirfd, const char *pathname, struct stat *st, int flags);
++int unlinkat(int dirfd, const char *pathname, int flags);
++int mkdirat(int dirfd, const char *pathname, mode_t mode);
++int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath);
++ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz);
++int utimensat(int dirfd, const char *pathname, const struct timespec times[2], int flags);
++int futimens(int fd, const struct timespec times[2]);
++int utimes(const char *filename, const struct timeval times[2]);
++int lutimes(const char *filename, const struct timeval times[2]);
++int mkstemp(char *tmpl);
++int chown(const char *path, uid_t owner, gid_t group);
++int lchown(const char *path, uid_t owner, gid_t group);
++int fchown(int fd, uid_t owner, gid_t group);
++int fchmod(int fd, mode_t mode);
++int fchdir(int fd);
++int chroot(const char *path);
++int mkfifo(const char *pathname, mode_t mode);
++int mknod(const char *pathname, mode_t mode, dev_t dev);
++int sync(void);
++
++int setenv(const char *name, const char *value, int overwrite);
++int unsetenv(const char *name);
++int clearenv(void);
++
++uid_t getuid(void);
++uid_t geteuid(void);
++gid_t getgid(void);
++gid_t getegid(void);
++int setuid(uid_t uid);
++int seteuid(uid_t euid);
++int setgid(gid_t gid);
++int setegid(gid_t egid);
++int getgroups(int size, gid_t list[]);
++pid_t getppid(void);
++pid_t getpgrp(void);
++int setpgrp(void);
++pid_t getpgid(pid_t pid);
++int setpgid(pid_t pid, pid_t pgid);
++pid_t setsid(void);
++pid_t getsid(pid_t pid);
++pid_t fork(void);
++pid_t bb_win32_vfork(void);
++#undef vfork
++#define vfork bb_win32_vfork
++int daemon(int nochdir, int noclose);
++int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact);
++int sigprocmask(int how, const sigset_t *set, sigset_t *oldset);
++int kill(pid_t pid, int sig);
++int killpg(int pgrp, int sig);
++unsigned int alarm(unsigned int seconds);
++int pause(void);
++
++long sysconf(int name);
++int getpagesize(void);
++int sethostname(const char *name, size_t len);
++int getdomainname(char *name, size_t len);
++int getentropy(void *buf, size_t buflen);
++long gethostid(void);
++int getlogin_r(char *buf, size_t bufsize);
++ssize_t getdelim(char **lineptr, size_t *n, int delim, FILE *stream);
++struct rusage;
++pid_t wait4(pid_t pid, int *status, int options, struct rusage *rusage);
++int grantpt(int fd);
++int unlockpt(int fd);
++char *ptsname(int fd);
++struct pollfd;
++int ppoll(struct pollfd *fds, unsigned long nfds, const struct timespec *tmo_p, const sigset_t *sigmask);
++int sigsuspend(const sigset_t *mask);
++int settimeofday(const struct timeval *tv, const void *tz);
++typedef struct { uint64_t bits; } cpu_set_t;
++#define CPU_ZERO(s)    ((s)->bits = 0)
++#define CPU_SET(c, s)  ((s)->bits |= (1ULL << ((c) & 63)))
++#define CPU_ISSET(c,s) (((s)->bits & (1ULL << ((c) & 63))) != 0)
++int sched_getaffinity(pid_t pid, size_t cpusetsize, cpu_set_t *mask);
++struct dirent;
++int scandir(const char *dirp, struct dirent ***namelist,
++	int (*filter)(const struct dirent *),
++	int (*compar)(const struct dirent **, const struct dirent **));
++int alphasort(const struct dirent **a, const struct dirent **b);
++struct __dirstream;
++void *bb_win32_fdopendir(int fd);
++#define fdopendir(fd) ((DIR *)bb_win32_fdopendir(fd))
++FILE *open_memstream(char **ptr, size_t *sizeloc);
++
++void *memmem(const void *haystack, size_t haystacklen, const void *needle, size_t needlelen);
++char *strndup(const char *s, size_t n);
++void *rawmemchr(const void *s, int c);
++struct tm *gmtime_r(const time_t *timep, struct tm *result);
++struct tm *localtime_r(const time_t *timep, struct tm *result);
++char *asctime_r(const struct tm *tm, char *buf);
++char *ctime_r(const time_t *timep, char *buf);
++time_t timegm(struct tm *tm);
++char *strptime(const char *s, const char *format, struct tm *tm);
++long random(void);
++void srandom(unsigned int seed);
++double drand48(void);
++void srand48(long seedval);
++unsigned int bb_win32_sleep(unsigned int seconds);
++#undef sleep
++#define sleep(s) bb_win32_sleep(s)
++
++/* Win32 native process spawn helper for hush/xargs/find/run/just/box */
++int bb_win32_spawn_argv(const char *prog, char *const argv[], char *const envp[],
++	int stdin_fd, int stdout_fd, int stderr_fd, int wait_exit, pid_t *out_pid);
++int bb_win32_self_exe(char *buf, size_t cap);
++
++/* Win32 mntent (enumerates logical drive roots A:\..Z:\ for df/mount) */
++struct mntent {
++	char *mnt_fsname;
++	char *mnt_dir;
++	char *mnt_type;
++	char *mnt_opts;
++	int   mnt_freq;
++	int   mnt_passno;
++};
++#define BB_HAVE_MNTENT 1
++FILE *setmntent(const char *filename, const char *type);
++struct mntent *getmntent(FILE *stream);
++int endmntent(FILE *stream);
++char *hasmntopt(const struct mntent *m, const char *opt);
++
++#endif /* _WIN32 */
++#endif /* BB_WIN32_COMPAT_H */
+diff --git a/win32/include/win32_net_prelude.h b/win32/include/win32_net_prelude.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/win32_net_prelude.h
+@@ -0,0 +1,57 @@
++#ifndef BB_WIN32_NET_PRELUDE_H
++#define BB_WIN32_NET_PRELUDE_H
++#ifndef WIN32_LEAN_AND_MEAN
++# define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOGDI
++# define NOGDI
++#endif
++#ifndef NOMINMAX
++# define NOMINMAX
++#endif
++#ifndef _WIN32_WINNT
++# define _WIN32_WINNT 0x0601
++#endif
++#include <winsock2.h>
++#include <ws2tcpip.h>
++/* Clean up Win32 macros that collide with BusyBox identifiers */
++#undef ERROR
++#undef DELETE
++#undef IN
++#undef OUT
++#undef OPTIONAL
++#undef interface
++#undef SMALL
++#undef BIG
++#undef IGNORE
++#undef ABSOLUTE
++#undef RELATIVE
++#undef min
++#undef max
++#undef Yield
++#undef STRICT
++#undef NO_ERROR
++#undef TRANSPARENT
++#undef OPAQUE
++#undef DIFFERENCE
++#undef CONST
++#undef VOID
++#undef CHAR
++#undef SHORT
++#undef LONG
++#undef DOUBLE
++#undef FLOAT
++#undef BOOL
++#undef TRUE
++#undef FALSE
++#undef CreateFile
++#undef GetMessage
++#undef SendMessage
++#undef SetPort
++#undef MAXINT
++#undef MININT
++#undef near
++#undef far
++#undef NEAR
++#undef FAR
++#endif

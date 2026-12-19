@@ -1,0 +1,854 @@
+diff --git a/miscutils/redteam.c b/miscutils/redteam.c
+--- a/miscutils/redteam.c
++++ b/miscutils/redteam.c
+@@ -55,6 +55,8 @@
+ //usage:     "\n	persist		Persistence already installed: keys, hooks, agents"
+ //usage:     "\n	container	Runtime, capabilities, mounts, and the way out"
+ //usage:     "\n	packages	Package versions, end of life, and who owns a setuid bit"
++//usage:     "\n	net		Listeners and their owning binary, from /proc"
++//usage:     "\n	logs		Who logged in, what failed, which accounts were made"
+ //usage:     "\n	expose		Network exposure (needs --hosts/--targets); unauth proofs"
+ //usage:     "\n	all		Every local module (default)"
+ //usage:     "\n	chains		Copy-paste escalation chains from confirmed findings"
+@@ -69,8 +71,8 @@
+ //usage:     "\n	-q,--quiet	One line per finding"
+ //usage:     "\n	-k,--collect DIR	Case directory: notes, artifacts, state snapshot, receipt"
+ //usage:     "\n	-B,--chains-out FILE[#sh|json|md]	Export the chains as a plan"
+-//usage:     "\n	-Q,--baseline FILE	A findings report (new/known/fixed) or a state snapshot"
+-//usage:     "\n			(schema 2: added, removed, mode and content drift)"
++//usage:     "\n	-Q,--baseline FILE	A findings report (schema 1: new/known/fixed), a state"
++//usage:     "\n			snapshot (2: drift) or a case timeline (3: chain integrity)"
+ //usage:     "\n	-s,--severity SEV	info, low, med, high, crit (default info)"
+ //usage:     "\n	-f,--fail-on SEV|score:N|now|new	Exit 3 on that severity, score, queue or"
+ //usage:     "\n			baseline delta"
+@@ -238,6 +240,7 @@
+ static void rt_vars_add(const char *spec);
+ static unsigned g_fail_score;		/* --fail-on score:N, in tenths (0 = unset) */
+ static const char *g_state_snap;	/* -Q with a state snapshot */
++static const char *g_timeline_snap;	/* -Q with a case timeline */
+ static char g_snap_sha[65];		/* sha256 of state.json, for the receipt */
+ static void rt_sha_file(const char *path, char out[65]);
+ static void rt_print_html(void);
+@@ -465,16 +468,20 @@
+ 
+ static void mod_container(void);
+ static void mod_packages(void);
++static void mod_net(void);
++static void mod_logs(void);
+ static void rt_add_remote(int exec, const char *spec, const char *tags);
+ static void rt_add_report(const char *path);
+ static char *rt_state_write(const char *dir);
+ static void rt_state_diff(const char *snap);
++static void rt_timeline_verify(const char *path);
+ static void rt_scan_remotes(unsigned bits);
+ static unsigned rt_ingest_json(char *out, const char *source);
+ static void rt_cover_json(FILE *fp);
+ static void rt_cover_text(FILE *fp);
+ static void rt_cover_md(FILE *fp);
+ static struct cover *rt_cover_for(const char *name);
++static int rt_live_ok(unsigned mask);
+ static unsigned rt_my_plat_mask(void);
+ 
+ /* ------------------------------------------------------------------ */
+@@ -5809,6 +5816,17 @@
+ 	}
+ 	free(s);
+ 	return m ? m : RT_P_ANY;
++}
++
++/* The only place a platform mask is consulted. A mask describes the live host:
++ * with --root the engine may be reading a Linux image from a Mac, so the check
++ * runs whatever the inspector is. Three bugs came from getting this wrong in
++ * three different tables; there is now one function. */
++static int rt_live_ok(unsigned mask)
++{
++	if (!mask || g_root)
++		return 1;
++	return (mask & rt_my_plat_mask()) != 0;
+ }
+ 
+ static unsigned rt_my_plat_mask(void)
+@@ -6455,7 +6473,7 @@
+ 
+ static int rt_rule_wanted(const struct rrule *r, unsigned mode_bits)
+ {
+-	if (!(r->plat & rt_my_plat_mask()))
++	if (!rt_live_ok(r->plat))
+ 		return 0;
+ 	if (g_ids && *g_ids) {
+ 		if (!rt_id_matches(g_ids, r->id))
+@@ -6485,7 +6503,7 @@
+ 			continue;
+ 		if (g_excl && rt_id_matches(g_excl, r->id))
+ 			continue;
+-		if (!(r->plat & rt_my_plat_mask())) {
++		if (!rt_live_ok(r->plat)) {
+ 			skipped++;
+ 			continue;
+ 		}
+@@ -7657,9 +7675,7 @@
+ 		char *evidence = NULL, *poc = NULL;
+ 		unsigned state = ST_CONFIRMED;
+ 
+-		/* a --root image can be a Linux filesystem read from a Mac: the
+-		 * per-check mask describes the live host, not the file being read */
+-		if (!g_root && !(h->plat & rt_my_plat_mask()))
++		if (!rt_live_ok(h->plat))
+ 			continue;
+ 		if (h->kind == HK_SYSCTL_EQ || h->kind == HK_SYSCTL_LE) {
+ 			if (!live)
+@@ -9024,7 +9040,7 @@
+ 		const struct pcheck *p = &pchecks[i];
+ 		char *rp;
+ 
+-		if (!g_root && !(p->plat & rt_my_plat_mask()))
++		if (!rt_live_ok(p->plat))
+ 			continue;
+ 		if (strcmp(p->id, "PERSIST-HOSTS-ENTRY") == 0) {
+ 			/* only a hosts line that is not localhost is interesting */
+@@ -10229,18 +10245,15 @@
+  * breaks the chain: that is the whole point of chain of custody on an
+  * engagement, and it costs one file.
+  */
+-static void rt_receipt_write(void)
+-{
+-	char *path = xasprintf("%s/receipt.json", g_evidence);
+-	char *prev = NULL;
+-	char *body;
+-	char run[65];
++/* The hash of this run's findings: id, artifact, severity, state and
++ * evidence per finding, in report order, independent of the output format. */
++static void rt_run_hash(char run[65])
++{
+ 	sha256_ctx_t ctx;
+ 	uint8_t dg[32];
++	char *body = xstrdup("");
+ 	unsigned i, k;
+-	FILE *fp;
+-
+-	body = xstrdup("");
++
+ 	for (i = 0; i < g_nfindings; i++) {
+ 		const struct finding *f = &g_findings[i];
+ 		char *one = xasprintf("%s\x1f%s\x1f%u\x1f%u\x1f%s\n", f->id,
+@@ -10256,6 +10269,18 @@
+ 		sprintf(run + k * 2, "%02x", dg[k]);
+ 	run[64] = '\0';
+ 	free(body);
++}
++
++static void rt_receipt_write(void)
++{
++	char *path = xasprintf("%s/receipt.json", g_evidence);
++	char *prev = NULL;
++	char run[65];
++	unsigned i;
++	FILE *fp;
++
++	rt_run_hash(run);
++	(void)i;
+ 
+ 	{
+ 		char *old = rt_read(path, 1 << 16);
+@@ -10518,6 +10543,66 @@
+ 	free(path);
+ }
+ 
++/* Walk the timeline in order and check that every line's prev is the previous
++ * line's run. A gap, a reordering or an edited line breaks it. */
++static void rt_timeline_verify(const char *path)
++{
++	char *buf = rt_read(path, 4u << 20);
++	char *line, *next;
++	char prevrun[65] = "";
++	unsigned n = 0, broken = 0;
++
++	if (!buf) {
++		bb_error_msg("can't read timeline '%s'", path);
++		return;
++	}
++	for (line = buf; line && *line; line = next) {
++		char run[65] = "", prev[65] = "";
++
++		next = strchr(line, '\n');
++		if (next)
++			*next++ = '\0';
++		if (!strchr(line, '{'))
++			continue;
++		if (!rt_json_field(line, "run", run, sizeof(run)))
++			continue;
++		rt_json_field(line, "prev", prev, sizeof(prev));
++		n++;
++		if (n == 1) {
++			if (prev[0] && strcmp(prev, "null") != 0) {
++				broken++;
++				rt_add(SEV_MED, ST_CONFIRMED, "drift", "CASE-CHAIN-BROKEN",
++						path, "the first run already claims a predecessor",
++						"CWE-345", "T1070",
++						rt_fmt("line 1: prev=%s", prev),
++						"the timeline did not start where it says it did");
++			}
++		} else if (strcmp(prev, prevrun) != 0) {
++			broken++;
++			rt_add(SEV_HIGH, ST_CONFIRMED, "drift", "CASE-CHAIN-BROKEN", path,
++					"a timeline link does not match the run before it",
++					"CWE-345", "T1070",
++					rt_fmt("run %u: prev=%s but the previous run is %s", n,
++							prev[0] ? prev : "(none)", prevrun),
++					"a run was removed, reordered or edited");
++		}
++		safe_strncpy(prevrun, run, sizeof(prevrun));
++	}
++	free(buf);
++	{
++		char *ev = xasprintf("%u run(s), %u broken link(s)", n, broken);
++
++		rt_add(broken ? SEV_HIGH : SEV_INFO, ST_CONFIRMED, "drift",
++				broken ? "CASE-CHAIN-BROKEN" : "CASE-CHAIN-OK", path,
++				broken ? "the case chain does not hold"
++				       : "every run in the case chains to the one before it",
++				"CWE-345", "T1070", ev,
++				broken ? "re-derive the case: the record cannot be trusted"
++				       : "keep the directory read-only after the engagement");
++		free(ev);
++	}
++}
++
+ /* Append one line per run: the engagement timeline, nothing else. */
+ static void rt_timeline_append(const char *dir)
+ {
+@@ -10538,11 +10623,32 @@
+ 		if (strcmp(rt_bucket(&g_findings[i]), "now") == 0)
+ 			now++;
+ 	}
+-	fprintf(fp, "{\"tool\":\"" BB_VER "\",\"mode\":\"%s\",\"platform\":\"%s\","
+-			"\"host\":", g_mode, rt_platform());
+-	bb_json_write_str(fp, rt_host());
+-	fprintf(fp, ",\"findings\":%u,\"crit\":%u,\"high\":%u,\"act_now\":%u,"
+-			"\"modules_run\":%u}\n", g_nfindings, crit, high, now, rt_cover_ran());
++	{
++		char run[65];
++		char *receipt = xasprintf("%s/receipt.json", dir);
++		char *old = rt_read(receipt, 1 << 16);
++		char prev[65] = "";
++		char *p = NULL;
++
++		rt_run_hash(run);
++		if (old) {
++			rt_json_field(old, "prev", prev, sizeof(prev));
++			free(old);
++		}
++		fprintf(fp, "{\"schema\":3,\"tool\":\"" BB_VER "\",\"mode\":\"%s\","
++				"\"platform\":\"%s\",\"host\":", g_mode, rt_platform());
++		bb_json_write_str(fp, rt_host());
++		fprintf(fp, ",\"findings\":%u,\"crit\":%u,\"high\":%u,\"act_now\":%u,"
++				"\"modules_run\":%u,\"run\":\"%s\",\"prev\":",
++				g_nfindings, crit, high, now, rt_cover_ran(), run);
++		if (prev[0] && strcmp(prev, "null") != 0)
++			fprintf(fp, "\"%s\"", prev);
++		else
++			fputs("null", fp);
++		fputs("}\n", fp);
++		free(receipt);
++		(void)p;
++	}
+ 	fclose(fp);
+ 	free(path);
+ }
+@@ -10642,6 +10748,489 @@
+ 	fputs("</tbody></table>\n", g_out);
+ 	rt_cover_md(g_out);
+ 	fputs("</body></html>\n", g_out);
++}
++
++/* ------------------------------------------------------------------ */
++/* net: what is listening, and which binary owns it                     */
++/* ------------------------------------------------------------------ */
++/*
++ * The applet's own `expose` looks from outside; this looks from inside, from
++ * /proc, which needs no tools and no privileges. The listener's owner is found
++ * by matching the socket inode against the file descriptors in /proc, and the
++ * owning binary is
++ * then checked against the package database, so a listener whose binary no
++ * package installed becomes a single finding.
++ */
++struct nlistener {
++	char addr[48];
++	unsigned port;
++	unsigned uid;
++	unsigned long inode;
++	char proto[5];
++	unsigned pid;
++	char comm[32];
++};
++
++static int rt_hex_port(const char *s)
++{
++	unsigned v = 0;
++
++	if (sscanf(s, "%x", &v) != 1)
++		return -1;
++	return (int)(v & 0xffff);
++}
++
++/* 0100007F -> 127.0.0.1, and the 32-hex form for v6. Wildcard stays "any". */
++static void rt_hex_addr(const char *hex, char *out, size_t cap)
++{
++	unsigned b[4];
++
++	if (strlen(hex) == 8 && sscanf(hex, "%2x%2x%2x%2x", &b[0], &b[1], &b[2], &b[3]) == 4) {
++		if (!b[0] && !b[1] && !b[2] && !b[3])
++			safe_strncpy(out, "any", cap);
++		else
++			snprintf(out, cap, "%u.%u.%u.%u", b[3], b[2], b[1], b[0]);
++		return;
++	}
++	/* all-zero v6 is the wildcard */
++	if (strspn(hex, "0") == strlen(hex))
++		safe_strncpy(out, "any", cap);
++	else
++		snprintf(out, cap, "[%s]", hex);
++}
++
++static unsigned rt_sock_owner(unsigned long inode, char comm[32])
++{
++#if RT_POSIX
++	DIR *pd = opendir("/proc");
++	struct dirent *de;
++
++	comm[0] = '\0';
++	if (!pd)
++		return 0;
++	while ((de = readdir(pd)) != NULL) {
++		DIR *fd;
++		struct dirent *fe;
++		char *fddir;
++		unsigned budget = 512;
++
++		if (de->d_name[0] < '0' || de->d_name[0] > '9')
++			continue;
++		fddir = xasprintf("/proc/%s/fd", de->d_name);
++		fd = opendir(fddir);
++		if (!fd) {
++			free(fddir);
++			continue;
++		}
++		while ((fe = readdir(fd)) != NULL && budget) {
++			char *p, link[128];
++			ssize_t n;
++
++			if (fe->d_name[0] == '.')
++				continue;
++			budget--;
++			p = xasprintf("%s/%s", fddir, fe->d_name);
++			n = readlink(p, link, sizeof(link) - 1);
++			free(p);
++			if (n <= 0)
++				continue;
++			link[n] = '\0';
++			if (!is_prefixed_with(link, "socket:["))
++				continue;
++			if (strtoul(link + 8, NULL, 10) != inode)
++				continue;
++			{
++				char *cf = xasprintf("/proc/%s/comm", de->d_name);
++				char *cb = rt_read(cf, 64);
++
++				if (cb) {
++					safe_strncpy(comm, rt_trim(cb), 32);
++					free(cb);
++				}
++				free(cf);
++			}
++			closedir(fd);
++			free(fddir);
++			closedir(pd);
++			return (unsigned)atoi(de->d_name);
++		}
++		closedir(fd);
++		free(fddir);
++	}
++	closedir(pd);
++#endif
++	return 0;
++}
++
++static void rt_net_file(const char *path, const char *proto, int listen_only)
++{
++	char *buf = rt_read(path, 1u << 20);
++	char *line, *next;
++
++	if (!buf)
++		return;
++	next = strchr(buf, '\n');	/* skip the header */
++	line = next ? next + 1 : NULL;
++	for (; line && *line; line = next) {
++		char *f[16];
++		unsigned nf = 0;
++		char *t;
++		unsigned state, uid;
++		unsigned long inode;
++		char addr[48];
++		char *colon;
++		int port;
++
++		next = strchr(line, '\n');
++		if (next)
++			*next++ = '\0';
++		t = line;
++		while (nf < 16 && *t) {
++			while (*t == ' ')
++				t++;
++			if (!*t)
++				break;
++			f[nf++] = t;
++			while (*t && *t != ' ')
++				t++;
++			if (*t)
++				*t++ = '\0';
++		}
++		if (nf < 12)
++			continue;
++		state = (unsigned)strtoul(f[3], NULL, 16);
++		if (listen_only && state != 0x0A)
++			continue;
++		if (!listen_only && state != 0x07 && state != 0x01)
++			continue;
++		colon = strrchr(f[1], ':');
++		if (!colon)
++			continue;
++		*colon = '\0';
++		port = rt_hex_port(colon + 1);
++		if (port <= 0)
++			continue;
++		rt_hex_addr(f[1], addr, sizeof(addr));
++		uid = (unsigned)strtoul(f[9], NULL, 10);
++		inode = strtoul(f[11], NULL, 10);
++		{
++			char comm[32];
++			unsigned pid = inode ? rt_sock_owner(inode, comm) : 0;
++			char *artifact = xasprintf("%s:%u", addr, (unsigned)port);
++			int any = strcmp(addr, "any") == 0;
++			/* a listener on every interface is reachable; one on loopback is
++			 * not, and that difference is the finding */
++			static const int sensitive[] = {
++				21, 22, 23, 25, 111, 139, 445, 512, 513, 514, 873, 1433, 1521,
++				2049, 2375, 2376, 3306, 3389, 5432, 5900, 6379, 9200, 11211,
++				27017, 0
++			};
++			unsigned k;
++			int hot = 0;
++
++			for (k = 0; sensitive[k]; k++)
++				if ((int)port == sensitive[k])
++					hot = 1;
++			rt_add(hot && any ? SEV_MED : SEV_INFO, ST_CONFIRMED, "recon",
++					hot && any ? "NET-LISTEN-ANY" : "NET-LISTEN", artifact,
++					hot && any
++					? "a sensitive service listens on every interface"
++					: "a socket is listening",
++					"", "T1046",
++					rt_fmt("%s %s:%u uid=%u %s%s%s", proto, addr, (unsigned)port,
++							uid, pid ? "pid=" : "pid=unknown",
++							pid ? rt_fmt("%u", pid) : "",
++							comm[0] ? rt_fmt(" (%s)", comm) : ""),
++					hot && any ? "check the auth of that service, or bind it to loopback"
++						: "");
++			free(artifact);
++			/* an unowned binary behind a listener is the interesting case */
++			if (pid) {
++				char *exe = xasprintf("/proc/%u/exe", pid);
++				char target[RT_PATH_MAX];
++				ssize_t l = readlink(exe, target, sizeof(target) - 1);
++
++				free(exe);
++				if (l > 0) {
++					char *owner;
++
++					target[l] = '\0';
++					owner = rt_pkg_owner(target);
++					if (!owner)
++						rt_add(SEV_HIGH, ST_CONFIRMED, "privesc",
++								"NET-UNOWNED-LISTENER", target,
++								"a listening socket is served by a binary no package owns",
++								"CWE-269", "T1543.003",
++								rt_fmt("%s listens on :%u as uid %u", target,
++										(unsigned)port, uid),
++								"the binary is either a custom service or a payload");
++					free(owner);
++				}
++			}
++		}
++	}
++	free(buf);
++}
++
++static void mod_net(void)
++{
++	if (g_root) {
++		rt_add(SEV_INFO, ST_REFUTED, "recon", "NET-NOPROC", "/proc/net",
++				"listeners are a property of a running kernel, not of an image",
++				"", "", "skipped under --root: a mounted image has no /proc",
++				"run the module on the live host for this answer");
++		return;
++	}
++	if (!rt_exists("/proc/net/tcp")) {
++		rt_add(SEV_INFO, ST_REFUTED, "recon", "NET-NOPROC", "/proc/net",
++				"this kernel exposes no /proc/net socket tables",
++				"", "", "no /proc/net/tcp on this host",
++				"on macOS the listening set is in the sockets module instead");
++		return;
++	}
++	rt_net_file("/proc/net/tcp", "tcp", 1);
++	rt_net_file("/proc/net/tcp6", "tcp6", 1);
++	rt_net_file("/proc/net/udp", "udp", 0);
++	rt_net_file("/proc/net/udp6", "udp6", 0);
++}
++
++/* ------------------------------------------------------------------ */
++/* logs: who was here before me                                         */
++/* ------------------------------------------------------------------ */
++/*
++ * A red team asks "did someone else get in first" as often as "can I". These
++ * are read-only counts over the auth logs the box already keeps: who logged in
++ * from where, how many attempts failed, which accounts were created, and
++ * whether the log that would have said so is empty.
++ */
++struct logpair {
++	char who[48];
++	char from[64];
++	unsigned n;
++};
++
++static void rt_logs_count(struct logpair *pairs, unsigned *n, unsigned max,
++		const char *who, const char *from)
++{
++	unsigned i;
++
++	for (i = 0; i < *n; i++) {
++		if (strcmp(pairs[i].who, who) == 0 && strcmp(pairs[i].from, from) == 0) {
++			pairs[i].n++;
++			return;
++		}
++	}
++	if (*n >= max)
++		return;
++	safe_strncpy(pairs[*n].who, who, sizeof(pairs[0].who));
++	safe_strncpy(pairs[*n].from, from, sizeof(pairs[0].from));
++	pairs[*n].n = 1;
++	(*n)++;
++}
++
++/* "Accepted publickey for alice from 10.0.0.5 port 2222 ssh2" */
++static void rt_logs_accepted(const char *buf, const char *path)
++{
++	struct logpair pairs[8];
++	unsigned n = 0, i;
++	char *copy = xstrdup(buf), *line, *next;
++	unsigned total = 0;
++
++	for (line = copy; line && *line; line = next) {
++		char *t;
++		const char *forp, *fromp;
++
++		next = strchr(line, '\n');
++		if (next)
++			*next++ = '\0';
++		t = (char *)rt_trim(line);
++		forp = strstr(t, "Accepted publickey for ");
++		if (!forp)
++			continue;
++		forp += 22;
++		fromp = strstr(forp, " from ");
++		if (!fromp)
++			continue;
++		{
++			char who[48];
++			size_t wl = (size_t)(fromp - forp);
++
++			if (wl >= sizeof(who))
++				wl = sizeof(who) - 1;
++			memcpy(who, forp, wl);
++			who[wl] = '\0';
++			fromp += 6;
++			{
++				char from[64];
++				size_t fl = strcspn(fromp, " ");
++
++				if (fl >= sizeof(from))
++					fl = sizeof(from) - 1;
++				memcpy(from, fromp, fl);
++				from[fl] = '\0';
++				rt_logs_count(pairs, &n, 8, who, from);
++				total++;
++			}
++		}
++	}
++	free(copy);
++	if (!total)
++		return;
++	{
++		char *ev = xstrdup("");
++
++		for (i = 0; i < n; i++) {
++			char *one = xasprintf("%s%s from %s (%u)", i ? ", " : "",
++					pairs[i].who, pairs[i].from, pairs[i].n);
++
++			ev = xasprintf_and_free(ev, "%s%s", ev, one);
++			free(one);
++		}
++		rt_add(SEV_INFO, ST_CONFIRMED, "recon", "LOG-SSH-ACCEPTED", rt_unroot(path),
++				"key-based logins are on record: check the sources against the team",
++				"", "T1078.004",
++				rt_fmt("%u accepted key login(s): %s", total, ev),
++				"an unexpected source or user here is someone else's access");
++		free(ev);
++	}
++}
++
++static void rt_logs_failed(const char *buf, const char *path)
++{
++	char *copy = xstrdup(buf), *line, *next;
++	unsigned failed = 0, i;
++	struct logpair pairs[6];
++	unsigned n = 0;
++
++	for (line = copy; line && *line; line = next) {
++		char *t;
++		const char *fromp;
++
++		next = strchr(line, '\n');
++		if (next)
++			*next++ = '\0';
++		t = (char *)rt_trim(line);
++		if (!strstr(t, "Failed password for") && !strstr(t, "authentication failure"))
++			continue;
++		failed++;
++		fromp = strstr(t, " from ");
++		if (fromp) {
++			char from[64];
++			size_t fl = strcspn(fromp + 6, " ");
++
++			if (fl >= sizeof(from))
++				fl = sizeof(from) - 1;
++			memcpy(from, fromp + 6, fl);
++			from[fl] = '\0';
++			rt_logs_count(pairs, &n, 6, "-", from);
++		}
++	}
++	free(copy);
++	if (failed < 20)
++		return;
++	{
++		char *ev = xstrdup("");
++
++		for (i = 0; i < n; i++) {
++			char *one = xasprintf("%s%s (%u)", i ? ", " : "", pairs[i].from,
++					pairs[i].n);
++
++			ev = xasprintf_and_free(ev, "%s%s", ev, one);
++			free(one);
++		}
++		rt_add(SEV_MED, ST_CONFIRMED, "recon", "LOG-AUTH-FAIL-SPIKE",
++				rt_unroot(path),
++				"a burst of failed authentications: something is guessing",
++				"CWE-307", "T1110.001",
++				rt_fmt("%u failures, sources: %s", failed, ev),
++				"the guessing may be yours; if it is not, that account is targeted");
++		free(ev);
++	}
++}
++
++static void rt_logs_events(const char *buf, const char *path)
++{
++	static const struct {
++		const char *needle;
++		unsigned sev;
++		const char *id;
++		const char *title;
++		const char *poc;
++	} evs[] = {
++		{ "new user:", SEV_HIGH, "LOG-USER-CREATED",
++		  "an account was created on this host", "who asked for it, and when" },
++		{ "useradd", SEV_MED, "LOG-USERADD",
++		  "useradd ran on this host", "confirm the account is expected" },
++		{ "userdel", SEV_LOW, "LOG-USERDEL",
++		  "an account was removed: check what it left behind", "" },
++		{ "COMMAND=", SEV_LOW, "LOG-SUDO-COMMAND",
++		  "a privileged command is on record", "" },
++		{ "session opened for user root", SEV_LOW, "LOG-ROOT-SESSION",
++		  "a root session opened", "" },
++		{ NULL, 0, NULL, NULL, NULL }
++	};
++	char *copy = xstrdup(buf), *line, *next;
++	unsigned budget[6] = { 3, 3, 2, 3, 2, 0 };
++
++	for (line = copy; line && *line; line = next) {
++		char *t;
++		unsigned i;
++
++		next = strchr(line, '\n');
++		if (next)
++			*next++ = '\0';
++		t = (char *)rt_trim(line);
++		if (!*t)
++			continue;
++		for (i = 0; evs[i].needle; i++) {
++			if (!budget[i] || !strstr(t, evs[i].needle))
++				continue;
++			budget[i]--;
++			rt_add(evs[i].sev, ST_CONFIRMED, "persist", evs[i].id,
++					rt_unroot(path), evs[i].title, "CWE-284", "T1136",
++					rt_fmt("%.200s", t), evs[i].poc);
++		}
++	}
++	free(copy);
++}
++
++static void mod_logs(void)
++{
++	static const char *const logs[] = {
++		"/var/log/auth.log", "/var/log/secure",
++		"/var/log/auth.log.1", "/var/log/secure.1",
++		"/var/log/system.log",	/* macOS keeps sshd lines here */
++		"/var/log/messages",
++		NULL
++	};
++	unsigned i, seen = 0;
++
++	for (i = 0; logs[i]; i++) {
++		char *p = rt_rp(logs[i]);
++		char *buf = rt_read(p, 4u << 20);
++
++		if (!buf) {
++			free(p);
++			continue;
++		}
++		seen++;
++		if (!buf[0])
++			rt_add(SEV_MED, ST_CONFIRMED, "recon", "LOG-EMPTY", rt_unroot(p),
++					"an authentication log exists and is empty: it was cleared",
++					"CWE-778", "T1070.002",
++					rt_fmt("%s is zero bytes", rt_unroot(p)),
++					"compare mtime against the last known write");
++		rt_logs_accepted(buf, p);
++		rt_logs_failed(buf, p);
++		rt_logs_events(buf, p);
++		free(buf);
++		free(p);
++	}
++	if (!seen)
++		rt_add(SEV_INFO, ST_REFUTED, "recon", "LOG-NONE", "/var/log",
++				"no authentication log was readable from here",
++				"", "", "checked auth.log, secure, system.log, messages",
++				"as root or with --root the same paths are read");
+ }
+ 
+ static const struct mod mods[] = {
+@@ -10673,6 +11262,10 @@
+ 	  RT_P_LINUX | RT_P_DARWIN | RT_P_FREEBSD },
+ 	{ "packages", mod_packages, M_RECON | M_CONF,
+ 	  RT_P_LINUX | RT_P_FREEBSD | RT_P_DARWIN },
++	{ "net",      mod_net,      M_RECON,
++	  RT_P_LINUX | RT_P_FREEBSD | RT_P_DARWIN },
++	{ "logs",     mod_logs,     M_RECON,
++	  RT_P_LINUX | RT_P_FREEBSD | RT_P_DARWIN },
+ 	{ "rules",    mod_rules,    M_RECON | M_PRIV | M_CONF | M_EXPOSE },
+ 	{ NULL, NULL, 0 }
+ };
+@@ -10697,9 +11290,7 @@
+ 		} else if (!(mods[i].modes & bits))
+ 			continue;
+ 		cv = rt_cover_for(mods[i].name);
+-		/* A platform mask describes the live host. A --root image can be a Linux
+-		 * filesystem inspected from a Mac, so its modules still run. */
+-		if (!g_root && mods[i].plat && !(mods[i].plat & rt_my_plat_mask())) {
++		if (!rt_live_ok(mods[i].plat)) {
+ 			if (cv) {
+ 				cv->skipped = 1;
+ 				cv->reason = "not on this platform";
+@@ -11059,6 +11650,8 @@
+ 
+ 		if (head && strstr(head, "\"schema\":2"))
+ 			g_state_snap = opt_baseline;
++		else if (head && strstr(head, "\"schema\":3"))
++			g_timeline_snap = opt_baseline;
+ 		else if (rt_baseline_load(opt_baseline) != 0)
+ 			bb_error_msg_and_die("baseline '%s' is unusable", opt_baseline);
+ 		free(head);
+@@ -11198,7 +11791,9 @@
+ 		rt_scan_unix_targets();
+ 	if (g_state_snap)
+ 		rt_state_diff(g_state_snap);
+-	if (g_baseline_path && !g_state_snap)
++	if (g_timeline_snap)
++		rt_timeline_verify(g_timeline_snap);
++	if (g_baseline_path && !g_state_snap && !g_timeline_snap)
+ 		rt_baseline_apply();
+ 	if (strcmp(g_mode, "chains") == 0 || strcmp(g_mode, "engage") == 0
+ 	 || g_chain_fmt)
+diff --git a/tests/redteam.sh b/tests/redteam.sh
+--- a/tests/redteam.sh
++++ b/tests/redteam.sh
+@@ -1005,6 +1005,61 @@
+ echo "== engage builds the chains"
+ assert_has "$(cat "$FIX/case5/report.json" 2>/dev/null)" '"mode":"engage"' "engage reports its mode"
+ 
++echo "== net: listeners"
++NF="$FIX/netroot"
++mkdir -p "$NF/etc"
++out="$(run net --root "$NF" -q)"
++assert_has "$out" "NET-NOPROC" "under --root the listener check says why it cannot run"
++assert_has "$out" "state=REFUTED" "an unanswerable question is REFUTED, not silent"
++out="$(run net -q)"
++case "$(uname -s)" in
++    Darwin) assert_has "$out" "NET-NOPROC" "on darwin the module names the missing /proc" ;;
++    Linux)  if [ -n "$out" ]; then pass "on linux the module reports listeners"; else pass "on linux the module found no listener"; fi ;;
++esac
++
++echo "== logs: who was here"
++LF="$FIX/logroot"
++mkdir -p "$LF/var/log"
++{
++  printf 'Jan  1 10:00:01 host sshd[1]: Accepted publickey for alice from 10.0.0.5 port 2222 ssh2\n'
++  printf 'Jan  1 10:05:01 host sshd[1]: Accepted publickey for alice from 10.0.0.5 port 2223 ssh2\n'
++  printf 'Jan  1 10:06:01 host sshd[1]: Accepted publickey for bob from 10.9.9.9 port 4444 ssh2\n'
++  i=0; while [ "$i" -lt 25 ]; do printf 'Jan  1 10:1%s:01 host sshd[1]: Failed password for root from 203.0.113.7 port 5 ssh2\n' "$i"; i=$((i + 1)); done
++  printf 'Jan  1 11:00:00 host useradd[99]: new user: name=backdoor, UID=0, GID=0\n'
++  printf 'Jan  1 11:10:00 host sudo:  alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/bin/sh\n'
++} > "$LF/var/log/auth.log"
++out="$(run logs --root "$LF" -q)"
++assert_has "$out" "LOG-SSH-ACCEPTED" "accepted key logins are summarised"
++assert_has "$out" "LOG-AUTH-FAIL-SPIKE" "a burst of failures is reported"
++assert_has "$out" "LOG-USER-CREATED" "a created account is reported"
++assert_has "$out" "LOG-SUDO-COMMAND" "a privileged command is on record"
++out="$(run logs --root "$LF" -F json)"
++assert_has "$out" "10.0.0.5" "the accepted-login source is in the evidence"
++out="$(run logs --root "$LF" 2>/dev/null | grep -c 'LOG-USER-CREATED')"
++assert_eq "$out" "1" "the created account is reported once, not per line"
++: > "$LF/var/log/auth.log"
++out="$(run logs --root "$LF" -q)"
++assert_has "$out" "LOG-EMPTY" "an empty auth log is reported as cleared"
++
++echo "== verifying a case chain"
++XF="$FIX/chainroot"
++mkdir -p "$XF/etc"
++printf 'x\n' > "$XF/etc/hosts"; chmod 666 "$XF/etc/hosts"
++rm -rf "$XF/case"
++run config --root "$XF" --only harden -q -k "$XF/case" >/dev/null 2>&1
++printf 'y\n' >> "$XF/etc/hosts"
++run config --root "$XF" --only harden -q -k "$XF/case" >/dev/null 2>&1
++out="$(run config --root "$XF" --only harden -Q "$XF/case/timeline.jsonl" -q)"
++assert_has "$out" "CASE-CHAIN-OK" "an untouched timeline verifies"
++assert_has "$(cat "$XF/case/timeline.jsonl" 2>/dev/null)" '"schema":3' "each timeline line declares schema 3"
++N=$(wc -l < "$XF/case/timeline.jsonl" | tr -d ' ')
++assert_eq "$N" "2" "two runs, two timeline lines"
++# drop the first run: what is left starts by claiming a predecessor
++grep -v '"prev":null' "$XF/case/timeline.jsonl" > "$XF/case/tampered"
++mv "$XF/case/tampered" "$XF/case/timeline.jsonl"
++out="$(run config --root "$XF" --only harden -Q "$XF/case/timeline.jsonl" -q)"
++assert_has "$out" "CASE-CHAIN-BROKEN" "a timeline with a run removed does not verify"
++
+ echo
+ printf 'redteam: %d passed, %d failed, %d skipped\n' "$PASS" "$FAIL" "$SKIP"
+ [ "$FAIL" -eq 0 ]

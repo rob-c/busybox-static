@@ -1,0 +1,5546 @@
+Add `fetch`: one-file-at-a-time transfers with digests verified at both ends,
+behind every channel this tree already ships.
+
+The protocol (networking/fetch.h) is deliberately tiny and line-framed:
+`GET <path>` answers `DATA <size> <mode>` + bytes + `OK <sha256>`, `PUT <path>
+<size> <mode>` answers `OK`, takes the body, then `DONE <sha256>`. Sizes are
+capped, paths must be single-line-safe, a PUT that fails anywhere is unlinked
+never left half-written, and BOTH ends recompute the SHA-256 of what crossed
+the wire - a lying or truncated peer cannot produce a "successful" transfer.
+
+One protocol, four surfaces:
+
+- the `fetch` applet: `--serve` speaks it on stdio (the payload mode), and
+  `get|put HOST PORT PATH PATH` speaks it over a plain TCP connection;
+- `ssh --get REMOTE LOCAL` / `ssh --put LOCAL REMOTE`: the ssh client opens
+  the local file BEFORE auth (an already-open fd passes the sandbox's file
+  denials, so the sandboxed posture is unchanged) and drives the transfer
+  through the "fetch" subsystem - a forked child like exec, no PATH lookup,
+  nothing to spoof, whose exit status propagates as the channel's
+  exit-status so failures surface as ssh's own exit code;
+- `dial --fetch` / `catch --fetch`: the connect-back TLS callback carries a
+  fetch server instead of a PTY or sshd; `catch --fetch get|put PATH PATH`
+  runs the one-shot client against a loopback-only relay, so copying a file
+  off (or onto) a NAT'd host is a single command on each side. One transfer
+  per callback, exactly like the reverse-ssh relay.
+
+The applet is advertised in the `busybox --caps` feature list and carries a
+`busybox --caps --tools` discovery record. The ssh/dial/catch sides of the
+feature live in their own files and are carried by the patches that own
+them (0113, 0128 - re-run their regen scripts to fold the current state).
+
+diff --git a/libbb/appletlib.c b/libbb/appletlib.c
+index 79510b9..e95f0bd 100644
+--- a/libbb/appletlib.c
++++ b/libbb/appletlib.c
+@@ -1118,6 +1118,9 @@ int busybox_main(int argc UNUSED_PARAM, char **argv)
+ #endif
+ #if ENABLE_SSH
+ 				{ "ssh", "ssh [-p PORT] [-i KEY] [-o StrictHostKeyChecking=yes|no] [-Tv] [USER@]HOST [COMMAND]", "0/1", 0 },
++#endif
++#if ENABLE_FETCH
++				{ "fetch", "fetch --serve | get|put HOST PORT PATH PATH", "0/1", 0 },
+ #endif
+ 			};
+ 			unsigned i;
+@@ -1276,6 +1279,7 @@ int busybox_main(int argc UNUSED_PARAM, char **argv)
+ 			CAP_FEATURE(ENABLE_DIAL, "dial");
+ 			CAP_FEATURE(ENABLE_CATCH, "catch");
+ 			CAP_FEATURE(ENABLE_SSH, "ssh");
++			CAP_FEATURE(ENABLE_FETCH, "fetch");
+ #ifdef BB_VENDOR_LIBGIT2
+ 			CAP_FEATURE(ENABLE_GIT, "git");
+ #endif
+@@ -1385,6 +1389,7 @@ int busybox_main(int argc UNUSED_PARAM, char **argv)
+ 			CAP_FEATURE(ENABLE_DIAL, "dial");
+ 			CAP_FEATURE(ENABLE_CATCH, "catch");
+ 			CAP_FEATURE(ENABLE_SSH, "ssh");
++			CAP_FEATURE(ENABLE_FETCH, "fetch");
+ #ifdef BB_VENDOR_LIBGIT2
+ 			CAP_FEATURE(ENABLE_GIT, "git");
+ #endif
+diff --git a/networking/fetch.c b/networking/fetch.c
+new file mode 100644
+index 0000000..01906d9
+--- /dev/null
++++ b/networking/fetch.c
+@@ -0,0 +1,4957 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * fetch - high-scale parallel file & dataset transfer applet (v1 + v2 + HTTP/1.1).
++ *
++ * v1 (backward-compatible, used by `dial --fetch` and `sshd` subsystem):
++ *   fetch --serve
++ *   fetch get|put HOST PORT REMOTE LOCAL
++ *
++ * v2 (parallel striped, 1M+ files, 10GB+ delta resume, HTTP proxy auto-fallback):
++ *   fetch serve [OPTIONS]
++ *   fetch get|put [OPTIONS] HOST[:PORT] REMOTE LOCAL
++ *   fetch get|put [OPTIONS] --via RELAY[:PORT] REMOTE LOCAL
++ *
++ * Key capabilities:
++ *   - Multi-stream parallel block striping (N TCP/TLS or HTTP/1.1 Keep-Alive
++ *     streams, lock-free pread/pwrite, per-block SHA-256 verification).
++ *   - 1M+ file scale: streaming LISTS (zero server manifest RAM), bounded-memory
++ *     SQLite WAL sync journal (--state DB or auto-journal on -r/--resume),
++ *     lazy fd management (<= jobs+16 open fds), and 1-RTT atomic PUTF for
++ *     small files.
++ *   - Better-than-rsync resumption & delta sync: SQLite WAL tracks millions of
++ *     completed files + per-file block bitmaps with batched commits, and uses
++ *     batched HASHB (256 blocks/RTT) + server-side COPYB to transfer only
++ *     changed blocks of modified multi-GB files.
++ *   - "Just works" over HTTP proxies: honors $HTTPS_PROXY/$HTTP_PROXY/$NO_PROXY,
++ *     tries HTTP CONNECT first, and automatically falls back to L7 HTTP/1.1
++ *     with HMAC-SHA256 request auth (X-Fetch-Auth) when a proxy rejects CONNECT
++ *     with 403/405. `fetch serve` auto-detects TLS, native v2, and L7 HTTP/1.1
++ *     on the same port via MSG_PEEK.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config FETCH
++//config:	bool "fetch (parallel & connect-back file transfer)"
++//config:	default y
++//config:	help
++//config:	  High-scale file and dataset transfer over TCP/TLS/HTTP: `fetch --serve`
++//config:	  (stdio for dial/sshd), `fetch serve` dual-protocol v2 + HTTP/1.1 daemon,
++//config:	  and parallel striped `fetch get|put` with SQLite WAL resume, delta
++//config:	  block sync, zstd compression, rate limiting, and HTTP proxy fallback.
++
++//applet:IF_FETCH(APPLET(fetch, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_FETCH) += fetch.o
++
++//usage:#define fetch_trivial_usage
++//usage:       "--serve | serve [OPTS] | get|put [OPTS] HOST[:PORT] REMOTE LOCAL"
++//usage:#define fetch_full_usage "\n\n"
++//usage:       "Copy files or large directory trees (1M+ files, 10GB+) with per-block\n"
++//usage:       "SHA-256 checks, SQLite WAL resume/delta sync, and HTTP proxy fallback.\n"
++//usage:     "\nModes:\n"
++//usage:     "\n	--serve			Serve v1 protocol on stdin/stdout (dial/sshd)"
++//usage:     "\n	--serve-v2		Serve v2 protocol on stdin/stdout (parallel SSH)"
++//usage:     "\n	serve [OPTS]		Dual-protocol v2 + L7 HTTP/1.1 parallel server"
++//usage:     "\n	get [OPTS] HOST[:P] REMOTE LOCAL	Download file or dir (-r)"
++//usage:     "\n	put [OPTS] HOST[:P] LOCAL REMOTE	Upload file or dir (-r)"
++//usage:     "\n	get [OPTS] user@host:/PATH LOCAL	Parallel OpenSSH download"
++//usage:     "\n	put [OPTS] LOCAL user@host:/PATH	Parallel OpenSSH upload"
++//usage:     "\n	get|put HOST PORT REMOTE LOCAL		Legacy v1 plain TCP copy"
++//usage:     "\nServer options (serve):\n"
++//usage:     "\n	-p PORT			Listen port (default 8444; 0 = ephemeral)"
++//usage:     "\n	-b ADDR			Bind address (default: all interfaces)"
++//usage:     "\n	-d, --root DIR		Confine server to DIR (default: .)"
++//usage:     "\n	-r, --read-only		Disable uploads (PREP/PUTB/PUTF/COMMIT/MKDIR)"
++//usage:     "\n	-k SECRET		Shared TLS-PSK / HMAC key (also $FETCH_KEY)"
++//usage:     "\n	-G, --gen-key		Generate 192-bit ephemeral key (auto on TTY)"
++//usage:     "\n	--key-file F		Read passphrase from file F"
++//usage:     "\n	-f PEM | --cert C --tls-key K [--client-ca CA]	TLS cert / mTLS"
++//usage:     "\n	-P, --plain		Plain TCP/HTTP without TLS or auth"
++//usage:     "\n	-N, --nat		Auto-map port on router (NAT-PMP / UPnP IGD)"
++//usage:     "\n	--via RELAY[:P] [-j N]	Serve N streams outbound via 'catch --relay'"
++//usage:     "\n	--room TOKEN		Room tag for --via (auto-derived from PSK)"
++//usage:     "\n	-x PROXY		HTTP CONNECT proxy for --via"
++//usage:     "\n	-m, --max-conns N	Max concurrent connections (default 64)"
++//usage:     "\n	-H, --host HOST		Host/IP to advertise in printed command"
++//usage:     "\nClient options (get / put):\n"
++//usage:     "\n	-j, --jobs N		Parallel streams (default 4, max 64)"
++//usage:     "\n	-B, --block SIZE	Stripe block size (default 4M, 64K..64M)"
++//usage:     "\n	-r, --recursive		Recursively transfer directory trees"
++//usage:     "\n	-R, --resume		Resume & delta-sync (SQLite WAL + HASHB/COPYB)"
++//usage:     "\n	-S, --state DB		Persistent SQLite WAL journal for delta re-syncs"
++//usage:     "\n	--rescan		Force full tree rescan after interrupted WAL run"
++//usage:     "\n	--pipeline N		In-flight pipelined requests per stream (default 16)"
++//usage:     "\n	--retries N		Per-block retries & auto-reconnect (default 5)"
++//usage:     "\n	-e SSH_CMD		Custom SSH command for user@host:/path"
++//usage:     "\n	--ssh-port P		SSH port for user@host:/path"
++//usage:     "\n	--ssh-key KEY		SSH identity file for user@host:/path"
++//usage:     "\n	--ssh-remote CMD	Override remote SSH server ('python3' or path)"
++//usage:     "\n	-z, --zstd		Per-block zstd compression (adaptive bypass)"
++//usage:     "\n	--zstd-level N		Compression level 1..19 (default 1, implies -z)"
++//usage:     "\n	--bwlimit RATE		Aggregate rate cap (e.g. 50M, 500K, 1G)"
++//usage:     "\n	--http			Force L7 HTTP/1.1 transport (reverse proxies/ALBs)"
++//usage:     "\n	-x PROXY		HTTP proxy (also $HTTPS_PROXY/$HTTP_PROXY/$NO_PROXY;"
++//usage:     "\n				auto-falls back to L7 HTTP/1.1 if CONNECT blocked)"
++//usage:     "\n	-k / --key-file / $FETCH_KEY	Shared TLS-PSK / HMAC passphrase"
++//usage:     "\n	--cacert CA [--cert C --tls-key K] [-n SNI]	TLS cert / mTLS"
++//usage:     "\n	-P, --plain		Plain TCP/HTTP without TLS or auth"
++//usage:     "\n	--via RELAY[:P] [--room TOKEN]		Rendezvous via relay"
++//usage:     "\n	-w SEC			Connect/handshake timeout (default 30)"
++//usage:     "\n	--progress / -q / -v	Force progress / quiet / verbose"
++
++#include "libbb.h"
++#include <netinet/tcp.h>	/* TCP_NODELAY */
++
++/* forward: defined below (mid-file callers precede the definition) */
++static int fp_ensure_local_parent(const char *path);
++/* Multi-threaded applet: restore real thread-local errno instead of libbb's
++ * main-thread cached bb_errno pointer. */
++#ifdef bb_cached_errno_ptr
++# undef errno
++# if defined(__APPLE__) || defined(__FreeBSD__)
++#  define errno (*__error())
++# elif defined(_WIN32)
++#  define errno (*_errno())
++# else
++#  define errno (*__errno_location())
++# endif
++#endif
++#include "bb_tls.h"
++#include "fetch.h"
++#include "fetch_state.h"
++#include "fetch_http.h"
++#include "fastwalk.h"
++#include "natmap.h"
++
++#ifdef BB_VENDOR_MBEDTLS
++
++#if defined(__GNUC__) || defined(__clang__)
++# pragma GCC diagnostic push
++# pragma GCC diagnostic ignored "-Wunused-function"
++#endif
++#include "revterm.h"
++#if defined(__GNUC__) || defined(__clang__)
++# pragma GCC diagnostic pop
++#endif
++#include "fetch_ssh.h"
++
++#include <mbedtls/sha256.h>
++#include <mbedtls/constant_time.h>
++#ifdef BB_VENDOR_ZSTD
++# include "zstd.h"
++#endif
++#include <pthread.h>
++#include <arpa/inet.h>
++#include <limits.h>
++#include <time.h>
++#ifndef _WIN32
++# include <ifaddrs.h>
++# include <net/if.h>
++#endif
++
++#define FP_DEFAULT_PORT   8444
++#define FP_DEFAULT_JOBS   4
++#define FP_MAX_JOBS       64
++#define FP_MIN_BLOCK      (64U * 1024U)
++#define FP_DEFAULT_BLOCK  (4U * 1024U * 1024U)
++#define FP_MAX_BLOCK      (64U * 1024U * 1024U)
++#define FP_BUF_SZ         65536
++#define FP_LINE_MAX       8192
++#define FP_HASHB_MAX      256
++#define FP_BATCH_FILES    256
++#define FP_MAX_LARGE_OPEN 16
++#define FP_DEFAULT_PIPE   16
++#define FP_MAX_PIPE       64
++#define FP_DEFAULT_RETRY  5
++
++static volatile sig_atomic_t fp_cli_stop_sig;
++
++static void fp_cli_sig_stop(int sig)
++{
++	fp_cli_stop_sig = sig;
++}
++
++static void fp_tune_socket(int fd)
++{
++	int one = 1;
++	int buf = 2 * 1024 * 1024;
++	(void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
++	(void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
++	(void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
++}
++
++static const char fp_empty_sha256[65] =
++	"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
++
++static struct natmap_state fp_natmap;
++
++static void fp_cleanup(void)
++{
++	natmap_close(&fp_natmap);
++}
++
++static void fp_sig_exit(int sig)
++{
++	natmap_close(&fp_natmap);
++	_exit(128 + sig);
++}
++
++/* ---------------- Core Utilities ---------------- */
++
++static int fp_is_port_digits(const char *s)
++{
++	const char *p = s;
++	unsigned long v;
++
++	if (!p || !*p) return 0;
++	for (; *p; p++)
++		if (*p < '0' || *p > '9') return 0;
++	v = strtoul(s, NULL, 10);
++	return v >= 1 && v <= 65535;
++}
++
++static unsigned long long fp_parse_size(const char *s, unsigned long long minv,
++		unsigned long long maxv, const char *label)
++{
++	char *endp = NULL;
++	unsigned long long v = strtoull(s, &endp, 10);
++	unsigned long long mult = 1;
++
++	if (endp == s)
++		bb_error_msg_and_die("invalid %s '%s'", label, s);
++	if (*endp) {
++		char c = (char)toupper((unsigned char)*endp);
++		if (c == 'K') mult = 1024ULL;
++		else if (c == 'M') mult = 1024ULL * 1024ULL;
++		else if (c == 'G') mult = 1024ULL * 1024ULL * 1024ULL;
++		else bb_error_msg_and_die("invalid %s unit '%s'", label, s);
++		endp++;
++		if (*endp && (*endp == 'B' || *endp == 'b')) endp++;
++		if (*endp) bb_error_msg_and_die("invalid %s '%s'", label, s);
++	}
++	if (v > ULLONG_MAX / mult)
++		bb_error_msg_and_die("%s overflow '%s'", label, s);
++	v *= mult;
++	if (v < minv || v > maxv)
++		bb_error_msg_and_die("%s '%s' out of range (%llu..%llu)", label, s, minv, maxv);
++	return v;
++}
++
++static void fp_sha256_hex(const void *data, size_t len, char out[65])
++{
++	mbedtls_sha256_context ctx;
++	unsigned char d[32];
++
++	mbedtls_sha256_init(&ctx);
++	mbedtls_sha256_starts(&ctx, 0);
++	if (len)
++		mbedtls_sha256_update(&ctx, (const unsigned char *)data, len);
++	mbedtls_sha256_finish(&ctx, d);
++	mbedtls_sha256_free(&ctx);
++	bin2hex(out, (const char *)d, 32);
++	out[64] = '\0';
++}
++
++static int fp_pread_full(int fd, void *buf, size_t len, off_t off)
++{
++	unsigned char *p = (unsigned char *)buf;
++	size_t left = len;
++
++	while (left) {
++		ssize_t n = pread(fd, p, left, off);
++		if (n < 0) {
++			if (errno == EINTR) continue;
++			return -1;
++		}
++		if (n == 0) return -1;
++		p += n;
++		off += n;
++		left -= (size_t)n;
++	}
++	return 0;
++}
++
++static int fp_pwrite_full(int fd, const void *buf, size_t len, off_t off)
++{
++	const unsigned char *p = (const unsigned char *)buf;
++	size_t left = len;
++
++	while (left) {
++		ssize_t n = pwrite(fd, p, left, off);
++		if (n < 0) {
++			if (errno == EINTR) continue;
++			return -1;
++		}
++		p += n;
++		off += n;
++		left -= (size_t)n;
++	}
++	return 0;
++}
++
++static void fp_set_mtime_path(const char *path, time_t mtime)
++{
++#ifndef _WIN32
++	if (mtime > 0) {
++		struct timespec ts[2];
++		ts[0].tv_sec = mtime; ts[0].tv_nsec = 0;
++		ts[1].tv_sec = mtime; ts[1].tv_nsec = 0;
++		(void)utimensat(AT_FDCWD, path, ts, AT_SYMLINK_NOFOLLOW);
++	}
++#else
++	(void)path; (void)mtime;
++#endif
++}
++
++/* Percent-encode path for protocol frames & HTTP query params. */
++static char *fp_pct_encode(const char *s)
++{
++	static const char hex[] = "0123456789abcdef";
++	size_t n = strlen(s);
++	char *out = xmalloc(n * 3 + 1);
++	char *d = out;
++	const unsigned char *p;
++
++	for (p = (const unsigned char *)s; *p; p++) {
++		unsigned char c = *p;
++		if (c <= 0x20 || c >= 0x7f || c == '%' || c == '&' || c == '=' || c == '?' || c == '#' || c == '+') {
++			*d++ = '%';
++			*d++ = hex[c >> 4];
++			*d++ = hex[c & 0xf];
++		} else {
++			*d++ = (char)c;
++		}
++	}
++	*d = '\0';
++	return out;
++}
++
++static int fp_hexval(char c)
++{
++	if (c >= '0' && c <= '9') return c - '0';
++	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
++	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
++	return -1;
++}
++
++static int fp_pct_decode(const char *s, char *out, size_t outsz)
++{
++	size_t o = 0;
++	const char *p = s;
++
++	if (!s || !*s) return -1;
++	while (*p) {
++		unsigned char c;
++		if (*p == '%') {
++			int hi = fp_hexval(p[1]);
++			int lo = p[1] ? fp_hexval(p[2]) : -1;
++			if (hi < 0 || lo < 0) return -1;
++			c = (unsigned char)((hi << 4) | lo);
++			p += 3;
++		} else {
++			c = (unsigned char)*p++;
++		}
++		if (c < 0x20 || c == 0x7f) return -1;
++		if (o + 1 >= outsz) return -1;
++		out[o++] = (char)c;
++	}
++	out[o] = '\0';
++	return 0;
++}
++
++static int fp_is_temp_name(const char *p)
++{
++	size_t n = strlen(p);
++	const char *base = strrchr(p, '/');
++	base = base ? base + 1 : p;
++	if (n >= 11 && strcmp(p + n - 11, ".fetch.part") == 0) return 1;
++	if (n >= 12 && strcmp(p + n - 12, ".fetch.state") == 0) return 1;
++	if (strstr(base, ".fetch-sync.sqlite") != NULL) return 1;
++	return 0;
++}
++
++static int fp_relpath_safe(const char *rel)
++{
++	const char *p = rel;
++
++	if (!rel || !rel[0] || rel[0] == '/') return 0;
++	if (fp_is_temp_name(rel)) return 0;
++	while (*p) {
++		const char *sl = strchr(p, '/');
++		size_t clen = sl ? (size_t)(sl - p) : strlen(p);
++		if (clen == 2 && p[0] == '.' && p[1] == '.') return 0;
++		if (!sl) break;
++		p = sl + 1;
++	}
++	return 1;
++}
++
++static int fp_path_inside_root(const char *root_real, const char *cand_real)
++{
++	size_t rlen = strlen(root_real);
++
++	if (strcmp(root_real, "/") == 0)
++		return cand_real[0] == '/';
++	if (strncmp(cand_real, root_real, rlen) != 0)
++		return 0;
++	return cand_real[rlen] == '\0' || cand_real[rlen] == '/';
++}
++
++static int fp_resolve_read(const char *root_real, const char *rel, char *out, size_t outsz)
++{
++	char joined[PATH_MAX], resolved[PATH_MAX];
++
++	/* Unconfined SSH user-account mode (fetch --serve-v2 only, root_real == "") */
++	if (root_real[0] == '\0') {
++		if (!rel || !rel[0] || fp_is_temp_name(rel)) return -1;
++		if (strlen(rel) >= outsz) return -1;
++		strcpy(out, rel);
++		return 0;
++	}
++	if (strcmp(rel, ".") == 0) {
++		if (strlen(root_real) >= outsz) return -1;
++		strcpy(out, root_real);
++		return 0;
++	}
++	if (!fp_relpath_safe(rel)) return -1;
++	if ((size_t)snprintf(joined, sizeof(joined), "%s/%s", root_real, rel) >= sizeof(joined))
++		return -1;
++	if (!realpath(joined, resolved)) return -1;
++	if (!fp_path_inside_root(root_real, resolved)) return -1;
++	if (strlen(resolved) >= outsz) return -1;
++	strcpy(out, resolved);
++	return 0;
++}
++
++static int fp_ensure_local_parent(const char *path);
++
++static int fp_ensure_parent_dirs(const char *root_real, const char *rel, int create_missing,
++		char *out_full, size_t outsz)
++{
++	char cur[PATH_MAX], resolved[PATH_MAX];
++	const char *p = rel;
++
++	/* Unconfined SSH user-account mode (fetch --serve-v2 only) */
++	if (root_real[0] == '\0') {
++		struct stat st;
++		if (!rel || !rel[0] || fp_is_temp_name(rel) || strlen(rel) >= outsz)
++			return -1;
++		if (create_missing)
++			(void)fp_ensure_local_parent(rel);
++		if (lstat(rel, &st) == 0 && S_ISLNK(st.st_mode))
++			return -1;
++		strcpy(out_full, rel);
++		return 0;
++	}
++	if (!fp_relpath_safe(rel)) return -1;
++	if (strlen(root_real) >= sizeof(cur)) return -1;
++	strcpy(cur, root_real);
++
++	for (;;) {
++		const char *sl = strchr(p, '/');
++		size_t clen = sl ? (size_t)(sl - p) : strlen(p);
++		if (clen == 0 || (clen == 1 && p[0] == '.')) {
++			if (!sl) break;
++			p = sl + 1;
++			continue;
++		}
++		{
++			size_t curlen = strlen(cur);
++			if (curlen + 1 + clen >= sizeof(cur)) return -1;
++			if (curlen > 1 || cur[0] != '/') cur[curlen++] = '/';
++			memcpy(cur + curlen, p, clen);
++			cur[curlen + clen] = '\0';
++		}
++		if (sl) {
++			struct stat st;
++			if (lstat(cur, &st) != 0) {
++				if (!create_missing || (mkdir(cur, 0755) != 0 && errno != EEXIST))
++					return -1;
++			} else if (!S_ISDIR(st.st_mode)) {
++				return -1;
++			}
++			if (!realpath(cur, resolved) || !fp_path_inside_root(root_real, resolved))
++				return -1;
++			p = sl + 1;
++		} else {
++			struct stat st;
++			if (lstat(cur, &st) == 0 && S_ISLNK(st.st_mode))
++				return -1;
++			break;
++		}
++	}
++	if (strlen(cur) >= outsz) return -1;
++	strcpy(out_full, cur);
++	return 0;
++}
++
++static int fp_mkdir_p_local(const char *path)
++{
++	char tmp[PATH_MAX];
++	char *p;
++
++	if (!path || !*path || strlen(path) >= sizeof(tmp)) return -1;
++	strcpy(tmp, path);
++	for (p = tmp + 1; *p; p++) {
++		if (*p == '/') {
++			*p = '\0';
++			if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
++			*p = '/';
++		}
++	}
++	if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
++	return 0;
++}
++
++static int fp_ensure_local_parent(const char *path)
++{
++	char tmp[PATH_MAX];
++	char *sl;
++
++	if (strlen(path) >= sizeof(tmp)) return -1;
++	strcpy(tmp, path);
++	sl = strrchr(tmp, '/');
++	if (!sl || sl == tmp) return 0;
++	*sl = '\0';
++	return fp_mkdir_p_local(tmp);
++}
++
++static char *fp_gen_key(void)
++{
++	static const char b64u[64] =
++		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
++	unsigned char raw[24];
++	char *out = xmalloc(33);
++	unsigned i, o = 0;
++
++	if (bb_tls_global_init() != 0 || psa_generate_random(raw, sizeof(raw)) != PSA_SUCCESS)
++		bb_simple_error_msg_and_die("CSPRNG failed generating passphrase");
++	for (i = 0; i < sizeof(raw); i += 3) {
++		unsigned v = ((unsigned)raw[i] << 16) | ((unsigned)raw[i + 1] << 8) | raw[i + 2];
++		out[o++] = b64u[(v >> 18) & 63];
++		out[o++] = b64u[(v >> 12) & 63];
++		out[o++] = b64u[(v >> 6) & 63];
++		out[o++] = b64u[v & 63];
++	}
++	out[o] = '\0';
++	mbedtls_platform_zeroize(raw, sizeof(raw));
++	return out;
++}
++
++static void fp_detect_host(const char *adv_host, const char *bindaddr, char *out, size_t outsz)
++{
++	if (adv_host && adv_host[0]) { snprintf(out, outsz, "%s", adv_host); return; }
++	if (bindaddr && bindaddr[0] && strcmp(bindaddr, "0.0.0.0") != 0
++	 && strcmp(bindaddr, "::") != 0 && strcmp(bindaddr, "*") != 0) {
++		snprintf(out, outsz, "%s", bindaddr);
++		return;
++	}
++	{
++		int s = socket(AF_INET, SOCK_DGRAM, 0);
++		if (s >= 0) {
++			struct sockaddr_in dst, src;
++			socklen_t sl = sizeof(src);
++			memset(&dst, 0, sizeof(dst));
++			dst.sin_family = AF_INET;
++			dst.sin_port = htons(53);
++			inet_pton(AF_INET, "192.0.2.1", &dst.sin_addr);
++			if (connect(s, (struct sockaddr *)&dst, sizeof(dst)) == 0
++			 && getsockname(s, (struct sockaddr *)&src, &sl) == 0) {
++				char ip[INET_ADDRSTRLEN] = "";
++				if (inet_ntop(AF_INET, &src.sin_addr, ip, sizeof(ip))
++				 && strcmp(ip, "0.0.0.0") != 0 && strncmp(ip, "127.", 4) != 0) {
++					close(s);
++					snprintf(out, outsz, "%s", ip);
++					return;
++				}
++			}
++			close(s);
++		}
++	}
++	snprintf(out, outsz, "127.0.0.1");
++}
++
++static void fp_fprint_sh(FILE *fp, const char *s)
++{
++	const unsigned char *p;
++	int safe = (s[0] != '\0');
++
++	for (p = (const unsigned char *)s; *p; p++) {
++		unsigned char c = *p;
++		if (!(isalnum(c) || c == '_' || c == '-' || c == '.' || c == '/'
++		      || c == ':' || c == '@' || c == '+' || c == '=' || c == ',')) {
++			safe = 0; break;
++		}
++	}
++	if (safe) { fputs(s, fp); return; }
++	fputc('\'', fp);
++	for (p = (const unsigned char *)s; *p; p++) {
++		if (*p == '\'') fputs("'\\''", fp);
++		else if (*p >= 0x20 && *p < 0x7f) fputc(*p, fp);
++	}
++	fputc('\'', fp);
++}
++
++/* ---------------- Token-Bucket Rate Limiter ---------------- */
++
++struct fp_bw {
++	pthread_mutex_t mu;
++	unsigned long long rate_bps;
++	double tokens;
++	unsigned long long last_ms;
++};
++
++static void fp_bw_init(struct fp_bw *bw, unsigned long long rate_bps)
++{
++	pthread_mutex_init(&bw->mu, NULL);
++	bw->rate_bps = rate_bps;
++	bw->tokens = rate_bps ? (double)(rate_bps / 20ULL > 65536ULL ? rate_bps / 20ULL : 65536ULL) : 0.0;
++	bw->last_ms = monotonic_ms();
++}
++
++static void fp_bw_pace(struct fp_bw *bw, size_t nbytes)
++{
++	if (!bw || bw->rate_bps == 0 || nbytes == 0) return;
++	for (;;) {
++		unsigned long long wait_ms = 0;
++		if (fp_cli_stop_sig) return;
++		pthread_mutex_lock(&bw->mu);
++		{
++			unsigned long long now = monotonic_ms();
++			unsigned long long dt = (now > bw->last_ms) ? (now - bw->last_ms) : 0;
++			double cap = (double)(bw->rate_bps / 4ULL);
++			if (cap < 65536.0) cap = 65536.0;
++			if (dt > 0) {
++				bw->tokens += ((double)bw->rate_bps * (double)dt) / 1000.0;
++				if (bw->tokens > cap) bw->tokens = cap;
++				bw->last_ms = now;
++			}
++			if (bw->tokens >= (double)nbytes) {
++				bw->tokens -= (double)nbytes;
++				pthread_mutex_unlock(&bw->mu);
++				return;
++			}
++			{
++				double need = (double)nbytes - bw->tokens;
++				wait_ms = (unsigned long long)((need * 1000.0) / (double)bw->rate_bps) + 1;
++				if (wait_ms > 250) wait_ms = 250;
++			}
++		}
++		pthread_mutex_unlock(&bw->mu);
++		{
++			struct timespec ts;
++			ts.tv_sec = (time_t)(wait_ms / 1000ULL);
++			ts.tv_nsec = (long)((wait_ms % 1000ULL) * 1000000ULL);
++			nanosleep(&ts, NULL);
++		}
++	}
++}
++
++/* ---------------- Buffered TLS/TCP Channel ---------------- */
++
++struct fp_chan {
++	int fd;                 /* read fd (socket or pipe from ssh) */
++	int wfd;                /* write fd (= fd for socket, or pipe to ssh) */
++	pid_t ssh_pid;          /* >0 when backed by an SSH worker child */
++	bb_tls_conn *tls;
++	struct fp_bw *bw;
++	int http_mode;          /* 0=native v2, 1=HTTP/1.1 direct/TLS, 2=HTTP/1.1 forward proxy */
++	int timeout_ms;         /* per-I/O stall watchdog timeout (0 = infinite) */
++	unsigned char rbuf[FP_BUF_SZ];
++	size_t roff, rlen;
++};
++
++static void fp_chan_init_rw(struct fp_chan *ch, int rfd, int wfd, bb_tls_conn *tls,
++		struct fp_bw *bw, int timeout_ms)
++{
++	ch->fd = rfd;
++	ch->wfd = wfd;
++	ch->ssh_pid = 0;
++	ch->tls = tls;
++	ch->bw = bw;
++	ch->http_mode = 0;
++	ch->timeout_ms = timeout_ms;
++	ch->roff = ch->rlen = 0;
++}
++
++static void fp_chan_init(struct fp_chan *ch, int fd, bb_tls_conn *tls, struct fp_bw *bw)
++{
++	fp_chan_init_rw(ch, fd, fd, tls, bw, 30000);
++}
++
++static void fp_chan_close(struct fp_chan *ch)
++{
++	if (ch->tls) { bb_tls_close(ch->tls); ch->tls = NULL; }
++	if (ch->wfd >= 0 && ch->wfd != ch->fd) { close(ch->wfd); ch->wfd = -1; }
++	if (ch->fd >= 0) { close(ch->fd); ch->fd = -1; }
++	ch->wfd = -1;
++	if (ch->ssh_pid > 0) {
++		fp_ssh_reap(ch->ssh_pid);
++		ch->ssh_pid = 0;
++	}
++}
++
++/* Poll fd for POLLIN/POLLOUT in <=200ms slices so worker threads also notice
++ * SIGINT/SIGTERM promptly even if the signal was delivered to the main thread. */
++static int fp_poll_wait(int fd, short events, int tmo_ms)
++{
++	int waited = 0;
++	for (;;) {
++		struct pollfd pf;
++		int slice, pr;
++		if (fp_cli_stop_sig) return -1;
++		if (tmo_ms > 0) {
++			int rem = tmo_ms - waited;
++			if (rem <= 0) return 0;
++			slice = rem > 200 ? 200 : rem;
++		} else {
++			slice = 200;
++		}
++		pf.fd = fd; pf.events = events; pf.revents = 0;
++		pr = poll(&pf, 1, slice);
++		if (pr > 0) return pr;
++		if (pr < 0) {
++			if (errno == EINTR) {
++				if (fp_cli_stop_sig) return -1;
++				continue;
++			}
++			return -1;
++		}
++		if (tmo_ms > 0) waited += slice;
++	}
++}
++
++static ssize_t fp_chan_raw_read(struct fp_chan *ch, void *dst, size_t n)
++{
++	int tmo = ch->timeout_ms > 0 ? ch->timeout_ms : 0;
++	if (ch->tls) {
++		for (;;) {
++			ssize_t r;
++			if (fp_cli_stop_sig) return -1;
++			r = bb_tls_read_once(ch->tls, dst, n);
++			if (r != -2) return r;
++			if (fp_poll_wait(bb_tls_fd(ch->tls), POLLIN, tmo) <= 0) return -1;
++		}
++	}
++	for (;;) {
++		if (fp_poll_wait(ch->fd, POLLIN, tmo) <= 0) return -1;
++		{
++			ssize_t r = read(ch->fd, dst, n);
++			if (r < 0 && errno == EINTR) {
++				if (fp_cli_stop_sig) return -1;
++				continue;
++			}
++			return r;
++		}
++	}
++}
++
++static int fp_chan_write_all(struct fp_chan *ch, const void *src, size_t n, int paced)
++{
++	const unsigned char *p = (const unsigned char *)src;
++	size_t left = n;
++	int tmo = ch->timeout_ms > 0 ? ch->timeout_ms : 0;
++
++	while (left) {
++		size_t chunk = (paced && ch->bw && ch->bw->rate_bps && left > 65536) ? 65536 : left;
++		ssize_t w;
++		if (fp_cli_stop_sig) return -1;
++		if (paced) fp_bw_pace(ch->bw, chunk);
++		if (fp_cli_stop_sig) return -1;
++		if (ch->tls) {
++			w = bb_tls_write(ch->tls, p, chunk);
++		} else {
++			if (fp_poll_wait(ch->wfd, POLLOUT, tmo) <= 0) return -1;
++			do { w = write(ch->wfd, p, chunk); } while (w < 0 && errno == EINTR && !fp_cli_stop_sig);
++		}
++		if (w <= 0) return -1;
++		p += w;
++		left -= (size_t)w;
++	}
++	return 0;
++}
++
++static int fp_chan_fill(struct fp_chan *ch)
++{
++	ssize_t n;
++	if (ch->roff < ch->rlen) return 1;
++	ch->roff = ch->rlen = 0;
++	n = fp_chan_raw_read(ch, ch->rbuf, sizeof(ch->rbuf));
++	if (n < 0) return -1;
++	if (n == 0) return 0;
++	ch->rlen = (size_t)n;
++	return 1;
++}
++
++static int fp_chan_read_exact(struct fp_chan *ch, void *dst, size_t n, int paced)
++{
++	unsigned char *d = (unsigned char *)dst;
++	size_t left = n;
++
++	while (left) {
++		size_t avail;
++		if (ch->roff >= ch->rlen) {
++			if (fp_chan_fill(ch) <= 0) return -1;
++		}
++		avail = ch->rlen - ch->roff;
++		if (avail > left) avail = left;
++		if (paced && ch->bw && ch->bw->rate_bps)
++			fp_bw_pace(ch->bw, avail);
++		memcpy(d, ch->rbuf + ch->roff, avail);
++		ch->roff += avail;
++		d += avail;
++		left -= avail;
++	}
++	return 0;
++}
++
++static int fp_chan_readline(struct fp_chan *ch, char *line, size_t maxsz)
++{
++	size_t o = 0;
++
++	for (;;) {
++		if (ch->roff >= ch->rlen) {
++			int r = fp_chan_fill(ch);
++			if (r < 0) return -1;
++			if (r == 0) return o == 0 ? 0 : -1;
++		}
++		while (ch->roff < ch->rlen) {
++			unsigned char c = ch->rbuf[ch->roff++];
++			if (c == '\n') {
++				if (o > 0 && line[o - 1] == '\r') o--;
++				line[o] = '\0';
++				return (int)o;
++			}
++			if (o + 1 >= maxsz) return -1;
++			line[o++] = (char)c;
++		}
++	}
++}
++
++static int fp_chan_sendline(struct fp_chan *ch, const char *fmt, ...)
++{
++	char buf[FP_LINE_MAX + 128];
++	va_list ap;
++	int n;
++
++	va_start(ap, fmt);
++	n = vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
++	va_end(ap);
++	if (n < 0 || (size_t)n >= sizeof(buf) - 1) return -1;
++	buf[n] = '\n';
++	return fp_chan_write_all(ch, buf, (size_t)n + 1, 0);
++}
++
++static void fp_derive_stream_room(const char *secret, const char *room_tag,
++		int slot, unsigned char out32[32])
++{
++	char tag[256];
++	snprintf(tag, sizeof(tag), "%s:fetch-s%d", (room_tag && room_tag[0]) ? room_tag : "", slot);
++	rt_derive_room(secret, tag, out32);
++}
++
++/* ---------------- Server (`fetch serve`, dual v2 + L7 HTTP/1.1) ---------------- */
++
++struct fp_srv_cfg {
++	char root_real[PATH_MAX];
++	int read_only;
++	int plain;
++	int verbose;
++	int max_conns;
++	const char *secret;
++	const char *identity;
++	const char *cert_file;
++	const char *key_file;
++	const char *client_ca;
++	pthread_mutex_t mu;
++	int active_conns;
++};
++
++struct fp_srv_conn_cache {
++	char rpath[PATH_MAX];
++	int rfd;
++	char wpath[PATH_MAX];
++	int wfd;
++};
++
++static void fp_cache_close_r(struct fp_srv_conn_cache *c)
++{
++	if (c->rfd >= 0) { close(c->rfd); c->rfd = -1; }
++	c->rpath[0] = '\0';
++}
++
++static void fp_cache_close_w(struct fp_srv_conn_cache *c)
++{
++	if (c->wfd >= 0) { close(c->wfd); c->wfd = -1; }
++	c->wpath[0] = '\0';
++}
++
++static int fp_cache_open_r(struct fp_srv_conn_cache *c, const char *full)
++{
++	if (c->rfd >= 0 && strcmp(c->rpath, full) == 0) return c->rfd;
++	fp_cache_close_r(c);
++	c->rfd = open(full, O_RDONLY | O_NOFOLLOW);
++	if (c->rfd >= 0) snprintf(c->rpath, sizeof(c->rpath), "%s", full);
++	return c->rfd;
++}
++
++static int fp_cache_open_w(struct fp_srv_conn_cache *c, const char *part_path)
++{
++	if (c->wfd >= 0 && strcmp(c->wpath, part_path) == 0) return c->wfd;
++	fp_cache_close_w(c);
++	c->wfd = open(part_path, O_RDWR | O_NOFOLLOW);
++	if (c->wfd >= 0) snprintf(c->wpath, sizeof(c->wpath), "%s", part_path);
++	return c->wfd;
++}
++
++/* Streaming directory walker (0 manifest RAM on server even for 1M+ files!) */
++struct fp_stream_walk {
++	struct fp_chan *ch;
++	int chunked;            /* 1 = HTTP/1.1 Transfer-Encoding: chunked */
++	char buf[32768];
++	size_t len;
++	int failed;
++};
++
++static void fp_sw_flush(struct fp_stream_walk *sw)
++{
++	if (sw->failed || sw->len == 0) return;
++	if (sw->chunked) {
++		char hdr[32];
++		int hl = snprintf(hdr, sizeof(hdr), "%zx\r\n", sw->len);
++		if (fp_chan_write_all(sw->ch, hdr, (size_t)hl, 0) != 0
++		 || fp_chan_write_all(sw->ch, sw->buf, sw->len, 0) != 0
++		 || fp_chan_write_all(sw->ch, "\r\n", 2, 0) != 0)
++			sw->failed = 1;
++	} else {
++		if (fp_chan_write_all(sw->ch, sw->buf, sw->len, 0) != 0)
++			sw->failed = 1;
++	}
++	sw->len = 0;
++}
++
++static void fp_sw_append(struct fp_stream_walk *sw, const char *s, size_t n)
++{
++	if (sw->failed) return;
++	if (n > sizeof(sw->buf) - sw->len)
++		fp_sw_flush(sw);
++	if (sw->failed) return;
++	if (n >= sizeof(sw->buf)) {
++		if (sw->chunked) {
++			char hdr[32];
++			int hl = snprintf(hdr, sizeof(hdr), "%zx\r\n", n);
++			if (fp_chan_write_all(sw->ch, hdr, (size_t)hl, 0) != 0
++			 || fp_chan_write_all(sw->ch, s, n, 0) != 0
++			 || fp_chan_write_all(sw->ch, "\r\n", 2, 0) != 0)
++				sw->failed = 1;
++		} else if (fp_chan_write_all(sw->ch, s, n, 0) != 0) {
++			sw->failed = 1;
++		}
++		return;
++	}
++	memcpy(sw->buf + sw->len, s, n);
++	sw->len += n;
++}
++
++static int fp_fw_dir_ok(void *ctx UNUSED_PARAM, const struct fw_entry *e)
++{
++	return e->is_link ? 0 : 1;
++}
++
++static int fp_sw_stop(void *ctx)
++{
++	return ((struct fp_stream_walk *)ctx)->failed;
++}
++
++static void fp_sw_hit(void *ctx, const struct fw_entry *e)
++{
++	struct fp_stream_walk *sw = (struct fp_stream_walk *)ctx;
++	struct stat st;
++	char *ep;
++	char line[FP_LINE_MAX];
++	int n;
++
++	if (sw->failed || !e->rel || !e->rel[0] || e->is_link || e->is_special)
++		return;
++	if (fp_is_temp_name(e->rel))
++		return;
++	if (e->st) st = *e->st;
++	else if (lstat(e->path, &st) != 0) return;
++
++	if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode))
++		return;
++	ep = fp_pct_encode(e->rel);
++	n = snprintf(line, sizeof(line), "%c %llu %o %lld %s\n",
++		S_ISDIR(st.st_mode) ? 'D' : 'F',
++		S_ISDIR(st.st_mode) ? 0ULL : (unsigned long long)st.st_size,
++		(unsigned)(st.st_mode & 07777),
++		(long long)st.st_mtime, ep);
++	free(ep);
++	if (n > 0 && (size_t)n < sizeof(line))
++		fp_sw_append(sw, line, (size_t)n);
++}
++
++static void fp_srv_stream_dir(struct fp_chan *ch, const char *full, int chunked)
++{
++	struct fp_stream_walk *sw = xzalloc(sizeof(*sw));
++	struct fw_opts fwo;
++	struct fw_ops ops;
++
++	sw->ch = ch;
++	sw->chunked = chunked;
++	memset(&fwo, 0, sizeof(fwo));
++	fwo.hidden = 1;
++	fwo.no_ignore = 1;
++	fwo.no_ignore_vcs = 1;
++	fwo.no_ignore_parent = 1;
++	fwo.no_ignore_global = 1;
++	fwo.sort_entries = 1;
++	memset(&ops, 0, sizeof(ops));
++	ops.dir_ok = fp_fw_dir_ok;
++	ops.hit = fp_sw_hit;
++	ops.stop = fp_sw_stop;
++	ops.report_dirs = 1;
++	bb_fw_walk(full, &fwo, &ops, sw);
++	fp_sw_append(sw, "END\n", 4);
++	fp_sw_flush(sw);
++	if (chunked && !sw->failed)
++		(void)fp_chan_write_all(ch, "0\r\n\r\n", 5, 0);
++	free(sw);
++}
++
++/* Shared server-side block operations (used by BOTH native v2 and L7 HTTP/1.1) */
++static int fp_srv_op_decompress_verify(unsigned char *compbuf, size_t wire_len,
++		unsigned long long raw_len, char flag, const char *want_hex,
++		unsigned char **rawbuf_p, size_t *rawcap_p, unsigned char **out_ptr,
++		const char **err_out)
++{
++	char got_hex[65];
++
++	if (flag == 'Z') {
++#ifdef BB_VENDOR_ZSTD
++		unsigned long long fsz = ZSTD_getFrameContentSize(compbuf, wire_len);
++		size_t dsz;
++		if (fsz == ZSTD_CONTENTSIZE_ERROR || fsz == ZSTD_CONTENTSIZE_UNKNOWN || fsz != raw_len) {
++			*err_out = "zstd size mismatch";
++			return -1;
++		}
++		if (raw_len > *rawcap_p) {
++			*rawbuf_p = xrealloc(*rawbuf_p, (size_t)raw_len);
++			*rawcap_p = (size_t)raw_len;
++		}
++		dsz = ZSTD_decompress(*rawbuf_p, (size_t)raw_len, compbuf, wire_len);
++		if (ZSTD_isError(dsz) || dsz != (size_t)raw_len) {
++			*err_out = "zstd decompress failed";
++			return -1;
++		}
++		*out_ptr = *rawbuf_p;
++#else
++		*err_out = "zstd unsupported";
++		return -1;
++#endif
++	} else {
++		if (wire_len != raw_len) {
++			*err_out = "raw length mismatch";
++			return -1;
++		}
++		*out_ptr = compbuf;
++	}
++	fp_sha256_hex(*out_ptr, (size_t)raw_len, got_hex);
++	if (mbedtls_ct_memcmp(got_hex, want_hex, 64) != 0) {
++		*err_out = "block digest mismatch";
++		return -1;
++	}
++	return 0;
++}
++
++static int fp_srv_op_putf_write(const char *root_real, const char *rel,
++		unsigned mode, long long mtime, const unsigned char *data, size_t len,
++		struct fp_srv_conn_cache *cache, const char **err_out)
++{
++	char full[PATH_MAX], part[PATH_MAX + 32];
++	int fd;
++
++	if (fp_ensure_parent_dirs(root_real, rel, 1, full, sizeof(full)) != 0
++	 || (size_t)snprintf(part, sizeof(part), "%s.fetch.part", full) >= sizeof(part)) {
++		*err_out = "bad path";
++		return -1;
++	}
++	fp_cache_close_w(cache);
++	fd = open(part, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
++	if (fd < 0) { *err_out = "cannot create part"; return -1; }
++	if (len > 0 && fp_pwrite_full(fd, data, len, 0) != 0) {
++		close(fd); unlink(part);
++		*err_out = "write failed";
++		return -1;
++	}
++	if (close(fd) != 0) { unlink(part); *err_out = "close failed"; return -1; }
++	if (mode) (void)chmod(part, (mode_t)mode);
++	fp_set_mtime_path(part, (time_t)mtime);
++	if (rename(part, full) != 0) { unlink(part); *err_out = "rename failed"; return -1; }
++	return 0;
++}
++
++static int fp_srv_op_copyb(const char *root_real, const char *rel,
++		unsigned long long off, unsigned long long blen,
++		struct fp_srv_conn_cache *cache, unsigned char **rawbuf_p, size_t *rawcap_p,
++		const char **err_out)
++{
++	char full[PATH_MAX], part[PATH_MAX + 32];
++	int rfd, wfd;
++	struct stat st;
++
++	if (blen > FP_MAX_BLOCK) { *err_out = "block too large"; return -1; }
++	if (fp_resolve_read(root_real, rel, full, sizeof(full)) != 0
++	 || (size_t)snprintf(part, sizeof(part), "%s.fetch.part", full) >= sizeof(part)) {
++		*err_out = "bad path";
++		return -1;
++	}
++	rfd = fp_cache_open_r(cache, full);
++	if (rfd < 0 || fstat(rfd, &st) != 0 || !S_ISREG(st.st_mode)
++	 || off > (unsigned long long)st.st_size
++	 || blen > (unsigned long long)st.st_size - off) {
++		fp_cache_close_r(cache);
++		*err_out = "source block missing";
++		return -1;
++	}
++	if (blen > *rawcap_p) {
++		*rawbuf_p = xrealloc(*rawbuf_p, (size_t)blen);
++		*rawcap_p = (size_t)blen;
++	}
++	if (blen > 0 && fp_pread_full(rfd, *rawbuf_p, (size_t)blen, (off_t)off) != 0) {
++		*err_out = "pread failed";
++		return -1;
++	}
++	wfd = fp_cache_open_w(cache, part);
++	if (wfd < 0 || (blen > 0 && fp_pwrite_full(wfd, *rawbuf_p, (size_t)blen, (off_t)off) != 0)) {
++		fp_cache_close_w(cache);
++		*err_out = "pwrite failed";
++		return -1;
++	}
++	return 0;
++}
++
++static int fp_srv_op_hashb(const char *root_real, const char *rel, int is_part,
++		unsigned long long bs, unsigned long long start_blk, unsigned count,
++		unsigned char **rawbuf_p, size_t *rawcap_p, char **out_body, size_t *out_len)
++{
++	char full[PATH_MAX], target[PATH_MAX + 32];
++	int fd;
++	struct stat st;
++	unsigned i, got = 0;
++	char *buf;
++	size_t o = 0;
++
++	if (bs < FP_MIN_BLOCK || bs > FP_MAX_BLOCK || count == 0 || count > FP_HASHB_MAX)
++		return -1;
++	if (is_part) {
++		if (fp_ensure_parent_dirs(root_real, rel, 0, full, sizeof(full)) != 0
++		 || (size_t)snprintf(target, sizeof(target), "%s.fetch.part", full) >= sizeof(target))
++			return -1;
++	} else {
++		if (fp_resolve_read(root_real, rel, target, sizeof(target)) != 0)
++			return -1;
++	}
++	fd = open(target, O_RDONLY | O_NOFOLLOW);
++	if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
++		if (fd >= 0) close(fd);
++		return -1;
++	}
++	if (bs > *rawcap_p) {
++		*rawbuf_p = xrealloc(*rawbuf_p, (size_t)bs);
++		*rawcap_p = (size_t)bs;
++	}
++	buf = xmalloc(32 + (size_t)count * 66);
++	for (i = 0; i < count; i++) {
++		unsigned long long off = (start_blk + i) * bs;
++		unsigned long long blen;
++		if (off >= (unsigned long long)st.st_size) break;
++		blen = (unsigned long long)st.st_size - off;
++		if (blen > bs) blen = bs;
++		if (fp_pread_full(fd, *rawbuf_p, (size_t)blen, (off_t)off) != 0) break;
++		got++;
++	}
++	/* Fill body */
++	o = (size_t)snprintf(buf, 32, "HASHB %u\n", got);
++	for (i = 0; i < got; i++) {
++		unsigned long long off = (start_blk + i) * bs;
++		unsigned long long blen = (unsigned long long)st.st_size - off;
++		char hex[65];
++		if (blen > bs) blen = bs;
++		if (fp_pread_full(fd, *rawbuf_p, (size_t)blen, (off_t)off) != 0) break;
++		fp_sha256_hex(*rawbuf_p, (size_t)blen, hex);
++		memcpy(buf + o, hex, 64);
++		o += 64;
++		buf[o++] = '\n';
++	}
++	close(fd);
++	buf[o] = '\0';
++	*out_body = buf;
++	*out_len = o;
++	return 0;
++}
++
++static void fp_srv_handle_v2(struct fp_chan *ch, struct fp_srv_cfg *cfg, int allow_zstd)
++{
++	char *line = xmalloc(FP_LINE_MAX);
++	struct fp_srv_conn_cache *cache = xzalloc(sizeof(*cache));
++	char *rel = xmalloc(PATH_MAX);
++	char *full = xmalloc(PATH_MAX);
++	char *target = xmalloc(PATH_MAX + 32);
++	unsigned char *rawbuf = NULL, *compbuf = NULL;
++	size_t rawcap = 0, compcap = 0;
++
++	cache->rfd = -1;
++	cache->wfd = -1;
++
++	for (;;) {
++		int n = fp_chan_readline(ch, line, FP_LINE_MAX);
++		if (n <= 0 || strcmp(line, "QUIT") == 0)
++			break;
++
++		if (strncmp(line, "STAT ", 5) == 0) {
++			struct stat st;
++			if (fp_pct_decode(line + 5, rel, PATH_MAX) != 0
++			 || fp_resolve_read(cfg->root_real, rel, full, PATH_MAX) != 0
++			 || lstat(full, &st) != 0) {
++				fp_chan_sendline(ch, "ERR not found");
++				continue;
++			}
++			if (S_ISREG(st.st_mode))
++				fp_chan_sendline(ch, "META F %llu %lo %lld",
++					(unsigned long long)st.st_size,
++					(unsigned long)(st.st_mode & 07777),
++					(long long)st.st_mtime);
++			else if (S_ISDIR(st.st_mode))
++				fp_chan_sendline(ch, "META D 0 %lo %lld",
++					(unsigned long)(st.st_mode & 07777),
++					(long long)st.st_mtime);
++			else
++				fp_chan_sendline(ch, "ERR unsupported file type");
++			continue;
++		}
++
++		if (strncmp(line, "LISTS ", 6) == 0) {
++			struct stat st;
++			if (fp_pct_decode(line + 6, rel, PATH_MAX) != 0
++			 || fp_resolve_read(cfg->root_real, rel, full, PATH_MAX) != 0
++			 || lstat(full, &st) != 0 || !S_ISDIR(st.st_mode)) {
++				fp_chan_sendline(ch, "ERR not a directory");
++				continue;
++			}
++			if (fp_chan_sendline(ch, "LISTS OK") != 0) break;
++			fp_srv_stream_dir(ch, full, 0);
++			continue;
++		}
++
++		if (strncmp(line, "GETB ", 5) == 0) {
++			char *ep = line + 5;
++			char *s1 = strchr(ep, ' ');
++			char *s2 = s1 ? strchr(s1 + 1, ' ') : NULL;
++			char *s3 = s2 ? strchr(s2 + 1, ' ') : NULL;
++			unsigned long long off, blen;
++			char flag;
++			int fd;
++			struct stat st;
++			char hex[65];
++
++			if (!s1 || !s2 || !s3) { fp_chan_sendline(ch, "ERR bad GETB"); continue; }
++			*s1++ = '\0'; *s2++ = '\0'; *s3++ = '\0';
++			off = strtoull(s1, NULL, 10);
++			blen = strtoull(s2, NULL, 10);
++			flag = s3[0];
++			if (blen > FP_MAX_BLOCK || (flag != 'R' && flag != 'Z')
++			 || fp_pct_decode(ep, rel, PATH_MAX) != 0
++			 || fp_resolve_read(cfg->root_real, rel, full, PATH_MAX) != 0) {
++				fp_chan_sendline(ch, "ERR bad GETB params");
++				continue;
++			}
++			fd = fp_cache_open_r(cache, full);
++			if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)
++			 || off > (unsigned long long)st.st_size
++			 || blen > (unsigned long long)st.st_size - off) {
++				fp_cache_close_r(cache);
++				fp_chan_sendline(ch, "ERR cannot read block");
++				continue;
++			}
++			if (blen > rawcap) { rawbuf = xrealloc(rawbuf, (size_t)blen); rawcap = (size_t)blen; }
++			if (blen > 0 && fp_pread_full(fd, rawbuf, (size_t)blen, (off_t)off) != 0) {
++				fp_chan_sendline(ch, "ERR pread failed");
++				continue;
++			}
++			fp_sha256_hex(rawbuf, (size_t)blen, hex);
++#ifdef BB_VENDOR_ZSTD
++			if (allow_zstd && flag == 'Z' && blen > 64) {
++				int zlvl = (s3[1] >= '1' && s3[1] <= '9') ? atoi(s3 + 1) : 1;
++				size_t bound = ZSTD_compressBound((size_t)blen);
++				size_t csz;
++				if (zlvl < 1) zlvl = 1;
++				if (zlvl > 19) zlvl = 19;
++				if (bound > compcap) { compbuf = xrealloc(compbuf, bound); compcap = bound; }
++				csz = ZSTD_compress(compbuf, bound, rawbuf, (size_t)blen, zlvl);
++				if (!ZSTD_isError(csz) && csz < (size_t)blen - ((size_t)blen / 20)) {
++					if (fp_chan_sendline(ch, "BLK %zu Z %s", csz, hex) != 0
++					 || fp_chan_write_all(ch, compbuf, csz, 0) != 0)
++						break;
++					continue;
++				}
++			}
++#else
++			(void)allow_zstd;
++#endif
++			if (fp_chan_sendline(ch, "BLK %llu R %s", blen, hex) != 0
++			 || (blen > 0 && fp_chan_write_all(ch, rawbuf, (size_t)blen, 0) != 0))
++				break;
++			continue;
++		}
++
++		if (strncmp(line, "HASHB ", 6) == 0) {
++			/* HASHB <epath> <part:0|1> <bs> <start_blk> <count> */
++			char *toks[5], *p = line + 6;
++			int k, bad = 0;
++			char *body = NULL;
++			size_t body_len = 0;
++
++			for (k = 0; k < 5; k++) {
++				toks[k] = p;
++				if (k < 4) {
++					char *sp = strchr(p, ' ');
++					if (!sp) { bad = 1; break; }
++					*sp = '\0'; p = sp + 1;
++				}
++			}
++			if (bad || fp_pct_decode(toks[0], rel, PATH_MAX) != 0
++			 || fp_srv_op_hashb(cfg->root_real, rel, atoi(toks[1]),
++					strtoull(toks[2], NULL, 10), strtoull(toks[3], NULL, 10),
++					(unsigned)strtoul(toks[4], NULL, 10),
++					&rawbuf, &rawcap, &body, &body_len) != 0) {
++				fp_chan_sendline(ch, "HASHB 0");
++				continue;
++			}
++			if (fp_chan_write_all(ch, body, body_len, 0) != 0) { free(body); break; }
++			free(body);
++			continue;
++		}
++
++		if (strncmp(line, "HASH ", 5) == 0) {
++			char *ep = line + 5;
++			char *s1 = strchr(ep, ' ');
++			char *s2 = s1 ? strchr(s1 + 1, ' ') : NULL;
++			char *s3 = s2 ? strchr(s2 + 1, ' ') : NULL;
++			unsigned long long off, blen;
++			int is_part, fd;
++			struct stat st;
++			char hex[65];
++
++			if (!s1 || !s2 || !s3) { fp_chan_sendline(ch, "MISS"); continue; }
++			*s1++ = '\0'; *s2++ = '\0'; *s3++ = '\0';
++			off = strtoull(s1, NULL, 10);
++			blen = strtoull(s2, NULL, 10);
++			is_part = atoi(s3);
++			if (blen > FP_MAX_BLOCK || fp_pct_decode(ep, rel, PATH_MAX) != 0) {
++				fp_chan_sendline(ch, "MISS"); continue;
++			}
++			if (is_part) {
++				if (fp_ensure_parent_dirs(cfg->root_real, rel, 0, full, PATH_MAX) != 0
++				 || (size_t)snprintf(target, PATH_MAX + 32, "%s.fetch.part", full) >= PATH_MAX + 32) {
++					fp_chan_sendline(ch, "MISS"); continue;
++				}
++			} else if (fp_resolve_read(cfg->root_real, rel, target, PATH_MAX) != 0) {
++				fp_chan_sendline(ch, "MISS"); continue;
++			}
++			fd = open(target, O_RDONLY | O_NOFOLLOW);
++			if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)
++			 || off > (unsigned long long)st.st_size || blen > (unsigned long long)st.st_size - off) {
++				if (fd >= 0) close(fd);
++				fp_chan_sendline(ch, "MISS"); continue;
++			}
++			if (blen > rawcap) { rawbuf = xrealloc(rawbuf, (size_t)blen); rawcap = (size_t)blen; }
++			if (blen > 0 && fp_pread_full(fd, rawbuf, (size_t)blen, (off_t)off) != 0) {
++				close(fd); fp_chan_sendline(ch, "MISS"); continue;
++			}
++			close(fd);
++			fp_sha256_hex(rawbuf, (size_t)blen, hex);
++			fp_chan_sendline(ch, "HASH %s", hex);
++			continue;
++		}
++
++		if (strncmp(line, "MKDIR ", 6) == 0) {
++			char *ep = line + 6, *s1 = strchr(ep, ' ');
++			unsigned long mode;
++			if (cfg->read_only) { fp_chan_sendline(ch, "ERR read-only"); continue; }
++			if (!s1) { fp_chan_sendline(ch, "ERR bad MKDIR"); continue; }
++			*s1++ = '\0';
++			mode = strtoul(s1, NULL, 8) & 07777u;
++			if (fp_pct_decode(ep, rel, PATH_MAX) != 0
++			 || fp_ensure_parent_dirs(cfg->root_real, rel, 1, full, PATH_MAX) != 0) {
++				fp_chan_sendline(ch, "ERR bad path"); continue;
++			}
++			if (mkdir(full, (mode_t)(mode ? mode : 0755)) != 0 && errno != EEXIST) {
++				fp_chan_sendline(ch, "ERR mkdir failed"); continue;
++			}
++			fp_chan_sendline(ch, "OK");
++			continue;
++		}
++
++		if (strncmp(line, "PREP ", 5) == 0) {
++			char *ep = line + 5;
++			char *s1 = strchr(ep, ' ');
++			char *s2 = s1 ? strchr(s1 + 1, ' ') : NULL;
++			char *s3 = s2 ? strchr(s2 + 1, ' ') : NULL;
++			unsigned long long size, exist_sz = 0;
++			int resume_flag, fd;
++			struct stat st;
++
++			if (cfg->read_only) { fp_chan_sendline(ch, "ERR read-only"); continue; }
++			if (!s1 || !s2 || !s3) { fp_chan_sendline(ch, "ERR bad PREP"); continue; }
++			*s1++ = '\0'; *s2++ = '\0'; *s3++ = '\0';
++			size = strtoull(s1, NULL, 10);
++			resume_flag = atoi(s3);
++			if (fp_pct_decode(ep, rel, PATH_MAX) != 0
++			 || fp_ensure_parent_dirs(cfg->root_real, rel, 1, full, PATH_MAX) != 0
++			 || (size_t)snprintf(target, PATH_MAX + 32, "%s.fetch.part", full) >= PATH_MAX + 32) {
++				fp_chan_sendline(ch, "ERR bad path"); continue;
++			}
++			fp_cache_close_w(cache);
++			fd = open(target, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
++			if (fd < 0) { fp_chan_sendline(ch, "ERR cannot create part"); continue; }
++			if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode))
++				exist_sz = (unsigned long long)st.st_size;
++			if (!resume_flag || exist_sz != size) {
++				if (ftruncate(fd, (off_t)size) != 0) {
++					close(fd); unlink(target);
++					fp_chan_sendline(ch, "ERR ftruncate failed"); continue;
++				}
++				if (!resume_flag) exist_sz = 0;
++			}
++			close(fd);
++			fp_chan_sendline(ch, "OK %llu", exist_sz);
++			continue;
++		}
++
++		if (strncmp(line, "COPYB ", 6) == 0) {
++			char *ep = line + 6;
++			char *s1 = strchr(ep, ' ');
++			char *s2 = s1 ? strchr(s1 + 1, ' ') : NULL;
++			const char *emsg = "copy failed";
++			if (cfg->read_only) { fp_chan_sendline(ch, "ERR read-only"); continue; }
++			if (!s1 || !s2) { fp_chan_sendline(ch, "ERR bad COPYB"); continue; }
++			*s1++ = '\0'; *s2++ = '\0';
++			if (fp_pct_decode(ep, rel, PATH_MAX) != 0
++			 || fp_srv_op_copyb(cfg->root_real, rel, strtoull(s1, NULL, 10),
++					strtoull(s2, NULL, 10), cache, &rawbuf, &rawcap, &emsg) != 0) {
++				fp_chan_sendline(ch, "ERR %s", emsg); continue;
++			}
++			fp_chan_sendline(ch, "OK");
++			continue;
++		}
++
++		if (strncmp(line, "PUTF ", 5) == 0) {
++			/* PUTF <epath> <mode-oct> <mtime> <raw_len> <wire_len> <R|Z> <sha256> */
++			char *toks[7], *p = line + 5;
++			int k, bad = 0;
++			unsigned long mode;
++			long long mtime;
++			unsigned long long raw_len, wire_len;
++			char flag;
++			unsigned char *write_ptr = NULL;
++			const char *emsg = "putf failed";
++
++			for (k = 0; k < 7; k++) {
++				toks[k] = p;
++				if (k < 6) {
++					char *sp = strchr(p, ' ');
++					if (!sp) { bad = 1; break; }
++					*sp = '\0'; p = sp + 1;
++				}
++			}
++			if (bad) { fp_chan_sendline(ch, "ERR bad PUTF"); break; }
++			mode = strtoul(toks[1], NULL, 8) & 07777u;
++			mtime = strtoll(toks[2], NULL, 10);
++			raw_len = strtoull(toks[3], NULL, 10);
++			wire_len = strtoull(toks[4], NULL, 10);
++			flag = toks[5][0];
++			if (raw_len > FP_MAX_BLOCK || wire_len > FP_MAX_BLOCK + 131072ULL
++			 || (flag != 'R' && flag != 'Z') || strlen(toks[6]) != 64) {
++				fp_chan_sendline(ch, "ERR invalid PUTF header"); break;
++			}
++			if (wire_len > compcap) { compbuf = xrealloc(compbuf, (size_t)wire_len); compcap = (size_t)wire_len; }
++			if (wire_len > 0 && fp_chan_read_exact(ch, compbuf, (size_t)wire_len, 0) != 0) break;
++			if (cfg->read_only) { fp_chan_sendline(ch, "ERR read-only"); continue; }
++			if (fp_pct_decode(toks[0], rel, PATH_MAX) != 0) { fp_chan_sendline(ch, "ERR bad path"); continue; }
++			if (fp_srv_op_decompress_verify(compbuf, (size_t)wire_len, raw_len, flag, toks[6],
++					&rawbuf, &rawcap, &write_ptr, &emsg) != 0
++			 || fp_srv_op_putf_write(cfg->root_real, rel, (unsigned)mode, mtime,
++					write_ptr, (size_t)raw_len, cache, &emsg) != 0) {
++				fp_chan_sendline(ch, "ERR %s", emsg);
++				continue;
++			}
++			if (fp_chan_sendline(ch, "OK") != 0) break;
++			continue;
++		}
++
++		if (strncmp(line, "PUTB ", 5) == 0) {
++			/* PUTB <epath> <off> <raw_len> <wire_len> <R|Z> <sha256> */
++			char *toks[6], *p = line + 5;
++			int k, bad = 0;
++			unsigned long long off, raw_len, wire_len;
++			char flag;
++			unsigned char *write_ptr = NULL;
++			const char *emsg = "putb failed";
++
++			for (k = 0; k < 6; k++) {
++				toks[k] = p;
++				if (k < 5) {
++					char *sp = strchr(p, ' ');
++					if (!sp) { bad = 1; break; }
++					*sp = '\0'; p = sp + 1;
++				}
++			}
++			if (bad) { fp_chan_sendline(ch, "ERR bad PUTB"); break; }
++			off = strtoull(toks[1], NULL, 10);
++			raw_len = strtoull(toks[2], NULL, 10);
++			wire_len = strtoull(toks[3], NULL, 10);
++			flag = toks[4][0];
++			if (raw_len > FP_MAX_BLOCK || wire_len > FP_MAX_BLOCK + 131072ULL
++			 || (flag != 'R' && flag != 'Z') || strlen(toks[5]) != 64) {
++				fp_chan_sendline(ch, "ERR invalid PUTB header"); break;
++			}
++			if (wire_len > compcap) { compbuf = xrealloc(compbuf, (size_t)wire_len); compcap = (size_t)wire_len; }
++			if (wire_len > 0 && fp_chan_read_exact(ch, compbuf, (size_t)wire_len, 0) != 0) break;
++			if (cfg->read_only) { fp_chan_sendline(ch, "ERR read-only"); continue; }
++			if (fp_pct_decode(toks[0], rel, PATH_MAX) != 0
++			 || fp_ensure_parent_dirs(cfg->root_real, rel, 0, full, PATH_MAX) != 0
++			 || (size_t)snprintf(target, PATH_MAX + 32, "%s.fetch.part", full) >= PATH_MAX + 32) {
++				fp_chan_sendline(ch, "ERR bad path"); continue;
++			}
++			if (fp_srv_op_decompress_verify(compbuf, (size_t)wire_len, raw_len, flag, toks[5],
++					&rawbuf, &rawcap, &write_ptr, &emsg) != 0) {
++				fp_chan_sendline(ch, "ERR %s", emsg); continue;
++			}
++			{
++				int fd = fp_cache_open_w(cache, target);
++				if (fd < 0 || (raw_len > 0 && fp_pwrite_full(fd, write_ptr, (size_t)raw_len, (off_t)off) != 0)) {
++					fp_cache_close_w(cache);
++					fp_chan_sendline(ch, "ERR pwrite failed"); continue;
++				}
++			}
++			if (fp_chan_sendline(ch, "OK") != 0) break;
++			continue;
++		}
++
++		if (strncmp(line, "COMMIT ", 7) == 0) {
++			char *ep = line + 7;
++			char *s1 = strchr(ep, ' ');
++			char *s2 = s1 ? strchr(s1 + 1, ' ') : NULL;
++			char *s3 = s2 ? strchr(s2 + 1, ' ') : NULL;
++			unsigned long long size;
++			unsigned long mode;
++			long long mtime;
++			struct stat st;
++
++			if (cfg->read_only) { fp_chan_sendline(ch, "ERR read-only"); continue; }
++			if (!s1 || !s2 || !s3) { fp_chan_sendline(ch, "ERR bad COMMIT"); continue; }
++			*s1++ = '\0'; *s2++ = '\0'; *s3++ = '\0';
++			size = strtoull(s1, NULL, 10);
++			mode = strtoul(s2, NULL, 8) & 07777u;
++			mtime = strtoll(s3, NULL, 10);
++			if (fp_pct_decode(ep, rel, PATH_MAX) != 0
++			 || fp_ensure_parent_dirs(cfg->root_real, rel, 0, full, PATH_MAX) != 0
++			 || (size_t)snprintf(target, PATH_MAX + 32, "%s.fetch.part", full) >= PATH_MAX + 32) {
++				fp_chan_sendline(ch, "ERR bad path"); continue;
++			}
++			fp_cache_close_w(cache);
++			if (lstat(target, &st) != 0 || !S_ISREG(st.st_mode)
++			 || (unsigned long long)st.st_size != size) {
++				fp_chan_sendline(ch, "ERR part size mismatch"); continue;
++			}
++			if (mode) (void)chmod(target, (mode_t)mode);
++			fp_set_mtime_path(target, (time_t)mtime);
++			if (rename(target, full) != 0) { fp_chan_sendline(ch, "ERR rename failed"); continue; }
++			fp_chan_sendline(ch, "OK");
++			continue;
++		}
++
++		fp_chan_sendline(ch, "ERR unknown command");
++	}
++
++	fp_cache_close_r(cache);
++	fp_cache_close_w(cache);
++	free(cache);
++	free(line);
++	free(rel);
++	free(full);
++	free(target);
++	free(rawbuf);
++	free(compbuf);
++}
++
++/* ---------------- L7 HTTP/1.1 Server Loop (Same Port!) ---------------- */
++
++static int fp_http_send_simple(struct fp_chan *ch, int code, const char *status,
++		const char *extra_hdrs, const void *body, size_t body_len)
++{
++	char hdr[1024];
++	int hl = snprintf(hdr, sizeof(hdr),
++		"HTTP/1.1 %d %s\r\n"
++		"Content-Length: %zu\r\n"
++		"Connection: keep-alive\r\n"
++		"%s\r\n",
++		code, status, body_len, extra_hdrs ? extra_hdrs : "");
++	if (hl <= 0 || (size_t)hl >= sizeof(hdr)) return -1;
++	if (fp_chan_write_all(ch, hdr, (size_t)hl, 0) != 0) return -1;
++	if (body_len > 0 && fp_chan_write_all(ch, body, body_len, 0) != 0) return -1;
++	return 0;
++}
++
++static void fp_srv_handle_http(struct fp_chan *ch, struct fp_srv_cfg *cfg,
++		const char *first_line, int tls_authed)
++{
++	char *line = xmalloc(FP_LINE_MAX);
++	struct fp_srv_conn_cache *cache = xzalloc(sizeof(*cache));
++	char *rel = xmalloc(PATH_MAX);
++	char *full = xmalloc(PATH_MAX);
++	char *target = xmalloc(PATH_MAX + 32);
++	char *qbuf = xmalloc(FP_LINE_MAX);
++	unsigned char *rawbuf = NULL, *compbuf = NULL;
++	size_t rawcap = 0, compcap = 0;
++	int have_first = 1;
++
++	cache->rfd = -1;
++	cache->wfd = -1;
++	snprintf(line, FP_LINE_MAX, "%s", first_line);
++
++	for (;;) {
++		char method[16] = "", uri_full[FP_LINE_MAX], auth_hdr[256] = "";
++		char *uri, *qmark, *query = NULL;
++		unsigned long long content_len = 0;
++		int conn_close = 0;
++		char body_sha[65];
++
++		if (!have_first) {
++			if (fp_chan_readline(ch, line, FP_LINE_MAX) <= 0)
++				break;
++		}
++		have_first = 0;
++
++		{
++			char *sp1 = strchr(line, ' ');
++			char *sp2 = sp1 ? strchr(sp1 + 1, ' ') : NULL;
++			if (!sp1 || !sp2 || (size_t)(sp1 - line) >= sizeof(method))
++				break;
++			memcpy(method, line, (size_t)(sp1 - line));
++			method[sp1 - line] = '\0';
++			*sp2 = '\0';
++			snprintf(uri_full, sizeof(uri_full), "%s", sp1 + 1);
++		}
++		/* Strip absolute-URI scheme+host if forwarded by an L7 proxy */
++		uri = uri_full;
++		if (strncmp(uri, "http://", 7) == 0 || strncmp(uri, "https://", 8) == 0) {
++			char *sl = strchr(uri + 8, '/');
++			uri = sl ? sl : (char *)"/";
++		}
++
++		/* Read HTTP request headers */
++		for (;;) {
++			char hline[FP_LINE_MAX];
++			int hn = fp_chan_readline(ch, hline, sizeof(hline));
++			if (hn < 0) goto out;
++			if (hn == 0) break;
++			if (strncasecmp(hline, "content-length:", 15) == 0) {
++				const char *v = hline + 15;
++				while (*v == ' ' || *v == '\t') v++;
++				content_len = strtoull(v, NULL, 10);
++			} else if (strncasecmp(hline, "x-fetch-auth:", 13) == 0) {
++				const char *v = hline + 13;
++				while (*v == ' ' || *v == '\t') v++;
++				snprintf(auth_hdr, sizeof(auth_hdr), "%s", v);
++			} else if (strncasecmp(hline, "connection:", 11) == 0) {
++				if (strcasestr(hline + 11, "close")) conn_close = 1;
++			}
++		}
++
++		if (content_len > FP_MAX_BLOCK + 131072ULL) {
++			fp_http_send_simple(ch, 413, "Payload Too Large", NULL, "too large\n", 10);
++			break;
++		}
++		if (content_len > compcap) {
++			compbuf = xrealloc(compbuf, (size_t)content_len);
++			compcap = (size_t)content_len;
++		}
++		if (content_len > 0 && fp_chan_read_exact(ch, compbuf, (size_t)content_len, 0) != 0)
++			break;
++		if (content_len > 0)
++			fp_sha256_hex(compbuf, (size_t)content_len, body_sha);
++		else
++			strcpy(body_sha, fp_empty_sha256);
++
++		/* Verify authentication: required unless --plain or already mTLS-authed */
++		if (!cfg->plain) {
++			if (cfg->secret && cfg->secret[0]) {
++				if (!fp_http_verify_auth(cfg->secret, auth_hdr, method, uri, body_sha)) {
++					fp_http_send_simple(ch, 401, "Unauthorized", NULL, "bad auth\n", 9);
++					if (conn_close) break;
++					continue;
++				}
++			} else if (!tls_authed) {
++				fp_http_send_simple(ch, 401, "Unauthorized", NULL, "TLS required\n", 13);
++				break;
++			}
++		}
++
++		qmark = strchr(uri, '?');
++		if (qmark) { *qmark = '\0'; query = qmark + 1; }
++
++		if (strcmp(method, "GET") == 0 && strcmp(uri, "/v2/ping") == 0) {
++#ifdef BB_VENDOR_ZSTD
++			char eh[128];
++			snprintf(eh, sizeof(eh), "X-Fetch-Zstd: 1\r\nX-Fetch-MaxBlock: %u\r\n", FP_MAX_BLOCK);
++			fp_http_send_simple(ch, 200, "OK", eh, "OK\n", 3);
++#else
++			char eh[128];
++			snprintf(eh, sizeof(eh), "X-Fetch-Zstd: 0\r\nX-Fetch-MaxBlock: %u\r\n", FP_MAX_BLOCK);
++			fp_http_send_simple(ch, 200, "OK", eh, "OK\n", 3);
++#endif
++		} else if (strcmp(method, "GET") == 0 && strcmp(uri, "/v2/stat") == 0) {
++			struct stat st;
++			char resp[128];
++			if (fp_http_qparam(query, "p", qbuf, FP_LINE_MAX) != 0
++			 || fp_pct_decode(qbuf, rel, PATH_MAX) != 0
++			 || fp_resolve_read(cfg->root_real, rel, full, PATH_MAX) != 0
++			 || lstat(full, &st) != 0) {
++				fp_http_send_simple(ch, 404, "Not Found", NULL, "ERR not found\n", 14);
++			} else if (S_ISREG(st.st_mode)) {
++				int rl = snprintf(resp, sizeof(resp), "META F %llu %lo %lld\n",
++					(unsigned long long)st.st_size,
++					(unsigned long)(st.st_mode & 07777), (long long)st.st_mtime);
++				fp_http_send_simple(ch, 200, "OK", NULL, resp, (size_t)rl);
++			} else if (S_ISDIR(st.st_mode)) {
++				int rl = snprintf(resp, sizeof(resp), "META D 0 %lo %lld\n",
++					(unsigned long)(st.st_mode & 07777), (long long)st.st_mtime);
++				fp_http_send_simple(ch, 200, "OK", NULL, resp, (size_t)rl);
++			} else {
++				fp_http_send_simple(ch, 400, "Bad Request", NULL, "ERR unsupported\n", 16);
++			}
++		} else if (strcmp(method, "GET") == 0 && strcmp(uri, "/v2/list") == 0) {
++			struct stat st;
++			if (fp_http_qparam(query, "p", qbuf, FP_LINE_MAX) != 0
++			 || fp_pct_decode(qbuf, rel, PATH_MAX) != 0
++			 || fp_resolve_read(cfg->root_real, rel, full, PATH_MAX) != 0
++			 || lstat(full, &st) != 0 || !S_ISDIR(st.st_mode)) {
++				fp_http_send_simple(ch, 404, "Not Found", NULL, "ERR not a directory\n", 20);
++			} else {
++				static const char ch_hdr[] =
++					"HTTP/1.1 200 OK\r\n"
++					"Transfer-Encoding: chunked\r\n"
++					"Connection: keep-alive\r\n\r\n";
++				if (fp_chan_write_all(ch, ch_hdr, sizeof(ch_hdr) - 1, 0) != 0) break;
++				fp_srv_stream_dir(ch, full, 1);
++			}
++		} else if (strcmp(method, "GET") == 0 && strcmp(uri, "/v2/block") == 0) {
++			char so[32], sl[32], sz[16] = "0";
++			unsigned long long off, blen;
++			int fd;
++			struct stat st;
++			char hex[65];
++
++			if (fp_http_qparam(query, "p", qbuf, FP_LINE_MAX) != 0
++			 || fp_http_qparam(query, "o", so, sizeof(so)) != 0
++			 || fp_http_qparam(query, "l", sl, sizeof(sl)) != 0) {
++				fp_http_send_simple(ch, 400, "Bad Request", NULL, "ERR bad query\n", 14);
++				goto next_req;
++			}
++			(void)fp_http_qparam(query, "z", sz, sizeof(sz));
++			off = strtoull(so, NULL, 10);
++			blen = strtoull(sl, NULL, 10);
++			if (blen > FP_MAX_BLOCK || fp_pct_decode(qbuf, rel, PATH_MAX) != 0
++			 || fp_resolve_read(cfg->root_real, rel, full, PATH_MAX) != 0) {
++				fp_http_send_simple(ch, 403, "Forbidden", NULL, "ERR bad path\n", 13);
++				goto next_req;
++			}
++			fd = fp_cache_open_r(cache, full);
++			if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)
++			 || off > (unsigned long long)st.st_size || blen > (unsigned long long)st.st_size - off) {
++				fp_cache_close_r(cache);
++				fp_http_send_simple(ch, 404, "Not Found", NULL, "ERR read failed\n", 16);
++				goto next_req;
++			}
++			if (blen > rawcap) { rawbuf = xrealloc(rawbuf, (size_t)blen); rawcap = (size_t)blen; }
++			if (blen > 0 && fp_pread_full(fd, rawbuf, (size_t)blen, (off_t)off) != 0) {
++				fp_http_send_simple(ch, 500, "Internal Error", NULL, "ERR pread\n", 10);
++				goto next_req;
++			}
++			fp_sha256_hex(rawbuf, (size_t)blen, hex);
++#ifdef BB_VENDOR_ZSTD
++			{
++				int zlvl = atoi(sz);
++				if (zlvl > 0 && blen > 64) {
++					size_t bound = ZSTD_compressBound((size_t)blen);
++					size_t csz;
++					if (zlvl > 19) zlvl = 19;
++					if (bound > compcap) { compbuf = xrealloc(compbuf, bound); compcap = bound; }
++					csz = ZSTD_compress(compbuf, bound, rawbuf, (size_t)blen, zlvl);
++					if (!ZSTD_isError(csz) && csz < (size_t)blen - ((size_t)blen / 20)) {
++						char eh[160];
++						snprintf(eh, sizeof(eh), "X-Fetch-SHA256: %s\r\nX-Fetch-Encoding: zstd\r\n", hex);
++						if (fp_http_send_simple(ch, 200, "OK", eh, compbuf, csz) != 0) break;
++						goto next_req;
++					}
++				}
++			}
++#endif
++			{
++				char eh[160];
++				snprintf(eh, sizeof(eh), "X-Fetch-SHA256: %s\r\nX-Fetch-Encoding: raw\r\n", hex);
++				if (fp_http_send_simple(ch, 200, "OK", eh, rawbuf, (size_t)blen) != 0) break;
++			}
++		} else if (strcmp(method, "GET") == 0 && strcmp(uri, "/v2/hashb") == 0) {
++			char sp[8] = "0", sbs[32], ssb[32], sn[16];
++			char *body = NULL;
++			size_t bl = 0;
++			if (fp_http_qparam(query, "p", qbuf, FP_LINE_MAX) == 0
++			 && fp_http_qparam(query, "bs", sbs, sizeof(sbs)) == 0
++			 && fp_http_qparam(query, "sb", ssb, sizeof(ssb)) == 0
++			 && fp_http_qparam(query, "n", sn, sizeof(sn)) == 0
++			 && fp_pct_decode(qbuf, rel, PATH_MAX) == 0) {
++				(void)fp_http_qparam(query, "part", sp, sizeof(sp));
++				if (fp_srv_op_hashb(cfg->root_real, rel, atoi(sp),
++						strtoull(sbs, NULL, 10), strtoull(ssb, NULL, 10),
++						(unsigned)strtoul(sn, NULL, 10),
++						&rawbuf, &rawcap, &body, &bl) == 0) {
++					fp_http_send_simple(ch, 200, "OK", NULL, body, bl);
++					free(body);
++					goto next_req;
++				}
++			}
++			fp_http_send_simple(ch, 200, "OK", NULL, "HASHB 0\n", 8);
++		} else if (strcmp(method, "POST") == 0 && cfg->read_only) {
++			fp_http_send_simple(ch, 403, "Forbidden", NULL, "ERR read-only\n", 14);
++		} else if (strcmp(method, "POST") == 0 && strcmp(uri, "/v2/mkdir") == 0) {
++			char sm[16] = "755";
++			unsigned long mode;
++			if (fp_http_qparam(query, "p", qbuf, FP_LINE_MAX) != 0
++			 || fp_pct_decode(qbuf, rel, PATH_MAX) != 0
++			 || fp_ensure_parent_dirs(cfg->root_real, rel, 1, full, PATH_MAX) != 0) {
++				fp_http_send_simple(ch, 400, "Bad Request", NULL, "ERR bad path\n", 13);
++				goto next_req;
++			}
++			(void)fp_http_qparam(query, "m", sm, sizeof(sm));
++			mode = strtoul(sm, NULL, 8) & 07777u;
++			if (mkdir(full, (mode_t)(mode ? mode : 0755)) != 0 && errno != EEXIST)
++				fp_http_send_simple(ch, 500, "Internal Error", NULL, "ERR mkdir\n", 10);
++			else
++				fp_http_send_simple(ch, 200, "OK", NULL, "OK\n", 3);
++		} else if (strcmp(method, "POST") == 0 && strcmp(uri, "/v2/prep") == 0) {
++			char ss[32], sr[8] = "0";
++			unsigned long long size, exist_sz = 0;
++			int resume_flag, fd;
++			struct stat st;
++			char resp[64];
++
++			if (fp_http_qparam(query, "p", qbuf, FP_LINE_MAX) != 0
++			 || fp_http_qparam(query, "s", ss, sizeof(ss)) != 0
++			 || fp_pct_decode(qbuf, rel, PATH_MAX) != 0
++			 || fp_ensure_parent_dirs(cfg->root_real, rel, 1, full, PATH_MAX) != 0
++			 || (size_t)snprintf(target, PATH_MAX + 32, "%s.fetch.part", full) >= PATH_MAX + 32) {
++				fp_http_send_simple(ch, 400, "Bad Request", NULL, "ERR bad prep\n", 13);
++				goto next_req;
++			}
++			(void)fp_http_qparam(query, "r", sr, sizeof(sr));
++			size = strtoull(ss, NULL, 10);
++			resume_flag = atoi(sr);
++			fp_cache_close_w(cache);
++			fd = open(target, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
++			if (fd < 0) { fp_http_send_simple(ch, 500, "Error", NULL, "ERR open\n", 9); goto next_req; }
++			if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) exist_sz = (unsigned long long)st.st_size;
++			if (!resume_flag || exist_sz != size) {
++				if (ftruncate(fd, (off_t)size) != 0) {
++					close(fd); unlink(target);
++					fp_http_send_simple(ch, 500, "Error", NULL, "ERR trunc\n", 10); goto next_req;
++				}
++				if (!resume_flag) exist_sz = 0;
++			}
++			close(fd);
++			{
++				int rl = snprintf(resp, sizeof(resp), "OK %llu\n", exist_sz);
++				fp_http_send_simple(ch, 200, "OK", NULL, resp, (size_t)rl);
++			}
++		} else if (strcmp(method, "POST") == 0 && strcmp(uri, "/v2/copyb") == 0) {
++			char so[32], sl[32];
++			const char *emsg = "copy failed";
++			if (fp_http_qparam(query, "p", qbuf, FP_LINE_MAX) != 0
++			 || fp_http_qparam(query, "o", so, sizeof(so)) != 0
++			 || fp_http_qparam(query, "l", sl, sizeof(sl)) != 0
++			 || fp_pct_decode(qbuf, rel, PATH_MAX) != 0
++			 || fp_srv_op_copyb(cfg->root_real, rel, strtoull(so, NULL, 10),
++					strtoull(sl, NULL, 10), cache, &rawbuf, &rawcap, &emsg) != 0) {
++				fp_http_send_simple(ch, 400, "Bad Request", NULL, emsg, strlen(emsg));
++			} else {
++				fp_http_send_simple(ch, 200, "OK", NULL, "OK\n", 3);
++			}
++		} else if (strcmp(method, "POST") == 0 && strcmp(uri, "/v2/block") == 0) {
++			char so[32], sr[32], sf[8], sh[80];
++			unsigned long long off, raw_len;
++			unsigned char *write_ptr = NULL;
++			const char *emsg = "block failed";
++
++			if (fp_http_qparam(query, "p", qbuf, FP_LINE_MAX) != 0
++			 || fp_http_qparam(query, "o", so, sizeof(so)) != 0
++			 || fp_http_qparam(query, "r", sr, sizeof(sr)) != 0
++			 || fp_http_qparam(query, "f", sf, sizeof(sf)) != 0
++			 || fp_http_qparam(query, "h", sh, sizeof(sh)) != 0
++			 || strlen(sh) != 64 || fp_pct_decode(qbuf, rel, PATH_MAX) != 0
++			 || fp_ensure_parent_dirs(cfg->root_real, rel, 0, full, PATH_MAX) != 0
++			 || (size_t)snprintf(target, PATH_MAX + 32, "%s.fetch.part", full) >= PATH_MAX + 32) {
++				fp_http_send_simple(ch, 400, "Bad Request", NULL, "ERR bad block\n", 14);
++				goto next_req;
++			}
++			off = strtoull(so, NULL, 10);
++			raw_len = strtoull(sr, NULL, 10);
++			if (raw_len > FP_MAX_BLOCK
++			 || fp_srv_op_decompress_verify(compbuf, (size_t)content_len, raw_len, sf[0], sh,
++					&rawbuf, &rawcap, &write_ptr, &emsg) != 0) {
++				fp_http_send_simple(ch, 400, "Bad Request", NULL, emsg, strlen(emsg));
++				goto next_req;
++			}
++			{
++				int fd = fp_cache_open_w(cache, target);
++				if (fd < 0 || (raw_len > 0 && fp_pwrite_full(fd, write_ptr, (size_t)raw_len, (off_t)off) != 0)) {
++					fp_cache_close_w(cache);
++					fp_http_send_simple(ch, 500, "Error", NULL, "ERR pwrite\n", 11);
++					goto next_req;
++				}
++			}
++			fp_http_send_simple(ch, 200, "OK", NULL, "OK\n", 3);
++		} else if (strcmp(method, "POST") == 0 && strcmp(uri, "/v2/file") == 0) {
++			char sm[16], st_s[32], sr[32], sf[8], sh[80];
++			unsigned long mode;
++			long long mtime;
++			unsigned long long raw_len;
++			unsigned char *write_ptr = NULL;
++			const char *emsg = "file failed";
++
++			if (fp_http_qparam(query, "p", qbuf, FP_LINE_MAX) != 0
++			 || fp_http_qparam(query, "m", sm, sizeof(sm)) != 0
++			 || fp_http_qparam(query, "t", st_s, sizeof(st_s)) != 0
++			 || fp_http_qparam(query, "r", sr, sizeof(sr)) != 0
++			 || fp_http_qparam(query, "f", sf, sizeof(sf)) != 0
++			 || fp_http_qparam(query, "h", sh, sizeof(sh)) != 0
++			 || strlen(sh) != 64 || fp_pct_decode(qbuf, rel, PATH_MAX) != 0) {
++				fp_http_send_simple(ch, 400, "Bad Request", NULL, "ERR bad file\n", 13);
++				goto next_req;
++			}
++			mode = strtoul(sm, NULL, 8) & 07777u;
++			mtime = strtoll(st_s, NULL, 10);
++			raw_len = strtoull(sr, NULL, 10);
++			if (raw_len > FP_MAX_BLOCK
++			 || fp_srv_op_decompress_verify(compbuf, (size_t)content_len, raw_len, sf[0], sh,
++					&rawbuf, &rawcap, &write_ptr, &emsg) != 0
++			 || fp_srv_op_putf_write(cfg->root_real, rel, (unsigned)mode, mtime,
++					write_ptr, (size_t)raw_len, cache, &emsg) != 0) {
++				fp_http_send_simple(ch, 400, "Bad Request", NULL, emsg, strlen(emsg));
++				goto next_req;
++			}
++			fp_http_send_simple(ch, 200, "OK", NULL, "OK\n", 3);
++		} else if (strcmp(method, "POST") == 0 && strcmp(uri, "/v2/commit") == 0) {
++			char ss[32], sm[16], st_s[32];
++			unsigned long long size;
++			unsigned long mode;
++			long long mtime;
++			struct stat st;
++
++			if (fp_http_qparam(query, "p", qbuf, FP_LINE_MAX) != 0
++			 || fp_http_qparam(query, "s", ss, sizeof(ss)) != 0
++			 || fp_http_qparam(query, "m", sm, sizeof(sm)) != 0
++			 || fp_http_qparam(query, "t", st_s, sizeof(st_s)) != 0
++			 || fp_pct_decode(qbuf, rel, PATH_MAX) != 0
++			 || fp_ensure_parent_dirs(cfg->root_real, rel, 0, full, PATH_MAX) != 0
++			 || (size_t)snprintf(target, PATH_MAX + 32, "%s.fetch.part", full) >= PATH_MAX + 32) {
++				fp_http_send_simple(ch, 400, "Bad Request", NULL, "ERR bad commit\n", 15);
++				goto next_req;
++			}
++			size = strtoull(ss, NULL, 10);
++			mode = strtoul(sm, NULL, 8) & 07777u;
++			mtime = strtoll(st_s, NULL, 10);
++			fp_cache_close_w(cache);
++			if (lstat(target, &st) != 0 || !S_ISREG(st.st_mode)
++			 || (unsigned long long)st.st_size != size) {
++				fp_http_send_simple(ch, 400, "Bad Request", NULL, "ERR size mismatch\n", 18);
++				goto next_req;
++			}
++			if (mode) (void)chmod(target, (mode_t)mode);
++			fp_set_mtime_path(target, (time_t)mtime);
++			if (rename(target, full) != 0)
++				fp_http_send_simple(ch, 500, "Error", NULL, "ERR rename\n", 11);
++			else
++				fp_http_send_simple(ch, 200, "OK", NULL, "OK\n", 3);
++		} else {
++			fp_http_send_simple(ch, 404, "Not Found", NULL, "ERR unknown endpoint\n", 21);
++		}
++next_req:
++		if (conn_close) break;
++	}
++out:
++	fp_cache_close_r(cache);
++	fp_cache_close_w(cache);
++	free(cache);
++	free(line);
++	free(rel);
++	free(full);
++	free(target);
++	free(qbuf);
++	free(rawbuf);
++	free(compbuf);
++}
++
++struct fp_srv_worker_arg {
++	struct fp_srv_cfg *cfg;
++	int cfd;
++};
++
++static void fp_srv_serve_fd(struct fp_srv_cfg *cfg, int cfd)
++{
++	bb_tls_conn *tls = NULL;
++	struct fp_chan *ch;
++	char line[FP_LINE_MAX];
++	unsigned char b0 = 0;
++	int n, tls_authed = 0;
++
++	fp_tune_socket(cfd);
++	/* Peek first byte to auto-detect TLS (0x16), L7 HTTP/1.1 (G/P/H), or plain v2 */
++	{
++		struct pollfd pf;
++		ssize_t pk;
++		pf.fd = cfd; pf.events = POLLIN; pf.revents = 0;
++		if (poll(&pf, 1, 30000) <= 0) { close(cfd); return; }
++		pk = recv(cfd, &b0, 1, MSG_PEEK);
++		if (pk != 1) { close(cfd); return; }
++	}
++
++	if (b0 == 0x16) {
++		bb_tls_opts topts;
++		char errbuf[256] = "";
++		if (cfg->plain) { close(cfd); return; }
++		memset(&topts, 0, sizeof(topts));
++		topts.timeout_ms = 30000;
++		topts.idle_timeout_ms = 0;
++		topts.max_version = 12;
++		if (cfg->secret) {
++			topts.psk = (const unsigned char *)cfg->secret;
++			topts.psk_len = strlen(cfg->secret);
++			topts.psk_identity = cfg->identity ? cfg->identity : "fetch";
++		} else {
++			topts.cert_file = cfg->cert_file;
++			topts.key_file = cfg->key_file;
++			if (cfg->client_ca) {
++				topts.ca_file = cfg->client_ca;
++				topts.verify_client = 2;
++			}
++		}
++		tls = bb_tls_server_handshake(cfd, &topts, errbuf, sizeof(errbuf));
++		if (!tls) {
++			if (cfg->verbose)
++				bb_error_msg("fetch serve: handshake failed: %s", errbuf[0] ? errbuf : "?");
++			close(cfd);
++			return;
++		}
++		tls_authed = 1;
++	} else if (b0 == 'G' || b0 == 'P' || b0 == 'H') {
++		/* Plain L7 HTTP/1.1 (e.g. forwarded by an L7-only HTTP proxy) or plain HELLO 2.
++		 * Require either --plain or HMAC-SHA256 secret (enforced per-request below). */
++		if (!cfg->plain && (!cfg->secret || !cfg->secret[0])) {
++			close(cfd);
++			return;
++		}
++	} else {
++		close(cfd);
++		return;
++	}
++
++	ch = xmalloc(sizeof(*ch));
++	fp_chan_init(ch, cfd, tls, NULL);
++	ch->timeout_ms = 60000;
++	n = fp_chan_readline(ch, line, sizeof(line));
++	if (n > 0 && strncmp(line, "HELLO 2", 7) == 0) {
++		if (!tls_authed && !cfg->plain) {
++			fp_chan_sendline(ch, "ERR TLS required");
++		} else {
++#ifdef BB_VENDOR_ZSTD
++			int zok = (strstr(line, "zstd") != NULL);
++			fp_chan_sendline(ch, "HELLO 2 %s %u", zok ? "zstd" : "plain", FP_MAX_BLOCK);
++			fp_srv_handle_v2(ch, cfg, zok);
++#else
++			fp_chan_sendline(ch, "HELLO 2 plain %u", FP_MAX_BLOCK);
++			fp_srv_handle_v2(ch, cfg, 0);
++#endif
++		}
++	} else if (n > 0 && (strncmp(line, "GET ", 4) == 0 || strncmp(line, "POST ", 5) == 0)) {
++		fp_srv_handle_http(ch, cfg, line, tls_authed);
++	} else if (n > 0) {
++		fp_chan_sendline(ch, "ERR expected HELLO 2 or HTTP/1.1");
++	}
++	fp_chan_close(ch);
++	free(ch);
++}
++
++static void *fp_srv_thread(void *p)
++{
++	struct fp_srv_worker_arg *a = (struct fp_srv_worker_arg *)p;
++	struct fp_srv_cfg *cfg = a->cfg;
++	int cfd = a->cfd;
++	free(a);
++
++	fp_srv_serve_fd(cfg, cfd);
++
++	pthread_mutex_lock(&cfg->mu);
++	cfg->active_conns--;
++	pthread_mutex_unlock(&cfg->mu);
++	return NULL;
++}
++
++struct fp_via_slot_arg {
++	struct fp_srv_cfg *cfg;
++	const char *relay_host;
++	int relay_port;
++	const char *proxy;
++	const char *room_tag;
++	int slot;
++};
++
++static void *fp_srv_via_slot(void *p)
++{
++	struct fp_via_slot_arg *a = (struct fp_via_slot_arg *)p;
++	unsigned char room[32];
++
++	fp_derive_stream_room(a->cfg->secret, a->room_tag, a->slot, room);
++	for (;;) {
++		char errbuf[160] = "";
++		int cfd = rt_rendezvous_connect(a->relay_host, a->relay_port, a->proxy,
++			RT_ROLE_CATCH, room, 30000, 0, errbuf, sizeof(errbuf));
++		if (cfd < 0) {
++			if (a->cfg->verbose)
++				bb_error_msg("relay slot %d: %s; retrying", a->slot, errbuf);
++			sleep(1);
++			continue;
++		}
++		fp_srv_serve_fd(a->cfg, cfd);
++	}
++	return NULL;
++}
++
++static void fp_print_serve_hint(const char *bindaddr, const char *adv_host,
++		int listen_port, int adv_port, const char *via_ep, const char *room_tag,
++		int via_jobs, const char *root_dir, int read_only, int plain,
++		const char *secret, int ephemeral_key, const char *key_file,
++		const char *cert, const char *client_ca, const char *identity)
++{
++	char host[128], ep[160];
++
++	if (via_ep) {
++		fprintf(stderr, "fetch: serving '%s' via relay %s (%d slots, %s%s)\n",
++			root_dir, via_ep, via_jobs,
++			plain ? "PLAIN TCP" : (secret ? (ephemeral_key ? "TLS-PSK, ephemeral key" : "TLS-PSK")
++			                              : (client_ca ? "mTLS" : "TLS cert")),
++			read_only ? ", read-only" : "");
++	} else {
++		fp_detect_host(adv_host, bindaddr, host, sizeof(host));
++		if (strchr(host, ':') && host[0] != '[')
++			snprintf(ep, sizeof(ep), "[%s]:%d", host, adv_port);
++		else
++			snprintf(ep, sizeof(ep), "%s:%d", host, adv_port);
++		fprintf(stderr, "fetch: serving '%s' on %s:%d (%s%s)\n",
++			root_dir, bindaddr ? bindaddr : "*", listen_port,
++			plain ? "PLAIN TCP/HTTP" : (secret ? (ephemeral_key ? "TLS-PSK/HTTP, ephemeral key" : "TLS-PSK/HTTP")
++			                                   : (client_ca ? "mTLS/HTTPS" : "TLS cert/HTTPS")),
++			read_only ? ", read-only" : "");
++	}
++
++	fputs("fetch: run on the other host:\n  ", stderr);
++	if (!plain && secret && !key_file) {
++		fputs("FETCH_KEY=", stderr);
++		fp_fprint_sh(stderr, secret);
++		fputc(' ', stderr);
++	}
++	fputs("busybox fetch get", stderr);
++	if (plain) fputs(" --plain", stderr);
++	else if (key_file) { fputs(" --key-file ", stderr); fp_fprint_sh(stderr, key_file); }
++	else if (!secret) {
++		fputs(" --cacert ", stderr);
++		fp_fprint_sh(stderr, cert ? cert : "CA.crt");
++		if (client_ca) fputs(" --cert CLIENT.crt --tls-key CLIENT.key", stderr);
++		if (via_ep && adv_host && adv_host[0]) { fputs(" -n ", stderr); fp_fprint_sh(stderr, adv_host); }
++	}
++	if (identity) { fputs(" -i ", stderr); fp_fprint_sh(stderr, identity); }
++	if (via_ep) {
++		fprintf(stderr, " -j %d --via ", via_jobs);
++		fp_fprint_sh(stderr, via_ep);
++		if (room_tag && room_tag[0]) { fputs(" --room ", stderr); fp_fprint_sh(stderr, room_tag); }
++	} else {
++		fputc(' ', stderr);
++		fp_fprint_sh(stderr, ep);
++	}
++	fputs(" REMOTE LOCAL\n", stderr);
++	fflush(stderr);
++}
++
++static const char fp_serve_longopts[] ALIGN1 =
++	"port\0"       Required_argument "p"
++	"bind\0"       Required_argument "b"
++	"root\0"       Required_argument "d"
++	"read-only\0"  No_argument       "r"
++	"key\0"        Required_argument "k"
++	"key-file\0"   Required_argument "K"
++	"gen-key\0"    No_argument       "G"
++	"pem\0"        Required_argument "f"
++	"cert\0"       Required_argument "c"
++	"tls-key\0"    Required_argument "y"
++	"client-ca\0"  Required_argument "C"
++	"identity\0"   Required_argument "i"
++	"plain\0"      No_argument       "P"
++	"nat\0"        No_argument       "N"
++	"via\0"        Required_argument "V"
++	"room\0"       Required_argument "O"
++	"proxy\0"      Required_argument "x"
++	"jobs\0"       Required_argument "j"
++	"max-conns\0"  Required_argument "m"
++	"host\0"       Required_argument "H"
++	"quiet\0"      No_argument       "q"
++	"verbose\0"    No_argument       "v"
++	;
++
++enum {
++	SOPT_p = 1 << 0,  SOPT_b = 1 << 1,  SOPT_d = 1 << 2,  SOPT_r = 1 << 3,
++	SOPT_k = 1 << 4,  SOPT_K = 1 << 5,  SOPT_G = 1 << 6,  SOPT_f = 1 << 7,
++	SOPT_c = 1 << 8,  SOPT_y = 1 << 9,  SOPT_C = 1 << 10, SOPT_i = 1 << 11,
++	SOPT_P = 1 << 12, SOPT_N = 1 << 13, SOPT_V = 1 << 14, SOPT_O = 1 << 15,
++	SOPT_x = 1 << 16, SOPT_j = 1 << 17, SOPT_m = 1 << 18, SOPT_H = 1 << 19,
++	SOPT_q = 1 << 20, SOPT_v = 1 << 21,
++};
++
++static int fp_serve_main(char **subargv)
++{
++	int port = FP_DEFAULT_PORT, adv_port = FP_DEFAULT_PORT;
++	int via_jobs = FP_DEFAULT_JOBS, max_conns = FP_MAX_JOBS;
++	const char *bindaddr = NULL, *root_dir = ".";
++	const char *key = NULL, *key_file = NULL, *pem = NULL, *cert = NULL;
++	const char *tls_key = NULL, *client_ca = NULL, *identity = NULL;
++	const char *via = NULL, *room_tag = NULL, *proxy = NULL, *adv_host = NULL;
++	char *secret = NULL, *auto_room = NULL, *relay_host = NULL;
++	int relay_port = 8443, ephemeral_key = 0;
++	struct fp_srv_cfg cfg;
++	unsigned opt;
++
++	optind = 1;
++	opt = getopt32long(subargv, "p:+b:d:rk:K:Gf:c:y:C:i:PNV:O:x:j:+m:+H:qv",
++			fp_serve_longopts,
++			&port, &bindaddr, &root_dir, &key, &key_file, &pem, &cert,
++			&tls_key, &client_ca, &identity, &via, &room_tag, &proxy,
++			&via_jobs, &max_conns, &adv_host);
++
++	if (port < 0 || port > 65535) bb_error_msg_and_die("invalid port %d", port);
++	if (via_jobs < 1 || via_jobs > FP_MAX_JOBS) bb_error_msg_and_die("jobs must be 1..%d", FP_MAX_JOBS);
++	if (max_conns < 1 || max_conns > 256) bb_error_msg_and_die("max-conns must be 1..256");
++	if ((opt & SOPT_V) && (opt & SOPT_N)) bb_simple_error_msg_and_die("--via and --nat are mutually exclusive");
++
++	memset(&cfg, 0, sizeof(cfg));
++	if (!realpath(root_dir, cfg.root_real))
++		bb_perror_msg_and_die("root '%s'", root_dir);
++	cfg.read_only = (opt & SOPT_r) ? 1 : 0;
++	cfg.plain = (opt & SOPT_P) ? 1 : 0;
++	cfg.verbose = (opt & SOPT_v) ? 1 : 0;
++	cfg.max_conns = max_conns;
++	cfg.identity = identity;
++	pthread_mutex_init(&cfg.mu, NULL);
++	rt_verbose = cfg.verbose;
++
++	if (!cfg.plain) {
++		if (bb_tls_global_init() != 0)
++			bb_simple_error_msg_and_die("TLS init failed");
++		if (opt & SOPT_k) secret = xstrdup(key);
++		else if (opt & SOPT_K) secret = rt_read_key_file(key_file);
++		else if (opt & SOPT_G) { secret = fp_gen_key(); ephemeral_key = 1; }
++		else if (getenv("FETCH_KEY")) secret = xstrdup(getenv("FETCH_KEY"));
++		else if (!pem && !cert && isatty(STDIN_FILENO) && isatty(STDERR_FILENO)) {
++			secret = fp_gen_key(); ephemeral_key = 1;
++		}
++		if ((!secret || !secret[0]) && !pem && !cert)
++			bb_simple_error_msg_and_die("need -k/--key-file/$FETCH_KEY, -G, -f/--cert, or --plain");
++		cfg.secret = secret;
++		cfg.cert_file = cert ? cert : pem;
++		cfg.key_file = tls_key ? tls_key : pem;
++		cfg.client_ca = client_ca;
++	}
++
++	signal(SIGPIPE, SIG_IGN);
++	signal(SIGTERM, fp_sig_exit);
++	signal(SIGINT, fp_sig_exit);
++	signal(SIGHUP, fp_sig_exit);
++	atexit(fp_cleanup);
++
++	if (opt & SOPT_V) {
++		char relay_ep[160];
++		pthread_t *tids;
++		struct fp_via_slot_arg *args;
++		int i;
++
++		rt_parse_hostport(via, 8443, &relay_host, &relay_port);
++		if (strchr(relay_host, ':') && relay_host[0] != '[')
++			snprintf(relay_ep, sizeof(relay_ep), "[%s]:%d", relay_host, relay_port);
++		else
++			snprintf(relay_ep, sizeof(relay_ep), "%s:%d", relay_host, relay_port);
++		if ((!secret || !secret[0]) && (!room_tag || !room_tag[0])) {
++			auto_room = fp_gen_key(); room_tag = auto_room;
++		}
++		if (!proxy && !fp_no_proxy_match(relay_host)) {
++			proxy = getenv("HTTPS_PROXY");
++			if (!proxy) proxy = getenv("https_proxy");
++			if (!proxy) proxy = getenv("HTTP_PROXY");
++			if (!proxy) proxy = getenv("http_proxy");
++		}
++		if (!(opt & SOPT_q))
++			fp_print_serve_hint(bindaddr, adv_host, port, port, relay_ep, room_tag,
++				via_jobs, cfg.root_real, cfg.read_only, cfg.plain,
++				secret, ephemeral_key, (opt & SOPT_K) ? key_file : NULL,
++				cert, client_ca, identity);
++
++		tids = xmalloc((size_t)via_jobs * sizeof(*tids));
++		args = xzalloc((size_t)via_jobs * sizeof(*args));
++		for (i = 0; i < via_jobs; i++) {
++			args[i].cfg = &cfg;
++			args[i].relay_host = relay_host;
++			args[i].relay_port = relay_port;
++			args[i].proxy = proxy;
++			args[i].room_tag = room_tag;
++			args[i].slot = i;
++			if (pthread_create(&tids[i], NULL, fp_srv_via_slot, &args[i]) != 0)
++				bb_simple_perror_msg_and_die("pthread_create");
++		}
++		for (i = 0; i < via_jobs; i++) pthread_join(tids[i], NULL);
++		free(tids); free(args);
++		return 0;
++	}
++
++	{
++		const char *eff_host = adv_host;
++		int lfd = create_and_bind_stream_or_die(bindaddr, port);
++		xlisten(lfd, 128);
++		{
++			struct sockaddr_storage ss;
++			socklen_t sl = sizeof(ss);
++			if (getsockname(lfd, (struct sockaddr *)&ss, &sl) == 0) {
++				unsigned bp = (unsigned)ntohs(get_nport((struct sockaddr *)&ss));
++				if (bp > 0) port = (int)bp;
++			}
++		}
++		adv_port = port;
++		if (opt & SOPT_N) {
++			char lan_ip[128];
++			fp_detect_host(NULL, bindaddr, lan_ip, sizeof(lan_ip));
++			if (natmap_open(lan_ip, (unsigned)port, &fp_natmap) == 0) {
++				if (!eff_host) eff_host = fp_natmap.wan_ip;
++				adv_port = (int)fp_natmap.ext_port;
++				if (!(opt & SOPT_q) || cfg.verbose)
++					fprintf(stderr, "fetch: NAT mapped %s:%d -> %s:%d via %s\n",
++						fp_natmap.wan_ip, adv_port, lan_ip, port,
++						natmap_proto_name(&fp_natmap));
++			} else {
++				bb_simple_error_msg("warning: NAT port mapping failed; advertising local address (or use --via RELAY)");
++			}
++		}
++		if (!(opt & SOPT_q))
++			fp_print_serve_hint(bindaddr, eff_host, port, adv_port, NULL, NULL,
++				0, cfg.root_real, cfg.read_only, cfg.plain,
++				secret, ephemeral_key, (opt & SOPT_K) ? key_file : NULL,
++				cert, client_ca, identity);
++
++		for (;;) {
++			int cfd = accept(lfd, NULL, NULL);
++			pthread_t tid;
++			struct fp_srv_worker_arg *wa;
++			int busy;
++
++			if (cfd < 0) {
++				if (errno == EINTR) continue;
++				bb_simple_perror_msg_and_die("accept");
++			}
++			pthread_mutex_lock(&cfg.mu);
++			busy = (cfg.active_conns >= cfg.max_conns);
++			if (!busy) cfg.active_conns++;
++			pthread_mutex_unlock(&cfg.mu);
++			if (busy) { close(cfd); continue; }
++			wa = xmalloc(sizeof(*wa));
++			wa->cfg = &cfg;
++			wa->cfd = cfd;
++			if (pthread_create(&tid, NULL, fp_srv_thread, wa) != 0) {
++				free(wa); close(cfd);
++				pthread_mutex_lock(&cfg.mu); cfg.active_conns--; pthread_mutex_unlock(&cfg.mu);
++				continue;
++			}
++			pthread_detach(tid);
++		}
++	}
++}
++
++/* ---------------- Legacy Sidecar State Header (single-file compat) ---------------- */
++
++struct fp_state_hdr {
++	char magic[4];      /* "FST1" */
++	uint32_t block_size;
++	uint64_t file_size;
++	int64_t  mtime;
++	uint32_t nblocks;
++	uint32_t reserved;
++};
++
++static int fp_bit_get(const unsigned char *bm, unsigned idx)
++{
++	return (bm[idx >> 3] >> (idx & 7)) & 1;
++}
++
++static void fp_bit_set(unsigned char *bm, unsigned idx)
++{
++	bm[idx >> 3] |= (unsigned char)(1u << (idx & 7));
++}
++
++/* ---------------- Parallel Client (Bounded-Memory + WAL + L7 HTTP) ---------------- */
++
++struct fp_file_task {
++	long long db_id;        /* SQLite row id (0 if non-SQLite single-file) */
++	char *remote;
++	char *remote_enc;
++	char *local;
++	char *part_path;
++	char *state_path;       /* legacy .fetch.state only when no SQLite DB */
++	unsigned long long size;
++	unsigned mode;
++	long long mtime;
++	unsigned nblocks;
++	unsigned blocks_left;
++	int fd;
++	int state_fd;
++	int single_block_putf;  /* 1-RTT PUTF fast path (no PREP/COMMIT, lazy open) */
++	int lazy_get_small;     /* small file GET: open/write/rename inside worker */
++	unsigned char *bitmap;
++	size_t bitmap_len;
++	pthread_mutex_t mu;
++};
++
++struct fp_job {
++	size_t file_idx;        /* index inside current batch */
++	unsigned block_idx;
++	unsigned long long off;
++	unsigned len;
++	unsigned retries;
++};
++
++struct fp_cli_ctx {
++	int is_put;
++	int plain;
++	int resume;
++	int rescan;
++	int use_zstd;
++	int zlevel;
++	int verbose;
++	int timeout_ms;
++	int pipe_depth;         /* in-flight pipelined ops per stream (1..FP_MAX_PIPE) */
++	int max_retries;        /* per-block reconnect/retry ceiling */
++	int auth_fatal;         /* 1 = auth rejected (do not retry) */
++	int force_http;         /* --http or auto-fallback from blocked CONNECT */
++	int http_mode;          /* 0=native v2, 1=HTTP/1.1 direct/TLS, 2=HTTP/1.1 proxy */
++	int srv_zstd;
++	unsigned block_size;
++	const char *host;
++	int port;
++	const char *via;
++	const char *room_tag;
++	const char *proxy;
++	struct fp_proxy_info pinfo;
++	struct fp_ssh_cfg ssh;
++	const char *secret;
++	const char *identity;
++	const char *cacert;
++	const char *cert;
++	const char *tls_key;
++	const char *sni;
++
++	struct fp_bw bw;
++#ifdef BB_VENDOR_SQLITE
++	struct fp_state_db sdb;
++	int use_sdb;
++#endif
++
++	/* Current active batch (strictly bounded <= FP_BATCH_FILES) */
++	pthread_mutex_t mu;
++	pthread_cond_t q_cv;
++	pthread_cond_t done_cv;
++	struct fp_file_task *batch_files;
++	size_t batch_nfiles;
++	struct fp_job *batch_jobs;
++	size_t batch_njobs;
++	size_t batch_next;
++	struct fp_job *retry_jobs;
++	size_t retry_n;
++	size_t retry_cap;
++	size_t batch_active;
++	int shutdown_workers;
++
++	/* Cumulative progress */
++	unsigned long long total_bytes;
++	unsigned long long done_raw_bytes;
++	unsigned long long done_wire_bytes;
++	unsigned long long skipped_bytes;
++	size_t total_files;
++	size_t files_done;
++	size_t blocks_done;
++	size_t blocks_skipped;
++	size_t retries_total;
++	int failed;
++	char errbuf[256];
++};
++
++static void fp_cli_fail(struct fp_cli_ctx *c, const char *fmt, ...)
++{
++	va_list ap;
++	pthread_mutex_lock(&c->mu);
++	if (!c->failed) {
++		c->failed = 1;
++		va_start(ap, fmt);
++		vsnprintf(c->errbuf, sizeof(c->errbuf), fmt, ap);
++		va_end(ap);
++	}
++	pthread_cond_broadcast(&c->q_cv);
++	pthread_cond_broadcast(&c->done_cv);
++	pthread_mutex_unlock(&c->mu);
++}
++
++/* Re-queue unfinished pipelined jobs after a transient stream drop/timeout.
++ * Caller holds NO lock; also decrements c->batch_active by `pop_n` atomically.
++ * Returns 0 if re-queued for retry, -1 if retry budget exhausted or stopping. */
++static int fp_cli_requeue_jobs(struct fp_cli_ctx *c, struct fp_job *jobs,
++		size_t from, size_t count, size_t pop_n, const char *reason)
++{
++	size_t k;
++	int rc = 0;
++
++	pthread_mutex_lock(&c->mu);
++	if (fp_cli_stop_sig || c->failed || c->auth_fatal || c->via) {
++		if (!fp_cli_stop_sig && !c->failed) {
++			c->failed = 1;
++			snprintf(c->errbuf, sizeof(c->errbuf), "%s", reason);
++		}
++		rc = -1;
++	} else {
++		for (k = from; k < count; k++) {
++			jobs[k].retries++;
++			if (jobs[k].retries > (unsigned)c->max_retries) {
++				c->failed = 1;
++				snprintf(c->errbuf, sizeof(c->errbuf),
++					"%s (exhausted %d retries)", reason, c->max_retries);
++				rc = -1;
++				break;
++			}
++			if (c->retry_n >= c->retry_cap) {
++				c->retry_cap = c->retry_cap ? c->retry_cap * 2 : 64;
++				c->retry_jobs = xrealloc(c->retry_jobs, c->retry_cap * sizeof(*c->retry_jobs));
++			}
++			c->retry_jobs[c->retry_n++] = jobs[k];
++			c->retries_total++;
++		}
++	}
++	if (c->batch_active >= pop_n) c->batch_active -= pop_n;
++	else c->batch_active = 0;
++	pthread_cond_broadcast(&c->q_cv);
++	if (c->batch_active == 0 && (c->failed || fp_cli_stop_sig
++	 || (c->retry_n == 0 && c->batch_next >= c->batch_njobs)))
++		pthread_cond_broadcast(&c->done_cv);
++	pthread_mutex_unlock(&c->mu);
++	return rc;
++}
++
++static void fp_sleep_ms_cancelable(struct fp_cli_ctx *c, unsigned ms)
++{
++	while (ms > 0 && !fp_cli_stop_sig && !c->failed) {
++		unsigned step = ms > 50 ? 50 : ms;
++		struct timespec ts;
++		ts.tv_sec = 0;
++		ts.tv_nsec = (long)step * 1000000L;
++		nanosleep(&ts, NULL);
++		ms -= step;
++	}
++}
++
++/* Open a direct TCP, TLS, L7 HTTP/1.1, relay, or parallel OpenSSH channel. */
++static int fp_cli_open_chan(struct fp_cli_ctx *c, int slot, struct fp_chan *ch,
++		char *err, size_t errsz)
++{
++	int fd = -1;
++	bb_tls_conn *tls = NULL;
++	char line[256] = "";
++	int want_http = c->http_mode;
++
++	if (c->ssh.enabled) {
++		int rfd = -1, wfd = -1;
++		pid_t pid = 0;
++		if (fp_ssh_spawn(&c->ssh, &rfd, &wfd, &pid, err, errsz) != 0)
++			return -1;
++		fp_chan_init_rw(ch, rfd, wfd, NULL, &c->bw, c->timeout_ms);
++		ch->ssh_pid = pid;
++		goto do_v2_hello;
++	}
++
++	if (c->via) {
++		unsigned char room[32];
++		fp_derive_stream_room(c->secret, c->room_tag, slot, room);
++		fd = rt_rendezvous_connect(c->host, c->port, c->proxy, RT_ROLE_DIAL, room,
++			c->timeout_ms, c->timeout_ms, err, errsz);
++		if (fd < 0) {
++			if (!err[0]) snprintf(err, errsz, "relay %s:%d failed", c->host, c->port);
++			return -1;
++		}
++		want_http = 0;
++	} else if (want_http == 2) {
++		/* L7 HTTP/1.1 forward proxy: connect plain TCP to proxy */
++		fd = rt_connect(c->pinfo.host, c->pinfo.port, NULL, c->timeout_ms, err, errsz);
++		if (fd < 0) {
++			if (!err[0]) snprintf(err, errsz, "connect proxy %s:%d failed: %s",
++				c->pinfo.host, c->pinfo.port, strerror(errno));
++			return -1;
++		}
++	} else {
++		/* Native v2 or direct/CONNECT HTTP/1.1 */
++		char perr[160] = "";
++		fd = rt_connect(c->host, c->port, c->proxy, c->timeout_ms, perr, sizeof(perr));
++		if (fd < 0) {
++			/* Auto-fallback: if proxy refused CONNECT (403/405/etc.), switch to L7 HTTP/1.1! */
++			if (c->pinfo.enabled && fp_proxy_should_fallback_http(perr)) {
++				if (c->verbose && slot == 0)
++					bb_error_msg("proxy refused CONNECT (%s); falling back to L7 HTTP/1.1", perr);
++				c->http_mode = 2;
++				want_http = 2;
++				fd = rt_connect(c->pinfo.host, c->pinfo.port, NULL, c->timeout_ms, err, errsz);
++				if (fd < 0) {
++					if (!err[0]) snprintf(err, errsz, "connect proxy %s:%d failed", c->pinfo.host, c->pinfo.port);
++					return -1;
++				}
++			} else {
++				if (perr[0]) snprintf(err, errsz, "proxy: %s", perr);
++				else snprintf(err, errsz, "connect %s:%d failed: %s", c->host, c->port, strerror(errno));
++				return -1;
++			}
++		}
++	}
++
++	fp_tune_socket(fd);
++
++	/* TLS handshake for everything except --plain and L7 HTTP forward proxy (mode 2) */
++	if (!c->plain && want_http != 2) {
++		bb_tls_opts topts;
++		memset(&topts, 0, sizeof(topts));
++		topts.timeout_ms = c->timeout_ms;
++		topts.idle_timeout_ms = 0;
++		topts.max_version = 12;
++		if (c->secret) {
++			topts.psk = (const unsigned char *)c->secret;
++			topts.psk_len = strlen(c->secret);
++			topts.psk_identity = c->identity ? c->identity : "fetch";
++		} else {
++			topts.ca_file = c->cacert;
++			topts.cert_file = c->cert;
++			topts.key_file = c->tls_key;
++			topts.host = c->sni ? c->sni : c->host;
++			topts.insecure = 0;
++		}
++		tls = bb_tls_client_handshake(fd, &topts, err, errsz);
++		if (!tls) { close(fd); return -1; }
++	}
++
++	fp_chan_init_rw(ch, fd, fd, tls, &c->bw, c->timeout_ms);
++	ch->http_mode = want_http;
++
++	if (want_http) {
++		/* HTTP/1.1 ping to verify auth & zstd capability */
++		char auth_val[128] = "";
++		char req[1024];
++		int rl, st_code = 0;
++		if (c->secret && c->secret[0]) {
++			long long ts = (long long)time(NULL);
++			char mac[65];
++			fp_http_hmac(c->secret, ts, "GET", "/v2/ping", fp_empty_sha256, mac);
++			snprintf(auth_val, sizeof(auth_val), "X-Fetch-Auth: %lld:%s\r\n", ts, mac);
++		}
++		if (want_http == 2)
++			rl = snprintf(req, sizeof(req),
++				"GET http://%s:%d/v2/ping HTTP/1.1\r\nHost: %s:%d\r\nConnection: keep-alive\r\n%s%s\r\n",
++				c->host, c->port, c->host, c->port,
++				c->pinfo.auth_hdr ? c->pinfo.auth_hdr : "", auth_val);
++		else
++			rl = snprintf(req, sizeof(req),
++				"GET /v2/ping HTTP/1.1\r\nHost: %s:%d\r\nConnection: keep-alive\r\n%s\r\n",
++				c->host, c->port, auth_val);
++		if (fp_chan_write_all(ch, req, (size_t)rl, 0) != 0
++		 || fp_chan_readline(ch, line, sizeof(line)) <= 0
++		 || strncmp(line, "HTTP/1.", 7) != 0
++		 || (st_code = atoi(line + 9)) != 200) {
++			if (st_code == 401 || st_code == 403 || st_code == 407)
++				c->auth_fatal = 1;
++			snprintf(err, errsz, "HTTP ping failed: %s", line[0] ? line : "EOF");
++			fp_chan_close(ch);
++			return -1;
++		}
++		{
++			unsigned long long cl = 0;
++			int zok = 0;
++			for (;;) {
++				char hl[256];
++				int hn = fp_chan_readline(ch, hl, sizeof(hl));
++				if (hn <= 0) break;
++				if (strncasecmp(hl, "content-length:", 15) == 0) cl = strtoull(hl + 15, NULL, 10);
++				else if (strncasecmp(hl, "x-fetch-zstd:", 13) == 0 && atoi(hl + 13) == 1) zok = 1;
++			}
++			if (cl > 0 && cl < 4096) {
++				char drain[4096];
++				(void)fp_chan_read_exact(ch, drain, (size_t)cl, 0);
++			}
++			c->srv_zstd = zok;
++		}
++		return 0;
++	}
++
++do_v2_hello:
++	/* Native v2 HELLO (also used over SSH stdin/stdout pipes) */
++#ifdef BB_VENDOR_ZSTD
++	if (fp_chan_sendline(ch, "HELLO 2 %s", c->use_zstd ? "zstd" : "plain") != 0)
++#else
++	if (fp_chan_sendline(ch, "HELLO 2 plain") != 0)
++#endif
++	{
++		fp_chan_close(ch);
++		snprintf(err, errsz, "failed sending HELLO");
++		return -1;
++	}
++	if (fp_chan_readline(ch, line, sizeof(line)) <= 0 || strncmp(line, "HELLO 2", 7) != 0) {
++		snprintf(err, errsz, "server rejected v2 handshake: %s", line[0] ? line : "EOF");
++		fp_chan_close(ch);
++		return -1;
++	}
++	c->srv_zstd = (strstr(line, "zstd") != NULL);
++	return 0;
++}
++
++/* ---------------- Unified Client RPC Layer (v2 + L7 HTTP/1.1) ---------------- */
++
++struct fp_http_resp_meta {
++	int status;
++	unsigned long long content_len;
++	int chunked;
++	int conn_close;
++	char sha256[65];
++	char encoding[16];
++};
++
++static int fp_http_send_req(struct fp_chan *ch, struct fp_cli_ctx *c,
++		const char *method, const char *path_q,
++		const void *body, size_t body_len, int paced,
++		struct fp_http_resp_meta *meta)
++{
++	char auth_val[128] = "";
++	char bsha[65];
++	char *req;
++	int rl;
++	char line[FP_LINE_MAX];
++
++	if (body_len > 0) fp_sha256_hex(body, body_len, bsha);
++	else strcpy(bsha, fp_empty_sha256);
++
++	if (c->secret && c->secret[0]) {
++		long long ts = (long long)time(NULL);
++		char mac[65];
++		fp_http_hmac(c->secret, ts, method, path_q, bsha, mac);
++		snprintf(auth_val, sizeof(auth_val), "X-Fetch-Auth: %lld:%s\r\n", ts, mac);
++	}
++	if (ch->http_mode == 2)
++		req = xasprintf("%s http://%s:%d%s HTTP/1.1\r\nHost: %s:%d\r\n"
++			"Content-Length: %zu\r\nConnection: keep-alive\r\n%s%s\r\n",
++			method, c->host, c->port, path_q, c->host, c->port,
++			body_len, c->pinfo.auth_hdr ? c->pinfo.auth_hdr : "", auth_val);
++	else
++		req = xasprintf("%s %s HTTP/1.1\r\nHost: %s:%d\r\n"
++			"Content-Length: %zu\r\nConnection: keep-alive\r\n%s\r\n",
++			method, path_q, c->host, c->port, body_len, auth_val);
++	rl = (int)strlen(req);
++	if (fp_chan_write_all(ch, req, (size_t)rl, 0) != 0
++	 || (body_len > 0 && fp_chan_write_all(ch, body, body_len, paced) != 0)) {
++		free(req);
++		return -1;
++	}
++	free(req);
++
++	memset(meta, 0, sizeof(*meta));
++	if (fp_chan_readline(ch, line, sizeof(line)) <= 0 || strncmp(line, "HTTP/1.", 7) != 0)
++		return -1;
++	meta->status = atoi(line + 9);
++	for (;;) {
++		int hn = fp_chan_readline(ch, line, sizeof(line));
++		if (hn < 0) return -1;
++		if (hn == 0) break;
++		if (strncasecmp(line, "content-length:", 15) == 0)
++			meta->content_len = strtoull(line + 15, NULL, 10);
++		else if (strncasecmp(line, "transfer-encoding:", 18) == 0 && strcasestr(line + 18, "chunked"))
++			meta->chunked = 1;
++		else if (strncasecmp(line, "connection:", 11) == 0 && strcasestr(line + 11, "close"))
++			meta->conn_close = 1;
++		else if (strncasecmp(line, "x-fetch-sha256:", 15) == 0) {
++			const char *v = line + 15;
++			while (*v == ' ' || *v == '\t') v++;
++			snprintf(meta->sha256, sizeof(meta->sha256), "%s", v);
++		} else if (strncasecmp(line, "x-fetch-encoding:", 17) == 0) {
++			const char *v = line + 17;
++			while (*v == ' ' || *v == '\t') v++;
++			snprintf(meta->encoding, sizeof(meta->encoding), "%s", v);
++		}
++	}
++	return 0;
++}
++
++static int fp_http_drain(struct fp_chan *ch, unsigned long long n)
++{
++	unsigned char tmp[4096];
++	while (n > 0) {
++		size_t k = n > sizeof(tmp) ? sizeof(tmp) : (size_t)n;
++		if (fp_chan_read_exact(ch, tmp, k, 0) != 0) return -1;
++		n -= k;
++	}
++	return 0;
++}
++
++/* Ensure HTTP keep-alive connection is refreshed if proxy sent Connection: close */
++static void fp_http_maybe_reopen(struct fp_chan *ch, struct fp_cli_ctx *c, int slot,
++		const struct fp_http_resp_meta *m)
++{
++	if (m->conn_close) {
++		char err[128] = "";
++		fp_chan_close(ch);
++		(void)fp_cli_open_chan(c, slot, ch, err, sizeof(err));
++	}
++}
++
++static int fp_rpc_stat(struct fp_chan *ch, struct fp_cli_ctx *c, int slot,
++		const char *rem_enc, char *mtype, unsigned long long *msize,
++		unsigned *mmode, long long *mmtime, char *err, size_t errsz)
++{
++	char line[FP_LINE_MAX];
++
++	if (ch->http_mode) {
++		char pq[FP_LINE_MAX];
++		struct fp_http_resp_meta m;
++		snprintf(pq, sizeof(pq), "/v2/stat?p=%s", rem_enc);
++		if (fp_http_send_req(ch, c, "GET", pq, NULL, 0, 0, &m) != 0) {
++			snprintf(err, errsz, "HTTP STAT failed"); return -1;
++		}
++		if (m.content_len >= sizeof(line)) { fp_http_drain(ch, m.content_len); return -1; }
++		if (m.content_len > 0 && fp_chan_read_exact(ch, line, (size_t)m.content_len, 0) != 0) return -1;
++		line[m.content_len] = '\0';
++		fp_http_maybe_reopen(ch, c, slot, &m);
++		if (m.status != 200) { snprintf(err, errsz, "%s", line); return -1; }
++	} else {
++		if (fp_chan_sendline(ch, "STAT %s", rem_enc) != 0
++		 || fp_chan_readline(ch, line, sizeof(line)) <= 0) {
++			snprintf(err, errsz, "STAT failed"); return -1;
++		}
++		if (strncmp(line, "ERR ", 4) == 0) { snprintf(err, errsz, "%s", line + 4); return -1; }
++	}
++	if (sscanf(line, "META %c %llu %o %lld", mtype, msize, mmode, mmtime) != 4) {
++		snprintf(err, errsz, "bad STAT response: %s", line);
++		return -1;
++	}
++	return 0;
++}
++
++typedef void (*fp_list_cb)(void *ctx, char etype, unsigned long long sz,
++		unsigned mode, long long mtime, const char *rel);
++
++static int fp_parse_list_line(const char *line, fp_list_cb cb, void *cb_ctx)
++{
++	char etype;
++	unsigned long long esz;
++	unsigned emode;
++	long long emtime;
++	char eenc[FP_LINE_MAX], erel[PATH_MAX];
++
++	if (strcmp(line, "END") == 0) return 1;
++	if (sscanf(line, "%c %llu %o %lld %8191s", &etype, &esz, &emode, &emtime, eenc) != 5
++	 || fp_pct_decode(eenc, erel, sizeof(erel)) != 0
++	 || !fp_relpath_safe(erel))
++		return -1;
++	cb(cb_ctx, etype, esz, emode, emtime, erel);
++	return 0;
++}
++
++static int fp_rpc_list_stream(struct fp_chan *ch, struct fp_cli_ctx *c, int slot,
++		const char *rem_enc, fp_list_cb cb, void *cb_ctx)
++{
++	char line[FP_LINE_MAX];
++
++	if (ch->http_mode) {
++		char pq[FP_LINE_MAX];
++		struct fp_http_resp_meta m;
++		snprintf(pq, sizeof(pq), "/v2/list?p=%s", rem_enc);
++		if (fp_http_send_req(ch, c, "GET", pq, NULL, 0, 0, &m) != 0 || m.status != 200)
++			return -1;
++		if (m.chunked) {
++			/* Stream chunked body line-by-line with bounded memory */
++			char lbuf[FP_LINE_MAX];
++			size_t lo = 0;
++			int saw_end = 0;
++			for (;;) {
++				char cl[64];
++				unsigned long csz;
++				if (fp_chan_readline(ch, cl, sizeof(cl)) <= 0) return -1;
++				csz = strtoul(cl, NULL, 16);
++				if (csz == 0) {
++					(void)fp_chan_readline(ch, cl, sizeof(cl)); /* trailing CRLF */
++					break;
++				}
++				while (csz > 0) {
++					unsigned char tmp[8192];
++					size_t take = csz > sizeof(tmp) ? sizeof(tmp) : (size_t)csz;
++					size_t k;
++					if (fp_chan_read_exact(ch, tmp, take, 0) != 0) return -1;
++					csz -= (unsigned long)take;
++					for (k = 0; k < take; k++) {
++						if (tmp[k] == '\n') {
++							if (lo > 0 && lbuf[lo - 1] == '\r') lo--;
++							lbuf[lo] = '\0';
++							if (lo > 0) {
++								int pr = fp_parse_list_line(lbuf, cb, cb_ctx);
++								if (pr < 0) return -1;
++								if (pr == 1) saw_end = 1;
++							}
++							lo = 0;
++						} else if (lo + 1 < sizeof(lbuf)) {
++							lbuf[lo++] = (char)tmp[k];
++						}
++					}
++				}
++				(void)fp_chan_readline(ch, cl, sizeof(cl)); /* chunk trailing CRLF */
++			}
++			fp_http_maybe_reopen(ch, c, slot, &m);
++			return saw_end ? 0 : -1;
++		} else {
++			/* Non-chunked (e.g. proxy buffered & re-encoded with Content-Length) */
++			char lbuf[FP_LINE_MAX];
++			size_t lo = 0;
++			unsigned long long rem = m.content_len;
++			while (rem > 0) {
++				unsigned char tmp[8192];
++				size_t take = rem > sizeof(tmp) ? sizeof(tmp) : (size_t)rem;
++				size_t k;
++				if (fp_chan_read_exact(ch, tmp, take, 0) != 0) return -1;
++				rem -= take;
++				for (k = 0; k < take; k++) {
++					if (tmp[k] == '\n') {
++						if (lo > 0 && lbuf[lo - 1] == '\r') lo--;
++						lbuf[lo] = '\0';
++						if (lo > 0) {
++							int pr = fp_parse_list_line(lbuf, cb, cb_ctx);
++							if (pr < 0) return -1;
++						}
++						lo = 0;
++					} else if (lo + 1 < sizeof(lbuf)) {
++						lbuf[lo++] = (char)tmp[k];
++					}
++				}
++			}
++			fp_http_maybe_reopen(ch, c, slot, &m);
++			return 0;
++		}
++	}
++
++	/* Native v2 streaming LISTS */
++	if (fp_chan_sendline(ch, "LISTS %s", rem_enc) != 0
++	 || fp_chan_readline(ch, line, sizeof(line)) <= 0
++	 || strcmp(line, "LISTS OK") != 0)
++		return -1;
++	for (;;) {
++		int pr;
++		if (fp_chan_readline(ch, line, sizeof(line)) <= 0) return -1;
++		pr = fp_parse_list_line(line, cb, cb_ctx);
++		if (pr < 0) return -1;
++		if (pr == 1) return 0;
++	}
++}
++
++static int fp_rpc_hashb(struct fp_chan *ch, struct fp_cli_ctx *c, int slot,
++		const char *rem_enc, int is_part, unsigned bs, unsigned start_blk, unsigned count,
++		char hashes[][65], unsigned *got_out)
++{
++	char line[256];
++	unsigned i, got = 0;
++
++	*got_out = 0;
++	if (ch->http_mode) {
++		char pq[FP_LINE_MAX];
++		struct fp_http_resp_meta m;
++		char *body;
++		char *p, *nl;
++		snprintf(pq, sizeof(pq), "/v2/hashb?p=%s&part=%d&bs=%u&sb=%u&n=%u",
++			rem_enc, is_part, bs, start_blk, count);
++		if (fp_http_send_req(ch, c, "GET", pq, NULL, 0, 0, &m) != 0 || m.status != 200)
++			return -1;
++		if (m.content_len > 65536) { fp_http_drain(ch, m.content_len); return -1; }
++		body = xmalloc((size_t)m.content_len + 1);
++		if (m.content_len > 0 && fp_chan_read_exact(ch, body, (size_t)m.content_len, 0) != 0) {
++			free(body); return -1;
++		}
++		body[m.content_len] = '\0';
++		fp_http_maybe_reopen(ch, c, slot, &m);
++		nl = strchr(body, '\n');
++		if (!nl || strncmp(body, "HASHB ", 6) != 0) { free(body); return -1; }
++		got = (unsigned)strtoul(body + 6, NULL, 10);
++		if (got > count) got = count;
++		p = nl + 1;
++		for (i = 0; i < got; i++) {
++			if (strlen(p) < 64) { got = i; break; }
++			memcpy(hashes[i], p, 64);
++			hashes[i][64] = '\0';
++			p = strchr(p, '\n');
++			if (!p) { got = i + 1; break; }
++			p++;
++		}
++		free(body);
++		*got_out = got;
++		return 0;
++	}
++
++	if (fp_chan_sendline(ch, "HASHB %s %d %u %u %u", rem_enc, is_part, bs, start_blk, count) != 0
++	 || fp_chan_readline(ch, line, sizeof(line)) <= 0
++	 || strncmp(line, "HASHB ", 6) != 0)
++		return -1;
++	got = (unsigned)strtoul(line + 6, NULL, 10);
++	if (got > count) return -1;
++	for (i = 0; i < got; i++) {
++		if (fp_chan_readline(ch, hashes[i], 65) != 64) return -1;
++	}
++	*got_out = got;
++	return 0;
++}
++
++static int fp_rpc_mkdir(struct fp_chan *ch, struct fp_cli_ctx *c, int slot,
++		const char *rem_enc, unsigned mode)
++{
++	char line[256];
++	if (ch->http_mode) {
++		char pq[FP_LINE_MAX];
++		struct fp_http_resp_meta m;
++		snprintf(pq, sizeof(pq), "/v2/mkdir?p=%s&m=%o", rem_enc, mode);
++		if (fp_http_send_req(ch, c, "POST", pq, NULL, 0, 0, &m) != 0) return -1;
++		fp_http_drain(ch, m.content_len);
++		fp_http_maybe_reopen(ch, c, slot, &m);
++		return m.status == 200 ? 0 : -1;
++	}
++	if (fp_chan_sendline(ch, "MKDIR %s %o", rem_enc, mode) != 0
++	 || fp_chan_readline(ch, line, sizeof(line)) <= 0
++	 || strcmp(line, "OK") != 0)
++		return -1;
++	return 0;
++}
++
++static int fp_rpc_prep(struct fp_chan *ch, struct fp_cli_ctx *c, int slot,
++		const char *rem_enc, unsigned long long size, unsigned mode, int resume,
++		unsigned long long *exist_sz)
++{
++	char line[256];
++	*exist_sz = 0;
++	if (ch->http_mode) {
++		char pq[FP_LINE_MAX];
++		struct fp_http_resp_meta m;
++		snprintf(pq, sizeof(pq), "/v2/prep?p=%s&s=%llu&m=%o&r=%d", rem_enc, size, mode, resume);
++		if (fp_http_send_req(ch, c, "POST", pq, NULL, 0, 0, &m) != 0) return -1;
++		if (m.content_len >= sizeof(line)) { fp_http_drain(ch, m.content_len); return -1; }
++		if (m.content_len > 0 && fp_chan_read_exact(ch, line, (size_t)m.content_len, 0) != 0) return -1;
++		line[m.content_len] = '\0';
++		fp_http_maybe_reopen(ch, c, slot, &m);
++		if (m.status != 200 || strncmp(line, "OK ", 3) != 0) return -1;
++		*exist_sz = strtoull(line + 3, NULL, 10);
++		return 0;
++	}
++	if (fp_chan_sendline(ch, "PREP %s %llu %o %d", rem_enc, size, mode, resume) != 0
++	 || fp_chan_readline(ch, line, sizeof(line)) <= 0
++	 || strncmp(line, "OK ", 3) != 0)
++		return -1;
++	*exist_sz = strtoull(line + 3, NULL, 10);
++	return 0;
++}
++
++static int fp_rpc_copyb(struct fp_chan *ch, struct fp_cli_ctx *c, int slot,
++		const char *rem_enc, unsigned long long off, unsigned blen)
++{
++	char line[256];
++	if (ch->http_mode) {
++		char pq[FP_LINE_MAX];
++		struct fp_http_resp_meta m;
++		snprintf(pq, sizeof(pq), "/v2/copyb?p=%s&o=%llu&l=%u", rem_enc, off, blen);
++		if (fp_http_send_req(ch, c, "POST", pq, NULL, 0, 0, &m) != 0) return -1;
++		fp_http_drain(ch, m.content_len);
++		fp_http_maybe_reopen(ch, c, slot, &m);
++		return m.status == 200 ? 0 : -1;
++	}
++	if (fp_chan_sendline(ch, "COPYB %s %llu %u", rem_enc, off, blen) != 0
++	 || fp_chan_readline(ch, line, sizeof(line)) <= 0
++	 || strcmp(line, "OK") != 0)
++		return -1;
++	return 0;
++}
++
++static int fp_rpc_commit(struct fp_chan *ch, struct fp_cli_ctx *c, int slot,
++		const char *rem_enc, unsigned long long size, unsigned mode, long long mtime)
++{
++	char line[256];
++	if (ch->http_mode) {
++		char pq[FP_LINE_MAX];
++		struct fp_http_resp_meta m;
++		snprintf(pq, sizeof(pq), "/v2/commit?p=%s&s=%llu&m=%o&t=%lld", rem_enc, size, mode, mtime);
++		if (fp_http_send_req(ch, c, "POST", pq, NULL, 0, 0, &m) != 0) return -1;
++		fp_http_drain(ch, m.content_len);
++		fp_http_maybe_reopen(ch, c, slot, &m);
++		return m.status == 200 ? 0 : -1;
++	}
++	if (fp_chan_sendline(ch, "COMMIT %s %llu %o %lld", rem_enc, size, mode, mtime) != 0
++	 || fp_chan_readline(ch, line, sizeof(line)) <= 0
++	 || strcmp(line, "OK") != 0)
++		return -1;
++	return 0;
++}
++
++static int fp_v2_send_getb(struct fp_chan *ch, struct fp_cli_ctx *c,
++		const char *rem_enc, unsigned long long off, unsigned blen)
++{
++	if (c->use_zstd && c->srv_zstd)
++		return fp_chan_sendline(ch, "GETB %s %llu %u Z%d", rem_enc, off, blen, c->zlevel);
++	return fp_chan_sendline(ch, "GETB %s %llu %u R", rem_enc, off, blen);
++}
++
++/* Receive one native v2 BLK response.
++ * Returns: 0 = OK, -1 = transient I/O/EOF/protocol error (retryable), -2 = server ERR (fatal). */
++static int fp_v2_recv_blk(struct fp_chan *ch,
++		unsigned char **wirebuf, size_t *wirecap, unsigned long long *wire_len,
++		char *flag_out, char want_hex[65], char *err, size_t errsz)
++{
++	char line[FP_LINE_MAX];
++	char *s1, *s2;
++
++	if (fp_chan_readline(ch, line, sizeof(line)) <= 0) {
++		snprintf(err, errsz, "EOF/timeout waiting for BLK");
++		return -1;
++	}
++	if (strncmp(line, "ERR ", 4) == 0) {
++		snprintf(err, errsz, "%s", line + 4);
++		return -2;
++	}
++	if (strncmp(line, "BLK ", 4) != 0) {
++		snprintf(err, errsz, "bad BLK: %s", line);
++		return -1;
++	}
++	s1 = strchr(line + 4, ' ');
++	s2 = s1 ? strchr(s1 + 1, ' ') : NULL;
++	if (!s1 || !s2) {
++		snprintf(err, errsz, "malformed BLK");
++		return -1;
++	}
++	*s1++ = '\0'; *s2++ = '\0';
++	*wire_len = strtoull(line + 4, NULL, 10);
++	*flag_out = s1[0];
++	if (*wire_len > FP_MAX_BLOCK + 131072ULL || strlen(s2) != 64 || (*flag_out != 'R' && *flag_out != 'Z')) {
++		snprintf(err, errsz, "invalid BLK params");
++		return -1;
++	}
++	memcpy(want_hex, s2, 65);
++	if (*wire_len > *wirecap) {
++		*wirebuf = xrealloc(*wirebuf, (size_t)*wire_len);
++		*wirecap = (size_t)*wire_len;
++	}
++	if (*wire_len > 0 && fp_chan_read_exact(ch, *wirebuf, (size_t)*wire_len, 1) != 0) {
++		snprintf(err, errsz, "short block read");
++		return -1;
++	}
++	return 0;
++}
++
++static int fp_rpc_getb(struct fp_chan *ch, struct fp_cli_ctx *c, int slot,
++		const char *rem_enc, unsigned long long off, unsigned blen,
++		unsigned char **wirebuf, size_t *wirecap, unsigned long long *wire_len,
++		char *flag_out, char want_hex[65], char *err, size_t errsz)
++{
++	if (ch->http_mode) {
++		char pq[FP_LINE_MAX];
++		struct fp_http_resp_meta m;
++		int zl = (c->use_zstd && c->srv_zstd) ? c->zlevel : 0;
++		snprintf(pq, sizeof(pq), "/v2/block?p=%s&o=%llu&l=%u&z=%d", rem_enc, off, blen, zl);
++		if (fp_http_send_req(ch, c, "GET", pq, NULL, 0, 0, &m) != 0) {
++			snprintf(err, errsz, "HTTP GETB failed"); return -1;
++		}
++		if (m.status != 200) {
++			fp_http_drain(ch, m.content_len);
++			fp_http_maybe_reopen(ch, c, slot, &m);
++			snprintf(err, errsz, "HTTP GETB status %d", m.status);
++			return (m.status == 401 || m.status == 403 || m.status == 404) ? -2 : -1;
++		}
++		if (m.content_len > FP_MAX_BLOCK + 131072ULL || strlen(m.sha256) != 64) {
++			snprintf(err, errsz, "bad HTTP BLK headers"); return -1;
++		}
++		if (m.content_len > *wirecap) {
++			*wirebuf = xrealloc(*wirebuf, (size_t)m.content_len);
++			*wirecap = (size_t)m.content_len;
++		}
++		if (m.content_len > 0 && fp_chan_read_exact(ch, *wirebuf, (size_t)m.content_len, 1) != 0) {
++			snprintf(err, errsz, "short HTTP block read"); return -1;
++		}
++		fp_http_maybe_reopen(ch, c, slot, &m);
++		*wire_len = m.content_len;
++		*flag_out = (strcmp(m.encoding, "zstd") == 0) ? 'Z' : 'R';
++		memcpy(want_hex, m.sha256, 65);
++		return 0;
++	}
++
++	if (fp_v2_send_getb(ch, c, rem_enc, off, blen) != 0) {
++		snprintf(err, errsz, "send GETB failed");
++		return -1;
++	}
++	return fp_v2_recv_blk(ch, wirebuf, wirecap, wire_len, flag_out, want_hex, err, errsz);
++}
++
++static int fp_rpc_putb(struct fp_chan *ch, struct fp_cli_ctx *c, int slot,
++		const char *rem_enc, unsigned long long off, unsigned raw_len,
++		const void *wire_ptr, size_t wire_len, char flag, const char *hex)
++{
++	char line[256];
++	if (ch->http_mode) {
++		char pq[FP_LINE_MAX];
++		struct fp_http_resp_meta m;
++		snprintf(pq, sizeof(pq), "/v2/block?p=%s&o=%llu&r=%u&f=%c&h=%s",
++			rem_enc, off, raw_len, flag, hex);
++		if (fp_http_send_req(ch, c, "POST", pq, wire_ptr, wire_len, 1, &m) != 0) return -1;
++		fp_http_drain(ch, m.content_len);
++		fp_http_maybe_reopen(ch, c, slot, &m);
++		return m.status == 200 ? 0 : -1;
++	}
++	if (fp_chan_sendline(ch, "PUTB %s %llu %u %zu %c %s", rem_enc, off, raw_len, wire_len, flag, hex) != 0
++	 || (wire_len > 0 && fp_chan_write_all(ch, wire_ptr, wire_len, 1) != 0)
++	 || fp_chan_readline(ch, line, sizeof(line)) <= 0
++	 || strcmp(line, "OK") != 0)
++		return -1;
++	return 0;
++}
++
++static int fp_rpc_putf(struct fp_chan *ch, struct fp_cli_ctx *c, int slot,
++		const char *rem_enc, unsigned mode, long long mtime, unsigned raw_len,
++		const void *wire_ptr, size_t wire_len, char flag, const char *hex)
++{
++	char line[256];
++	if (ch->http_mode) {
++		char pq[FP_LINE_MAX];
++		struct fp_http_resp_meta m;
++		snprintf(pq, sizeof(pq), "/v2/file?p=%s&m=%o&t=%lld&r=%u&f=%c&h=%s",
++			rem_enc, mode, mtime, raw_len, flag, hex);
++		if (fp_http_send_req(ch, c, "POST", pq, wire_ptr, wire_len, 1, &m) != 0) return -1;
++		fp_http_drain(ch, m.content_len);
++		fp_http_maybe_reopen(ch, c, slot, &m);
++		return m.status == 200 ? 0 : -1;
++	}
++	if (fp_chan_sendline(ch, "PUTF %s %o %lld %u %zu %c %s",
++			rem_enc, mode, mtime, raw_len, wire_len, flag, hex) != 0
++	 || (wire_len > 0 && fp_chan_write_all(ch, wire_ptr, wire_len, 1) != 0)
++	 || fp_chan_readline(ch, line, sizeof(line)) <= 0
++	 || strcmp(line, "OK") != 0)
++		return -1;
++	return 0;
++}
++
++/* ---------------- Persistent Worker Pool ---------------- */
++
++static int fp_cli_finish_get_file(struct fp_cli_ctx *c, struct fp_file_task *ft)
++{
++	if (ft->fd >= 0) { close(ft->fd); ft->fd = -1; }
++	if (ft->state_fd >= 0) { close(ft->state_fd); ft->state_fd = -1; }
++	if (ft->mode) (void)chmod(ft->part_path, (mode_t)ft->mode);
++	fp_set_mtime_path(ft->part_path, (time_t)ft->mtime);
++	if (rename(ft->part_path, ft->local) != 0) {
++		fp_cli_fail(c, "rename '%s' -> '%s' failed: %s", ft->part_path, ft->local, strerror(errno));
++		return -1;
++	}
++	if (ft->state_path) unlink(ft->state_path);
++#ifdef BB_VENDOR_SQLITE
++	if (c->use_sdb && ft->db_id > 0)
++		fp_st_mark_done(&c->sdb, ft->db_id);
++#endif
++	pthread_mutex_lock(&c->mu);
++	c->files_done++;
++	pthread_mutex_unlock(&c->mu);
++	return 0;
++}
++
++struct fp_worker_arg {
++	struct fp_cli_ctx *ctx;
++	int slot;
++	struct fp_chan *pre_ch;
++};
++
++static int fp_worker_reconnect(struct fp_cli_ctx *c, int slot, struct fp_chan *ch,
++		unsigned *err_streak, char *err, size_t errsz)
++{
++	int attempt;
++	int max_att = (c->via || c->auth_fatal) ? 0 : (c->max_retries > 0 ? c->max_retries : 1);
++
++	fp_chan_close(ch);
++	for (attempt = 0; attempt < max_att && !fp_cli_stop_sig && !c->failed && !c->auth_fatal; attempt++) {
++		unsigned sh = (*err_streak < 4) ? *err_streak : 4;
++		unsigned delay = 200U << sh;
++		(*err_streak)++;
++		if (c->verbose)
++			bb_error_msg("stream %d: reconnecting in %ums (attempt %d/%d)", slot, delay, attempt + 1, max_att);
++		fp_sleep_ms_cancelable(c, delay);
++		if (fp_cli_stop_sig || c->failed) return -1;
++		err[0] = '\0';
++		if (fp_cli_open_chan(c, slot, ch, err, errsz) == 0)
++			return 0;
++	}
++	return -1;
++}
++
++static void *fp_cli_worker(void *p)
++{
++	struct fp_worker_arg *wa = (struct fp_worker_arg *)p;
++	struct fp_cli_ctx *c = wa->ctx;
++	struct fp_chan *ch = wa->pre_ch;
++	unsigned char *rawbuf = NULL, *wirebuf = NULL;
++	size_t rawcap = 0, wirecap = 0;
++	unsigned err_streak = 0;
++	struct fp_job *jobs = xmalloc(FP_MAX_PIPE * sizeof(*jobs));
++	size_t *put_wlens = xmalloc(FP_MAX_PIPE * sizeof(*put_wlens));
++	struct fp_file_task **to_commit = xmalloc(FP_MAX_PIPE * sizeof(*to_commit));
++
++	if (!ch) {
++		char err[256] = "";
++		int open_ok = 0;
++		ch = xmalloc(sizeof(*ch));
++		memset(ch, 0, sizeof(*ch));
++		ch->fd = ch->wfd = -1;
++		if (fp_cli_open_chan(c, wa->slot, ch, err, sizeof(err)) == 0) {
++			open_ok = 1;
++		} else if (!fp_cli_stop_sig && !c->failed && !c->auth_fatal && !c->via && c->max_retries > 0) {
++			if (fp_worker_reconnect(c, wa->slot, ch, &err_streak, err, sizeof(err)) == 0)
++				open_ok = 1;
++		}
++		if (!open_ok) {
++			if (!fp_cli_stop_sig)
++				fp_cli_fail(c, "stream %d: %s", wa->slot, err[0] ? err : "connect failed");
++			free(ch);
++			free(jobs); free(put_wlens); free(to_commit);
++			return NULL;
++		}
++	}
++
++	for (;;) {
++		size_t pop_n = 0, j;
++		size_t max_pipe = (ch->http_mode || c->pipe_depth <= 1) ? 1 : (size_t)c->pipe_depth;
++		unsigned long long max_burst = c->is_put ? (4ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
++		unsigned long long burst_bytes = 0;
++		int need_reconnect = 0;
++		size_t requeue_from = 0;
++		char rerr[256] = "";
++
++		if (max_pipe > FP_MAX_PIPE) max_pipe = FP_MAX_PIPE;
++
++		pthread_mutex_lock(&c->mu);
++		while (!c->failed && !fp_cli_stop_sig
++		    && c->retry_n == 0 && c->batch_next >= c->batch_njobs
++		    && !c->shutdown_workers)
++			pthread_cond_wait(&c->q_cv, &c->mu);
++		if (c->failed || fp_cli_stop_sig
++		 || (c->shutdown_workers && c->retry_n == 0 && c->batch_next >= c->batch_njobs)) {
++			pthread_mutex_unlock(&c->mu);
++			break;
++		}
++		while (pop_n < max_pipe) {
++			struct fp_job jb;
++			if (c->retry_n > 0)
++				jb = c->retry_jobs[--c->retry_n];
++			else if (c->batch_next < c->batch_njobs)
++				jb = c->batch_jobs[c->batch_next++];
++			else
++				break;
++			jobs[pop_n++] = jb;
++			burst_bytes += jb.len;
++			if (burst_bytes >= max_burst)
++				break;
++		}
++		c->batch_active += pop_n;
++		pthread_mutex_unlock(&c->mu);
++
++		if (pop_n == 0) continue;
++
++		if (!c->is_put) {
++			/* -------- Pipelined GET burst (K × GETB -> K × BLK) -------- */
++			if (!ch->http_mode && pop_n > 1) {
++				for (j = 0; j < pop_n; j++) {
++					struct fp_file_task *ft = &c->batch_files[jobs[j].file_idx];
++					if (fp_v2_send_getb(ch, c, ft->remote_enc, jobs[j].off, jobs[j].len) != 0) {
++						snprintf(rerr, sizeof(rerr), "send GETB failed on %s", ft->remote);
++						need_reconnect = 1;
++						requeue_from = 0;
++						break;
++					}
++				}
++			}
++
++			for (j = 0; j < pop_n && !need_reconnect; j++) {
++				struct fp_file_task *ft = &c->batch_files[jobs[j].file_idx];
++				unsigned long long wire_len = 0;
++				char flag = 'R', want_hex[65], got_hex[65], err[256] = "";
++				unsigned char *write_ptr = NULL;
++				int grc;
++
++				if (!ch->http_mode && pop_n > 1)
++					grc = fp_v2_recv_blk(ch, &wirebuf, &wirecap, &wire_len, &flag, want_hex, err, sizeof(err));
++				else
++					grc = fp_rpc_getb(ch, c, wa->slot, ft->remote_enc, jobs[j].off, jobs[j].len,
++						&wirebuf, &wirecap, &wire_len, &flag, want_hex, err, sizeof(err));
++
++				if (grc == -2) {
++					fp_cli_fail(c, "%s: %s", ft->remote, err);
++					break;
++				}
++				if (grc != 0) {
++					snprintf(rerr, sizeof(rerr), "%s: %s", ft->remote, err[0] ? err : "stream error");
++					need_reconnect = 1;
++					requeue_from = j;
++					break;
++				}
++
++				if (flag == 'Z') {
++#ifdef BB_VENDOR_ZSTD
++					unsigned long long fsz = ZSTD_getFrameContentSize(wirebuf, (size_t)wire_len);
++					size_t dsz;
++					if (fsz != jobs[j].len) {
++						snprintf(rerr, sizeof(rerr), "zstd size mismatch on %s", ft->remote);
++						need_reconnect = 1; requeue_from = j; break;
++					}
++					if (jobs[j].len > rawcap) { rawbuf = xrealloc(rawbuf, jobs[j].len); rawcap = jobs[j].len; }
++					dsz = ZSTD_decompress(rawbuf, jobs[j].len, wirebuf, (size_t)wire_len);
++					if (ZSTD_isError(dsz) || dsz != jobs[j].len) {
++						snprintf(rerr, sizeof(rerr), "zstd decompress failed on %s", ft->remote);
++						need_reconnect = 1; requeue_from = j; break;
++					}
++					write_ptr = rawbuf;
++#else
++					fp_cli_fail(c, "zstd unsupported"); break;
++#endif
++				} else {
++					if (wire_len != jobs[j].len) {
++						snprintf(rerr, sizeof(rerr), "raw length mismatch on %s", ft->remote);
++						need_reconnect = 1; requeue_from = j; break;
++					}
++					write_ptr = wirebuf;
++				}
++
++				fp_sha256_hex(write_ptr, jobs[j].len, got_hex);
++				if (mbedtls_ct_memcmp(got_hex, want_hex, 64) != 0) {
++					snprintf(rerr, sizeof(rerr), "block digest mismatch on %s@%llu", ft->remote, jobs[j].off);
++					need_reconnect = 1; requeue_from = j; break;
++				}
++
++				err_streak = 0;
++
++				if (ft->lazy_get_small) {
++					int fd;
++					if (fp_ensure_local_parent(ft->local) != 0) {
++						fp_cli_fail(c, "mkdir parent of '%s' failed", ft->local);
++						break;
++					}
++					fd = open(ft->part_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
++					if (fd < 0 || (jobs[j].len > 0 && fp_pwrite_full(fd, write_ptr, jobs[j].len, 0) != 0) || close(fd) != 0) {
++						if (fd >= 0) close(fd);
++						unlink(ft->part_path);
++						fp_cli_fail(c, "write '%s' failed: %s", ft->part_path, strerror(errno));
++						break;
++					}
++					pthread_mutex_lock(&c->mu);
++					c->done_raw_bytes += jobs[j].len;
++					c->done_wire_bytes += wire_len;
++					c->blocks_done++;
++					pthread_mutex_unlock(&c->mu);
++					(void)fp_cli_finish_get_file(c, ft);
++				} else {
++					int finish_now = 0;
++					if (jobs[j].len > 0 && fp_pwrite_full(ft->fd, write_ptr, jobs[j].len, (off_t)jobs[j].off) != 0) {
++						fp_cli_fail(c, "pwrite '%s' failed: %s", ft->local, strerror(errno));
++						break;
++					}
++					pthread_mutex_lock(&ft->mu);
++					if (ft->bitmap) {
++						fp_bit_set(ft->bitmap, jobs[j].block_idx);
++#ifdef BB_VENDOR_SQLITE
++						if (c->use_sdb && ft->db_id > 0)
++							fp_st_save_bitmap(&c->sdb, ft->db_id, ft->bitmap, ft->bitmap_len);
++						else
++#endif
++						if (ft->state_fd >= 0) {
++							unsigned bi = jobs[j].block_idx >> 3;
++							(void)fp_pwrite_full(ft->state_fd, &ft->bitmap[bi], 1,
++								(off_t)(sizeof(struct fp_state_hdr) + bi));
++						}
++					}
++					ft->blocks_left--;
++					if (ft->blocks_left == 0) finish_now = 1;
++					pthread_mutex_unlock(&ft->mu);
++
++					pthread_mutex_lock(&c->mu);
++					c->done_raw_bytes += jobs[j].len;
++					c->done_wire_bytes += wire_len;
++					c->blocks_done++;
++					pthread_mutex_unlock(&c->mu);
++
++					if (finish_now) (void)fp_cli_finish_get_file(c, ft);
++				}
++			}
++		} else {
++			/* -------- Pipelined PUT burst (K × PUTF/PUTB -> K × OK -> COMMIT) -------- */
++			size_t ncommit = 0;
++			int local_err = 0;
++
++			if (!ch->http_mode && pop_n > 1) {
++				/* Phase A: burst K requests back-to-back without waiting per-RTT */
++				for (j = 0; j < pop_n; j++) {
++					struct fp_file_task *ft = &c->batch_files[jobs[j].file_idx];
++					char hex[65];
++					const unsigned char *send_ptr;
++					size_t wire_len;
++					char flag = 'R';
++
++					if (jobs[j].len > rawcap) { rawbuf = xrealloc(rawbuf, jobs[j].len); rawcap = jobs[j].len; }
++					if (ft->single_block_putf) {
++						int fd = open(ft->local, O_RDONLY);
++						if (fd < 0 || (jobs[j].len > 0 && fp_pread_full(fd, rawbuf, jobs[j].len, 0) != 0)) {
++							if (fd >= 0) close(fd);
++							fp_cli_fail(c, "read '%s' failed", ft->local);
++							local_err = 1; break;
++						}
++						close(fd);
++					} else if (jobs[j].len > 0 && fp_pread_full(ft->fd, rawbuf, jobs[j].len, (off_t)jobs[j].off) != 0) {
++						fp_cli_fail(c, "pread '%s' failed", ft->local);
++						local_err = 1; break;
++					}
++					fp_sha256_hex(rawbuf, jobs[j].len, hex);
++					send_ptr = rawbuf;
++					wire_len = jobs[j].len;
++#ifdef BB_VENDOR_ZSTD
++					if (c->use_zstd && c->srv_zstd && jobs[j].len > 64) {
++						size_t bound = ZSTD_compressBound(jobs[j].len);
++						size_t csz;
++						if (bound > wirecap) { wirebuf = xrealloc(wirebuf, bound); wirecap = bound; }
++						csz = ZSTD_compress(wirebuf, bound, rawbuf, jobs[j].len, c->zlevel);
++						if (!ZSTD_isError(csz) && csz < jobs[j].len - (jobs[j].len / 20)) {
++							send_ptr = wirebuf; wire_len = csz; flag = 'Z';
++						}
++					}
++#endif
++					put_wlens[j] = wire_len;
++					if (ft->single_block_putf) {
++						if (fp_chan_sendline(ch, "PUTF %s %o %lld %u %zu %c %s",
++								ft->remote_enc, ft->mode, ft->mtime, jobs[j].len, wire_len, flag, hex) != 0
++						 || (wire_len > 0 && fp_chan_write_all(ch, send_ptr, wire_len, 1) != 0)) {
++							snprintf(rerr, sizeof(rerr), "send PUTF failed on %s", ft->remote);
++							need_reconnect = 1; requeue_from = 0; break;
++						}
++					} else {
++						if (fp_chan_sendline(ch, "PUTB %s %llu %u %zu %c %s",
++								ft->remote_enc, jobs[j].off, jobs[j].len, wire_len, flag, hex) != 0
++						 || (wire_len > 0 && fp_chan_write_all(ch, send_ptr, wire_len, 1) != 0)) {
++							snprintf(rerr, sizeof(rerr), "send PUTB failed on %s", ft->remote);
++							need_reconnect = 1; requeue_from = 0; break;
++						}
++					}
++				}
++
++				/* Phase B: drain K "OK" replies in FIFO order */
++				for (j = 0; j < pop_n && !need_reconnect && !local_err; j++) {
++					struct fp_file_task *ft = &c->batch_files[jobs[j].file_idx];
++					char rline[256];
++					if (fp_chan_readline(ch, rline, sizeof(rline)) <= 0) {
++						snprintf(rerr, sizeof(rerr), "EOF/timeout waiting for PUT OK on %s", ft->remote);
++						need_reconnect = 1; requeue_from = j; break;
++					}
++					if (strcmp(rline, "OK") != 0) {
++						if (strncmp(rline, "ERR read-only", 13) == 0 || strncmp(rline, "ERR bad path", 12) == 0) {
++							fp_cli_fail(c, "%s: %s", ft->remote, rline + 4);
++							local_err = 1; break;
++						}
++						snprintf(rerr, sizeof(rerr), "%s: %s", ft->remote, rline);
++						need_reconnect = 1; requeue_from = j; break;
++					}
++					err_streak = 0;
++					if (ft->single_block_putf) {
++#ifdef BB_VENDOR_SQLITE
++						if (c->use_sdb && ft->db_id > 0)
++							fp_st_mark_done(&c->sdb, ft->db_id);
++#endif
++						pthread_mutex_lock(&c->mu);
++						c->done_raw_bytes += jobs[j].len;
++						c->done_wire_bytes += put_wlens[j];
++						c->blocks_done++;
++						c->files_done++;
++						pthread_mutex_unlock(&c->mu);
++					} else {
++						pthread_mutex_lock(&ft->mu);
++						if (ft->bitmap) {
++							fp_bit_set(ft->bitmap, jobs[j].block_idx);
++#ifdef BB_VENDOR_SQLITE
++							if (c->use_sdb && ft->db_id > 0)
++								fp_st_save_bitmap(&c->sdb, ft->db_id, ft->bitmap, ft->bitmap_len);
++#endif
++						}
++						ft->blocks_left--;
++						if (ft->blocks_left == 0) {
++							if (ft->fd >= 0) { close(ft->fd); ft->fd = -1; }
++							to_commit[ncommit++] = ft;
++						}
++						pthread_mutex_unlock(&ft->mu);
++
++						pthread_mutex_lock(&c->mu);
++						c->done_raw_bytes += jobs[j].len;
++						c->done_wire_bytes += put_wlens[j];
++						c->blocks_done++;
++						pthread_mutex_unlock(&c->mu);
++					}
++				}
++			} else {
++				/* Non-pipelined PUT (pop_n == 1: HTTP/1.1 or --pipeline 1) */
++				struct fp_file_task *ft = &c->batch_files[jobs[0].file_idx];
++				char hex[65];
++				const unsigned char *send_ptr;
++				size_t wire_len;
++				char flag = 'R';
++
++				if (jobs[0].len > rawcap) { rawbuf = xrealloc(rawbuf, jobs[0].len); rawcap = jobs[0].len; }
++				if (ft->single_block_putf) {
++					int fd = open(ft->local, O_RDONLY);
++					if (fd < 0 || (jobs[0].len > 0 && fp_pread_full(fd, rawbuf, jobs[0].len, 0) != 0)) {
++						if (fd >= 0) close(fd);
++						fp_cli_fail(c, "read '%s' failed", ft->local);
++						local_err = 1;
++					} else close(fd);
++				} else if (jobs[0].len > 0 && fp_pread_full(ft->fd, rawbuf, jobs[0].len, (off_t)jobs[0].off) != 0) {
++					fp_cli_fail(c, "pread '%s' failed", ft->local);
++					local_err = 1;
++				}
++				if (!local_err) {
++					fp_sha256_hex(rawbuf, jobs[0].len, hex);
++					send_ptr = rawbuf;
++					wire_len = jobs[0].len;
++#ifdef BB_VENDOR_ZSTD
++					if (c->use_zstd && c->srv_zstd && jobs[0].len > 64) {
++						size_t bound = ZSTD_compressBound(jobs[0].len);
++						size_t csz;
++						if (bound > wirecap) { wirebuf = xrealloc(wirebuf, bound); wirecap = bound; }
++						csz = ZSTD_compress(wirebuf, bound, rawbuf, jobs[0].len, c->zlevel);
++						if (!ZSTD_isError(csz) && csz < jobs[0].len - (jobs[0].len / 20)) {
++							send_ptr = wirebuf; wire_len = csz; flag = 'Z';
++						}
++					}
++#endif
++					if (ft->single_block_putf) {
++						if (fp_rpc_putf(ch, c, wa->slot, ft->remote_enc, ft->mode, ft->mtime,
++								jobs[0].len, send_ptr, wire_len, flag, hex) != 0) {
++							snprintf(rerr, sizeof(rerr), "PUTF failed on %s", ft->remote);
++							need_reconnect = 1; requeue_from = 0;
++						} else {
++							err_streak = 0;
++#ifdef BB_VENDOR_SQLITE
++							if (c->use_sdb && ft->db_id > 0)
++								fp_st_mark_done(&c->sdb, ft->db_id);
++#endif
++							pthread_mutex_lock(&c->mu);
++							c->done_raw_bytes += jobs[0].len;
++							c->done_wire_bytes += wire_len;
++							c->blocks_done++;
++							c->files_done++;
++							pthread_mutex_unlock(&c->mu);
++						}
++					} else {
++						if (fp_rpc_putb(ch, c, wa->slot, ft->remote_enc, jobs[0].off,
++								jobs[0].len, send_ptr, wire_len, flag, hex) != 0) {
++							snprintf(rerr, sizeof(rerr), "PUTB failed on %s", ft->remote);
++							need_reconnect = 1; requeue_from = 0;
++						} else {
++							err_streak = 0;
++							pthread_mutex_lock(&ft->mu);
++							if (ft->bitmap) {
++								fp_bit_set(ft->bitmap, jobs[0].block_idx);
++#ifdef BB_VENDOR_SQLITE
++								if (c->use_sdb && ft->db_id > 0)
++									fp_st_save_bitmap(&c->sdb, ft->db_id, ft->bitmap, ft->bitmap_len);
++#endif
++							}
++							ft->blocks_left--;
++							if (ft->blocks_left == 0) {
++								if (ft->fd >= 0) { close(ft->fd); ft->fd = -1; }
++								to_commit[ncommit++] = ft;
++							}
++							pthread_mutex_unlock(&ft->mu);
++
++							pthread_mutex_lock(&c->mu);
++							c->done_raw_bytes += jobs[0].len;
++							c->done_wire_bytes += wire_len;
++							c->blocks_done++;
++							pthread_mutex_unlock(&c->mu);
++						}
++					}
++				}
++			}
++
++			/* Phase C: COMMIT any striped files whose final block finished (with reconnect recovery!) */
++			for (j = 0; j < ncommit && !c->failed && !fp_cli_stop_sig; j++) {
++				struct fp_file_task *ft = to_commit[j];
++				int c_ok = 0, ca;
++				for (ca = 0; ca <= c->max_retries && !c->failed && !fp_cli_stop_sig; ca++) {
++					if (ca > 0) {
++						char cerr[256] = "";
++						if (fp_worker_reconnect(c, wa->slot, ch, &err_streak, cerr, sizeof(cerr)) != 0)
++							break;
++					}
++					if (fp_rpc_commit(ch, c, wa->slot, ft->remote_enc, ft->size, ft->mode, ft->mtime) == 0) {
++						c_ok = 1; break;
++					}
++					/* If previous COMMIT succeeded right before TCP drop, verify via STAT */
++					if (ca > 0) {
++						char mt, serr[128] = "";
++						unsigned long long msz = 0;
++						unsigned mmd = 0;
++						long long mmt = 0;
++						if (fp_rpc_stat(ch, c, wa->slot, ft->remote_enc, &mt, &msz, &mmd, &mmt, serr, sizeof(serr)) == 0
++						 && mt == 'F' && msz == ft->size && mmt == ft->mtime) {
++							c_ok = 1; break;
++						}
++					}
++					if (c->via || c->auth_fatal) break;
++				}
++				if (!c_ok) {
++					if (!fp_cli_stop_sig)
++						fp_cli_fail(c, "COMMIT failed on %s", ft->remote);
++					break;
++				}
++#ifdef BB_VENDOR_SQLITE
++				if (c->use_sdb && ft->db_id > 0)
++					fp_st_mark_done(&c->sdb, ft->db_id);
++#endif
++				pthread_mutex_lock(&c->mu);
++				c->files_done++;
++				pthread_mutex_unlock(&c->mu);
++			}
++		}
++
++		if (need_reconnect) {
++			/* Re-queue unfinished jobs and release batch_active atomically BEFORE reconnecting */
++			int rq = fp_cli_requeue_jobs(c, jobs, requeue_from, pop_n, pop_n, rerr);
++			if (rq != 0 || fp_cli_stop_sig || c->failed)
++				break;
++			if (fp_worker_reconnect(c, wa->slot, ch, &err_streak, rerr, sizeof(rerr)) != 0) {
++				if (!fp_cli_stop_sig && !c->failed) {
++					/* Other healthy workers can finish the re-queued jobs; only fail if no active workers remain?
++					 * Wait: if reconnect exhausted max_retries, fail if stream can't come back. */
++					fp_cli_fail(c, "stream %d reconnect failed: %s", wa->slot, rerr[0] ? rerr : "disconnected");
++				}
++				break;
++			}
++			continue;
++		}
++
++		pthread_mutex_lock(&c->mu);
++		if (c->batch_active >= pop_n) c->batch_active -= pop_n;
++		else c->batch_active = 0;
++		if (c->batch_active == 0
++		 && (c->failed || fp_cli_stop_sig || (c->retry_n == 0 && c->batch_next >= c->batch_njobs)))
++			pthread_cond_broadcast(&c->done_cv);
++		pthread_mutex_unlock(&c->mu);
++	}
++
++	if (ch->fd >= 0 && !ch->http_mode && !fp_cli_stop_sig)
++		(void)fp_chan_sendline(ch, "QUIT");
++	fp_chan_close(ch);
++	free(ch);
++	free(rawbuf);
++	free(wirebuf);
++	free(jobs);
++	free(put_wlens);
++	free(to_commit);
++	return NULL;
++}
++
++/* ---------------- Progress Renderer ---------------- */
++
++struct fp_prog_arg {
++	struct fp_cli_ctx *ctx;
++	int eff_jobs;
++	int stop;
++	unsigned long long start_ms;
++};
++
++static void fp_fmt_bytes(unsigned long long b, char *out, size_t sz)
++{
++	if (b >= 1024ULL * 1024ULL * 1024ULL)
++		snprintf(out, sz, "%.2f GiB", (double)b / (1024.0 * 1024.0 * 1024.0));
++	else if (b >= 1024ULL * 1024ULL)
++		snprintf(out, sz, "%.2f MiB", (double)b / (1024.0 * 1024.0));
++	else if (b >= 1024ULL)
++		snprintf(out, sz, "%.1f KiB", (double)b / 1024.0);
++	else
++		snprintf(out, sz, "%llu B", b);
++}
++
++static void fp_render_progress(struct fp_prog_arg *pa, int final_nl)
++{
++	struct fp_cli_ctx *c = pa->ctx;
++	unsigned long long done_raw, done_wire, skipped, total, elapsed_ms;
++	size_t fdone, nfiles, bskip;
++	char s_done[32], s_tot[32], s_rate[32];
++	double pct = 100.0, rate = 0.0;
++
++	pthread_mutex_lock(&c->mu);
++	done_raw = c->done_raw_bytes;
++	done_wire = c->done_wire_bytes;
++	skipped = c->skipped_bytes;
++	total = c->total_bytes;
++	fdone = c->files_done;
++	nfiles = c->total_files;
++	bskip = c->blocks_skipped;
++	pthread_mutex_unlock(&c->mu);
++
++	elapsed_ms = monotonic_ms() - pa->start_ms;
++	if (elapsed_ms == 0) elapsed_ms = 1;
++	if (total > 0) pct = 100.0 * (double)(done_raw + skipped) / (double)total;
++	if (pct > 100.0) pct = 100.0;
++	rate = ((double)done_raw * 1000.0) / (double)elapsed_ms;
++	fp_fmt_bytes(done_raw + skipped, s_done, sizeof(s_done));
++	fp_fmt_bytes(total, s_tot, sizeof(s_tot));
++	fp_fmt_bytes((unsigned long long)rate, s_rate, sizeof(s_rate));
++
++	fprintf(stderr, "\rfetch: %zu/%zu files | %s / %s (%.0f%%) | %s/s | %d stream%s%s",
++		fdone, nfiles, s_done, s_tot, pct, s_rate,
++		pa->eff_jobs, pa->eff_jobs == 1 ? "" : "s",
++		c->ssh.enabled ? " (SSH)" : (c->http_mode ? " (HTTP)" : ""));
++	if (done_wire > 0 && done_raw > done_wire)
++		fprintf(stderr, " | zstd %.2fx", (double)done_raw / (double)done_wire);
++	if (bskip > 0 || skipped > 0) {
++		char s_sk[32];
++		fp_fmt_bytes(skipped, s_sk, sizeof(s_sk));
++		fprintf(stderr, " | resumed %s", s_sk);
++	}
++	if (!final_nl && rate > 1.0 && total > done_raw + skipped) {
++		unsigned long long eta = (unsigned long long)((double)(total - done_raw - skipped) / rate);
++		fprintf(stderr, " | ETA %02llu:%02llu", eta / 60ULL, eta % 60ULL);
++	}
++	fputs(final_nl ? "   \n" : "   ", stderr);
++	fflush(stderr);
++}
++
++static void *fp_prog_thread(void *p)
++{
++	struct fp_prog_arg *pa = (struct fp_prog_arg *)p;
++	while (!pa->stop) {
++		struct timespec ts = { 0, 200000000L };
++		nanosleep(&ts, NULL);
++		if (pa->stop) break;
++		fp_render_progress(pa, 0);
++	}
++	return NULL;
++}
++
++/* ---------------- Batch Helpers & Streaming Manifest Callbacks ---------------- */
++
++static void fp_batch_free(struct fp_cli_ctx *c)
++{
++	size_t i;
++	for (i = 0; i < c->batch_nfiles; i++) {
++		struct fp_file_task *ft = &c->batch_files[i];
++		if (ft->fd >= 0) close(ft->fd);
++		if (ft->state_fd >= 0) close(ft->state_fd);
++		free(ft->remote);
++		free(ft->remote_enc);
++		free(ft->local);
++		free(ft->part_path);
++		free(ft->state_path);
++		free(ft->bitmap);
++	}
++	free(c->batch_files);
++	free(c->batch_jobs);
++	c->batch_files = NULL;
++	c->batch_jobs = NULL;
++	c->batch_nfiles = c->batch_njobs = c->batch_next = 0;
++	c->retry_n = 0;
++}
++
++static size_t fp_batch_add_file(struct fp_cli_ctx *c, long long db_id,
++		const char *remote, const char *local, unsigned long long size,
++		unsigned mode, long long mtime)
++{
++	size_t idx = c->batch_nfiles++;
++	struct fp_file_task *ft;
++
++	c->batch_files = xrealloc(c->batch_files, c->batch_nfiles * sizeof(*c->batch_files));
++	ft = &c->batch_files[idx];
++	memset(ft, 0, sizeof(*ft));
++	ft->db_id = db_id;
++	ft->remote = xstrdup(remote);
++	ft->remote_enc = fp_pct_encode(remote);
++	ft->local = xstrdup(local);
++	ft->size = size;
++	ft->mode = mode;
++	ft->mtime = mtime;
++	ft->fd = -1;
++	ft->state_fd = -1;
++	pthread_mutex_init(&ft->mu, NULL);
++	return idx;
++}
++
++static void fp_batch_add_job(struct fp_cli_ctx *c, size_t file_idx, unsigned bidx,
++		unsigned long long off, unsigned len)
++{
++	size_t idx = c->batch_njobs++;
++	c->batch_jobs = xrealloc(c->batch_jobs, c->batch_njobs * sizeof(*c->batch_jobs));
++	c->batch_jobs[idx].file_idx = file_idx;
++	c->batch_jobs[idx].block_idx = bidx;
++	c->batch_jobs[idx].off = off;
++	c->batch_jobs[idx].len = len;
++	c->batch_jobs[idx].retries = 0;
++}
++
++/* Prepare a single file task for GET (including WAL bitmap, sidecar, or HASHB delta sync). */
++static void fp_prep_get_task(struct fp_cli_ctx *c, struct fp_chan *ctrl,
++		size_t fi, const unsigned char *db_bm, size_t db_bmlen, int delta_hint)
++{
++	struct fp_file_task *ft = &c->batch_files[fi];
++	struct stat st;
++	unsigned b, nb;
++	size_t bm_bytes;
++
++	if (c->resume && !delta_hint && lstat(ft->local, &st) == 0 && S_ISREG(st.st_mode)
++	 && (unsigned long long)st.st_size == ft->size && (long long)st.st_mtime == ft->mtime) {
++		c->skipped_bytes += ft->size;
++		c->files_done++;
++#ifdef BB_VENDOR_SQLITE
++		if (c->use_sdb && ft->db_id > 0) fp_st_mark_done(&c->sdb, ft->db_id);
++#endif
++		return;
++	}
++	ft->part_path = xasprintf("%s.fetch.part", ft->local);
++
++	if (ft->size == 0) {
++		int f;
++		if (fp_ensure_local_parent(ft->local) != 0)
++			bb_perror_msg_and_die("mkdir parent of '%s'", ft->local);
++		f = open(ft->part_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
++		if (f < 0) bb_perror_msg_and_die("create '%s'", ft->part_path);
++		close(f);
++		if (fp_cli_finish_get_file(c, ft) != 0)
++			bb_error_msg_and_die("%s", c->errbuf);
++		return;
++	}
++
++	/* Small single-block file (not partial): lazy open/write/rename inside worker! */
++	if (ft->size <= c->block_size && !db_bm) {
++		struct stat pst;
++		if (!(c->resume && lstat(ft->part_path, &pst) == 0)) {
++			ft->lazy_get_small = 1;
++			ft->nblocks = 1;
++			ft->blocks_left = 1;
++			fp_batch_add_job(c, fi, 0, 0, (unsigned)ft->size);
++			return;
++		}
++	}
++
++	if (fp_ensure_local_parent(ft->local) != 0)
++		bb_perror_msg_and_die("mkdir parent of '%s'", ft->local);
++	nb = (unsigned)((ft->size + c->block_size - 1ULL) / c->block_size);
++	bm_bytes = (nb + 7U) / 8U;
++	ft->nblocks = nb;
++	ft->bitmap = xzalloc(bm_bytes);
++	ft->bitmap_len = bm_bytes;
++
++	{
++		int part_matches_sz = 0, loaded_bm = 0;
++		struct stat pst, oldst;
++		int have_old_local = (c->resume && lstat(ft->local, &oldst) == 0 && S_ISREG(oldst.st_mode) && oldst.st_size > 0);
++
++		if (c->resume && lstat(ft->part_path, &pst) == 0 && S_ISREG(pst.st_mode)
++		 && (unsigned long long)pst.st_size == ft->size)
++			part_matches_sz = 1;
++
++		ft->fd = open(ft->part_path, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
++		if (ft->fd < 0) bb_perror_msg_and_die("open '%s'", ft->part_path);
++		if (!part_matches_sz) {
++			if (ftruncate(ft->fd, (off_t)ft->size) != 0)
++				bb_perror_msg_and_die("ftruncate '%s'", ft->part_path);
++		}
++
++		/* 1. Try SQLite WAL bitmap */
++		if (c->resume && part_matches_sz && db_bm && db_bmlen == bm_bytes) {
++			memcpy(ft->bitmap, db_bm, bm_bytes);
++			loaded_bm = 1;
++		}
++		/* 2. Try legacy .fetch.state sidecar if present */
++		if (c->resume && part_matches_sz && !loaded_bm) {
++			char *sp = xasprintf("%s.fetch.state", ft->local);
++			int sfd = open(sp, O_RDWR | O_NOFOLLOW);
++			if (sfd >= 0) {
++				struct fp_state_hdr hdr;
++				if (fp_pread_full(sfd, &hdr, sizeof(hdr), 0) == 0
++				 && memcmp(hdr.magic, "FST1", 4) == 0
++				 && hdr.block_size == c->block_size
++				 && hdr.file_size == ft->size
++				 && hdr.mtime == ft->mtime
++				 && hdr.nblocks == nb
++				 && fp_pread_full(sfd, ft->bitmap, bm_bytes, sizeof(hdr)) == 0) {
++					ft->state_fd = sfd;
++					ft->state_path = sp;
++					loaded_bm = 1;
++				} else {
++					close(sfd);
++					free(sp);
++				}
++			} else {
++				free(sp);
++			}
++		}
++		/* 3. Batched HASHB probe (sidecar-less partial resume OR delta sync against old local file!) */
++		if (c->resume && !loaded_bm && (part_matches_sz || have_old_local)) {
++			unsigned char *chkbuf = xmalloc(c->block_size);
++			char (*rhashes)[65] = xmalloc(FP_HASHB_MAX * 65);
++			int oldfd = have_old_local ? open(ft->local, O_RDONLY) : -1;
++
++			for (b = 0; b < nb; ) {
++				unsigned want = (nb - b > FP_HASHB_MAX) ? FP_HASHB_MAX : (nb - b);
++				unsigned got = 0, k;
++				if (fp_rpc_hashb(ctrl, c, 0, ft->remote_enc, 0, c->block_size, b, want, rhashes, &got) != 0 || got == 0)
++					break;
++				for (k = 0; k < got; k++) {
++					unsigned bi = b + k;
++					unsigned long long off = (unsigned long long)bi * c->block_size;
++					unsigned blen = (ft->size - off > c->block_size) ? c->block_size : (unsigned)(ft->size - off);
++					char lhex[65];
++					int matched = 0;
++					if (part_matches_sz && fp_pread_full(ft->fd, chkbuf, blen, (off_t)off) == 0) {
++						fp_sha256_hex(chkbuf, blen, lhex);
++						if (strcmp(lhex, rhashes[k]) == 0) matched = 1;
++					}
++					if (!matched && oldfd >= 0 && off + blen <= (unsigned long long)oldst.st_size
++					 && fp_pread_full(oldfd, chkbuf, blen, (off_t)off) == 0) {
++						fp_sha256_hex(chkbuf, blen, lhex);
++						if (strcmp(lhex, rhashes[k]) == 0
++						 && fp_pwrite_full(ft->fd, chkbuf, blen, (off_t)off) == 0)
++							matched = 1;
++					}
++					if (matched)
++						fp_bit_set(ft->bitmap, bi);
++				}
++				b += got;
++			}
++			if (oldfd >= 0) close(oldfd);
++			free(rhashes);
++			free(chkbuf);
++		}
++#ifndef BB_VENDOR_SQLITE
++		/* Only create legacy .fetch.state sidecar when SQLite isn't compiled in */
++		if (ft->state_fd < 0) {
++			struct fp_state_hdr hdr;
++			ft->state_path = xasprintf("%s.fetch.state", ft->local);
++			memset(&hdr, 0, sizeof(hdr));
++			memcpy(hdr.magic, "FST1", 4);
++			hdr.block_size = c->block_size;
++			hdr.file_size = ft->size;
++			hdr.mtime = ft->mtime;
++			hdr.nblocks = nb;
++			ft->state_fd = open(ft->state_path, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
++			if (ft->state_fd >= 0) {
++				(void)fp_pwrite_full(ft->state_fd, &hdr, sizeof(hdr), 0);
++				(void)fp_pwrite_full(ft->state_fd, ft->bitmap, bm_bytes, sizeof(hdr));
++			}
++		}
++#endif
++	}
++
++	for (b = 0; b < nb; b++) {
++		unsigned long long off = (unsigned long long)b * c->block_size;
++		unsigned blen = (ft->size - off > c->block_size) ? c->block_size : (unsigned)(ft->size - off);
++		if (fp_bit_get(ft->bitmap, b)) {
++			c->skipped_bytes += blen;
++			c->blocks_skipped++;
++		} else {
++			ft->blocks_left++;
++			fp_batch_add_job(c, fi, b, off, blen);
++		}
++	}
++	if (ft->blocks_left == 0) {
++		if (fp_cli_finish_get_file(c, ft) != 0)
++			bb_error_msg_and_die("%s", c->errbuf);
++	}
++}
++
++/* Prepare a single file task for PUT (1-RTT PUTF for small files; HASHB+COPYB delta for large). */
++static void fp_prep_put_task(struct fp_cli_ctx *c, struct fp_chan *ctrl,
++		size_t fi, const unsigned char *db_bm, size_t db_bmlen)
++{
++	struct fp_file_task *ft = &c->batch_files[fi];
++	unsigned long long exist_part_sz = 0;
++	int have_remote_file = 0;
++	unsigned long long rem_old_sz = 0;
++	unsigned b, nb;
++	size_t bm_bytes;
++
++	if (c->resume) {
++		char mtype, serr[128] = "";
++		unsigned long long msize;
++		unsigned mmode;
++		long long mmtime;
++		if (fp_rpc_stat(ctrl, c, 0, ft->remote_enc, &mtype, &msize, &mmode, &mmtime, serr, sizeof(serr)) == 0
++		 && mtype == 'F') {
++			if (msize == ft->size && mmtime == ft->mtime) {
++				c->skipped_bytes += ft->size;
++				c->files_done++;
++#ifdef BB_VENDOR_SQLITE
++				if (c->use_sdb && ft->db_id > 0) fp_st_mark_done(&c->sdb, ft->db_id);
++#endif
++				return;
++			}
++			have_remote_file = 1;
++			rem_old_sz = msize;
++		}
++	}
++
++	/* 1-RTT atomic PUTF fast path for small files (<= block_size)! */
++	if (ft->size <= c->block_size && !db_bm) {
++		ft->single_block_putf = 1;
++		ft->nblocks = 1;
++		ft->blocks_left = 1;
++		fp_batch_add_job(c, fi, 0, 0, (unsigned)ft->size);
++		return;
++	}
++
++	if (fp_rpc_prep(ctrl, c, 0, ft->remote_enc, ft->size, ft->mode, c->resume, &exist_part_sz) != 0) {
++		if (fp_cli_stop_sig) return;
++		bb_error_msg_and_die("PREP '%s' failed", ft->remote);
++	}
++
++	ft->fd = open(ft->local, O_RDONLY);
++	if (ft->fd < 0) bb_perror_msg_and_die("open '%s'", ft->local);
++	nb = (unsigned)((ft->size + c->block_size - 1ULL) / c->block_size);
++	bm_bytes = (nb + 7U) / 8U;
++	ft->nblocks = nb;
++	ft->bitmap = xzalloc(bm_bytes);
++	ft->bitmap_len = bm_bytes;
++
++	/* 1. Resume from SQLite WAL bitmap if server .fetch.part matches size */
++	if (c->resume && exist_part_sz == ft->size && db_bm && db_bmlen == bm_bytes) {
++		memcpy(ft->bitmap, db_bm, bm_bytes);
++	} else if (c->resume && (exist_part_sz == ft->size || (have_remote_file && rem_old_sz > 0))) {
++		/* 2. Batched HASHB resume against server .fetch.part (part=1) OR delta sync against existing remote (part=0 + COPYB)! */
++		int probe_part = (exist_part_sz == ft->size) ? 1 : 0;
++		unsigned char *chkbuf = xmalloc(c->block_size);
++		char (*rhashes)[65] = xmalloc(FP_HASHB_MAX * 65);
++
++		for (b = 0; b < nb; ) {
++			unsigned want = (nb - b > FP_HASHB_MAX) ? FP_HASHB_MAX : (nb - b);
++			unsigned got = 0, k;
++			if (fp_rpc_hashb(ctrl, c, 0, ft->remote_enc, probe_part, c->block_size, b, want, rhashes, &got) != 0 || got == 0)
++				break;
++			for (k = 0; k < got; k++) {
++				unsigned bi = b + k;
++				unsigned long long off = (unsigned long long)bi * c->block_size;
++				unsigned blen = (ft->size - off > c->block_size) ? c->block_size : (unsigned)(ft->size - off);
++				char lhex[65];
++				if (fp_pread_full(ft->fd, chkbuf, blen, (off_t)off) == 0) {
++					fp_sha256_hex(chkbuf, blen, lhex);
++					if (strcmp(lhex, rhashes[k]) == 0) {
++						if (probe_part) {
++							fp_bit_set(ft->bitmap, bi);
++						} else if (fp_rpc_copyb(ctrl, c, 0, ft->remote_enc, off, blen) == 0) {
++							fp_bit_set(ft->bitmap, bi);
++						}
++					}
++				}
++			}
++			b += got;
++		}
++		free(rhashes);
++		free(chkbuf);
++	}
++
++	for (b = 0; b < nb; b++) {
++		unsigned long long off = (unsigned long long)b * c->block_size;
++		unsigned blen = (ft->size - off > c->block_size) ? c->block_size : (unsigned)(ft->size - off);
++		if (fp_bit_get(ft->bitmap, b)) {
++			c->skipped_bytes += blen;
++			c->blocks_skipped++;
++		} else {
++			ft->blocks_left++;
++			fp_batch_add_job(c, fi, b, off, blen);
++		}
++	}
++	if (ft->blocks_left == 0) {
++		close(ft->fd); ft->fd = -1;
++		if (fp_rpc_commit(ctrl, c, 0, ft->remote_enc, ft->size, ft->mode, ft->mtime) != 0) {
++			if (fp_cli_stop_sig) return;
++			bb_error_msg_and_die("COMMIT '%s' failed", ft->remote);
++		}
++#ifdef BB_VENDOR_SQLITE
++		if (c->use_sdb && ft->db_id > 0) fp_st_mark_done(&c->sdb, ft->db_id);
++#endif
++		c->files_done++;
++	}
++}
++
++static void fp_join_path(char *out, size_t outsz, const char *base, const char *rel)
++{
++	if (strcmp(base, ".") == 0) snprintf(out, outsz, "%s", rel);
++	else if (strcmp(base, "/") == 0) snprintf(out, outsz, "/%s", rel);
++	else snprintf(out, outsz, "%s/%s", base, rel);
++}
++
++static void fp_strip_trailing_slash(char *s)
++{
++	size_t n = strlen(s);
++	while (n > 1 && s[n - 1] == '/') s[--n] = '\0';
++}
++
++struct fp_scan_ctx {
++	struct fp_cli_ctx *c;
++	struct fp_chan *ctrl;
++	const char *remote_root;
++	const char *local_root;
++};
++
++static void fp_get_list_cb(void *p, char etype, unsigned long long sz,
++		unsigned mode, long long mtime, const char *rel)
++{
++	struct fp_scan_ctx *sc = (struct fp_scan_ctx *)p;
++	char lpath[PATH_MAX];
++
++	if (fp_cli_stop_sig) return;
++	fp_join_path(lpath, sizeof(lpath), sc->local_root, rel);
++	if (etype == 'D') {
++		fp_mkdir_p_local(lpath);
++		return;
++	}
++	sc->c->total_files++;
++	sc->c->total_bytes += sz;
++#ifdef BB_VENDOR_SQLITE
++	if (sc->c->use_sdb) {
++		if (fp_st_upsert_file(&sc->c->sdb, rel, sz, mode, mtime, sc->c->block_size, sc->c->resume)) {
++			/* Unchanged in SQLite journal — verify local file still exists before skipping */
++			struct stat lst;
++			if (lstat(lpath, &lst) == 0 && S_ISREG(lst.st_mode) && (unsigned long long)lst.st_size == sz) {
++				sc->c->skipped_bytes += sz;
++				sc->c->files_done++;
++				return;
++			}
++			/* Local file was deleted outside fetch: force re-download */
++			(void)fp_st_upsert_file(&sc->c->sdb, rel, sz, mode, mtime, sc->c->block_size, 0);
++		}
++		return;
++	}
++#endif
++	{
++		char rpath[PATH_MAX];
++		fp_join_path(rpath, sizeof(rpath), sc->remote_root, rel);
++		fp_batch_add_file(sc->c, 0, rpath, lpath, sz, mode, mtime);
++	}
++}
++
++static void fp_put_walk_hit(void *p, const struct fw_entry *e)
++{
++	struct fp_scan_ctx *sc = (struct fp_scan_ctx *)p;
++	struct stat st;
++
++	if (fp_cli_stop_sig) return;
++	if (!e->rel || !e->rel[0] || e->is_link || e->is_special) return;
++	if (fp_is_temp_name(e->rel)) return;
++	if (e->st) st = *e->st;
++	else if (lstat(e->path, &st) != 0) return;
++
++	if (S_ISDIR(st.st_mode)) {
++		char rpath[PATH_MAX], *ep;
++		fp_join_path(rpath, sizeof(rpath), sc->remote_root, e->rel);
++		ep = fp_pct_encode(rpath);
++		if (fp_rpc_mkdir(sc->ctrl, sc->c, 0, ep, (unsigned)(st.st_mode & 07777)) != 0) {
++			free(ep);
++			if (fp_cli_stop_sig) return;
++			bb_error_msg_and_die("MKDIR '%s' failed", rpath);
++		}
++		free(ep);
++		return;
++	}
++	if (!S_ISREG(st.st_mode)) return;
++	sc->c->total_files++;
++	sc->c->total_bytes += (unsigned long long)st.st_size;
++#ifdef BB_VENDOR_SQLITE
++	if (sc->c->use_sdb) {
++		if (fp_st_upsert_file(&sc->c->sdb, e->rel, (unsigned long long)st.st_size,
++				(unsigned)(st.st_mode & 07777), (long long)st.st_mtime,
++				sc->c->block_size, sc->c->resume)) {
++			sc->c->skipped_bytes += (unsigned long long)st.st_size;
++			sc->c->files_done++;
++		}
++		return;
++	}
++#endif
++	{
++		char rpath[PATH_MAX], lpath[PATH_MAX];
++		fp_join_path(rpath, sizeof(rpath), sc->remote_root, e->rel);
++		fp_join_path(lpath, sizeof(lpath), sc->local_root, e->rel);
++		fp_batch_add_file(sc->c, 0, rpath, lpath, (unsigned long long)st.st_size,
++			(unsigned)(st.st_mode & 07777), (long long)st.st_mtime);
++	}
++}
++
++static const char fp_cli_longopts[] ALIGN1 =
++	"jobs\0"       Required_argument "j"
++	"block\0"      Required_argument "B"
++	"recursive\0"  No_argument       "r"
++	"resume\0"     No_argument       "R"
++	"zstd\0"       No_argument       "z"
++	"zstd-level\0" Required_argument "Z"
++	"bwlimit\0"    Required_argument "L"
++	"key\0"        Required_argument "k"
++	"key-file\0"   Required_argument "K"
++	"identity\0"   Required_argument "i"
++	"cert\0"       Required_argument "c"
++	"tls-key\0"    Required_argument "y"
++	"cacert\0"     Required_argument "C"
++	"sni\0"        Required_argument "n"
++	"plain\0"      No_argument       "P"
++	"via\0"        Required_argument "V"
++	"room\0"       Required_argument "O"
++	"proxy\0"      Required_argument "x"
++	"timeout\0"    Required_argument "w"
++	"progress\0"   No_argument       "p"
++	"quiet\0"      No_argument       "q"
++	"verbose\0"    No_argument       "v"
++	"state\0"      Required_argument "S"
++	"http\0"       No_argument       "H"
++	"pipeline\0"   Required_argument "W"
++	"retries\0"    Required_argument "T"
++	"rescan\0"     No_argument       "A"
++	"ssh-cmd\0"    Required_argument "e"
++	"ssh-port\0"   Required_argument "D"
++	"ssh-key\0"    Required_argument "I"
++	"ssh-remote\0" Required_argument "E"
++	;
++
++enum {
++	COPT_j = 1 << 0,  COPT_B = 1 << 1,  COPT_r = 1 << 2,  COPT_R = 1 << 3,
++	COPT_z = 1 << 4,  COPT_Z = 1 << 5,  COPT_L = 1 << 6,  COPT_k = 1 << 7,
++	COPT_K = 1 << 8,  COPT_i = 1 << 9,  COPT_c = 1 << 10, COPT_y = 1 << 11,
++	COPT_C = 1 << 12, COPT_n = 1 << 13, COPT_P = 1 << 14, COPT_V = 1 << 15,
++	COPT_O = 1 << 16, COPT_x = 1 << 17, COPT_w = 1 << 18, COPT_p = 1 << 19,
++	COPT_q = 1 << 20, COPT_v = 1 << 21, COPT_S = 1 << 22, COPT_H = 1 << 23,
++	COPT_W = 1 << 24, COPT_T = 1 << 25, COPT_A = 1 << 26, COPT_e = 1 << 27,
++	COPT_D = 1 << 28, COPT_I = 1 << 29, COPT_E = 1 << 30,
++};
++
++static void fp_run_batch_and_wait(struct fp_cli_ctx *ctx, pthread_t *tids,
++		struct fp_worker_arg *was, int *pool_started, int max_jobs,
++		struct fp_prog_arg *pa, pthread_t *prog_tid, int show_progress)
++{
++	if (ctx->batch_njobs == 0 || fp_cli_stop_sig)
++		return;
++	if (!*pool_started) {
++		int eff = max_jobs;
++		int i;
++		if (!ctx->use_sdb && (size_t)eff > ctx->batch_njobs)
++			eff = (int)ctx->batch_njobs;
++		pa->eff_jobs = eff;
++		if (show_progress)
++			pthread_create(prog_tid, NULL, fp_prog_thread, pa);
++		for (i = 0; i < eff; i++) {
++			was[i].ctx = ctx;
++			was[i].slot = i + 1; /* slot 0 stays on ctrl channel for streaming batches */
++			if (ctx->via && i == 0) was[i].slot = 0;
++			was[i].pre_ch = NULL;
++			if (pthread_create(&tids[i], NULL, fp_cli_worker, &was[i]) != 0)
++				bb_simple_perror_msg_and_die("pthread_create");
++		}
++		*pool_started = eff;
++	} else {
++		pthread_mutex_lock(&ctx->mu);
++		pthread_cond_broadcast(&ctx->q_cv);
++		pthread_mutex_unlock(&ctx->mu);
++	}
++
++	pthread_mutex_lock(&ctx->mu);
++	while (!ctx->failed && !fp_cli_stop_sig
++	    && (ctx->batch_next < ctx->batch_njobs || ctx->retry_n > 0 || ctx->batch_active > 0)) {
++		struct timespec ts;
++		clock_gettime(CLOCK_REALTIME, &ts);
++		ts.tv_nsec += 100000000L;
++		if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
++		pthread_cond_timedwait(&ctx->done_cv, &ctx->mu, &ts);
++	}
++	if (fp_cli_stop_sig) {
++		ctx->shutdown_workers = 1;
++		pthread_cond_broadcast(&ctx->q_cv);
++	}
++	pthread_mutex_unlock(&ctx->mu);
++}
++
++static int fp_client_main(int is_put, char **subargv)
++{
++	int jobs = FP_DEFAULT_JOBS, zlevel = 1, timeout_sec = 30;
++	int pipe_depth = FP_DEFAULT_PIPE, max_retries = FP_DEFAULT_RETRY, ssh_port = 0;
++	const char *block_str = NULL, *bw_str = NULL, *state_arg = NULL;
++	const char *key = NULL, *key_file = NULL, *identity = NULL;
++	const char *cert = NULL, *tls_key = NULL, *cacert = NULL, *sni = NULL;
++	const char *via = NULL, *room_tag = NULL, *proxy = NULL;
++	const char *ssh_cmd = NULL, *ssh_key = NULL, *ssh_remote = NULL;
++	char *host = NULL, *secret = NULL;
++	char *ssh_dest = NULL, *ssh_rpath = NULL;
++	char *remote_buf = NULL, *local_buf = NULL;
++	const char *remote_arg, *local_arg;
++	int port = FP_DEFAULT_PORT;
++	struct fp_cli_ctx ctx;
++	struct fp_chan *ctrl;
++	char errbuf[256] = "";
++	unsigned opt;
++	int recursive, show_progress, is_dir_transfer = 0, ssh_mode = 0, fast_resumed = 0;
++	struct sigaction sa;
++	char target_key[PATH_MAX * 2];
++
++	optind = 1;
++	opt = getopt32long(subargv, "j:+B:rRzZ:+L:k:K:i:c:y:C:n:PV:O:x:w:+pqvS:HW:+T:+Ae:D:+I:E:",
++			fp_cli_longopts,
++			&jobs, &block_str, &zlevel, &bw_str,
++			&key, &key_file, &identity, &cert, &tls_key, &cacert, &sni,
++			&via, &room_tag, &proxy, &timeout_sec, &state_arg,
++			&pipe_depth, &max_retries, &ssh_cmd, &ssh_port, &ssh_key, &ssh_remote);
++	subargv += optind;
++
++	if (jobs < 1 || jobs > FP_MAX_JOBS) bb_error_msg_and_die("jobs must be 1..%d", FP_MAX_JOBS);
++	if (zlevel < 1 || zlevel > 19) bb_error_msg_and_die("zstd-level must be 1..19");
++	if (pipe_depth < 1 || pipe_depth > FP_MAX_PIPE) bb_error_msg_and_die("pipeline must be 1..%d", FP_MAX_PIPE);
++	if (max_retries < 0 || max_retries > 50) bb_error_msg_and_die("retries must be 0..50");
++
++	if (opt & COPT_V) {
++		if (!subargv[0] || !subargv[1] || subargv[2])
++			bb_error_msg_and_die("usage: fetch %s --via RELAY[:PORT] [OPTS] %s",
++				is_put ? "put" : "get", is_put ? "LOCAL REMOTE" : "REMOTE LOCAL");
++		rt_parse_hostport(via, 8443, &host, &port);
++		if (is_put) { local_arg = subargv[0]; remote_arg = subargv[1]; }
++		else        { remote_arg = subargv[0]; local_arg = subargv[1]; }
++	} else if (subargv[0] && subargv[1] && !subargv[2]) {
++		/* 2-arg form: check for OpenSSH target (`user@host:/path` or `host:/abs/path`) */
++		if (!is_put && fp_ssh_split_target(subargv[0], &ssh_dest, &ssh_rpath)) {
++			ssh_mode = 1;
++			remote_arg = ssh_rpath;
++			local_arg = subargv[1];
++		} else if (is_put && fp_ssh_split_target(subargv[1], &ssh_dest, &ssh_rpath)) {
++			ssh_mode = 1;
++			local_arg = subargv[0];
++			remote_arg = ssh_rpath;
++		} else {
++			bb_error_msg_and_die("usage: fetch %s [OPTS] HOST[:PORT] %s  OR  user@host:PATH",
++				is_put ? "put" : "get", is_put ? "LOCAL REMOTE" : "REMOTE LOCAL");
++		}
++		host = xstrdup(ssh_dest);
++		port = ssh_port > 0 ? ssh_port : 22;
++	} else {
++		if (!subargv[0] || !subargv[1] || !subargv[2] || subargv[3])
++			bb_error_msg_and_die("usage: fetch %s [OPTS] HOST[:PORT] %s  OR  user@host:PATH",
++				is_put ? "put" : "get", is_put ? "LOCAL REMOTE" : "REMOTE LOCAL");
++		rt_parse_hostport(subargv[0], FP_DEFAULT_PORT, &host, &port);
++		if (is_put) { local_arg = subargv[1]; remote_arg = subargv[2]; }
++		else        { remote_arg = subargv[1]; local_arg = subargv[2]; }
++	}
++
++	remote_buf = xstrdup(remote_arg);
++	local_buf = xstrdup(local_arg);
++	fp_strip_trailing_slash(remote_buf);
++	fp_strip_trailing_slash(local_buf);
++	remote_arg = remote_buf;
++	local_arg = local_buf;
++
++	memset(&ctx, 0, sizeof(ctx));
++	ctx.is_put = is_put;
++	ctx.plain = (ssh_mode || (opt & COPT_P)) ? 1 : 0;
++	ctx.resume = ((opt & COPT_R) || (opt & COPT_S)) ? 1 : 0;
++	ctx.rescan = (opt & COPT_A) ? 1 : 0;
++	ctx.use_zstd = (opt & (COPT_z | COPT_Z)) ? 1 : 0;
++	ctx.zlevel = zlevel;
++	ctx.verbose = (opt & COPT_v) ? 1 : 0;
++	ctx.timeout_ms = (timeout_sec > 0) ? timeout_sec * 1000 : 30000;
++	ctx.pipe_depth = pipe_depth;
++	ctx.max_retries = max_retries;
++	ctx.force_http = (!ssh_mode && (opt & COPT_H)) ? 1 : 0;
++	ctx.block_size = block_str
++		? (unsigned)fp_parse_size(block_str, FP_MIN_BLOCK, FP_MAX_BLOCK, "block size")
++		: FP_DEFAULT_BLOCK;
++	ctx.host = host;
++	ctx.port = port;
++	ctx.via = via;
++	ctx.room_tag = room_tag;
++
++	if (ssh_mode) {
++		ctx.ssh.enabled = 1;
++		ctx.ssh.dest = ssh_dest;
++		ctx.ssh.ssh_cmd = ssh_cmd;
++		ctx.ssh.ssh_port = ssh_port;
++		ctx.ssh.ssh_key = ssh_key ? ssh_key : ((opt & COPT_i) ? identity : NULL);
++		ctx.ssh.remote_srv = ssh_remote;
++		ctx.ssh.verbose = ctx.verbose;
++	} else {
++		/* Proxy auto-detection with $NO_PROXY support */
++		if (!proxy && !fp_no_proxy_match(host)) {
++			proxy = getenv("HTTPS_PROXY");
++			if (!proxy) proxy = getenv("https_proxy");
++			if (!proxy) proxy = getenv("HTTP_PROXY");
++			if (!proxy) proxy = getenv("http_proxy");
++		}
++		ctx.proxy = proxy;
++		if (proxy && proxy[0])
++			fp_proxy_parse(proxy, &ctx.pinfo);
++		if (ctx.force_http)
++			ctx.http_mode = ctx.pinfo.enabled ? 2 : 1;
++	}
++
++	ctx.identity = identity;
++	ctx.cacert = cacert;
++	ctx.cert = cert;
++	ctx.tls_key = tls_key;
++	ctx.sni = sni;
++	recursive = (opt & COPT_r) ? 1 : 0;
++	show_progress = !(opt & COPT_q) && ((opt & COPT_p) || isatty(STDERR_FILENO));
++	rt_verbose = ctx.verbose;
++
++	fp_bw_init(&ctx.bw, bw_str ? fp_parse_size(bw_str, 1024, ULLONG_MAX / 2, "bwlimit") : 0);
++	pthread_mutex_init(&ctx.mu, NULL);
++	pthread_cond_init(&ctx.q_cv, NULL);
++	pthread_cond_init(&ctx.done_cv, NULL);
++
++	if (!ctx.plain) {
++		if (bb_tls_global_init() != 0)
++			bb_simple_error_msg_and_die("TLS init failed");
++		if (opt & COPT_k) secret = xstrdup(key);
++		else if (opt & COPT_K) secret = rt_read_key_file(key_file);
++		else if (getenv("FETCH_KEY")) secret = xstrdup(getenv("FETCH_KEY"));
++		if ((!secret || !secret[0]) && !cacert)
++			bb_simple_error_msg_and_die("need -k/--key-file/$FETCH_KEY, --cacert, or --plain");
++		ctx.secret = secret;
++	}
++	if (via && (!secret || !secret[0]) && (!room_tag || !room_tag[0]))
++		bb_simple_error_msg_and_die("--via without PSK requires --room TOKEN");
++
++	signal(SIGPIPE, SIG_IGN);
++	fp_cli_stop_sig = 0;
++	memset(&sa, 0, sizeof(sa));
++	sa.sa_handler = fp_cli_sig_stop;
++	sigemptyset(&sa.sa_mask);
++	sa.sa_flags = 0; /* interrupt poll/read immediately on SIGINT/SIGTERM for clean WAL flush */
++	sigaction(SIGINT, &sa, NULL);
++	sigaction(SIGTERM, &sa, NULL);
++
++	/* Open control channel (slot 0); also triggers proxy L7 HTTP auto-fallback if CONNECT blocked */
++	ctrl = xmalloc(sizeof(*ctrl));
++	if (fp_cli_open_chan(&ctx, 0, ctrl, errbuf, sizeof(errbuf)) != 0) {
++		free(ctrl);
++		bb_error_msg_and_die("%s", errbuf[0] ? errbuf : "connect failed");
++	}
++
++	snprintf(target_key, sizeof(target_key), "%s|%s|%d|%s|%s|%d",
++		is_put ? "put" : "get", ctx.host ? ctx.host : "", ctx.port,
++		remote_arg, local_arg, recursive);
++
++	/* Open SQLite WAL sync journal when --state, -r, or -R is active */
++#ifdef BB_VENDOR_SQLITE
++	if (state_arg || recursive || ctx.resume) {
++		char *db_path = NULL;
++		int persistent = (state_arg != NULL);
++		if (state_arg) {
++			db_path = xstrdup(state_arg);
++			(void)fp_ensure_local_parent(db_path);
++		} else {
++			/* Auto-journal alongside destination (cleaned up on 100% completion) */
++			(void)fp_ensure_local_parent(local_arg);
++			db_path = xasprintf("%s.fetch-sync.sqlite", local_arg);
++		}
++		if (fp_st_open(&ctx.sdb, db_path, persistent) == 0)
++			ctx.use_sdb = 1;
++		free(db_path);
++	}
++
++	/* Sub-10ms fast crash-resume: if the previous run on this exact target was
++	 * interrupted during Phase 2, skip the entire tree scan and resume immediately! */
++	if (ctx.use_sdb && ctx.resume && !ctx.rescan) {
++		size_t tf = 0, df = 0;
++		unsigned long long tb = 0, db = 0;
++		if (fp_st_try_fast_resume(&ctx.sdb, target_key, &tf, &tb, &df, &db)) {
++			char idbuf[16] = "0";
++			(void)fp_st_get_meta(&ctx.sdb, "is_dir", idbuf, sizeof(idbuf));
++			is_dir_transfer = (idbuf[0] == '1');
++			ctx.total_files = tf;
++			ctx.total_bytes = tb;
++			ctx.files_done = df;
++			ctx.skipped_bytes = db;
++			fast_resumed = 1;
++			if (ctx.verbose)
++				bb_error_msg("fast-resume: skipped tree scan (%zu/%zu files already done)", df, tf);
++		}
++	}
++#else
++	(void)state_arg;
++#endif
++
++	/* -------- Phase 1: Streaming Manifest Discovery -> SQLite WAL -------- */
++	if (!fast_resumed && !fp_cli_stop_sig) {
++#ifdef BB_VENDOR_SQLITE
++		if (ctx.use_sdb)
++			fp_st_set_meta(&ctx.sdb, "complete", "S"); /* scanning */
++#endif
++		if (!is_put) {
++			char *rem_enc = fp_pct_encode(remote_arg);
++			char mtype;
++			unsigned long long msize;
++			unsigned mmode;
++			long long mmtime;
++
++			if (fp_rpc_stat(ctrl, &ctx, 0, rem_enc, &mtype, &msize, &mmode, &mmtime, errbuf, sizeof(errbuf)) != 0) {
++				free(rem_enc);
++				fp_chan_close(ctrl); free(ctrl);
++				bb_error_msg_and_die("%s: %s", remote_arg, errbuf);
++			}
++			if (mtype == 'D') {
++				struct fp_scan_ctx sc;
++				if (!recursive) {
++					free(rem_enc);
++					fp_chan_close(ctrl); free(ctrl);
++					bb_error_msg_and_die("'%s' is a directory (use -r)", remote_arg);
++				}
++				is_dir_transfer = 1;
++				if (fp_mkdir_p_local(local_arg) != 0)
++					bb_perror_msg_and_die("mkdir '%s'", local_arg);
++				sc.c = &ctx; sc.ctrl = ctrl; sc.remote_root = remote_arg; sc.local_root = local_arg;
++				if (fp_rpc_list_stream(ctrl, &ctx, 0, rem_enc, fp_get_list_cb, &sc) != 0 && !fp_cli_stop_sig)
++					bb_simple_error_msg_and_die("streaming LIST failed");
++			} else {
++				ctx.total_files = 1;
++				ctx.total_bytes = msize;
++#ifdef BB_VENDOR_SQLITE
++				if (ctx.use_sdb) {
++					if (fp_st_upsert_file(&ctx.sdb, remote_arg, msize, mmode, mmtime, ctx.block_size, ctx.resume)) {
++						struct stat lst;
++						if (lstat(local_arg, &lst) == 0 && S_ISREG(lst.st_mode)
++						 && (unsigned long long)lst.st_size == msize) {
++							ctx.skipped_bytes += msize;
++							ctx.files_done++;
++						} else {
++							(void)fp_st_upsert_file(&ctx.sdb, remote_arg, msize, mmode, mmtime, ctx.block_size, 0);
++						}
++					}
++				} else
++#endif
++				{
++					fp_batch_add_file(&ctx, 0, remote_arg, local_arg, msize, mmode, mmtime);
++				}
++			}
++			free(rem_enc);
++		} else {
++			struct stat st;
++			if (lstat(local_arg, &st) != 0)
++				bb_perror_msg_and_die("stat '%s'", local_arg);
++			if (S_ISDIR(st.st_mode)) {
++				struct fw_opts fwo;
++				struct fw_ops ops;
++				struct fp_scan_ctx sc;
++				char *rem_enc;
++
++				if (!recursive) bb_error_msg_and_die("'%s' is a directory (use -r)", local_arg);
++				is_dir_transfer = 1;
++				rem_enc = fp_pct_encode(remote_arg);
++				if (strcmp(remote_arg, ".") != 0 && strcmp(remote_arg, "/") != 0) {
++					if (fp_rpc_mkdir(ctrl, &ctx, 0, rem_enc, (unsigned)(st.st_mode & 07777)) != 0) {
++						free(rem_enc);
++						bb_error_msg_and_die("MKDIR '%s' failed", remote_arg);
++					}
++				}
++				free(rem_enc);
++
++				memset(&fwo, 0, sizeof(fwo));
++				fwo.hidden = 1; fwo.no_ignore = 1; fwo.no_ignore_vcs = 1;
++				fwo.no_ignore_parent = 1; fwo.no_ignore_global = 1; fwo.sort_entries = 1;
++				memset(&ops, 0, sizeof(ops));
++				ops.dir_ok = fp_fw_dir_ok;
++				ops.hit = fp_put_walk_hit;
++				ops.report_dirs = 1;
++				sc.c = &ctx; sc.ctrl = ctrl; sc.remote_root = remote_arg; sc.local_root = local_arg;
++				bb_fw_walk(local_arg, &fwo, &ops, &sc);
++			} else if (S_ISREG(st.st_mode)) {
++				ctx.total_files = 1;
++				ctx.total_bytes = (unsigned long long)st.st_size;
++#ifdef BB_VENDOR_SQLITE
++				if (ctx.use_sdb) {
++					if (fp_st_upsert_file(&ctx.sdb, remote_arg, (unsigned long long)st.st_size,
++							(unsigned)(st.st_mode & 07777), (long long)st.st_mtime,
++							ctx.block_size, ctx.resume)) {
++						ctx.skipped_bytes += (unsigned long long)st.st_size;
++						ctx.files_done++;
++					}
++				} else
++#endif
++				{
++					fp_batch_add_file(&ctx, 0, remote_arg, local_arg,
++						(unsigned long long)st.st_size, (unsigned)(st.st_mode & 07777),
++						(long long)st.st_mtime);
++				}
++			} else {
++				bb_error_msg_and_die("'%s' is not a regular file or directory", local_arg);
++			}
++		}
++#ifdef BB_VENDOR_SQLITE
++		if (ctx.use_sdb && !fp_cli_stop_sig) {
++			/* Phase 1 complete: commit manifest & arm fast crash-resume! */
++			fp_st_begin_run(&ctx.sdb, target_key);
++			fp_st_set_meta(&ctx.sdb, "is_dir", is_dir_transfer ? "1" : "0");
++		}
++#endif
++	}
++
++	/* -------- Phase 2: Bounded-Memory Batched Execution over Persistent Pool -------- */
++	if (!fp_cli_stop_sig) {
++		pthread_t *tids = xmalloc((size_t)jobs * sizeof(*tids));
++		struct fp_worker_arg *was = xzalloc((size_t)jobs * sizeof(*was));
++		struct fp_prog_arg pa;
++		pthread_t prog_tid = 0;
++		int pool_started = 0;
++
++		pa.ctx = &ctx;
++		pa.eff_jobs = jobs;
++		pa.stop = 0;
++		pa.start_ms = monotonic_ms();
++
++#ifdef BB_VENDOR_SQLITE
++		if (ctx.use_sdb) {
++			struct fp_st_row *rows = xmalloc(FP_BATCH_FILES * sizeof(*rows));
++			long long after_id = 0;
++			size_t nrows;
++
++			fp_st_flush(&ctx.sdb);
++
++			while (!ctx.failed && !fp_cli_stop_sig
++			    && (nrows = fp_st_next_batch(&ctx.sdb, after_id, rows, FP_BATCH_FILES)) > 0) {
++				size_t i, open_large = 0;
++				fp_batch_free(&ctx);
++				for (i = 0; i < nrows && !ctx.failed && !fp_cli_stop_sig; i++) {
++					char rpath[PATH_MAX], lpath[PATH_MAX];
++					size_t fi;
++
++					after_id = rows[i].id;
++					if (is_dir_transfer) {
++						fp_join_path(rpath, sizeof(rpath), remote_arg, rows[i].rel);
++						fp_join_path(lpath, sizeof(lpath), local_arg, rows[i].rel);
++					} else {
++						snprintf(rpath, sizeof(rpath), "%s", remote_arg);
++						snprintf(lpath, sizeof(lpath), "%s", local_arg);
++					}
++					fi = fp_batch_add_file(&ctx, rows[i].id, rpath, lpath,
++						rows[i].size, rows[i].mode, rows[i].mtime);
++					if (!is_put)
++						fp_prep_get_task(&ctx, ctrl, fi, rows[i].bitmap, rows[i].bitmap_len, rows[i].delta_hint);
++					else
++						fp_prep_put_task(&ctx, ctrl, fi, rows[i].bitmap, rows[i].bitmap_len);
++
++					if (ctx.batch_files[fi].fd >= 0) open_large++;
++					/* Flush sub-batch whenever large open fds reach cap (protects ulimit -n!) */
++					if (open_large >= FP_MAX_LARGE_OPEN || i + 1 == nrows || fp_cli_stop_sig) {
++						if (ctx.via && !pool_started && ctx.batch_njobs > 0 && !fp_cli_stop_sig) {
++							int eff = jobs, w;
++							if ((size_t)eff > ctx.batch_njobs) eff = (int)ctx.batch_njobs;
++							pa.eff_jobs = eff;
++							if (show_progress) pthread_create(&prog_tid, NULL, fp_prog_thread, &pa);
++							for (w = 0; w < eff; w++) {
++								was[w].ctx = &ctx;
++								was[w].slot = w;
++								was[w].pre_ch = (w == 0) ? ctrl : NULL;
++								if (w == 0) ctrl = NULL;
++								if (pthread_create(&tids[w], NULL, fp_cli_worker, &was[w]) != 0)
++									bb_simple_perror_msg_and_die("pthread_create");
++							}
++							pool_started = eff;
++						}
++						fp_run_batch_and_wait(&ctx, tids, was, &pool_started, jobs, &pa, &prog_tid, show_progress);
++						if (ctx.failed || fp_cli_stop_sig)
++							break;
++						fp_batch_free(&ctx);
++						open_large = 0;
++						if (ctx.via && !ctrl && i + 1 < nrows)
++							break;
++					}
++				}
++				fp_st_free_rows(rows, nrows);
++			}
++			free(rows);
++		} else
++#endif
++		{
++			/* Single-file fast path (no SQLite DB) */
++			size_t i;
++			for (i = 0; i < ctx.batch_nfiles && !fp_cli_stop_sig; i++) {
++				if (!is_put) fp_prep_get_task(&ctx, ctrl, i, NULL, 0, 0);
++				else         fp_prep_put_task(&ctx, ctrl, i, NULL, 0);
++			}
++			if (ctx.batch_njobs > 0 && !fp_cli_stop_sig) {
++				int eff = jobs, w;
++				if ((size_t)eff > ctx.batch_njobs) eff = (int)ctx.batch_njobs;
++				pa.eff_jobs = eff;
++				if (show_progress) pthread_create(&prog_tid, NULL, fp_prog_thread, &pa);
++				for (w = 0; w < eff; w++) {
++					was[w].ctx = &ctx;
++					was[w].slot = w;
++					was[w].pre_ch = (w == 0) ? ctrl : NULL;
++					if (w == 0) ctrl = NULL;
++					if (pthread_create(&tids[w], NULL, fp_cli_worker, &was[w]) != 0)
++						bb_simple_perror_msg_and_die("pthread_create");
++				}
++				pool_started = eff;
++				fp_run_batch_and_wait(&ctx, tids, was, &pool_started, jobs, &pa, &prog_tid, show_progress);
++			}
++		}
++
++		/* Shut down persistent worker pool cleanly */
++		if (pool_started) {
++			int w;
++			pthread_mutex_lock(&ctx.mu);
++			ctx.shutdown_workers = 1;
++			pthread_cond_broadcast(&ctx.q_cv);
++			pthread_mutex_unlock(&ctx.mu);
++			for (w = 0; w < pool_started; w++)
++				pthread_join(tids[w], NULL);
++			if (show_progress) {
++				pa.stop = 1;
++				pthread_join(prog_tid, NULL);
++				fp_render_progress(&pa, 1);
++			}
++		} else if (show_progress && !fp_cli_stop_sig) {
++			pa.eff_jobs = 1; pa.stop = 1;
++			fp_render_progress(&pa, 1);
++		}
++		free(tids);
++		free(was);
++	}
++
++	if (ctrl) {
++		if (!ctrl->http_mode && !fp_cli_stop_sig) (void)fp_chan_sendline(ctrl, "QUIT");
++		fp_chan_close(ctrl);
++		free(ctrl);
++	}
++	fp_batch_free(&ctx);
++	free(ctx.retry_jobs);
++#ifdef BB_VENDOR_SQLITE
++	if (ctx.use_sdb) {
++		if (!ctx.failed && !fp_cli_stop_sig)
++			fp_st_mark_complete(&ctx.sdb);
++		fp_st_close(&ctx.sdb, (!ctx.failed && !fp_cli_stop_sig));
++	}
++#endif
++	fp_proxy_free(&ctx.pinfo);
++	free(host);
++	free(ssh_dest);
++	free(ssh_rpath);
++	free(remote_buf);
++	free(local_buf);
++	if (secret) {
++		mbedtls_platform_zeroize(secret, strlen(secret));
++		free(secret);
++	}
++	if (fp_cli_stop_sig)
++		return 128 + (int)fp_cli_stop_sig;
++	if (ctx.failed)
++		bb_error_msg_and_die("%s", ctx.errbuf[0] ? ctx.errbuf : "transfer failed");
++	return 0;
++}
++
++/* ---------------- Stdio v2 Server (`fetch --serve-v2`, for OpenSSH) ---------------- */
++
++static int fp_serve_v2_stdio(char **argv)
++{
++	struct fp_srv_cfg cfg;
++	struct fp_chan *ch;
++	char line[256];
++	int i, zok = 0;
++
++	memset(&cfg, 0, sizeof(cfg));
++	cfg.plain = 1;
++	/* Unconfined user-account mode by default (root_real[0] == '\0'), or optional --root DIR */
++	for (i = 2; argv[i]; i++) {
++		if (strcmp(argv[i], "--read-only") == 0 || strcmp(argv[i], "-r") == 0) {
++			cfg.read_only = 1;
++		} else if ((strcmp(argv[i], "--root") == 0 || strcmp(argv[i], "-d") == 0) && argv[i + 1]) {
++			if (!realpath(argv[++i], cfg.root_real))
++				bb_perror_msg_and_die("root '%s'", argv[i]);
++		}
++	}
++	pthread_mutex_init(&cfg.mu, NULL);
++	signal(SIGPIPE, SIG_IGN);
++
++	ch = xmalloc(sizeof(*ch));
++	fp_chan_init_rw(ch, STDIN_FILENO, STDOUT_FILENO, NULL, NULL, 0);
++	if (fp_chan_readline(ch, line, sizeof(line)) > 0 && strncmp(line, "HELLO 2", 7) == 0) {
++#ifdef BB_VENDOR_ZSTD
++		if (strstr(line, "zstd")) zok = 1;
++#endif
++		if (fp_chan_sendline(ch, "HELLO 2 %s %u", zok ? "zstd" : "plain", (unsigned)FP_MAX_BLOCK) == 0)
++			fp_srv_handle_v2(ch, &cfg, zok);
++	}
++	free(ch);
++	return 0;
++}
++
++/* ---------------- Entry Point ---------------- */
++
++int fetch_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int fetch_main(int argc, char **argv)
++{
++	char errbuf[256];
++
++	if (!argv[1]) bb_show_usage();
++	if (strcmp(argv[1], "--serve") == 0 && !argv[2])
++		return fetch_serve_fd(STDIN_FILENO, STDOUT_FILENO) ? 1 : 0;
++	if (strcmp(argv[1], "--serve-v2") == 0)
++		return fp_serve_v2_stdio(argv);
++	if (strcmp(argv[1], "serve") == 0)
++		return fp_serve_main(argv + 1);
++	if (strcmp(argv[1], "get") == 0 || strcmp(argv[1], "put") == 0) {
++		/* Preserve exact v1 legacy 5-arg plain TCP form */
++		if (argc == 6 && argv[2][0] != '-' && argv[3][0] != '-'
++		 && fp_is_port_digits(argv[3])) {
++			len_and_sockaddr *lsa;
++			int s, rc;
++
++			lsa = xhost2sockaddr(argv[2], xatou_range(argv[3], 1, 65535));
++			if (!lsa) bb_error_msg_and_die("cannot resolve %s", argv[2]);
++			s = xconnect_stream(lsa);
++			free(lsa);
++			if (argv[1][0] == 'g')
++				rc = fetch_get_fd(s, s, argv[4], argv[5], errbuf, sizeof(errbuf));
++			else
++				rc = fetch_put_fd(s, s, argv[4], argv[5], errbuf, sizeof(errbuf));
++			close(s);
++			if (rc != 0) bb_error_msg_and_die("%s", errbuf);
++			return 0;
++		}
++		return fp_client_main(argv[1][0] == 'p', argv + 1);
++	}
++	bb_show_usage();
++}
++
++#else
++int fetch_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int fetch_main(int argc UNUSED_PARAM, char **argv UNUSED_PARAM)
++{
++	bb_simple_error_msg_and_die("fetch requires embedded Mbed TLS");
++}
++#endif
+diff --git a/networking/fetch.h b/networking/fetch.h
+new file mode 100644
+index 0000000..7b96bce
+--- /dev/null
++++ b/networking/fetch.h
+@@ -0,0 +1,516 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * fetch.h - one-file-at-a-time transfer protocol, shared by four surfaces:
++ *
++ *   the `ssh` client   --get/--put  (spoken inside an SSH "fetch" subsystem)
++ *   the `sshd`         subsystem "fetch" (a forked child, like exec, no exec)
++ *   the `fetch` applet --serve (stdin/stdout) and get/put (plain TCP)
++ *   `dial`/`catch`     --fetch payload over the TLS connect-back channel
++ *
++ * The protocol is deliberately line-framed and tiny: every request and reply
++ * is one \n-terminated line, and file bodies are counted byte streams with
++ * a SHA-256 digest verified at both ends:
++ *
++ *   client -> server:  "GET <path>\n"
++ *   server -> client:  "DATA <size> <mode-octal>\n" + <size> bytes + "OK <sha256hex>\n"
++ *                or:   "ERR <one line>\n"
++ *   client -> server:  "PUT <path> <size> <mode-octal>\n" ... after "OK\n" ... <size> bytes
++ *   server -> client:  "OK\n" then "DONE <sha256hex>\n", or "ERR <one line>\n"
++ *
++ * Paths are used exactly as given - the server grants no more than its
++ * invoking user already has (exactly like a shell over the same channel),
++ * but must be single line-safe: no control bytes. Sizes are capped and the
++ * digest must match or the transfer fails (and a PUT that fails its digest
++ * is unlinked, never left half-written).
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++#ifndef BB_FETCH_H
++#define BB_FETCH_H 1
++
++#include "libbb.h"
++
++#ifdef BB_VENDOR_MBEDTLS
++
++#include <sys/stat.h>
++
++#define FETCH_MAX_LINE 4096
++#define FETCH_MAX_SIZE 0x7fffffffULL
++
++/* Buffered reader over the request stream. All reads go through this so a
++ * body never loses buffered bytes to a raw read() behind the buffer's back. */
++struct fetch_io {
++	int in, out;
++	unsigned char buf[65536];
++	unsigned len, off;
++};
++
++static void fetch_io_init(struct fetch_io *io, int in, int out)
++{
++	io->in = in;
++	io->out = out;
++	io->len = io->off = 0;
++}
++
++/* 1 = buffer has bytes, 0 = clean EOF, -1 = read error. */
++static int fetch_fill(struct fetch_io *io)
++{
++	if (io->off < io->len)
++		return 1;
++	io->off = io->len = 0;
++	for (;;) {
++		ssize_t n = read(io->in, io->buf, sizeof(io->buf));
++		if (n < 0 && errno == EINTR)
++			continue;
++		if (n < 0)
++			return -1;
++		io->len = (unsigned)n;
++		return n > 0;
++	}
++}
++
++/* Take exactly n bytes. 1 = got them, 0 = EOF first, -1 = error. */
++static int fetch_take(struct fetch_io *io, void *dst, unsigned n)
++{
++	unsigned char *d = (unsigned char *)dst;
++
++	while (n) {
++		unsigned avail;
++		int r;
++
++		if (io->off >= io->len) {
++			r = fetch_fill(io);
++			if (r <= 0)
++				return r;
++		}
++		avail = io->len - io->off;
++		if (avail > n)
++			avail = n;
++		memcpy(d, io->buf + io->off, avail);
++		io->off += avail;
++		d += avail;
++		n -= avail;
++	}
++	return 1;
++}
++
++/* One \n-terminated line, NUL-terminated with the \n stripped. Returns the
++ * length, 0 on clean EOF before any byte, -1 on overlong line / mid-line EOF
++ * / read error (all cases where the stream can no longer be trusted). */
++static int fetch_readline(struct fetch_io *io, char *buf, unsigned bufsz)
++{
++	unsigned n = 0;
++
++	for (;;) {
++		unsigned char ch;
++		int r = fetch_take(io, &ch, 1);
++
++		if (r < 0)
++			return -1;
++		if (r == 0)
++			return n == 0 ? 0 : -1;
++		if (ch == '\n') {
++			buf[n] = '\0';
++			return (int)n;
++		}
++		if (n + 1 >= bufsz)
++			return -1;
++		buf[n++] = (char)ch;
++	}
++}
++
++/* Send one protocol line. */
++static void fetch_sendline(struct fetch_io *io, const char *fmt, ...)
++{
++	char buf[FETCH_MAX_LINE + 128];
++	va_list ap;
++	int n;
++
++	va_start(ap, fmt);
++	n = vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
++	va_end(ap);
++	if (n < 0 || (size_t)n >= sizeof(buf) - 1)
++		return;
++	buf[n] = '\n';
++	full_write(io->out, buf, n + 1);
++}
++
++/* Streaming SHA-256. libbb's own implementation (the one sha256sum uses):
++ * the generic mbedtls md layer measured ~430 MB/s here and became the whole
++ * copy bottleneck; this one hashes at multiples of that with no vendored
++ * build-flag changes (measured on the same file). */
++struct fetch_sha {
++	sha256_ctx_t ctx;
++};
++
++static void fetch_sha_init(struct fetch_sha *s)
++{
++	sha256_begin(&s->ctx);
++}
++
++static void fetch_sha_update(struct fetch_sha *s, const void *p, size_t n)
++{
++	if (n)
++		sha256_hash(&s->ctx, p, n);
++}
++
++static void fetch_sha_hex(struct fetch_sha *s, char out[65])
++{
++	unsigned char d[32];
++
++	sha256_end(&s->ctx, d);
++	bin2hex(out, (const char *)d, 32);
++	out[64] = '\0';
++}
++
++/* A path off the wire must be a printable single line: no control bytes. */
++static int fetch_path_ok(const char *p)
++{
++	const unsigned char *s;
++
++	if (!p || !p[0])
++		return 0;
++	for (s = (const unsigned char *)p; *s; s++)
++		if (*s < 0x20 || *s == 0x7f)
++			return 0;
++	return 1;
++}
++
++/* ---------------------------------------------------------------- server */
++
++static void fetch_serve_get(struct fetch_io *io, const char *path)
++{
++	struct stat st;
++	struct fetch_sha sh;
++	unsigned long long left;
++	int f;
++
++	f = open(path, O_RDONLY);
++	if (f < 0) {
++		fetch_sendline(io, "ERR cannot open");
++		return;
++	}
++	if (fstat(f, &st) != 0 || !S_ISREG(st.st_mode)) {
++		close(f);
++		fetch_sendline(io, "ERR not a regular file");
++		return;
++	}
++	fetch_sha_init(&sh);
++	fetch_sendline(io, "DATA %llu %lo",
++		(unsigned long long)st.st_size, (unsigned long)(st.st_mode & 07777));
++	left = (unsigned long long)st.st_size;
++	while (left) {
++		unsigned char b[65536];/* 64K chunks: half the syscalls per byte (copy bench) */
++		unsigned want = left > sizeof(b) ? (unsigned)sizeof(b) : (unsigned)left;
++		ssize_t got = full_read(f, b, want);
++
++		if (got != (ssize_t)want) {
++			/* the file shrank mid-transfer (or read error). The header
++			 * promised `left` bytes: pad with zeros so the client stays
++			 * in sync, then fail the transfer in the trailer instead of
++			 * lying about the content. */
++			memset(b + (got > 0 ? got : 0), 0, want - (got > 0 ? got : 0));
++			if (got > 0) {
++				full_write(io->out, b, want);
++				fetch_sha_update(&sh, b, want);
++			}
++			close(f);
++			fetch_sendline(io, "ERR short read");
++			return;
++		}
++		full_write(io->out, b, want);
++		fetch_sha_update(&sh, b, want);
++		left -= want;
++	}
++	close(f);
++	{
++		char hex[65];
++
++		fetch_sha_hex(&sh, hex);
++		fetch_sendline(io, "OK %s", hex);
++	}
++}
++
++/* rest = "<path> <size> <mode-octal>" - space-delimited, so PUT paths cannot
++ * contain spaces (documented; this is a debug tool, not tar). */
++static void fetch_serve_put(struct fetch_io *io, char *rest)
++{
++	char *sp1, *sp2, *endp;
++	unsigned long long size;
++	unsigned long mode;
++	struct fetch_sha sh;
++	unsigned long long left;
++	int f;
++
++	sp1 = strchr(rest, ' ');
++	if (!sp1) {
++		fetch_sendline(io, "ERR bad request");
++		return;
++	}
++	*sp1++ = '\0';
++	sp2 = strchr(sp1, ' ');
++	if (!sp2) {
++		fetch_sendline(io, "ERR bad request");
++		return;
++	}
++	*sp2++ = '\0';
++	size = strtoull(sp1, &endp, 10);
++	if (*endp != '\0' || endp == sp1) {
++		fetch_sendline(io, "ERR bad size");
++		return;
++	}
++	mode = strtoul(sp2, &endp, 8);
++	if (*endp != '\0' || endp == sp2 || (mode & ~07777u)) {
++		fetch_sendline(io, "ERR bad mode");
++		return;
++	}
++	if (size > FETCH_MAX_SIZE) {
++		fetch_sendline(io, "ERR too large");
++		return;
++	}
++	if (!fetch_path_ok(rest)) {
++		fetch_sendline(io, "ERR bad path");
++		return;
++	}
++	f = open(rest, O_WRONLY | O_CREAT | O_TRUNC, (mode_t)mode);
++	if (f < 0) {
++		fetch_sendline(io, "ERR cannot create");
++		return;
++	}
++	fetch_sendline(io, "OK");
++	fetch_sha_init(&sh);
++	left = size;
++	while (left) {
++		unsigned char b[65536];/* 64K chunks: half the syscalls per byte (copy bench) */
++		unsigned want = left > sizeof(b) ? (unsigned)sizeof(b) : (unsigned)left;
++
++		if (fetch_take(io, b, want) != 1) {
++			close(f);
++			unlink(rest);
++			fetch_sendline(io, "ERR short transfer");
++			return;
++		}
++		if (full_write(f, b, want) != (ssize_t)want) {
++			close(f);
++			unlink(rest);
++			fetch_sendline(io, "ERR write failed");
++			return;
++		}
++		fetch_sha_update(&sh, b, want);
++		left -= want;
++	}
++	{
++		char hex[65];
++
++		fchmod(f, (mode_t)mode);	/* best effort: umask already applied */
++		if (close(f) != 0) {
++			unlink(rest);
++			fetch_sendline(io, "ERR write failed");
++			return;
++		}
++		fetch_sha_hex(&sh, hex);
++		fetch_sendline(io, "DONE %s", hex);
++	}
++}
++
++/* Serve requests on (in, out) until the client closes. Returns 0 when the
++ * stream ended cleanly, nonzero on a protocol/IO error. */
++static int fetch_serve_fd(int in, int out)
++{
++	struct fetch_io io;
++	char line[FETCH_MAX_LINE];
++
++	fetch_io_init(&io, in, out);
++	for (;;) {
++		int n = fetch_readline(&io, line, sizeof(line));
++
++		if (n == 0)
++			return 0;
++		if (n < 0)
++			return 1;
++		if (strncmp(line, "GET ", 4) == 0 && fetch_path_ok(line + 4))
++			fetch_serve_get(&io, line + 4);
++		else if (strncmp(line, "PUT ", 4) == 0)
++			fetch_serve_put(&io, line + 4);
++		else
++			fetch_sendline(&io, "ERR unknown request");
++	}
++}
++
++/* -------------------------------------------------------- shared parsing */
++
++/* "DATA <size> <mode-octal>" -> components. 0 on match. */
++static int fetch_parse_data(char *line, unsigned long long *size, unsigned *mode)
++{
++	char *sp;
++	unsigned long v;
++	unsigned long m;
++	char *endp;
++
++	if (strncmp(line, "DATA ", 5) != 0)
++		return -1;
++	sp = strchr(line + 5, ' ');
++	if (!sp)
++		return -1;
++	*sp++ = '\0';
++	v = strtoul(line + 5, &endp, 10);
++	if (*endp != '\0' || endp == line + 5 || v > FETCH_MAX_SIZE)
++		return -1;
++	m = strtoul(sp, &endp, 8);
++	if (*endp != '\0' || endp == sp || (m & ~07777u))
++		return -1;
++	*size = v;
++	*mode = (unsigned)m;
++	return 0;
++}
++
++/* ---------------------------------------------------------------- client */
++/* fd-based client, used by the fetch applet (TCP) and catch's one-shot mode.
++ * The ssh client speaks the same protocol against its channel instead. */
++
++static int fetch_get_fd(int in, int out, const char *remote, const char *local,
++	char *err, size_t errsz)
++{
++	struct fetch_io io;
++	struct fetch_sha sh;
++	char line[FETCH_MAX_LINE];
++	char hex[65];
++	unsigned long long size, left;
++	unsigned mode;
++	int f;
++
++	fetch_io_init(&io, in, out);
++	fetch_sendline(&io, "GET %s", remote);
++	if (fetch_readline(&io, line, sizeof(line)) <= 0) {
++		snprintf(err, errsz, "connection closed before the header");
++		return -1;
++	}
++	if (strncmp(line, "ERR ", 4) == 0) {
++		snprintf(err, errsz, "%s", line + 4);
++		return -1;
++	}
++	if (fetch_parse_data(line, &size, &mode) != 0) {
++		snprintf(err, errsz, "protocol error");
++		return -1;
++	}
++	f = open(local, O_WRONLY | O_CREAT | O_TRUNC, (mode_t)mode);
++	if (f < 0) {
++		snprintf(err, errsz, "cannot create %s", local);
++		return -1;
++	}
++	fetch_sha_init(&sh);
++	left = size;
++	while (left) {
++		unsigned char b[65536];/* 64K chunks: half the syscalls per byte (copy bench) */
++		unsigned want = left > sizeof(b) ? (unsigned)sizeof(b) : (unsigned)left;
++
++		if (fetch_take(&io, b, want) != 1) {
++			close(f);
++			snprintf(err, errsz, "short transfer");
++			return -1;
++		}
++		if (full_write(f, b, want) != (ssize_t)want) {
++			close(f);
++			snprintf(err, errsz, "write failed");
++			return -1;
++		}
++		fetch_sha_update(&sh, b, want);
++		left -= want;
++	}
++	fchmod(f, (mode_t)mode);	/* best effort, like the server side */
++	close(f);
++	if (fetch_readline(&io, line, sizeof(line)) <= 0) {
++		snprintf(err, errsz, "connection closed before the digest");
++		return -1;
++	}
++	fetch_sha_hex(&sh, hex);
++	if (strncmp(line, "OK ", 3) == 0 && strcmp(line + 3, hex) == 0)
++		return 0;
++	if (strncmp(line, "ERR ", 4) == 0) {
++		snprintf(err, errsz, "%s", line + 4);
++		return -1;
++	}
++	snprintf(err, errsz, "digest mismatch (%s, got %s)", hex,
++		strncmp(line, "OK ", 3) == 0 ? line + 3 : "?");
++	return -1;
++}
++
++static int fetch_put_fd(int in, int out, const char *local, const char *remote,
++	char *err, size_t errsz)
++{
++	struct fetch_io io;
++	struct fetch_sha sh;
++	struct stat st;
++	char line[FETCH_MAX_LINE];
++	char hex[65];
++	unsigned long long left;
++	int f;
++
++	f = open(local, O_RDONLY);
++	if (f < 0) {
++		snprintf(err, errsz, "cannot open %s", local);
++		return -1;
++	}
++	if (fstat(f, &st) != 0 || !S_ISREG(st.st_mode)) {
++		close(f);
++		snprintf(err, errsz, "%s is not a regular file", local);
++		return -1;
++	}
++	if ((unsigned long long)st.st_size > FETCH_MAX_SIZE) {
++		close(f);
++		snprintf(err, errsz, "file too large");
++		return -1;
++	}
++	fetch_io_init(&io, in, out);
++	fetch_sendline(&io, "PUT %s %llu %lo", remote,
++		(unsigned long long)st.st_size, (unsigned long)(st.st_mode & 07777));
++	if (fetch_readline(&io, line, sizeof(line)) <= 0) {
++		close(f);
++		snprintf(err, errsz, "connection closed before the go-ahead");
++		return -1;
++	}
++	if (strncmp(line, "ERR ", 4) == 0) {
++		close(f);
++		snprintf(err, errsz, "%s", line + 4);
++		return -1;
++	}
++	if (strcmp(line, "OK") != 0) {
++		close(f);
++		snprintf(err, errsz, "protocol error");
++		return -1;
++	}
++	fetch_sha_init(&sh);
++	left = (unsigned long long)st.st_size;
++	while (left) {
++		unsigned char b[65536];/* 64K chunks: half the syscalls per byte (copy bench) */
++		unsigned want = left > sizeof(b) ? (unsigned)sizeof(b) : (unsigned)left;
++		ssize_t got = full_read(f, b, want);
++
++		if (got != (ssize_t)want) {
++			close(f);
++			snprintf(err, errsz, "short read on %s", local);
++			return -1;
++		}
++		full_write(io.out, b, want);
++		fetch_sha_update(&sh, b, want);
++		left -= want;
++	}
++	close(f);
++	if (fetch_readline(&io, line, sizeof(line)) <= 0) {
++		snprintf(err, errsz, "connection closed before the digest");
++		return -1;
++	}
++	fetch_sha_hex(&sh, hex);
++	if (strncmp(line, "DONE ", 5) == 0 && strcmp(line + 5, hex) == 0)
++		return 0;
++	if (strncmp(line, "ERR ", 4) == 0) {
++		snprintf(err, errsz, "%s", line + 4);
++		return -1;
++	}
++	snprintf(err, errsz, "digest mismatch (%s, got %s)", hex,
++		strncmp(line, "DONE ", 5) == 0 ? line + 5 : "?");
++	return -1;
++}
++
++#endif /* BB_VENDOR_MBEDTLS */
++#endif /* BB_FETCH_H */

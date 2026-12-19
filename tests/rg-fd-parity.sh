@@ -22,13 +22,24 @@ BB="${BB:-$ROOT/dist/darwin-arm64/bin/busybox}"
 UP_RG="$(command -v rg || true)"
 UP_FD="$(command -v fd || true)"
 
+# The `git init` fixtures (so fd sees a repo root for .gitignore handling) must
+# use the REAL system git, never busybox's own `git` applet if it shadows `git`
+# on PATH. Route bare `git` through a resolved non-busybox git.
+_sysgit() { local d g o=$IFS; IFS=:; for d in $PATH; do g="$d/git"; [ -x "$g" ] || continue; case "$("$g" --version 2>/dev/null)" in *[Bb]usy[Bb]ox*) continue;; "git version "*) IFS=$o; printf '%s\n' "$g"; return 0;; esac; done; IFS=$o; return 1; }
+_SYSGIT="$(_sysgit)" || { echo "rg-fd-parity: need a real system git on PATH (only busybox's applet found)" >&2; exit 1; }
+git() { "$_SYSGIT" "$@"; }
+
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--rg) UP_RG="$2"; shift 2 ;;
 	--fd) UP_FD="$2"; shift 2 ;;
-	--bb) BB="$1"; shift 2 ;;
+	--bb) BB="$2"; shift 2 ;;
 	-h|--help) sed -n '2,18p' "$0"; exit 0 ;;
-	*) echo "unknown argument: $1" >&2; exit 2 ;;
+	# scripts/coverage.sh hands every suite the busybox binary as $1, so a bare
+	# path with no flag is the binary to compare against -- not an error.  Without
+	# this the sweep recorded "unknown argument: .../bin/busybox" as a failure.
+	-*) echo "unknown argument: $1" >&2; exit 2 ;;
+	*) BB="$1"; shift ;;
 	esac
 done
 

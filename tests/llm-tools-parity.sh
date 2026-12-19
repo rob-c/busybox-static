@@ -5,6 +5,14 @@ set -euo pipefail
 
 BB="${1:-./dist/darwin-arm64/bin/busybox}"
 BB="$(cd "$(dirname "$BB")" && pwd)/$(basename "$BB")"
+
+# Build the git fixtures (for the bat git-integration cases) with the REAL system
+# git, never busybox's own `git` applet, which can shadow `git` on PATH. Route
+# bare `git` through a resolved non-busybox git; "$BB" <tool> calls are untouched.
+_sysgit() { local d g o=$IFS; IFS=:; for d in $PATH; do g="$d/git"; [ -x "$g" ] || continue; case "$("$g" --version 2>/dev/null)" in *[Bb]usy[Bb]ox*) continue;; "git version "*) IFS=$o; printf '%s\n' "$g"; return 0;; esac; done; IFS=$o; return 1; }
+_SYSGIT="$(_sysgit)" || { echo "llm-tools-parity: need a real system git on PATH (only busybox's applet found)" >&2; exit 1; }
+git() { "$_SYSGIT" "$@"; }
+
 PASS=0
 FAIL=0
 

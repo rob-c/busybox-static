@@ -7,6 +7,7 @@
 #   ./scripts/coverage.sh --all --fail-under 75
 #   ./scripts/coverage.sh --suite 'cov-data*' # only the suites whose name matches
 #   ./scripts/coverage.sh --rebuild           # force a COVERAGE=1 rebuild first
+#   ./scripts/coverage.sh --all --ledger      # 100% of *reachable* lines, proven
 #
 # How it works:
 #   1. `COVERAGE=1 ./build.sh <target>` builds an instrumented, UNSTRIPPED binary in
@@ -38,17 +39,32 @@ SUITE_GLOB=""
 REBUILD=0
 KEEP_PROFILES=0
 VERBOSE=0
+SAVE_BASE=0
+MERGE_BASE=0
+# The exclusions ledger: with --ledger the run also proves that every line it did not
+# cover is accounted for (scripts/cov-ledger.py), which is what turns a percentage
+# into a 100% claim.  Off by default so an ordinary measurement does not pay for the
+# extra llvm-cov show pass.
+LEDGER=0
+LEDGER_TARGET=""
+CROSS_CHECK=""
 # A while/shift loop, not `for arg in "$@"`: shift cannot reach inside a for-list,
 # so "--fail-under 75" would leave 75 to be read as a stray argument.
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--fast) MODE=fast ;;
 	--all) MODE=all ;;
+	--net) MODE=net ;;
 	--rebuild) REBUILD=1 ;;
 	--keep-profiles) KEEP_PROFILES=1 ;;
 	--verbose) VERBOSE=1 ;;
+	--save-base) SAVE_BASE=1 ;;
+	--merge-base) MERGE_BASE=1 ;;
 	--fail-under=*) FAIL_UNDER="${1#*=}" ;;
 	--suite=*) SUITE_GLOB="${1#*=}" ;;
+	--ledger) LEDGER=1 ;;
+	--ledger=*) LEDGER=1; LEDGER_TARGET="${1#*=}" ;;
+	--cross-check=*) CROSS_CHECK="${1#*=}" ;;
 	-h | --help)
 		sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
 		exit 0
@@ -99,6 +115,7 @@ RUNDIR="$BUILD/run"
 REPORT="$BUILD/coverage-report.txt"
 JSON="$BUILD/coverage.json"
 MERGED="$BUILD/merged.profdata"
+BASE_PROF="$BUILD/base.profdata"
 
 # Darwin pairs Apple clang with Apple llvm-profdata/llvm-cov.  Homebrew's LLVM
 # writes a different profraw version and fails with "malformed instrumentation
@@ -212,10 +229,10 @@ run_suite() {
 	local t0 rc
 	t0=$(date +%s)
 	if [ "$VERBOSE" = 1 ]; then
-		$TIMEOUT_BIN "$budget" "$@" 2>&1 | tee "$log"
+		$TIMEOUT_BIN "$budget" "$@" </dev/null 2>&1 | tee "$log"
 		rc=${PIPESTATUS[0]}
 	else
-		$TIMEOUT_BIN "$budget" "$@" >"$log" 2>&1
+		$TIMEOUT_BIN "$budget" "$@" </dev/null >"$log" 2>&1
 		rc=$?
 	fi
 	local dt=$(($(date +%s) - t0))
@@ -247,6 +264,16 @@ if [ -n "$SUITE_GLOB" ]; then
 		[ -f "$s" ] && run_suite "$(basename "$s" .sh)" 300 "$s" "$COV_BB"
 	done
 	shopt -u nullglob
+elif [ "$MODE" = net ]; then
+	for b in cov-embedded-net-sys.sh cov-net-files.sh cov-net-servers.sh \
+		cov-net-telnetd-inetd.sh cov-networking.sh cov-tls.sh cov-tls-net.sh \
+		cov-net-deep.sh cov-net-git-http.sh cov-net-curl-http.sh cov-net-print.sh \
+		cov-net-90.sh cov-net-90b.sh cov-net-extra-90.sh cov-final-net-box-90.sh cov-93-net-unsandboxed.sh cov-93-net-closeout.sh cov-95-net-unsandboxed.sh cov-96-net-unsandboxed.sh dial-catch.sh \
+		tls-100-parity.sh gotchas-tls-tar.sh muscle-memory-parity.sh \
+		git-parity.sh llm-tools-parity.sh; do
+		s="$ROOT/tests/$b"
+		[ -f "$s" ] && run_suite "${b%.sh}" 300 "$s" "$COV_BB"
+	done
 else
 	run_suite smoke 300 "$ROOT/test.sh" "$COV_BB"
 
@@ -255,10 +282,21 @@ else
 	#   platform-diff.sh     - diffs against reference binaries; needs dist/ builds
 	#   platform-probe.sh    - probes host capabilities, no $BB code paths to speak of
 	#   leaks.sh             - needs `leaks` and a non-instrumented binary
+	#   bench-*.sh           - latency/throughput measurements.  Instrumentation slows
+	#                          the binary by ~40x, so the numbers are meaningless, and a
+	#                          benchmark that times out under that slowdown reports a
+	#                          failure that says nothing about the product.  The applets
+	#                          they exercise have functional suites in this same sweep.
 	SKIP_SUITES=" patch-reconstruct.sh platform-diff.sh platform-probe.sh leaks.sh "
 	shopt -s nullglob
 	for s in "$ROOT"/tests/*.sh; do
 		b="$(basename "$s")"
+		case "$b" in
+		bench-*)
+			suite_skip=$((suite_skip + 1))
+			continue
+			;;
+		esac
 		case "$SKIP_SUITES" in
 		*" $b "*)
 			suite_skip=$((suite_skip + 1))
@@ -295,11 +333,22 @@ if [ ${#nparts[@]} -eq 0 ]; then
 	echo "!! no profiles were produced - nothing was executed?" >&2
 	exit 1
 fi
+if [ "$MERGE_BASE" = 1 ]; then
+	if [ ! -f "$BASE_PROF" ]; then
+		echo "!! --merge-base requested but $BASE_PROF does not exist (run --all --save-base first)" >&2
+		exit 1
+	fi
+	nparts+=("$BASE_PROF")
+fi
 echo "==> merging ${#nparts[@]} part file(s) into $MERGED"
 if ! "${LLVM_PROFDATA[@]}" merge -sparse --failure-mode=warn "${nparts[@]}" -o "$MERGED" 2>>"$LOGDIR/llvm-profdata.err"; then
 	echo "!! llvm-profdata merge of the parts failed" >&2
 	tail -n 5 "$LOGDIR/llvm-profdata.err" >&2
 	exit 1
+fi
+if [ "$SAVE_BASE" = 1 ]; then
+	cp "$MERGED" "$BASE_PROF"
+	echo "==> saved base profile -> $BASE_PROF"
 fi
 rm -rf "$PARTS" "$PROFDIR"
 
@@ -330,10 +379,25 @@ echo "==> exporting totals -> $JSON"
 # Tier 1 = the 53 files this project actually wrote or patched.  Derived from the
 # patched clone itself, so the list cannot rot: anything src/ differs on from its
 # own HEAD (plus files the series adds, which are untracked there) is ours.
+# Use the real system git, never busybox's `git` applet: it can shadow git on
+# PATH and its output for diff --name-only / status --porcelain is not a drop-in,
+# which would corrupt this tier-1 file list.
+_sysgit() {
+	local d g oldifs=$IFS; IFS=:
+	for d in $PATH; do
+		g="$d/git"; [ -x "$g" ] || continue
+		case "$("$g" --version 2>/dev/null)" in
+			*[Bb]usy[Bb]ox*) continue ;;
+			"git version "*) IFS=$oldifs; printf '%s\n' "$g"; return 0 ;;
+		esac
+	done
+	IFS=$oldifs; return 1
+}
+GIT="$(_sysgit)" || { echo "coverage: no system git on PATH (only busybox's git applet)" >&2; exit 1; }
 TIER1_LIST="$BUILD/tier1-files.txt"
 {
-	git -C "$SRC" diff --name-only HEAD 2>/dev/null
-	git -C "$SRC" status --porcelain 2>/dev/null | sed -n 's/^?? //p'
+	"$GIT" -C "$SRC" diff --name-only HEAD 2>/dev/null
+	"$GIT" -C "$SRC" status --porcelain 2>/dev/null | sed -n 's/^?? //p'
 } | grep -E '\.(c|h)$' | sort -u >"$TIER1_LIST"
 TIER1_JSON="$(jq -R . <"$TIER1_LIST" | jq -s .)"
 
@@ -418,4 +482,26 @@ if [ -n "$FAIL_UNDER" ]; then
 	fi
 	echo
 	echo "PASS: overall line coverage ${overall_pct}% >= ${FAIL_UNDER}%"
+fi
+
+# --------------------------------------------------------------- ledger (100%)
+# A percentage says how much of the code ran.  It cannot say whether the rest *could*
+# run, and that is the whole difference between "we are at 99.4%" and "we are done".
+# --ledger hands the job to scripts/cov-ledger.py, which holds both directions:
+# every uncovered line must be reachable (a test we have not written) or excluded
+# with a written reason, and no exclusion may outlive the line it excused.
+#
+# The gate is on *reachable* lines, so a `platform` exclusion for a Linux-only branch
+# does not quietly lower the bar on Darwin -- it moves the obligation to the Linux
+# run, and --cross-check=<other build dir> makes that obligation verifiable.
+if [ "$LEDGER" = 1 ]; then
+	ledger_args=(--build "$BUILD" --target "${LEDGER_TARGET:-$TARGET}" --check)
+	# No explicit --fail-under means "100% of reachable", which is the point of the
+	# flag; an explicit one is honoured so the ledger can be run as a ratchet at, say,
+	# 99 while a tail of known-reachable lines is still being worked through.
+	[ -n "$FAIL_UNDER" ] && ledger_args+=(--fail-under "$FAIL_UNDER")
+	[ -n "$CROSS_CHECK" ] && ledger_args+=(--cross-check "$CROSS_CHECK")
+	echo
+	echo "================ exclusions ledger ($TARGET) ================"
+	python3 "$ROOT/scripts/cov-ledger.py" "${ledger_args[@]}" || exit 1
 fi

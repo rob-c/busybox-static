@@ -267,7 +267,7 @@ if [[ ! -d "$ROOT/libgit2" ]]; then
 	cp -R "$CACHE/lg2-extract/libgit2-1.9.7/deps/zlib" "$ROOT/libgit2/deps/zlib"
 	cp -R "$CACHE/lg2-extract/libgit2-1.9.7/deps/llhttp" "$ROOT/libgit2/deps/llhttp"
 	cp "$CACHE/lg2-extract/libgit2-1.9.7/COPYING" "$ROOT/libgit2/COPYING"
-	rm -rf "$ROOT/libgit2/src/util/win32" "$ROOT/libgit2/src/libgit2/transports/ssh_libssh2.c"
+	rm -rf "$ROOT/libgit2/src/libgit2/transports/ssh_libssh2.c"
 	printf '#ifndef INCLUDE_experimental_h__\n#define INCLUDE_experimental_h__\n#endif\n' > "$ROOT/libgit2/include/git2/experimental.h"
 	rm -rf "$CACHE/lg2-extract"
 fi

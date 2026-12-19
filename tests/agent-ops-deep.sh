@@ -456,7 +456,7 @@ ck "why on a non-applet rc in table" "1" "$(is_ok_code "$(rc "$BB" why -C /dev/n
 sec "21. doctor"
 ck "doctor rc" "0" "$(rc "$BB" doctor)"
 ck "doctor json schema" "1" "$("$BB" doctor -F json > "$T/out" 2>/dev/null; "$BB" grep -c '"schema":1' "$T/out")"
-ck "doctor names the platform" "1" "$("$BB" grep -Ec '"platform":"(darwin|linux)"' "$T/out")"
+ck "doctor names the platform" "1" "$("$BB" grep -Ec '"platform":"(darwin|linux|freebsd)"' "$T/out")"
 ck "doctor finds a dep it was asked for" "1" "$("$BB" doctor -d sh -F json > "$T/out" 2>/dev/null; "$BB" grep -c '"sh"' "$T/out")"
 ck "doctor --build rc in table" "1" "$(is_ok_code "$(rc "$BB" doctor --build -F json)")"
 ck "doctor json is one line" "1" "$("$BB" wc -l < "$T/out" | "$BB" tr -d ' ')"
@@ -630,7 +630,7 @@ done
 sec "31. build description"
 "$BB" --caps --format json > "$T/out" 2>/dev/null
 ck "--caps has a schema" "1" "$("$BB" grep -c '"schema":1' "$T/out")"
-ck "--caps names a platform" "1" "$("$BB" grep -Ec '"platform":"(darwin|linux)"' "$T/out")"
+ck "--caps names a platform" "1" "$("$BB" grep -Ec '"platform":"(darwin|linux|freebsd)"' "$T/out")"
 ck "--caps names an arch" "1" "$("$BB" grep -Ec '"arch":"(arm64|aarch64|x86_64|amd64)"' "$T/out")"
 ck "--caps lists the agent applets" "1" "$("$BB" grep -q '"brief"' "$T/out" && echo 1)"
 ck "--list has the same names as --caps" "1" \

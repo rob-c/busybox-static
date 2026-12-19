@@ -1,0 +1,689 @@
+From: busybox-static
+Subject: [PATCH 0178] Add grammar sidecar loaders for static Linux and Windows
+
+Enable TS_LAZY=1 grammar sidecars on static musl Linux (libbb_grammars.so,
+linked with -shared -nostdlib and 0 DT_NEEDED, loaded via an in-process ELF64
+loader so the busybox binary stays 100% static / FROM scratch compatible) and
+Windows (libbb_grammars.dll via LoadLibraryA/GetProcAddress/GetModuleFileNameA).
+
+diff --git a/libbb/ts_langs.c b/libbb/ts_langs.c
+--- a/libbb/ts_langs.c
++++ b/libbb/ts_langs.c
+@@ -69,15 +69,24 @@
+ 
+ #ifdef BB_TS_LAZY
+ /* Grammars are not linked into the busybox image: they live in
+- * libbb_grammars.{dylib,so} and are loaded the first time a language is asked
++ * libbb_grammars.{dylib,so,dll} and are loaded the first time a language is asked
+  * for. A 53-grammar image costs every launch ~0.6 ms in __TEXT,__const size and
+  * dyld fixups, so `ast`, `outline`, `bat`, `sg` and the lua binding pay it only
+  * when they actually parse something. */
+-# include <dlfcn.h>
+-# if defined(__APPLE__)
+-#  include <mach-o/dyld.h>
+-# elif defined(__FreeBSD__)
+-#  include <sys/sysctl.h>
++# if defined(_WIN32)
++#  include <windows.h>
++# elif defined(__linux__) && defined(BB_TS_STATIC_ELF)
++#  include <elf.h>
++#  include <sys/mman.h>
++#  include <ctype.h>
++#  include <wctype.h>
++# else
++#  include <dlfcn.h>
++#  if defined(__APPLE__)
++#   include <mach-o/dyld.h>
++#  elif defined(__FreeBSD__)
++#   include <sys/sysctl.h>
++#  endif
+ # endif
+ # define BB_TS_FN_SLOT(sym) ts_unavailable
+ static const TSLanguage *ts_unavailable(void);
+@@ -154,7 +163,554 @@
+ static char *g_ts_lib_path;
+ static struct bb_ts_lang g_ts_row[ARRAY_SIZE(g_ts_langs)];
+ static int g_ts_row_ready[ARRAY_SIZE(g_ts_langs)];
++
++# if defined(__linux__) && defined(BB_TS_STATIC_ELF)
++/*
++ * Minimal in-process ELF64 shared-object loader for static musl Linux builds.
++ * Static musl's libc dlopen() always fails ("Dynamic loading not supported"),
++ * yet tree-sitter grammar sidecars (libbb_grammars.so, linked with -shared
++ * -nostdlib, 0 DT_NEEDED) are pure PIC C parse tables + scanners importing
++ * only ~25 standard libc functions. Mapping and relocating them directly
++ * keeps the Linux busybox binary 100% static (0 DT_NEEDED, FROM scratch
++ * compatible) while moving ~11-56 MB of grammar tables out of the main image.
++ */
++#  ifndef DT_RELR
++#   define DT_RELR 36
++#  endif
++#  ifndef DT_RELRSZ
++#   define DT_RELRSZ 35
++#  endif
++#  ifndef PT_GNU_RELRO
++#   define PT_GNU_RELRO 0x6474e552
++#  endif
++#  ifndef R_X86_64_IRELATIVE
++#   define R_X86_64_IRELATIVE 37
++#  endif
++#  ifndef R_AARCH64_IRELATIVE
++#   define R_AARCH64_IRELATIVE 1032
++#  endif
++
++struct bb_elf_lib {
++	void *base;
++	size_t span;
++	uintptr_t bias;
++	const Elf64_Sym *symtab;
++	const char *strtab;
++	const uint32_t *sysv_hash;
++	const uint32_t *gnu_hash;
++};
++
++static int ts_host_bcmp(const void *a, const void *b, size_t n) { return memcmp(a, b, n); }
++static int ts_host_iswalnum(wint_t c) { return iswalnum(c); }
++static int ts_host_iswalpha(wint_t c) { return iswalpha(c); }
++static int ts_host_iswblank(wint_t c) { return iswblank(c); }
++static int ts_host_iswcntrl(wint_t c) { return iswcntrl(c); }
++static int ts_host_iswdigit(wint_t c) { return iswdigit(c); }
++static int ts_host_iswgraph(wint_t c) { return iswgraph(c); }
++static int ts_host_iswlower(wint_t c) { return iswlower(c); }
++static int ts_host_iswprint(wint_t c) { return iswprint(c); }
++static int ts_host_iswpunct(wint_t c) { return iswpunct(c); }
++static int ts_host_iswspace(wint_t c) { return iswspace(c); }
++static int ts_host_iswupper(wint_t c) { return iswupper(c); }
++static int ts_host_iswxdigit(wint_t c) { return iswxdigit(c); }
++static wint_t ts_host_towlower(wint_t c) { return towlower(c); }
++static wint_t ts_host_towupper(wint_t c) { return towupper(c); }
++static int ts_host_isalnum(int c) { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
++static int ts_host_isalpha(int c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
++static int ts_host_isblank(int c) { return c == ' ' || c == '\t'; }
++static int ts_host_iscntrl(int c) { return (c >= 0 && c < 0x20) || c == 0x7f; }
++static int ts_host_isdigit(int c) { return c >= '0' && c <= '9'; }
++static int ts_host_isgraph(int c) { return c >= 0x21 && c <= 0x7e; }
++static int ts_host_islower(int c) { return c >= 'a' && c <= 'z'; }
++static int ts_host_isprint(int c) { return c >= 0x20 && c <= 0x7e; }
++static int ts_host_ispunct(int c) { return ts_host_isgraph(c) && !ts_host_isalnum(c); }
++static int ts_host_isspace(int c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
++static int ts_host_isupper(int c) { return c >= 'A' && c <= 'Z'; }
++static int ts_host_isxdigit(int c) { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f'); }
++static int ts_host_tolower(int c) { return (c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c; }
++static int ts_host_toupper(int c) { return (c >= 'a' && c <= 'z') ? (c - ('a' - 'A')) : c; }
++static void ts_host_assert_fail(const char *e, const char *f, unsigned l, const char *fn)
++{
++	(void)e; (void)f; (void)l; (void)fn;
++	abort();
++}
++
++static uintptr_t bb_elf_resolve_host(const char *name)
++{
++	static const struct {
++		const char *name;
++		uintptr_t addr;
++	} syms[] = {
++		{ "malloc",        (uintptr_t)&malloc },
++		{ "calloc",        (uintptr_t)&calloc },
++		{ "realloc",       (uintptr_t)&realloc },
++		{ "free",          (uintptr_t)&free },
++		{ "abort",         (uintptr_t)&abort },
++		{ "qsort",         (uintptr_t)&qsort },
++		{ "memcpy",        (uintptr_t)&memcpy },
++		{ "memmove",       (uintptr_t)&memmove },
++		{ "memset",        (uintptr_t)&memset },
++		{ "memcmp",        (uintptr_t)&memcmp },
++		{ "memchr",        (uintptr_t)&memchr },
++		{ "bcmp",          (uintptr_t)&ts_host_bcmp },
++		{ "strcmp",        (uintptr_t)&strcmp },
++		{ "strncmp",       (uintptr_t)&strncmp },
++		{ "strlen",        (uintptr_t)&strlen },
++		{ "strnlen",       (uintptr_t)&strnlen },
++		{ "strcpy",        (uintptr_t)&strcpy },
++		{ "strncpy",       (uintptr_t)&strncpy },
++		{ "strchr",        (uintptr_t)&strchr },
++		{ "strrchr",       (uintptr_t)&strrchr },
++		{ "strstr",        (uintptr_t)&strstr },
++		{ "strtol",        (uintptr_t)&strtol },
++		{ "strtoul",       (uintptr_t)&strtoul },
++		{ "iswalnum",      (uintptr_t)&ts_host_iswalnum },
++		{ "iswalpha",      (uintptr_t)&ts_host_iswalpha },
++		{ "iswblank",      (uintptr_t)&ts_host_iswblank },
++		{ "iswcntrl",      (uintptr_t)&ts_host_iswcntrl },
++		{ "iswdigit",      (uintptr_t)&ts_host_iswdigit },
++		{ "iswgraph",      (uintptr_t)&ts_host_iswgraph },
++		{ "iswlower",      (uintptr_t)&ts_host_iswlower },
++		{ "iswprint",      (uintptr_t)&ts_host_iswprint },
++		{ "iswpunct",      (uintptr_t)&ts_host_iswpunct },
++		{ "iswspace",      (uintptr_t)&ts_host_iswspace },
++		{ "iswupper",      (uintptr_t)&ts_host_iswupper },
++		{ "iswxdigit",     (uintptr_t)&ts_host_iswxdigit },
++		{ "towlower",      (uintptr_t)&ts_host_towlower },
++		{ "towupper",      (uintptr_t)&ts_host_towupper },
++		{ "isalnum",       (uintptr_t)&ts_host_isalnum },
++		{ "isalpha",       (uintptr_t)&ts_host_isalpha },
++		{ "isblank",       (uintptr_t)&ts_host_isblank },
++		{ "iscntrl",       (uintptr_t)&ts_host_iscntrl },
++		{ "isdigit",       (uintptr_t)&ts_host_isdigit },
++		{ "isgraph",       (uintptr_t)&ts_host_isgraph },
++		{ "islower",       (uintptr_t)&ts_host_islower },
++		{ "isprint",       (uintptr_t)&ts_host_isprint },
++		{ "ispunct",       (uintptr_t)&ts_host_ispunct },
++		{ "isspace",       (uintptr_t)&ts_host_isspace },
++		{ "isupper",       (uintptr_t)&ts_host_isupper },
++		{ "isxdigit",      (uintptr_t)&ts_host_isxdigit },
++		{ "tolower",       (uintptr_t)&ts_host_tolower },
++		{ "toupper",       (uintptr_t)&ts_host_toupper },
++		{ "fprintf",       (uintptr_t)&fprintf },
++		{ "fwrite",        (uintptr_t)&fwrite },
++		{ "fputc",         (uintptr_t)&fputc },
++		{ "puts",          (uintptr_t)&puts },
++		{ "printf",        (uintptr_t)&printf },
++		{ "vprintf",       (uintptr_t)&vprintf },
++		{ "snprintf",      (uintptr_t)&snprintf },
++		{ "vsnprintf",     (uintptr_t)&vsnprintf },
++		{ "__assert_fail", (uintptr_t)&ts_host_assert_fail },
++	};
++	unsigned i;
++	for (i = 0; i < ARRAY_SIZE(syms); i++) {
++		if (strcmp(syms[i].name, name) == 0)
++			return syms[i].addr;
++	}
++	if (strcmp(name, "stderr") == 0)
++		return (uintptr_t)&stderr;
++	if (strcmp(name, "stdout") == 0)
++		return (uintptr_t)&stdout;
++	return 0;
++}
++
++static int bb_elf_pread_full(int fd, void *buf, size_t n, off_t off)
++{
++	char *p = (char *)buf;
++	while (n > 0) {
++		ssize_t r = pread(fd, p, n, off);
++		if (r <= 0)
++			return -1;
++		p += r;
++		off += r;
++		n -= (size_t)r;
++	}
++	return 0;
++}
++
++static int bb_elf_apply_rela(struct bb_elf_lib *lib, const Elf64_Rela *rela, size_t count)
++{
++	uintptr_t lo = (uintptr_t)lib->base;
++	uintptr_t hi = lo + lib->span;
++	size_t i;
++
++	for (i = 0; i < count; i++) {
++		const Elf64_Rela *r = &rela[i];
++		uint32_t type = ELF64_R_TYPE(r->r_info);
++		uint32_t symi = ELF64_R_SYM(r->r_info);
++		uintptr_t target = lib->bias + (uintptr_t)r->r_offset;
++		uint64_t *where;
++
++		if (type == 0) /* R_X86_64_NONE / R_AARCH64_NONE */
++			continue;
++		if (target < lo || target + sizeof(uint64_t) > hi)
++			return -1;
++		where = (uint64_t *)target;
++
++#  if defined(__x86_64__)
++		if (type == R_X86_64_RELATIVE) {
++			*where = (uint64_t)(lib->bias + (uintptr_t)r->r_addend);
++			continue;
++		}
++		if (type == R_X86_64_IRELATIVE) {
++			uintptr_t (*fn)(void) = (uintptr_t (*)(void))(lib->bias + (uintptr_t)r->r_addend);
++			*where = (uint64_t)fn();
++			continue;
++		}
++		if (type == R_X86_64_GLOB_DAT || type == R_X86_64_JUMP_SLOT || type == R_X86_64_64) {
++			const Elf64_Sym *s = &lib->symtab[symi];
++			uintptr_t val = 0;
++			if (s->st_shndx != SHN_UNDEF) {
++				val = lib->bias + (uintptr_t)s->st_value;
++			} else {
++				const char *sname = lib->strtab + s->st_name;
++				val = bb_elf_resolve_host(sname);
++				if (!val && ELF64_ST_BIND(s->st_info) != STB_WEAK)
++					return -1;
++			}
++			*where = (uint64_t)(type == R_X86_64_64 ? val + (uintptr_t)r->r_addend : val);
++			continue;
++		}
++#  elif defined(__aarch64__)
++		if (type == R_AARCH64_RELATIVE) {
++			*where = (uint64_t)(lib->bias + (uintptr_t)r->r_addend);
++			continue;
++		}
++		if (type == R_AARCH64_IRELATIVE) {
++			uintptr_t (*fn)(void) = (uintptr_t (*)(void))(lib->bias + (uintptr_t)r->r_addend);
++			*where = (uint64_t)fn();
++			continue;
++		}
++		if (type == R_AARCH64_GLOB_DAT || type == R_AARCH64_JUMP_SLOT || type == R_AARCH64_ABS64) {
++			const Elf64_Sym *s = &lib->symtab[symi];
++			uintptr_t val = 0;
++			if (s->st_shndx != SHN_UNDEF) {
++				val = lib->bias + (uintptr_t)s->st_value;
++			} else {
++				const char *sname = lib->strtab + s->st_name;
++				val = bb_elf_resolve_host(sname);
++				if (!val && ELF64_ST_BIND(s->st_info) != STB_WEAK)
++					return -1;
++			}
++			*where = (uint64_t)(type == R_AARCH64_ABS64 ? val + (uintptr_t)r->r_addend : val);
++			continue;
++		}
++#  endif
++		return -1;
++	}
++	return 0;
++}
++
++static void *bb_elf_open(const char *path)
++{
++	int fd = open(path, O_RDONLY | O_CLOEXEC);
++	struct stat st;
++	Elf64_Ehdr eh;
++	Elf64_Phdr ph[64];
++	size_t pg;
++	uintptr_t min_va = ~(uintptr_t)0, max_va = 0;
++	uintptr_t dyn_va = 0, relro_va = 0, relro_sz = 0;
++	int have_load = 0, used_pread = 0;
++	unsigned i;
++	void *base = MAP_FAILED;
++	size_t span = 0;
++	uintptr_t bias = 0;
++	struct bb_elf_lib *lib = NULL;
++
++	if (fd < 0)
++		return NULL;
++	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(eh))
++		goto fail;
++	if (bb_elf_pread_full(fd, &eh, sizeof(eh), 0) != 0)
++		goto fail;
++	if (memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 ||
++	    eh.e_ident[EI_CLASS] != ELFCLASS64 ||
++	    eh.e_ident[EI_DATA] != ELFDATA2LSB ||
++	    eh.e_type != ET_DYN ||
++#  if defined(__x86_64__)
++	    eh.e_machine != EM_X86_64 ||
++#  elif defined(__aarch64__)
++	    eh.e_machine != EM_AARCH64 ||
++#  else
++	    1 ||
++#  endif
++	    eh.e_phnum == 0 || eh.e_phnum > 64 ||
++	    eh.e_phentsize != sizeof(Elf64_Phdr))
++		goto fail;
++	if (bb_elf_pread_full(fd, ph, eh.e_phnum * sizeof(Elf64_Phdr), (off_t)eh.e_phoff) != 0)
++		goto fail;
++
++	{
++		long pgl = sysconf(_SC_PAGESIZE);
++		pg = (pgl > 0) ? (size_t)pgl : 4096;
++	}
++
++	for (i = 0; i < eh.e_phnum; i++) {
++		if (ph[i].p_type == PT_LOAD) {
++			uintptr_t s, e;
++			if (ph[i].p_filesz > ph[i].p_memsz ||
++			    ph[i].p_offset + ph[i].p_filesz > (uint64_t)st.st_size)
++				goto fail;
++			s = (uintptr_t)(ph[i].p_vaddr & ~(uint64_t)(pg - 1));
++			e = (uintptr_t)((ph[i].p_vaddr + ph[i].p_memsz + pg - 1) & ~(uint64_t)(pg - 1));
++			if (s < min_va) min_va = s;
++			if (e > max_va) max_va = e;
++			have_load = 1;
++		} else if (ph[i].p_type == PT_DYNAMIC) {
++			dyn_va = (uintptr_t)ph[i].p_vaddr;
++		} else if (ph[i].p_type == PT_GNU_RELRO) {
++			relro_va = (uintptr_t)ph[i].p_vaddr;
++			relro_sz = (uintptr_t)ph[i].p_memsz;
++		}
++	}
++	if (!have_load || !dyn_va || max_va <= min_va)
++		goto fail;
+ 
++	span = max_va - min_va;
++	base = mmap(NULL, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++	if (base == MAP_FAILED)
++		goto fail;
++	bias = (uintptr_t)base - min_va;
++
++	for (i = 0; i < eh.e_phnum; i++) {
++		uintptr_t seg_start, seg_end;
++		if (ph[i].p_type != PT_LOAD || ph[i].p_memsz == 0)
++			continue;
++		seg_start = (uintptr_t)(ph[i].p_vaddr & ~(uint64_t)(pg - 1));
++		seg_end = (uintptr_t)((ph[i].p_vaddr + ph[i].p_memsz + pg - 1) & ~(uint64_t)(pg - 1));
++
++		if (ph[i].p_filesz > 0 && ((ph[i].p_vaddr & (pg - 1)) == (ph[i].p_offset & (pg - 1)))) {
++			uintptr_t file_off = (uintptr_t)(ph[i].p_offset & ~(uint64_t)(pg - 1));
++			size_t page_pad = (size_t)(ph[i].p_vaddr - seg_start);
++			size_t map_len = (page_pad + (size_t)ph[i].p_filesz + pg - 1) & ~(pg - 1);
++			int init_prot = (ph[i].p_flags & PF_W)
++				? (PROT_READ | PROT_WRITE)
++				: (PROT_READ | ((ph[i].p_flags & PF_X) ? PROT_EXEC : 0));
++			if (mmap((char *)bias + seg_start, map_len, init_prot,
++			         MAP_PRIVATE | MAP_FIXED, fd, (off_t)file_off) == MAP_FAILED)
++				goto fail;
++			if (ph[i].p_flags & PF_W) {
++				uintptr_t tail_s = (uintptr_t)ph[i].p_vaddr + (uintptr_t)ph[i].p_filesz;
++				uintptr_t tail_e = seg_start + map_len;
++				if (tail_e > tail_s)
++					memset((char *)bias + tail_s, 0, tail_e - tail_s);
++			}
++			if (seg_end > seg_start + map_len) {
++				if (mmap((char *)bias + seg_start + map_len,
++				         seg_end - (seg_start + map_len),
++				         PROT_READ | PROT_WRITE,
++				         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
++					goto fail;
++			}
++		} else {
++			if (mmap((char *)bias + seg_start, seg_end - seg_start,
++			         PROT_READ | PROT_WRITE,
++			         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
++				goto fail;
++			if (ph[i].p_filesz > 0) {
++				if (bb_elf_pread_full(fd, (char *)bias + ph[i].p_vaddr,
++				                      (size_t)ph[i].p_filesz, (off_t)ph[i].p_offset) != 0)
++					goto fail;
++				used_pread = 1;
++			}
++		}
++	}
++	close(fd);
++	fd = -1;
++
++	lib = xzalloc(sizeof(*lib));
++	lib->base = base;
++	lib->span = span;
++	lib->bias = bias;
++
++	{
++		const Elf64_Dyn *d = (const Elf64_Dyn *)(bias + dyn_va);
++		const Elf64_Rela *rela = NULL, *jmprel = NULL;
++		size_t relasz = 0, pltrelsz = 0;
++		const uint64_t *relr = NULL;
++		size_t relrsz = 0;
++		uintptr_t *init_arr = NULL;
++		size_t init_arrsz = 0;
++
++		for (; d->d_tag != DT_NULL; d++) {
++			switch (d->d_tag) {
++			case DT_SYMTAB:  lib->symtab = (const Elf64_Sym *)(bias + d->d_un.d_ptr); break;
++			case DT_STRTAB:  lib->strtab = (const char *)(bias + d->d_un.d_ptr); break;
++			case DT_HASH:    lib->sysv_hash = (const uint32_t *)(bias + d->d_un.d_ptr); break;
++			case DT_GNU_HASH:lib->gnu_hash = (const uint32_t *)(bias + d->d_un.d_ptr); break;
++			case DT_RELA:    rela = (const Elf64_Rela *)(bias + d->d_un.d_ptr); break;
++			case DT_RELASZ:  relasz = (size_t)d->d_un.d_val; break;
++			case DT_JMPREL:  jmprel = (const Elf64_Rela *)(bias + d->d_un.d_ptr); break;
++			case DT_PLTRELSZ:pltrelsz = (size_t)d->d_un.d_val; break;
++			case DT_RELR:    relr = (const uint64_t *)(bias + d->d_un.d_ptr); break;
++			case DT_RELRSZ:  relrsz = (size_t)d->d_un.d_val; break;
++			case DT_INIT_ARRAY:   init_arr = (uintptr_t *)(bias + d->d_un.d_ptr); break;
++			case DT_INIT_ARRAYSZ: init_arrsz = (size_t)d->d_un.d_val; break;
++			default: break;
++			}
++		}
++		if (!lib->symtab || !lib->strtab || (!lib->sysv_hash && !lib->gnu_hash))
++			goto fail;
++
++		if (relr && relrsz >= sizeof(uint64_t)) {
++			size_t n = relrsz / sizeof(uint64_t), k;
++			uint64_t *where = NULL;
++			for (k = 0; k < n; k++) {
++				uint64_t e = relr[k];
++				if ((e & 1U) == 0) {
++					where = (uint64_t *)(bias + (uintptr_t)e);
++					*where++ += (uint64_t)bias;
++				} else {
++					uint64_t bit;
++					for (bit = 1; (e >>= 1) != 0; bit++) {
++						if (e & 1U)
++							where[bit - 1] += (uint64_t)bias;
++					}
++					where += 63;
++				}
++			}
++		}
++		if (rela && relasz > 0) {
++			if (bb_elf_apply_rela(lib, rela, relasz / sizeof(Elf64_Rela)) != 0)
++				goto fail;
++		}
++		if (jmprel && pltrelsz > 0) {
++			if (bb_elf_apply_rela(lib, jmprel, pltrelsz / sizeof(Elf64_Rela)) != 0)
++				goto fail;
++		}
++
++		if (used_pread) {
++			for (i = 0; i < eh.e_phnum; i++) {
++				uintptr_t seg_start, seg_end;
++				int prot = 0;
++				if (ph[i].p_type != PT_LOAD || ph[i].p_memsz == 0)
++					continue;
++				seg_start = (uintptr_t)(ph[i].p_vaddr & ~(uint64_t)(pg - 1));
++				seg_end = (uintptr_t)((ph[i].p_vaddr + ph[i].p_memsz + pg - 1) & ~(uint64_t)(pg - 1));
++				if (ph[i].p_flags & PF_R) prot |= PROT_READ;
++				if (ph[i].p_flags & PF_W) prot |= PROT_WRITE;
++				if (ph[i].p_flags & PF_X) {
++					prot |= PROT_EXEC;
++					__builtin___clear_cache((char *)bias + seg_start, (char *)bias + seg_end);
++				}
++				mprotect((char *)bias + seg_start, seg_end - seg_start, prot);
++			}
++		}
++		if (relro_sz > 0) {
++			uintptr_t rs = (bias + relro_va) & ~(pg - 1);
++			uintptr_t re = (bias + relro_va + relro_sz) & ~(pg - 1);
++			if (re > rs)
++				mprotect((void *)rs, re - rs, PROT_READ);
++		}
++		if (init_arr && init_arrsz > 0) {
++			size_t n = init_arrsz / sizeof(uintptr_t), k;
++			for (k = 0; k < n; k++) {
++				if (init_arr[k])
++					((void (*)(void))init_arr[k])();
++			}
++		}
++	}
++	return lib;
++
++fail:
++	if (fd >= 0) close(fd);
++	if (base != MAP_FAILED) munmap(base, span);
++	free(lib);
++	return NULL;
++}
++
++static uint32_t bb_elf_sysv_hash(const char *s)
++{
++	uint32_t h = 0, g;
++	while (*s) {
++		h = (h << 4) + (unsigned char)*s++;
++		g = h & 0xf0000000U;
++		if (g) h ^= g >> 24;
++		h &= ~g;
++	}
++	return h;
++}
++
++static uint32_t bb_elf_gnu_hash(const char *s)
++{
++	uint32_t h = 5381;
++	while (*s)
++		h = (h << 5) + h + (unsigned char)*s++;
++	return h;
++}
++
++static void *bb_elf_sym(void *handle, const char *name)
++{
++	struct bb_elf_lib *lib = (struct bb_elf_lib *)handle;
++	if (!lib || !name)
++		return NULL;
++	if (lib->sysv_hash) {
++		uint32_t nbucket = lib->sysv_hash[0];
++		uint32_t nchain = lib->sysv_hash[1];
++		const uint32_t *buckets = lib->sysv_hash + 2;
++		const uint32_t *chains = buckets + nbucket;
++		uint32_t h = bb_elf_sysv_hash(name);
++		uint32_t idx, steps = 0;
++		if (nbucket == 0)
++			return NULL;
++		for (idx = buckets[h % nbucket]; idx != 0 && idx < nchain && steps < nchain; idx = chains[idx], steps++) {
++			const Elf64_Sym *s = &lib->symtab[idx];
++			if (s->st_shndx != SHN_UNDEF && strcmp(lib->strtab + s->st_name, name) == 0)
++				return (void *)(lib->bias + (uintptr_t)s->st_value);
++		}
++		return NULL;
++	}
++	if (lib->gnu_hash) {
++		uint32_t nbuckets = lib->gnu_hash[0];
++		uint32_t symoffset = lib->gnu_hash[1];
++		uint32_t bloom_size = lib->gnu_hash[2];
++		const uint32_t *buckets = lib->gnu_hash + 4 + bloom_size * 2;
++		const uint32_t *chains = buckets + nbuckets;
++		uint32_t h = bb_elf_gnu_hash(name);
++		uint32_t idx;
++		if (nbuckets == 0)
++			return NULL;
++		idx = buckets[h % nbuckets];
++		if (idx < symoffset)
++			return NULL;
++		for (;;) {
++			uint32_t ch = chains[idx - symoffset];
++			if ((ch | 1U) == (h | 1U)) {
++				const Elf64_Sym *s = &lib->symtab[idx];
++				if (s->st_shndx != SHN_UNDEF && strcmp(lib->strtab + s->st_name, name) == 0)
++					return (void *)(lib->bias + (uintptr_t)s->st_value);
++			}
++			if (ch & 1U)
++				break;
++			idx++;
++		}
++	}
++	return NULL;
++}
++# endif /* __linux__ && BB_TS_STATIC_ELF */
++
++static void *ts_platform_open(const char *path)
++{
++# if defined(_WIN32)
++	return (void *)LoadLibraryA(path);
++# elif defined(__linux__) && defined(BB_TS_STATIC_ELF)
++	return bb_elf_open(path);
++# else
++	return dlopen(path, RTLD_NOW | RTLD_LOCAL);
++# endif
++}
++
++static void *ts_platform_sym(void *lib, const char *sym)
++{
++# if defined(_WIN32)
++	return (void *)GetProcAddress((HMODULE)lib, sym);
++# elif defined(__linux__) && defined(BB_TS_STATIC_ELF)
++	return bb_elf_sym(lib, sym);
++# else
++	return dlsym(lib, sym);
++# endif
++}
++
+ /* env override, then beside the binary, then ../lib (the installed layout) */
+ static void *ts_lib_open(void)
+ {
+@@ -165,7 +721,7 @@
+ 	{
+ 		const char *env = getenv("BB_GRAMMARS");
+ 		if (env && *env) {
+-			g_ts_lib = dlopen(env, RTLD_NOW | RTLD_LOCAL);
++			g_ts_lib = ts_platform_open(env);
+ 			if (g_ts_lib) {
+ 				g_ts_lib_path = xstrdup(env);
+ 				return g_ts_lib;
+@@ -174,9 +730,19 @@
+ 	}
+ 	{
+ 		char exe[4096];
+-		char *slash;
++		char *slash = NULL;
+ 		const char *dir = NULL;
+-# if defined(__APPLE__)
++# if defined(_WIN32)
++		DWORD n = GetModuleFileNameA(NULL, exe, (DWORD)(sizeof(exe) - 1));
++		if (n > 0 && n < sizeof(exe) - 1) {
++			char *s1, *s2;
++			exe[n] = '\0';
++			dir = exe;
++			s1 = strrchr(exe, '\\');
++			s2 = strrchr(exe, '/');
++			slash = (s1 && (!s2 || s1 > s2)) ? s1 : s2;
++		}
++# elif defined(__APPLE__)
+ 		uint32_t sz = sizeof(exe);
+ 		if (_NSGetExecutablePath(exe, &sz) == 0)
+ 			dir = exe;
+@@ -196,17 +762,24 @@
+ 			}
+ 		}
+ # endif
++# if !defined(_WIN32)
+ 		slash = dir ? strrchr(exe, '/') : NULL;
++# endif
+ 		if (slash) {
+ 			static const char *const names[] = {
++# if defined(_WIN32)
++				"libbb_grammars.dll",
++				"..\\lib\\libbb_grammars.dll",
++# else
+ 				"libbb_grammars.dylib", "libbb_grammars.so",
+ 				"../lib/libbb_grammars.dylib", "../lib/libbb_grammars.so",
++# endif
+ 			};
+ 			unsigned i;
+ 			slash[1] = '\0';
+ 			for (i = 0; i < ARRAY_SIZE(names); i++) {
+ 				char *cand = xasprintf("%s%s", exe, names[i]);
+-				void *h = dlopen(cand, RTLD_NOW | RTLD_LOCAL);
++				void *h = ts_platform_open(cand);
+ 				if (h) {
+ 					g_ts_lib = h;
+ 					g_ts_lib_path = cand;
+@@ -229,7 +802,7 @@
+ 	if (!lib)
+ 		return ts_unavailable;
+ 	snprintf(sym, sizeof(sym), "tree_sitter_%s", name);
+-	p = dlsym(lib, sym);
++	p = ts_platform_sym(lib, sym);
+ 	return p ? (const TSLanguage *(*)(void))p : ts_unavailable;
+ }
+ 
+@@ -316,6 +889,13 @@
+ {
+ 	if (!path || !*path) return NULL;
+ 	const char *base = strrchr(path, '/');
++#ifdef _WIN32
++	{
++		const char *bs = strrchr(path, '\\');
++		if (bs && (!base || bs > base))
++			base = bs;
++	}
++#endif
+ 	base = base ? base + 1 : path;
+ 	for (unsigned i = 0; i < ARRAY_SIZE(g_ts_langs); i++) {
+ 		if (g_ts_langs[i].filenames && csv_has_ci(g_ts_langs[i].filenames, base))
+diff --git a/miscutils/ast_grep_applet.c b/miscutils/ast_grep_applet.c
+--- a/miscutils/ast_grep_applet.c
++++ b/miscutils/ast_grep_applet.c
+@@ -1055,7 +1055,7 @@
+ 		}
+ 		if (nloaded == 0)
+ 			bb_error_msg_and_die("ast-grep: no grammars loaded (TS_LAZY build: "
+-				"install libbb_grammars.dylib beside the binary or set BB_GRAMMARS)");
++				"install libbb_grammars.{dylib,so,dll} beside the binary or set BB_GRAMMARS)");
+ 	}
+ 
+ 	if (json_out) putchar('[');

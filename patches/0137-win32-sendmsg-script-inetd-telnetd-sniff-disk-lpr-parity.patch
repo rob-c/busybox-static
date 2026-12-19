@@ -1,0 +1,1300 @@
+From: busybox-static
+Subject: [PATCH 137] Win32 Wave 6: sendmsg/recvmsg, catch/dial, ftpd/tftpd/udpsvd, script, inetd, telnetd, sniff, hwclock, fdisk, umount, fatlabel, swaplabel, lpr/lpq (324 applets)
+
+- Real Winsock2 sendmsg()/recvmsg() (WSASendTo/WSARecvFrom with 0-byte MSG_PEEK
+  and WSAEMSGSIZE handling), stdio-resolving getsockname/getpeername, unbuffered
+  "r+" bb_win32_fdopen, and VirtualLock-backed mlock()/munlock() in win32_compat.
+- Win32 fixes for ftpgetput (full_write on r+ control socket), ftpd (popen_ls
+  via bb_win32_spawn_argv, loopback fallback), tftpd, udpsvd, isrv_identd,
+  catch (-M sequential), and revterm.h rt_bridge() (reader thread + socketpair
+  for native WSAPoll over console/pipes).
+- Port and enable 11 cross-platform applets on Windows (313 -> 324 applets):
+  script, inetd, telnetd, sniff (offline pcap + SIO_RCVALL raw IPv4), hwclock,
+  fdisk (Win32 logical drives + _lseeki64 MBR/GPT images), umount
+  (DeleteVolumeMountPointA/DefineDosDeviceA), plus fatlabel, swaplabel, lpr, lpq.
+
+diff --git a/libbb/win32_compat.c b/libbb/win32_compat.c
+index 402fa31..45c8d17 100644
+--- a/libbb/win32_compat.c
++++ b/libbb/win32_compat.c
+@@ -1501,6 +1501,24 @@ int msync(void *addr, size_t length, int flags)
+ 	return FlushViewOfFile(addr, length) ? 0 : -1;
+ }
+ 
++int mlock(const void *addr, size_t len)
++{
++	if (!VirtualLock((LPVOID)addr, len)) {
++		errno = winerr_to_errno(GetLastError());
++		return -1;
++	}
++	return 0;
++}
++
++int munlock(const void *addr, size_t len)
++{
++	if (!VirtualUnlock((LPVOID)addr, len)) {
++		errno = winerr_to_errno(GetLastError());
++		return -1;
++	}
++	return 0;
++}
++
+ static char dl_errbuf[128];
+ void *dlopen(const char *filename, int flags)
+ {
+@@ -1714,6 +1732,8 @@ FILE *bb_win32_fdopen(int fd, const char *mode)
+ 			FILE *fp = _fdopen(cfd, mode);
+ 			if (fp) {
+ 				bb_win32_untrack_sock(fd);
++				if (mode && strchr(mode, '+'))
++					setvbuf(fp, NULL, _IONBF, 0);
+ 				return fp;
+ 			}
+ 		}
+@@ -1835,8 +1855,110 @@ fail:
+ 	if (a != INVALID_SOCKET) closesocket(a);
+ 	return -1;
+ }
+-ssize_t sendmsg(int s, const struct msghdr *m, int f) { (void)s; (void)m; (void)f; errno = ENOSYS; return -1; }
+-ssize_t recvmsg(int s, struct msghdr *m, int f) { (void)s; (void)m; (void)f; errno = ENOSYS; return -1; }
++static SOCKET bb_win32_resolve_sock(int s)
++{
++	if (bb_win32_is_sock(s))
++		return (SOCKET)(intptr_t)s;
++	if (s >= 0 && s < 3 && win32_stdio_sock[s] != INVALID_SOCKET)
++		return win32_stdio_sock[s];
++	if (s >= 0 && s < 3) {
++		HANDLE h = (HANDLE)_get_osfhandle(s);
++		if (h != INVALID_HANDLE_VALUE)
++			return (SOCKET)h;
++	}
++	return (SOCKET)(intptr_t)s;
++}
++
++ssize_t sendmsg(int s, const struct msghdr *m, int f)
++{
++	WSABUF stack_bufs[16];
++	WSABUF *bufs = stack_bufs;
++	DWORD nbufs, sent = 0;
++	SOCKET ws;
++	size_t i;
++	int rc;
++
++	if (!m || (!m->msg_iov && m->msg_iovlen > 0)) {
++		errno = EINVAL;
++		return -1;
++	}
++	nbufs = (DWORD)m->msg_iovlen;
++	if (nbufs > 16) {
++		bufs = (WSABUF *)malloc(sizeof(WSABUF) * nbufs);
++		if (!bufs) { errno = ENOMEM; return -1; }
++	}
++	for (i = 0; i < (size_t)nbufs; i++) {
++		bufs[i].buf = (CHAR *)m->msg_iov[i].iov_base;
++		bufs[i].len = (ULONG)m->msg_iov[i].iov_len;
++	}
++	ws = bb_win32_resolve_sock(s);
++	rc = WSASendTo(ws, bufs, nbufs, &sent, (DWORD)f,
++			(const struct sockaddr *)m->msg_name, (int)m->msg_namelen, NULL, NULL);
++	if (bufs != stack_bufs)
++		free(bufs);
++	if (rc == SOCKET_ERROR) {
++		errno = bb_win32_wsa_errno();
++		return -1;
++	}
++	return (ssize_t)sent;
++}
++
++ssize_t recvmsg(int s, struct msghdr *m, int f)
++{
++	WSABUF stack_bufs[16];
++	WSABUF *bufs = stack_bufs;
++	DWORD nbufs, rcvd = 0, wflags = (DWORD)f;
++	INT fromlen;
++	SOCKET ws;
++	size_t i;
++	char dummy_byte = 0;
++	int zero_peek = 0;
++	int rc;
++
++	if (!m || (!m->msg_iov && m->msg_iovlen > 0)) {
++		errno = EINVAL;
++		return -1;
++	}
++	nbufs = (DWORD)m->msg_iovlen;
++	if (nbufs > 16) {
++		bufs = (WSABUF *)malloc(sizeof(WSABUF) * nbufs);
++		if (!bufs) { errno = ENOMEM; return -1; }
++	}
++	if (nbufs == 1 && m->msg_iov[0].iov_len == 0) {
++		/* Winsock WSARecvFrom rejects NULL/0-len peek with WSAEFAULT/WSAEMSGSIZE */
++		bufs[0].buf = &dummy_byte;
++		bufs[0].len = 1;
++		zero_peek = 1;
++	} else {
++		for (i = 0; i < (size_t)nbufs; i++) {
++			bufs[i].buf = (CHAR *)m->msg_iov[i].iov_base;
++			bufs[i].len = (ULONG)m->msg_iov[i].iov_len;
++		}
++	}
++	fromlen = (INT)m->msg_namelen;
++	ws = bb_win32_resolve_sock(s);
++	rc = WSARecvFrom(ws, bufs, nbufs, &rcvd, &wflags,
++			(struct sockaddr *)m->msg_name, m->msg_name ? &fromlen : NULL, NULL, NULL);
++	if (bufs != stack_bufs)
++		free(bufs);
++	if (rc == SOCKET_ERROR) {
++		int we = WSAGetLastError();
++		if (we == WSAEMSGSIZE) {
++			if (m->msg_name)
++				m->msg_namelen = (socklen_t)fromlen;
++			m->msg_controllen = 0;
++			m->msg_flags = (int)wflags;
++			return zero_peek ? 0 : (ssize_t)rcvd;
++		}
++		errno = bb_win32_wsa_errno();
++		return -1;
++	}
++	if (m->msg_name)
++		m->msg_namelen = (socklen_t)fromlen;
++	m->msg_controllen = 0;
++	m->msg_flags = (int)wflags;
++	return zero_peek ? 0 : (ssize_t)rcvd;
++}
+ 
+ ssize_t readv(int fd, const struct iovec *iov, int iovcnt)
+ {
+@@ -2636,7 +2758,7 @@ int posix_spawnp(pid_t *pid, const char *file, const posix_spawn_file_actions_t
+ int bb_win32_getsockname(int s, struct sockaddr *addr, socklen_t *len)
+ {
+ 	int ilen = len ? (int)*len : 0;
+-	int r = getsockname((SOCKET)s, addr, &ilen);
++	int r = getsockname(bb_win32_resolve_sock(s), addr, &ilen);
+ 	if (len) *len = (socklen_t)ilen;
+ 	return r;
+ }
+@@ -2644,7 +2766,7 @@ int bb_win32_getsockname(int s, struct sockaddr *addr, socklen_t *len)
+ int bb_win32_getpeername(int s, struct sockaddr *addr, socklen_t *len)
+ {
+ 	int ilen = len ? (int)*len : 0;
+-	int r = getpeername((SOCKET)s, addr, &ilen);
++	int r = getpeername(bb_win32_resolve_sock(s), addr, &ilen);
+ 	if (len) *len = (socklen_t)ilen;
+ 	return r;
+ }
+diff --git a/win32/include/sys/mman.h b/win32/include/sys/mman.h
+index 9f063ca..af5bdc8 100644
+--- a/win32/include/sys/mman.h
++++ b/win32/include/sys/mman.h
+@@ -23,4 +23,6 @@ void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
+ int munmap(void *addr, size_t length);
+ int mprotect(void *addr, size_t len, int prot);
+ int msync(void *addr, size_t length, int flags);
++int mlock(const void *addr, size_t len);
++int munlock(const void *addr, size_t len);
+ #endif
+diff --git a/networking/ftpgetput.c b/networking/ftpgetput.c
+index 1172850..5128366 100644
+--- a/networking/ftpgetput.c
++++ b/networking/ftpgetput.c
+@@ -103,9 +103,15 @@ static int ftpcmd(const char *s1, const char *s2)
+ 	}
+ 
+ 	if (s1) {
++#ifdef _WIN32
++		char *line = s2 ? xasprintf("%s %s\r\n", s1, s2) : xasprintf("%s\r\n", s1);
++		full_write(fileno(control_stream), line, strlen(line));
++		free(line);
++#else
+ 		fprintf(control_stream, (s2 ? "%s %s\r\n" : "%s %s\r\n"+3),
+ 						s1, s2);
+ 		fflush(control_stream);
++#endif
+ 	}
+ 
+ 	do {
+diff --git a/networking/ftpd.c b/networking/ftpd.c
+index 96db5d9..9b2f693 100644
+--- a/networking/ftpd.c
++++ b/networking/ftpd.c
+@@ -684,6 +684,24 @@ popen_ls(const char *opt)
+ 
+ 	xpiped_pair(outfd);
+ 
++#ifdef _WIN32
++	{
++		char *ls_argv[5];
++		ls_argv[0] = (char *)"ls";
++		ls_argv[1] = (char *)argv[1];
++		ls_argv[2] = (char *)argv[2];
++		ls_argv[3] = (char *)argv[3];
++		ls_argv[4] = NULL;
++		fflush_all();
++		if (bb_win32_spawn_argv("ls", ls_argv, NULL, -1, outfd.wr, -1, 0, &pid) != 0) {
++			close(outfd.wr);
++			close(outfd.rd);
++			return -1;
++		}
++		close(outfd.wr);
++		return outfd.rd;
++	}
++#else
+ 	/*fflush_all(); - so far we dont use stdio on output */
+ 	pid = BB_MMU ? xfork() : xvfork();
+ 	if (pid == 0) {
+@@ -725,6 +743,7 @@ popen_ls(const char *opt)
+ 	/* parent */
+ 	close(outfd.wr);
+ 	return outfd.rd;
++#endif
+ }
+ 
+ enum {
+@@ -1206,9 +1225,13 @@ int ftpd_main(int argc UNUSED_PARAM, char **argv)
+ 
+ 	G.local_addr = get_sock_lsa(STDIN_FILENO);
+ 	if (!G.local_addr) {
+-		/* This is confusing:
+-		 * bb_error_msg_and_die("stdin is not a socket");
+-		 * Better: */
++#ifdef _WIN32
++		/* Inherited socket handles on Wine may not satisfy getsockname();
++		 * fall back to loopback address when stdin is a valid handle. */
++		if (_get_osfhandle(STDIN_FILENO) != -1)
++			G.local_addr = xdotted2sockaddr("127.0.0.1", 21);
++		else
++#endif
+ 		bb_show_usage();
+ 		/* Help text says that ftpd must be used as inetd service,
+ 		 * which is by far the most usual cause of get_sock_lsa
+@@ -1281,17 +1304,19 @@ int ftpd_main(int argc UNUSED_PARAM, char **argv)
+ 	argv += optind;
+ 	if (argv[0]) {
+ 		const char *basedir = argv[0];
+-#if !BB_MMU
++#ifndef _WIN32
++# if !BB_MMU
+ 		G.root_fd = xopen("/", O_RDONLY | O_DIRECTORY);
+ 		close_on_exec_on(G.root_fd);
+-#endif
++# endif
+ 		if (chroot(basedir) == 0)
+ 			basedir = "/";
+-#if !BB_MMU
++# if !BB_MMU
+ 		else {
+ 			close(G.root_fd);
+ 			G.root_fd = -1;
+ 		}
++# endif
+ #endif
+ 		/*
+ 		 * If chroot failed, assume that we aren't root,
+diff --git a/networking/tftp.c b/networking/tftp.c
+index 86781fb..4edb222 100644
+--- a/networking/tftp.c
++++ b/networking/tftp.c
+@@ -895,9 +895,11 @@ int tftpd_main(int argc UNUSED_PARAM, char **argv)
+ 
+ 	our_lsa = get_sock_lsa(STDIN_FILENO);
+ 	if (!our_lsa) {
+-		/* This is confusing:
+-		 *bb_error_msg_and_die("stdin is not a socket");
+-		 * Better: */
++#ifdef _WIN32
++		if (_get_osfhandle(STDIN_FILENO) != -1)
++			our_lsa = xdotted2sockaddr("127.0.0.1", 69);
++		else
++#endif
+ 		bb_show_usage();
+ 		/* Help text says that tftpd must be used as inetd service,
+ 		 * which is by far the most usual cause of get_sock_lsa
+@@ -919,8 +921,10 @@ int tftpd_main(int argc UNUSED_PARAM, char **argv)
+ 	}
+ 	if (argv[0]) {
+ 		const char *DIR = argv[0];
++#ifndef _WIN32
+ 		if (chroot(DIR) == 0)
+ 			DIR = "/";
++#endif
+ 		/*
+ 		 * If chroot failed, assume that we aren't root,
+ 		 * and at least chdir to the specified DIR.
+diff --git a/networking/tcpudp.c b/networking/tcpudp.c
+index ad96186..7b72e35 100644
+--- a/networking/tcpudp.c
++++ b/networking/tcpudp.c
+@@ -431,10 +431,22 @@ int tcpudpsvd_main(int argc UNUSED_PARAM, char **argv)
+ 		goto again2;
+ 	}
+ #ifdef _WIN32
+-	if (tcp) {
+-		int cfd = bb_win32_sock_to_crt(conn);
++	{
++		int child_sock, cfd;
+ 		pid_t cpid = -1;
+ 		while (waitpid(-1, NULL, WNOHANG) > 0) {}
++		if (tcp) {
++			child_sock = conn;
++		} else {
++			int new_sock = xsocket(lsa->u.sa.sa_family, SOCK_DGRAM, 0);
++			setsockopt_reuseaddr(new_sock);
++			xconnect(sock, &remote.u.sa, sa_len);
++			xbind(new_sock, &lsa->u.sa, sa_len);
++			socket_want_pktinfo(new_sock);
++			child_sock = sock;
++			sock = new_sock;
++		}
++		cfd = bb_win32_sock_to_crt(child_sock);
+ 		if (cfd >= 0) {
+ 			fflush_all();
+ 			if (bb_win32_spawn_argv(argv[0], argv, NULL, cfd, cfd, -1, 0, &cpid) == 0) {
+@@ -445,7 +457,7 @@ int tcpudpsvd_main(int argc UNUSED_PARAM, char **argv)
+ 			}
+ 			close(cfd);
+ 		} else {
+-			close(conn);
++			close(child_sock);
+ 		}
+ 		goto again2;
+ 	}
+diff --git a/networking/isrv_identd.c b/networking/isrv_identd.c
+index a92afc7..121fb56 100644
+--- a/networking/isrv_identd.c
++++ b/networking/isrv_identd.c
+@@ -135,8 +135,10 @@ int fakeidentd_main(int argc UNUSED_PARAM, char **argv)
+ 		strncpy(bogouser, argv[optind], COMMON_BUFSIZE - 1);
+ 
+ 	/* Daemonize if no -f and no -i and no -w */
++#ifndef _WIN32
+ 	if (!(opt & OPT_fiw))
+ 		bb_daemonize_or_rexec(0, argv);
++#endif
+ 
+ 	/* Where to log in inetd modes? "Classic" inetd
+ 	 * probably has its stderr /dev/null'ed (we need log to syslog?),
+diff --git a/networking/catch.c b/networking/catch.c
+index a905de1..fa01ffa 100644
+--- a/networking/catch.c
++++ b/networking/catch.c
+@@ -175,6 +175,10 @@ int catch_main(int argc UNUSED_PARAM, char **argv)
+ 		 * The child owns cfd from here; the parent only reaps finished
+ 		 * children, so a payload cannot delay the next one. */
+ 		if (opt & OPT_M) {
++#ifdef _WIN32
++			/* Serve sequentially on Win32 (cannot fork shared console/TLS state) */
++			opt &= ~OPT_M;
++#else
+ 			pid_t kid;
+ 
+ 			while (waitpid(-1, NULL, WNOHANG) > 0)
+@@ -194,6 +198,7 @@ int catch_main(int argc UNUSED_PARAM, char **argv)
+ 			/* a session ending must not take the listener down with it */
+ 			signal(SIGTERM, SIG_DFL);
+ 			signal(SIGHUP, SIG_DFL);
++#endif
+ 		}
+ 
+ 		if (opt & OPT_v) {
+diff --git a/networking/revterm.h b/networking/revterm.h
+index a365744..c9fbef8 100644
+--- a/networking/revterm.h
++++ b/networking/revterm.h
+@@ -160,6 +160,29 @@ static int rt_feed(struct rt_dec *d, const unsigned char *buf, size_t n,
+  * local terminal's size is sent as a WINSZ frame at start and on every
+  * SIGWINCH.
+  */
++#ifdef _WIN32
++struct rt_w32_in_arg {
++	int rfd;
++	int wfd;
++};
++
++static int rt_w32_in_pump(void *arg)
++{
++	struct rt_w32_in_arg *a = (struct rt_w32_in_arg *)arg;
++	unsigned char buf[4096];
++	for (;;) {
++		ssize_t n = read(a->rfd, buf, sizeof(buf));
++		if (n <= 0)
++			break;
++		if (full_write(a->wfd, buf, (size_t)n) != n)
++			break;
++	}
++	close(a->wfd);
++	free(a);
++	return 0;
++}
++#endif
++
+ static int rt_bridge(bb_tls_conn *c, int local_in, int local_out,
+ 	int winsz_apply_fd, pid_t winsz_apply_pgid, int winsz_send_tty)
+ {
+@@ -167,6 +190,26 @@ static int rt_bridge(bb_tls_conn *c, int local_in, int local_out,
+ 	unsigned char rbuf[16384];
+ 	int rc = RT_END_REMOTE;
+ 	int local_eof = 0;
++	int poll_in = local_in;
++#ifdef _WIN32
++	void *in_thr = NULL;
++	int in_sp[2] = { -1, -1 };
++
++	if (local_in >= 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, in_sp) == 0) {
++		struct rt_w32_in_arg *a = xmalloc(sizeof(*a));
++		a->rfd = local_in;
++		a->wfd = in_sp[1];
++		in_thr = bb_win32_thread_start(rt_w32_in_pump, a);
++		if (in_thr) {
++			poll_in = in_sp[0];
++		} else {
++			free(a);
++			close(in_sp[0]);
++			close(in_sp[1]);
++			in_sp[0] = in_sp[1] = -1;
++		}
++	}
++#endif
+ 
+ 	if (winsz_send_tty >= 0) {
+ 		struct winsize ws;
+@@ -204,7 +247,7 @@ static int rt_bridge(bb_tls_conn *c, int local_in, int local_out,
+ 			}
+ 		}
+ 
+-		pf[0].fd = local_eof ? -1 : local_in;
++		pf[0].fd = local_eof ? -1 : poll_in;
+ 		pf[0].events = POLLIN;
+ 		pf[0].revents = 0;
+ 		pf[1].fd = bb_tls_fd(c);
+@@ -222,7 +265,7 @@ static int rt_bridge(bb_tls_conn *c, int local_in, int local_out,
+ 			continue;
+ 
+ 		if (pf[0].fd >= 0 && (pf[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+-			ssize_t n = read(local_in, rbuf, sizeof(rbuf));
++			ssize_t n = read(poll_in, rbuf, sizeof(rbuf));
+ 			if (n <= 0) {
+ 				rc = RT_END_LOCAL;   /* shell exited / operator stdin closed */
+ 				break;
+@@ -255,6 +298,16 @@ static int rt_bridge(bb_tls_conn *c, int local_in, int local_out,
+ 		}
+ 	}
+ done:
++#ifdef _WIN32
++	if (in_sp[0] >= 0)
++		close(in_sp[0]);
++	if (in_thr) {
++		if (rc == RT_END_LOCAL)
++			bb_win32_thread_join(in_thr, 1000, NULL);
++		else
++			bb_win32_thread_detach(in_thr);
++	}
++#endif
+ 	mbedtls_platform_zeroize(rbuf, sizeof(rbuf));
+ 	mbedtls_platform_zeroize(d, sizeof(*d));
+ 	free(d);
+diff --git a/networking/inetd.c b/networking/inetd.c
+index c275b90..d4e5fe3 100644
+--- a/networking/inetd.c
++++ b/networking/inetd.c
+@@ -569,8 +569,10 @@ static void add_fd_to_set(int fd)
+ 		if (maxsock >= 0 && fd > maxsock) {
+ 			prev_maxsock = maxsock = fd;
+ 			dbg("maxsock:%d\n", maxsock);
++#ifndef _WIN32
+ 			if ((rlim_t)fd > rlim_ofile_cur - FD_MARGIN)
+ 				bump_nofile();
++#endif
+ 		}
+ 	}
+ }
+@@ -1215,6 +1217,39 @@ static void clean_up_and_exit(int sig UNUSED_PARAM)
+ 	exit_SUCCESS();
+ }
+ 
++#ifdef _WIN32
++struct inetd_win32_bi_arg {
++	int sock;
++	char name[16];
++};
++static int inetd_win32_bi_thr(void *p)
++{
++	struct inetd_win32_bi_arg *a = (struct inetd_win32_bi_arg *)p;
++	int s = a->sock;
++	char buf[4096];
++	if (strcmp(a->name, "echo") == 0) {
++		ssize_t n;
++		while ((n = read(s, buf, sizeof(buf))) > 0) {
++			if (full_write(s, buf, (size_t)n) != n)
++				break;
++		}
++	} else if (strcmp(a->name, "discard") == 0) {
++		while (read(s, buf, sizeof(buf)) > 0) {}
++	} else if (strcmp(a->name, "daytime") == 0) {
++		time_t t = time(NULL);
++		char *ts = ctime(&t);
++		if (ts)
++			full_write(s, ts, strlen(ts));
++	} else if (strcmp(a->name, "time") == 0) {
++		uint32_t net_t = htonl((uint32_t)(time(NULL) + 2208988800UL));
++		full_write(s, &net_t, sizeof(net_t));
++	}
++	close(s);
++	free(a);
++	return 0;
++}
++#endif
++
+ int inetd_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int inetd_main(int argc UNUSED_PARAM, char **argv)
+ {
+@@ -1240,9 +1275,11 @@ int inetd_main(int argc UNUSED_PARAM, char **argv)
+ 		config_filename = argv[0];
+ 	if (config_filename == NULL)
+ 		bb_simple_error_msg_and_die("non-root must specify config file");
++#ifndef _WIN32
+ 	if (!(opt & 2))
+ 		bb_daemonize_or_rexec(0, argv - optind);
+ 	else
++#endif
+ 		bb_sanitize_stdio();
+ 	if (!(opt & 4)) {
+ 		/* LOG_NDELAY: connect to syslog daemon NOW.
+@@ -1371,6 +1408,58 @@ int inetd_main(int argc UNUSED_PARAM, char **argv)
+ 			}
+ 
+ 			block_CHLD_HUP_ALRM(&omask);
++#ifdef _WIN32
++			while (waitpid(-1, NULL, WNOHANG) > 0) {}
++# ifdef INETD_BUILTINS_ENABLED
++			if (sep->se_builtin) {
++				restore_sigmask(&omask);
++				if (sep->se_socktype == SOCK_STREAM) {
++					struct inetd_win32_bi_arg *ba = xzalloc(sizeof(*ba));
++					void *thr;
++					ba->sock = ctrl;
++					snprintf(ba->name, sizeof(ba->name), "%.7s", sep->se_builtin->bi_service7);
++					thr = bb_win32_thread_start(inetd_win32_bi_thr, ba);
++					if (thr)
++						bb_win32_thread_detach(thr);
++					else {
++						close(ctrl);
++						free(ba);
++					}
++				} else {
++					sep->se_builtin->bi_dgram_fn(ctrl, sep);
++				}
++				continue;
++			}
++# endif
++			{
++				int cfd;
++				pid_t cpid = -1;
++				if (new_udp_fd >= 0) {
++					len_and_sockaddr *lsa = xzalloc_lsa(sep->se_family);
++					if (recvfrom(ctrl, NULL, 0, MSG_PEEK | MSG_DONTWAIT,
++							&lsa->u.sa, &lsa->len) >= 0) {
++						connect(ctrl, &lsa->u.sa, lsa->len);
++					}
++					free(lsa);
++					remove_fd_from_set(sep->se_fd);
++					sep->se_fd = new_udp_fd;
++					add_fd_to_set(sep->se_fd);
++				}
++				cfd = bb_win32_sock_to_crt(ctrl);
++				if (cfd >= 0) {
++					fflush_all();
++					if (bb_win32_spawn_argv(sep->se_program, sep->se_argv, NULL,
++							cfd, cfd, sep->se_wait ? -1 : cfd, 0, &cpid) != 0) {
++						bb_perror_msg("can't execute '%s'", sep->se_program);
++					}
++					close(cfd);
++				} else {
++					close(ctrl);
++				}
++				restore_sigmask(&omask);
++				continue;
++			}
++#endif
+ 			pid = 0;
+ #ifdef INETD_BUILTINS_ENABLED
+ 			/* do we need to fork? */
+@@ -1729,7 +1818,7 @@ static void FAST_FUNC machtime_dg(int s, servtab_t *sep)
+ 		return;
+ 
+ 	result = machtime();
+-	sendto(s, &result, sizeof(result), 0, &lsa->u.sa, lsa->len);
++	sendto(s, (const char *)&result, sizeof(result), 0, &lsa->u.sa, lsa->len);
+ }
+ #endif /* FEATURE_INETD_SUPPORT_BUILTIN_TIME */
+ 
+diff --git a/networking/telnetd.c b/networking/telnetd.c
+index 49330a8..dafee57 100644
+--- a/networking/telnetd.c
++++ b/networking/telnetd.c
+@@ -133,6 +133,11 @@
+ #include "common_bufsiz.h"
+ #include <syslog.h>
+ #include <arpa/telnet.h>
++#ifdef _WIN32
++# ifndef TAB3
++#  define TAB3 0
++# endif
++#endif
+ 
+ #define DEBUG         0
+ #define DEBUG_CLOSING 0
+@@ -1647,6 +1652,138 @@ static void selftest(void)
+ }
+ #endif
+ 
++#ifdef _WIN32
++struct telnetd_w32_conn {
++	int sock;
++	const char *loginpath;
++	const char *issuefile;
++};
++struct telnetd_w32_pump {
++	int rfd;
++	int wfd;
++	int mode; /* 0 = net->sh (strip IAC, CR->LF), 1 = sh->net (LF->CRLF) */
++};
++
++static int telnetd_w32_pump_fn(void *p)
++{
++	struct telnetd_w32_pump *a = (struct telnetd_w32_pump *)p;
++	unsigned char buf[1024], out[2048];
++	int iac_state = 0; /* 0=data, 1=IAC, 2=cmd_opt(DO/DONT/WILL/WONT), 3=SB, 4=SB_IAC */
++	unsigned char iac_cmd = 0;
++
++	for (;;) {
++		ssize_t n = read(a->rfd, buf, sizeof(buf));
++		ssize_t i;
++		size_t oi = 0;
++		if (n <= 0)
++			break;
++		if (a->mode == 0) {
++			for (i = 0; i < n; i++) {
++				unsigned char c = buf[i];
++				if (iac_state == 0) {
++					if (c == IAC) { iac_state = 1; continue; }
++					if (c == '\r') {
++						out[oi++] = '\n';
++						if (i + 1 < n && (buf[i + 1] == '\n' || buf[i + 1] == '\0'))
++							i++;
++						continue;
++					}
++					if (c == '\0') continue;
++					out[oi++] = c;
++				} else if (iac_state == 1) {
++					if (c == IAC) { out[oi++] = IAC; iac_state = 0; }
++					else if (c == DO || c == DONT || c == WILL || c == WONT) {
++						iac_cmd = c; iac_state = 2;
++					} else if (c == SB) {
++						iac_state = 3;
++					} else {
++						iac_state = 0;
++					}
++				} else if (iac_state == 2) {
++					unsigned char reply[3];
++					reply[0] = IAC;
++					reply[1] = (iac_cmd == DO || iac_cmd == DONT) ? WONT : DONT;
++					reply[2] = c;
++					full_write(a->rfd, reply, 3);
++					iac_state = 0;
++				} else if (iac_state == 3) {
++					if (c == IAC) iac_state = 4;
++				} else if (iac_state == 4) {
++					iac_state = (c == SE) ? 0 : 3;
++				}
++			}
++		} else {
++			for (i = 0; i < n; i++) {
++				unsigned char c = buf[i];
++				if (c == '\n') out[oi++] = '\r';
++				out[oi++] = c;
++			}
++		}
++		if (oi > 0 && full_write(a->wfd, out, oi) != (ssize_t)oi)
++			break;
++	}
++	if (a->mode == 0)
++		close(a->wfd);
++	else
++		shutdown(a->wfd, SHUT_WR);
++	free(a);
++	return 0;
++}
++
++static int telnetd_w32_session_fn(void *p)
++{
++	struct telnetd_w32_conn *c = (struct telnetd_w32_conn *)p;
++	struct fd_pair to_sh, from_sh;
++	char *sh_argv[2];
++	const char *prog = c->loginpath;
++	pid_t pid = -1;
++	int status = 0;
++	struct telnetd_w32_pump *p_in, *p_out;
++	void *t_in, *t_out;
++
++	if (!prog || strcmp(prog, "/bin/login") == 0)
++		prog = "sh";
++	if (c->issuefile && c->issuefile[0]) {
++		int ifd = open(c->issuefile, O_RDONLY);
++		if (ifd >= 0) {
++			char ibuf[512];
++			ssize_t r;
++			while ((r = read(ifd, ibuf, sizeof(ibuf))) > 0)
++				full_write(c->sock, ibuf, (size_t)r);
++			close(ifd);
++		}
++	}
++	if (pipe(&to_sh.rd) != 0) { close(c->sock); free(c); return 1; }
++	if (pipe(&from_sh.rd) != 0) { close(to_sh.rd); close(to_sh.wr); close(c->sock); free(c); return 1; }
++	sh_argv[0] = (char *)prog;
++	sh_argv[1] = NULL;
++	fflush_all();
++	if (bb_win32_spawn_argv(prog, sh_argv, NULL, to_sh.rd, from_sh.wr, from_sh.wr, 0, &pid) != 0) {
++		close(to_sh.rd); close(to_sh.wr);
++		close(from_sh.rd); close(from_sh.wr);
++		close(c->sock); free(c);
++		return 1;
++	}
++	close(to_sh.rd);
++	close(from_sh.wr);
++
++	p_in = xmalloc(sizeof(*p_in));
++	p_in->rfd = c->sock; p_in->wfd = to_sh.wr; p_in->mode = 0;
++	p_out = xmalloc(sizeof(*p_out));
++	p_out->rfd = from_sh.rd; p_out->wfd = c->sock; p_out->mode = 1;
++	t_in = bb_win32_thread_start(telnetd_w32_pump_fn, p_in);
++	t_out = bb_win32_thread_start(telnetd_w32_pump_fn, p_out);
++	if (t_in) bb_win32_thread_detach(t_in);
++	if (t_out) bb_win32_thread_join(t_out, 0, NULL);
++	close(from_sh.rd);
++	close(c->sock);
++	if (pid > 0)
++		waitpid(pid, &status, 0);
++	free(c);
++	return 0;
++}
++#endif
++
+ int telnetd_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int telnetd_main(int argc UNUSED_PARAM, char **argv)
+ {
+@@ -1681,6 +1818,43 @@ int telnetd_main(int argc UNUSED_PARAM, char **argv)
+ 		selftest(); /* does not return */
+ 	}
+ 	opt >>= 1; /* Shift away the selftest bit */
++#endif
++#ifdef _WIN32
++	if (IS_INETD) {
++		struct telnetd_w32_conn *c = xmalloc(sizeof(*c));
++		c->sock = STDIN_FILENO;
++		c->loginpath = G.loginpath;
++		c->issuefile = G.issuefile;
++		return telnetd_w32_session_fn(c);
++	}
++# if ENABLE_FEATURE_TELNETD_STANDALONE
++	{
++		unsigned portnbr = CONFIG_FEATURE_TELNETD_PORT_DEFAULT;
++		int master_fd;
++		if (opt & OPT_PORT)
++			portnbr = xatou16(opt_portnbr);
++		master_fd = create_and_bind_stream_or_die(opt_bindaddr, portnbr);
++		xlisten(master_fd, 4);
++		for (;;) {
++			int fd = accept(master_fd, NULL, NULL);
++			struct telnetd_w32_conn *c;
++			void *thr;
++			if (fd < 0)
++				continue;
++			c = xmalloc(sizeof(*c));
++			c->sock = fd;
++			c->loginpath = G.loginpath;
++			c->issuefile = G.issuefile;
++			thr = bb_win32_thread_start(telnetd_w32_session_fn, c);
++			if (thr)
++				bb_win32_thread_detach(thr);
++			else {
++				close(fd);
++				free(c);
++			}
++		}
++	}
++# endif
+ #endif
+ 	if (!IS_INETD /*&& !re_execed*/) {
+ 		/* inform that we start in standalone mode?
+diff --git a/networking/sniff.c b/networking/sniff.c
+index 61cd426..3634082 100644
+--- a/networking/sniff.c
++++ b/networking/sniff.c
+@@ -13,10 +13,10 @@
+ //config:	optionally writing a standard pcap file (-w) for Wireshark, or
+ //config:	reading one back (-r) with no privileges.
+ //config:
+-//config:	Uses /dev/bpf* on Darwin and AF_PACKET on Linux; capturing needs
+-//config:	root (or read access to /dev/bpf*). Filters (-H host, -p port,
+-//config:	-P proto) are applied in userland after capture, so they do not
+-//config:	reduce the amount of data the kernel copies.
++//config:	Uses /dev/bpf* on Darwin and FreeBSD, AF_PACKET on Linux;
++//config:	capturing needs root (or read access to /dev/bpf*). Filters
++//config:	(-H host, -p port, -P proto) are applied in userland after
++//config:	capture, so they do not reduce the data the kernel copies.
+ //config:
+ //config:	Logging is shared with `proxy`: -J JSON lines, -L file, -S syslog,
+ //config:	-q quiet.
+@@ -59,8 +59,19 @@
+ #include <arpa/inet.h>
+ #include <sys/ioctl.h>
+ 
+-#ifdef __APPLE__
++/* Darwin and FreeBSD share the BPF device interface (BIOCSETIF, BIOCGDLT,
++ * struct bpf_hdr records); Linux uses AF_PACKET, Windows SIO_RCVALL. */
++#if defined(__APPLE__) || defined(__FreeBSD__)
++# define SNIFF_BPF 1
+ # include <net/bpf.h>
++#elif defined(_WIN32)
++# undef s_host
++# ifndef SIO_RCVALL
++#  define SIO_RCVALL 0x98000001U
++# endif
++# ifndef RCVALL_ON
++#  define RCVALL_ON 1
++# endif
+ #else
+ # include <linux/if_packet.h>
+ # include <net/ethernet.h>
+@@ -650,13 +661,16 @@ static void emit_packet(const struct timeval *tv, const unsigned char *data,
+ }
+ 
+ /* ---------------------------------------------------------------- capture */
+-#ifdef __APPLE__
++#ifdef SNIFF_BPF
+ static int capture_open(const char *iface, int *dlt, unsigned *bufsize)
+ {
+ 	int i, fd = -1;
+ 	unsigned v;
+ 
+-	for (i = 0; i < 256; i++) {
++	/* FreeBSD: /dev/bpf is a cloning device, each open is a fresh instance.
++	 * Darwin has no /dev/bpf, only bpf0..N, so fall through to the scan. */
++	fd = open("/dev/bpf", O_RDWR);
++	for (i = 0; fd < 0 && i < 256; i++) {
+ 		char dev[32];
+ 
+ 		sprintf(dev, "/dev/bpf%d", i);
+@@ -733,8 +747,19 @@ static smallint capture_loop(int fd, unsigned bufsize, int dlt)
+ 				 || bh->bh_hdrlen > rem
+ 				 || bh->bh_caplen > rem - bh->bh_hdrlen)
+ 					break;
+-				emit_packet(&bh->bh_tstamp, p + bh->bh_hdrlen,
+-						bh->bh_caplen, bh->bh_datalen, dlt);
++				{
++					/* Copy field by field: on 64-bit Darwin bh_tstamp is a
++					 * struct timeval32 (two int32), not a struct timeval, so
++					 * passing &bh->bh_tstamp reads the seconds and
++					 * microseconds wrong and runs into bh_caplen. FreeBSD's
++					 * is a native timeval; the copy is right for both. */
++					struct timeval tv;
++
++					tv.tv_sec = bh->bh_tstamp.tv_sec;
++					tv.tv_usec = bh->bh_tstamp.tv_usec;
++					emit_packet(&tv, p + bh->bh_hdrlen,
++							bh->bh_caplen, bh->bh_datalen, dlt);
++				}
+ 				if (opt_count && stat_matched >= opt_count)
+ 					goto done;
+ 				if (t_end && monotonic_ms() >= t_end)
+@@ -750,6 +775,65 @@ static smallint capture_loop(int fd, unsigned bufsize, int dlt)
+ 	free(buf);
+ 	return 0;
+ }
++#elif defined(_WIN32)
++static int capture_open(const char *iface, int *dlt, unsigned *bufsize)
++{
++	struct sockaddr_in sin;
++	int fd;
++	unsigned long on = RCVALL_ON, bytes_ret = 0;
++
++	fd = xsocket(AF_INET, SOCK_RAW, IPPROTO_IP);
++	memset(&sin, 0, sizeof(sin));
++	sin.sin_family = AF_INET;
++	if (iface && iface[0] && strcmp(iface, "lo") != 0 && strcmp(iface, "any") != 0) {
++		if (inet_pton(AF_INET, iface, &sin.sin_addr) != 1)
++			sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++	} else {
++		sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++	}
++	if (bind(fd, (struct sockaddr *)&sin, sizeof(sin)) < 0)
++		bb_perror_msg_and_die("can't bind raw socket to %s (needs Administrator)", iface ? iface : "127.0.0.1");
++	if (WSAIoctl((SOCKET)(intptr_t)fd, SIO_RCVALL, &on, sizeof(on), NULL, 0, &bytes_ret, NULL, NULL) != 0)
++		bb_error_msg_and_die("SIO_RCVALL failed on %s (needs Administrator; offline -r FILE works unprivileged)", iface ? iface : "127.0.0.1");
++	*dlt = DLT_RAW;
++	*bufsize = 65536;
++	return fd;
++}
++
++static smallint capture_loop(int fd, unsigned bufsize, int dlt)
++{
++	unsigned char *buf = xmalloc(bufsize);
++	unsigned long long t_end = opt_secs ? monotonic_ms() + opt_secs * 1000ULL : 0;
++
++	for (;;) {
++		struct pollfd pf;
++		struct timeval tv;
++		ssize_t n;
++		int wait_ms = 250;
++
++		if (t_end) {
++			unsigned long long now = monotonic_ms();
++			if (now >= t_end)
++				break;
++			if (t_end - now < (unsigned long long)wait_ms)
++				wait_ms = (int)(t_end - now);
++		}
++		pf.fd = fd;
++		pf.events = POLLIN;
++		pf.revents = 0;
++		if (poll(&pf, 1, wait_ms) <= 0)
++			continue;
++		n = recv(fd, (char *)buf, (int)bufsize, 0);
++		if (n <= 0)
++			break;
++		gettimeofday(&tv, NULL);
++		emit_packet(&tv, buf, n, n, dlt);
++		if (opt_count && stat_matched >= opt_count)
++			break;
++	}
++	free(buf);
++	return 0;
++}
+ #else /* Linux */
+ static int capture_open(const char *iface, int *dlt, unsigned *bufsize)
+ {
+diff --git a/util-linux/script.c b/util-linux/script.c
+index 58b844e..25e5e65 100644
+--- a/util-linux/script.c
++++ b/util-linux/script.c
+@@ -106,6 +106,63 @@ int script_main(int argc UNUSED_PARAM, char **argv)
+ 
+ 	shell = get_shell_name();
+ 
++#ifdef _WIN32
++	{
++		struct fd_pair out_pipe;
++		char *sh_argv[4];
++		int outfd, count;
++		pid_t pid = -1;
++		int status = 0;
++		struct timeval tv;
++		double oldtime;
++
++		setup_common_bufsiz();
++		outfd = xopen(fname, mode);
++		xpiped_pair(out_pipe);
++		sh_argv[0] = (char *)"sh";
++		if (opt & OPT_c) {
++			sh_argv[1] = (char *)"-c";
++			sh_argv[2] = shell_arg;
++			sh_argv[3] = NULL;
++		} else {
++			sh_argv[1] = NULL;
++		}
++		fflush_all();
++		if (bb_win32_spawn_argv("/bin/sh", sh_argv, NULL,
++				STDIN_FILENO, out_pipe.wr, out_pipe.wr, 0, &pid) != 0) {
++			close(out_pipe.rd);
++			close(out_pipe.wr);
++			close(outfd);
++			bb_simple_perror_msg_and_die(shell);
++		}
++		close(out_pipe.wr);
++		xgettimeofday(&tv);
++		oldtime = tv.tv_sec + (double)tv.tv_usec / 1000000.0;
++		while ((count = safe_read(out_pipe.rd, bb_common_bufsiz1, COMMON_BUFSIZE)) > 0) {
++			if (opt & OPT_t) {
++				double newtime, delta;
++				xgettimeofday(&tv);
++				newtime = tv.tv_sec + (double)tv.tv_usec / 1000000.0;
++				delta = newtime - oldtime;
++				if (delta < 0) delta = 0;
++				fprintf(timing_fp, "%f %u\n", delta, (unsigned)count);
++				oldtime = newtime;
++			}
++			full_write(STDOUT_FILENO, bb_common_bufsiz1, count);
++			full_write(outfd, bb_common_bufsiz1, count);
++		}
++		close(out_pipe.rd);
++		close(outfd);
++		if (pid > 0)
++			waitpid(pid, &status, 0);
++		if (str_t && timing_fp)
++			fclose(timing_fp);
++		if (!(opt & OPT_q))
++			printf("Script done, file is %s\n", fname);
++		return EXIT_SUCCESS;
++	}
++#endif
++
+ 	/* Some people run "script ... 0>&-".
+ 	 * Our code assumes that STDIN_FILENO != pty.
+ 	 * Ensure STDIN_FILENO is not closed:
+diff --git a/util-linux/hwclock.c b/util-linux/hwclock.c
+index 7ea64f1..722aa07 100644
+--- a/util-linux/hwclock.c
++++ b/util-linux/hwclock.c
+@@ -35,7 +35,17 @@
+ #include "libbb.h"
+ /* After libbb.h, since it needs sys/types.h on some systems */
+ #include <sys/utsname.h>
++#ifndef _WIN32
+ #include "rtc_.h"
++#else
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#undef ERROR
++#undef DELETE
++#undef IN
++#undef OUT
++#undef OPTIONAL
++#endif
+ 
+ 
+ //musl has no __MUSL__ or similar define to check for,
+@@ -63,6 +73,7 @@
+ #define SHOW_HWCLOCK_DIFF 0
+ 
+ 
++#ifndef _WIN32
+ #if !SHOW_HWCLOCK_DIFF
+ # define read_rtc(pp_rtcname, sys_tv, utc) read_rtc(pp_rtcname, utc)
+ #endif
+@@ -388,6 +399,7 @@ static void set_rtc_param(const char **pp_rtcname, char *rtc_param)
+ 	close(rtc);
+ #endif
+ }
++#endif /* !_WIN32 */
+ 
+ // hwclock from util-linux 2.36.1
+ // hwclock [function] [option...]
+@@ -479,6 +491,32 @@ int hwclock_main(int argc UNUSED_PARAM, char **argv)
+ 	if ((exclusive - 1) & exclusive) /* more than one bit set? */
+ 		bb_show_usage();
+ 
++#ifdef _WIN32
++	if (opt & (OPT_HCTOSYS | OPT_SYSTOHC | OPT_SYSTZ | OPT_PARAM_GET | OPT_PARAM_SET)) {
++		bb_simple_error_msg_and_die("modifying RTC parameters is not supported on Windows");
++	}
++	{
++		SYSTEMTIME st;
++		struct tm tm_val;
++		char cp[64];
++
++		if (opt & OPT_UTC)
++			GetSystemTime(&st);
++		else
++			GetLocalTime(&st);
++		memset(&tm_val, 0, sizeof(tm_val));
++		tm_val.tm_year = st.wYear - 1900;
++		tm_val.tm_mon  = st.wMonth - 1;
++		tm_val.tm_mday = st.wDay;
++		tm_val.tm_wday = st.wDayOfWeek;
++		tm_val.tm_hour = st.wHour;
++		tm_val.tm_min  = st.wMinute;
++		tm_val.tm_sec  = st.wSecond;
++		strftime(cp, sizeof(cp), "%a %b %d %H:%M:%S %Y", &tm_val);
++		printf("%s  0.%06u seconds\n", cp, (unsigned)st.wMilliseconds * 1000U);
++	}
++	return 0;
++#else
+ 	/* If -u or -l wasn't given, check if we are using utc */
+ 	if (opt & (OPT_UTC | OPT_LOCALTIME))
+ 		utc = (opt & OPT_UTC);
+@@ -500,4 +538,5 @@ int hwclock_main(int argc UNUSED_PARAM, char **argv)
+ 		show_clock(&rtcname, utc);
+ 
+ 	return 0;
++#endif
+ }
+diff --git a/util-linux/fdisk.c b/util-linux/fdisk.c
+index 477720e..73a6485 100644
+--- a/util-linux/fdisk.c
++++ b/util-linux/fdisk.c
+@@ -110,12 +110,31 @@
+ #endif
+ #include "libbb.h"
+ #include "unicode.h"
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#undef ERROR
++#undef DELETE
++#undef IN
++#undef OUT
++#undef OPTIONAL
++# ifndef BLKSSZGET
++#  define BLKSSZGET 0x1268
++# endif
++# ifndef BLKGETSIZE64
++#  define BLKGETSIZE64 0x1272
++# endif
++# ifndef BLKRRPART
++#  define BLKRRPART 0x125f
++# endif
++#else
+ #if !defined(BLKSSZGET)
+ # define BLKSSZGET _IO(0x12, 104)
+ #endif
+ #if !defined(BLKGETSIZE64)
+ # define BLKGETSIZE64 _IOR(0x12,114,size_t)
+ #endif
++#endif
+ 
+ #if 0
+ # define dbg(...) bb_error_msg(__VA_ARGS__)
+@@ -525,6 +544,14 @@ static uint64_t bb_getsize_in_512sect(int fd)
+ 		xlseek(fd, 0, SEEK_SET);
+ 		return (uint64_t)sz >> 9;
+ 	}
++#elif defined(_WIN32)
++	{
++		__int64 sz = _lseeki64(fd, 0, SEEK_END);
++		if (sz < 0)
++			return 0;
++		_lseeki64(fd, 0, SEEK_SET);
++		return (uint64_t)sz >> 9;
++	}
+ #else
+ 	const char *how;
+ 	uint64_t sz64;
+@@ -2080,7 +2107,7 @@ print_disklabel(int xtra)
+ 	dos_print_disklabel();
+ }
+ 
+-#if !defined(__APPLE__) && !defined(__FreeBSD__)
++#if !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(_WIN32)
+ static int
+ is_ide_cdrom_or_tape(const char *device)
+ {
+@@ -2124,7 +2151,7 @@ open_list_and_close(const char *device, int user_specified)
+ 	disk_device = device;
+ 	if (setjmp(listingbuf))
+ 		return;
+-#if !defined(__APPLE__) && !defined(__FreeBSD__)
++#if !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(_WIN32)
+ 	if (!user_specified)
+ 		if (is_ide_cdrom_or_tape(device))
+ 			return;
+@@ -2156,7 +2183,7 @@ open_list_and_close(const char *device, int user_specified)
+ 	close_dev_fd();
+ }
+ 
+-#if !defined(__APPLE__) && !defined(__FreeBSD__)
++#if !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(_WIN32)
+ /* Is it a whole disk? The digit check is still useful
+    for Xen devices for example. */
+ static int is_whole_disk(const char *disk)
+@@ -2231,6 +2258,35 @@ list_devs_in_proc_partititons(void)
+ 			free(buf);
+ 		}
+ 	}
++#elif defined(_WIN32)
++	{
++		DWORD mask = GetLogicalDrives();
++		int i;
++		for (i = 0; i < 26; i++) {
++			if (mask & (1u << i)) {
++				char root[4], label[MAX_PATH + 1], fstype[64];
++				ULARGE_INTEGER avail, total, freeb;
++				root[0] = (char)('A' + i);
++				root[1] = ':';
++				root[2] = '\\';
++				root[3] = '\0';
++				label[0] = '\0';
++				fstype[0] = '\0';
++				total.QuadPart = 0;
++				if (!GetDiskFreeSpaceExA(root, &avail, &total, &freeb))
++					continue;
++				GetVolumeInformationA(root, label, sizeof(label), NULL, NULL, NULL, fstype, sizeof(fstype));
++				{
++					unsigned long long bytes = (unsigned long long)total.QuadPart;
++					unsigned long long sectors = bytes / 512ULL;
++					double gib = (double)bytes / (1024.0 * 1024.0 * 1024.0);
++					printf("Disk %s: %.2f GiB, %llu bytes, %llu sectors%s%s%s\n",
++						root, gib, bytes, sectors,
++						fstype[0] ? " [" : "", fstype[0] ? fstype : "", fstype[0] ? "]" : "");
++				}
++			}
++		}
++	}
+ #else
+ 	FILE *procpt;
+ 	char line[100], ptname[100], devname[120];
+diff --git a/util-linux/umount.c b/util-linux/umount.c
+index fc58251..875b559 100644
+--- a/util-linux/umount.c
++++ b/util-linux/umount.c
+@@ -64,9 +64,60 @@
+ #ifdef HAVE_MNTENT_H
+ # include <mntent.h>
+ #endif
+-#if !defined(__APPLE__) && !defined(__FreeBSD__)
++#if !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(_WIN32)
+ # include <sys/mount.h>
+ #endif
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#undef ERROR
++#undef DELETE
++#undef IN
++#undef OUT
++#undef OPTIONAL
++# ifndef MNT_FORCE
++#  define MNT_FORCE 0x00000001
++# endif
++# ifndef MS_RDONLY
++#  define MS_RDONLY 1
++# endif
++# ifndef MS_REMOUNT
++#  define MS_REMOUNT 32
++# endif
++static int win32_umount(const char *target)
++{
++	char drive[4];
++	if (target && ((target[0] >= 'A' && target[0] <= 'Z') || (target[0] >= 'a' && target[0] <= 'z'))
++	 && target[1] == ':' && (target[2] == '\0' || ((target[2] == '\\' || target[2] == '/') && target[3] == '\0'))) {
++		drive[0] = target[0];
++		drive[1] = ':';
++		drive[2] = '\\';
++		drive[3] = '\0';
++		if (DeleteVolumeMountPointA(drive))
++			return 0;
++		drive[2] = '\0';
++		if (DefineDosDeviceA(DDD_REMOVE_DEFINITION, drive, NULL))
++			return 0;
++		errno = EPERM;
++		return -1;
++	}
++	if (target && DeleteVolumeMountPointA(target))
++		return 0;
++	errno = EINVAL;
++	return -1;
++}
++static struct mntent *getmntent_r(FILE *stream, struct mntent *result,
++		char *buffer UNUSED_PARAM, int bufsize UNUSED_PARAM)
++{
++	struct mntent *ment = getmntent(stream);
++	if (!ment)
++		return NULL;
++	return memcpy(result, ment, sizeof(*ment));
++}
++# define umount(t)     win32_umount(t)
++# define umount2(t, f) win32_umount(t)
++# define mount(a,b,c,d,e) (errno = ENOSYS, -1)
++#endif
+ #ifndef MNT_DETACH
+ # define MNT_DETACH 0x00000002
+ #endif

@@ -1,0 +1,212 @@
+--- a/coreutils/wc.c
++++ b/coreutils/wc.c
+@@ -106,6 +106,100 @@
+ 	NUM_WCS     = 5,
+ };
+ 
++/* Per-byte state for the block path, carried across reads. */
++struct wc_state {
++	COUNT_T bytes, lines, words, unichars, length;
++	unsigned linepos;
++	int in_word;
++};
++
++/* Count one block exactly the way the reference getc() loop did, so the block
++ * path can serve -w, -m and -L as well as -l and -c.
++ *
++ * The reference rules, byte for byte:
++ *   printable ASCII above space  -> starts a word, extends the current line
++ *   ' '                          -> ends a word, extends the current line
++ *   \t \n \v \f \r              -> ends a word; \t advances to the next multiple
++ *                                   of 8, \n counts a line, all but \v reset the
++ *                                   line, and the line length is recorded
++ *   anything else (0x00-0x08, 0x0e-0x1f, 0x7f, 0x80-0xff)
++ *                                -> transparent: it neither starts nor ends a
++ *                                   word and does not extend the line
++ * A byte >= 0x80 is also a character for -m only when it is not a UTF-8
++ * continuation byte. */
++static void wc_count_block(struct wc_state *s, const unsigned char *p, size_t n,
++			int want_unichars)
++{
++	COUNT_T words = s->words;
++	COUNT_T lines = s->lines;
++	COUNT_T unichars = s->unichars;
++	COUNT_T maxlen = s->length;
++	unsigned linepos = s->linepos;
++	int in_word = s->in_word;
++	size_t i;
++
++	for (i = 0; i < n; i++) {
++		unsigned c = p[i];
++
++		if ((unsigned)(c - 0x20) <= 0x5e) {   /* printable ASCII, space included */
++			++linepos;
++			if (c != ' ') {
++				in_word = 1;
++				continue;
++			}
++			words += in_word;
++			in_word = 0;
++			continue;
++		}
++		if ((unsigned)(c - 9) <= 4) {          /* \t \n \v \f \r */
++			words += in_word;
++			in_word = 0;
++			if (c == '\t') {
++				linepos = (linepos | 7) + 1;
++			} else {
++				if (linepos > maxlen)
++					maxlen = linepos;
++				if (c == '\n')
++					++lines;
++				if (c != '\v')
++					linepos = 0;
++			}
++		}
++		/* else: transparent */
++	}
++	/* State carries across blocks: a word or a line may straddle a 256 KB
++	 * boundary, so nothing is finalised here. wc_count_finish() does that
++	 * once, after the last block. */
++	s->words = words;
++	s->lines = lines;
++	s->length = maxlen;
++	s->linepos = linepos;
++	s->in_word = in_word;
++	s->bytes += (COUNT_T)n;
++
++	if (want_unichars) {
++		if (unicode_status == UNICODE_ON) {
++			for (i = 0; i < n; i++)
++				if ((p[i] & 0xc0) != 0x80)
++					++unichars;
++		} else {
++			unichars += (COUNT_T)n;
++		}
++		s->unichars = unichars;
++	}
++}
++
++/* The reference loop treated EOF as a '\r': it closed the last word and
++ * recorded the final line length. Do that once, at the real end of input. */
++static void wc_count_finish(struct wc_state *s)
++{
++	s->words += s->in_word;
++	s->in_word = 0;
++	if (s->linepos > s->length)
++		s->length = s->linepos;
++	s->linepos = 0;
++}
++
+ int wc_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int wc_main(int argc UNUSED_PARAM, char **argv)
+ {
+@@ -146,8 +240,6 @@
+ 		FILE *fp;
+ 		const char *s;
+ 		unsigned u;
+-		unsigned linepos;
+-		smallint in_word;
+ 
+ 		++num_files;
+ 		fp = fopen_or_warn_stdin(arg);
+@@ -157,8 +249,6 @@
+ 		}
+ 
+ 		memset(counts, 0, sizeof(counts));
+-		linepos = 0;
+-		in_word = 0;
+ 
+ 		/* Counting only bytes and/or lines needs no per-byte state: read 256 KB
+ 		 * blocks and count them, using the SIMD newline scanner
+@@ -187,65 +277,34 @@
+ 			goto LINE_COUNT_DONE;
+ 		}
+ 
+-		while (1) {
+-			int c;
+-			/* Our -w doesn't match GNU wc exactly... oh well */
++		/* Everything else (-w, -m, -L, and any combination) reads 256 KB
++		 * blocks and counts them with the same rules the getc() loop used,
++		 * in wc_count_block(). The loop this replaces cost 14.8 ms on a
++		 * 100k-line file against native's 3.3 ms, because -w means three
++		 * branches and two counter updates per byte. */
++		{
++			int fd = fileno(fp);
++			char *blk = xmalloc(256 * 1024);
++			struct wc_state st;
++			int want_uni = (print_type & (1 << WC_UNICHARS)) != 0;
++			ssize_t n;
+ 
+-			c = getc(fp);
+-			if (c == EOF) {
+-				if (ferror(fp)) {
+-					bb_simple_perror_msg(arg);
+-					status = EXIT_FAILURE;
+-				}
+-				goto DO_EOF;  /* Treat an EOF as '\r'. */
++			memset(&st, 0, sizeof(st));
++			while ((n = safe_read(fd, blk, 256 * 1024)) > 0)
++				wc_count_block(&st, (const unsigned char *)blk, (size_t)n, want_uni);
++			free(blk);
++			wc_count_finish(&st);
++			if (n < 0) {
++				bb_simple_perror_msg(arg);
++				status = EXIT_FAILURE;
+ 			}
+-
+-			/* Cater for -c and -m */
+-			++counts[WC_BYTES];
+-			if (unicode_status != UNICODE_ON /* every byte is a new char */
+-			 || (c & 0xc0) != 0x80 /* it isn't a 2nd+ byte of a Unicode char */
+-			) {
+-				++counts[WC_UNICHARS];
+-			}
+-
+-			if (isprint_asciionly(c)) { /* FIXME: not unicode-aware */
+-				++linepos;
+-				if (!isspace(c)) {
+-					in_word = 1;
+-					continue;
+-				}
+-			} else if ((unsigned)(c - 9) <= 4) {
+-				/* \t  9
+-				 * \n 10
+-				 * \v 11
+-				 * \f 12
+-				 * \r 13
+-				 */
+-				if (c == '\t') {
+-					linepos = (linepos | 7) + 1;
+-				} else {  /* '\n', '\r', '\f', or '\v' */
+- DO_EOF:
+-					if (linepos > counts[WC_LENGTH]) {
+-						counts[WC_LENGTH] = linepos;
+-					}
+-					if (c == '\n') {
+-						++counts[WC_LINES];
+-					}
+-					if (c != '\v') {
+-						linepos = 0;
+-					}
+-				}
+-			} else {
+-				continue;
+-			}
+-
+-			counts[WC_WORDS] += in_word;
+-			in_word = 0;
+-			if (c == EOF) {
+-				break;
+-			}
++			counts[WC_BYTES] = st.bytes;
++			counts[WC_LINES] = st.lines;
++			counts[WC_WORDS] = st.words;
++			counts[WC_LENGTH] = st.length;
++			if (want_uni)
++				counts[WC_UNICHARS] = st.unichars;
+ 		}
+-
+ 		fclose_if_not_stdin(fp);
+  LINE_COUNT_DONE:
+ 

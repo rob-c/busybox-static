@@ -1,0 +1,1027 @@
+--- a/miscutils/sqlite_applet.c
++++ b/miscutils/sqlite_applet.c
+@@ -13,6 +13,7 @@
+ //config:	  JSON/NDJSON/CSV/text formats.
+ 
+ //applet:IF_SQLITE(APPLET(sqlite, BB_DIR_USR_BIN, BB_SUID_DROP))
++//applet:IF_SQLITE(APPLET_ODDNAME(sqlite3, sqlite, BB_DIR_USR_BIN, BB_SUID_DROP, sqlite))
+ 
+ //kbuild:lib-$(CONFIG_SQLITE) += sqlite_applet.o
+ 
+@@ -37,7 +38,7 @@
+ #ifdef BB_VENDOR_SQLITE
+ #include "sqlite3.h"
+ 
+-enum { FMT_TEXT = 0, FMT_JSON = 1, FMT_NDJSON = 2, FMT_CSV = 3 };
++enum { FMT_TEXT = 0, FMT_JSON = 1, FMT_NDJSON = 2, FMT_CSV = 3, FMT_LINE = 4 };
+ 
+ static void csv_write_field(const char *s, size_t n)
+ {
+@@ -405,18 +406,244 @@
+ 	free(tbl);
+ 	free(data);
+ 	return 0;
++}
++
++static int sqlite_run_sql(sqlite3 *db, const char *sql, int *fmt_p, int *show_hdr_p,
++		const char **sep_p, size_t max_bytes, unsigned long max_rows,
++		int *emitted_json_p, unsigned long *total_rows_p, int *total_changes_p)
++{
++	const char *p = sql;
++	int rc = 0;
++
++	while (p && *p) {
++		sqlite3_stmt *st = NULL;
++		const char *tail = NULL;
++		int fmt = *fmt_p;
++		int show_hdr = *show_hdr_p;
++		const char *sep = *sep_p;
++		int pr, ncols;
++
++		/* Skip leading whitespace; handle sqlite3 dot-commands on line boundaries */
++		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
++		if (!*p) break;
++		if (*p == '.') {
++			const char *eol = strchr(p, '\n');
++			size_t ll = eol ? (size_t)(eol - p) : strlen(p);
++			while (ll > 0 && (p[ll - 1] == '\r' || p[ll - 1] == ' ' || p[ll - 1] == '\t')) ll--;
++			char *line = xstrndup(p, ll);
++			p = eol ? eol + 1 : p + strlen(p);
++			if (strcmp(line, ".quit") == 0 || strcmp(line, ".exit") == 0) {
++				free(line);
++				break;
++			} else if (strncmp(line, ".tables", 7) == 0 && (line[7] == '\0' || line[7] == ' ')) {
++				const char *q = "SELECT name FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name;";
++				int r = sqlite_run_sql(db, q, fmt_p, show_hdr_p, sep_p, max_bytes, max_rows, emitted_json_p, total_rows_p, total_changes_p);
++				free(line);
++				if (r) { rc = r; break; }
++				continue;
++			} else if (strncmp(line, ".schema", 7) == 0 && (line[7] == '\0' || line[7] == ' ')) {
++				const char *q = "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type, name;";
++				int r = sqlite_run_sql(db, q, fmt_p, show_hdr_p, sep_p, max_bytes, max_rows, emitted_json_p, total_rows_p, total_changes_p);
++				free(line);
++				if (r) { rc = r; break; }
++				continue;
++			} else if (strcmp(line, ".databases") == 0) {
++				int r = sqlite_run_sql(db, "PRAGMA database_list;", fmt_p, show_hdr_p, sep_p, max_bytes, max_rows, emitted_json_p, total_rows_p, total_changes_p);
++				free(line);
++				if (r) { rc = r; break; }
++				continue;
++			} else if (strncmp(line, ".mode ", 6) == 0) {
++				const char *m = line + 6;
++				while (*m == ' ') m++;
++				if (strcmp(m, "csv") == 0) *fmt_p = FMT_CSV;
++				else if (strcmp(m, "json") == 0) *fmt_p = FMT_JSON;
++				else if (strcmp(m, "ndjson") == 0) *fmt_p = FMT_NDJSON;
++				else if (strcmp(m, "line") == 0) *fmt_p = FMT_LINE;
++				else if (strcmp(m, "tabs") == 0) { *fmt_p = FMT_TEXT; *sep_p = "\t"; }
++				else if (strcmp(m, "list") == 0) { *fmt_p = FMT_TEXT; *sep_p = "|"; }
++				else if (strcmp(m, "column") == 0 || strcmp(m, "box") == 0 || strcmp(m, "table") == 0) { *fmt_p = FMT_TEXT; *sep_p = "  "; }
++				free(line);
++				continue;
++			} else if (strncmp(line, ".headers ", 9) == 0 || strncmp(line, ".header ", 8) == 0) {
++				const char *v = strchr(line, ' ') + 1;
++				while (*v == ' ') v++;
++				*show_hdr_p = (strcasecmp(v, "on") == 0 || strcmp(v, "1") == 0) ? 1 : 0;
++				free(line);
++				continue;
++			} else if (strncmp(line, ".separator ", 11) == 0) {
++				const char *v = line + 11;
++				while (*v == ' ') v++;
++				if (*v == '"' || *v == '\'') {
++					size_t vl = strlen(v);
++					if (vl >= 2 && v[vl - 1] == *v) *sep_p = xstrndup(v + 1, vl - 2);
++					else *sep_p = xstrdup(v);
++				} else {
++					*sep_p = xstrdup(v);
++				}
++				free(line);
++				continue;
++			}
++			free(line);
++			continue;
++		}
++
++		pr = sqlite3_prepare_v2(db, p, -1, &st, &tail);
++		if (pr != SQLITE_OK) {
++			const char *err = sqlite3_errmsg(db);
++			if (fmt == FMT_JSON) {
++				fputs("{\"schema\":1,\"status\":\"error\",\"message\":", stdout);
++				bb_json_write_str(stdout, err);
++				fputs("}\n", stdout);
++			} else {
++				bb_error_msg("SQL error: %s", err);
++			}
++			rc = 1;
++			break;
++		}
++		p = tail;
++		if (!st)
++			continue;
++
++		ncols = sqlite3_column_count(st);
++		if (ncols == 0) {
++			int sr = sqlite3_step(st);
++			if (sr != SQLITE_DONE) {
++				const char *err = sqlite3_errmsg(db);
++				if (fmt == FMT_JSON) {
++					fputs("{\"schema\":1,\"status\":\"error\",\"message\":", stdout);
++					bb_json_write_str(stdout, err);
++					fputs("}\n", stdout);
++				} else {
++					bb_error_msg("SQL error: %s", err);
++				}
++				sqlite3_finalize(st);
++				rc = 1;
++				break;
++			}
++			*total_changes_p += sqlite3_changes(db);
++			sqlite3_finalize(st);
++			continue;
++		}
++
++		/* Query producing rows */
++		{
++			int c, sr;
++			unsigned long nrows = 0;
++			size_t out_bytes = 0;
++			int truncated = 0;
++
++			if (fmt == FMT_JSON) {
++				*emitted_json_p = 1;
++				fputs("{\"schema\":1,\"status\":\"ok\",\"columns\":[", stdout);
++				for (c = 0; c < ncols; c++) {
++					const char *cn = sqlite3_column_name(st, c);
++					if (c) putchar(',');
++					bb_json_write_str(stdout, cn ? cn : "");
++				}
++				fputs("],\"rows\":[", stdout);
++			} else if ((fmt == FMT_TEXT || fmt == FMT_CSV) && show_hdr) {
++				for (c = 0; c < ncols; c++) {
++					const char *cn = sqlite3_column_name(st, c);
++					if (c) {
++						if (fmt == FMT_CSV) putchar(',');
++						else fputs(sep, stdout);
++					}
++					if (fmt == FMT_CSV)
++						csv_write_field(cn ? cn : "", strlen(cn ? cn : ""));
++					else
++						fputs(cn ? cn : "", stdout);
++				}
++				putchar('\n');
++			}
++
++			while ((sr = sqlite3_step(st)) == SQLITE_ROW) {
++				if ((max_rows > 0 && nrows >= max_rows)
++				 || (max_bytes > 0 && out_bytes >= max_bytes)) {
++					truncated = 1;
++					break;
++				}
++				if (fmt == FMT_JSON) {
++					if (nrows) putchar(',');
++					putchar('[');
++					for (c = 0; c < ncols; c++) {
++						if (c) putchar(',');
++						out_bytes += emit_json_cell(st, c) + 1;
++					}
++					putchar(']');
++					out_bytes += 2;
++				} else if (fmt == FMT_NDJSON) {
++					putchar('{');
++					for (c = 0; c < ncols; c++) {
++						const char *cn = sqlite3_column_name(st, c);
++						if (c) putchar(',');
++						bb_json_write_str(stdout, cn ? cn : "");
++						putchar(':');
++						out_bytes += emit_json_cell(st, c) + strlen(cn ? cn : "") + 4;
++					}
++					fputs("}\n", stdout);
++				} else if (fmt == FMT_LINE) {
++					if (nrows) putchar('\n');
++					for (c = 0; c < ncols; c++) {
++						const char *cn = sqlite3_column_name(st, c);
++						printf("%s = ", cn ? cn : "");
++						out_bytes += emit_text_cell(st, c, FMT_TEXT) + strlen(cn ? cn : "") + 4;
++						putchar('\n');
++					}
++				} else {
++					for (c = 0; c < ncols; c++) {
++						if (c) {
++							if (fmt == FMT_CSV) putchar(',');
++							else fputs(sep, stdout);
++						}
++						out_bytes += emit_text_cell(st, c, fmt) + 1;
++					}
++					putchar('\n');
++				}
++				nrows++;
++				(*total_rows_p)++;
++			}
++
++			if (sr != SQLITE_DONE && sr != SQLITE_ROW) {
++				const char *err = sqlite3_errmsg(db);
++				if (fmt == FMT_JSON) {
++					fputs("],\"error\":", stdout);
++					bb_json_write_str(stdout, err);
++					fputs("}\n", stdout);
++				} else {
++					bb_error_msg("SQL error: %s", err);
++				}
++				sqlite3_finalize(st);
++				rc = 1;
++				break;
++			}
++
++			if (fmt == FMT_JSON) {
++				printf("],\"row_count\":%lu,\"truncated\":%s,\"changes\":%d}\n",
++						nrows, truncated ? "true" : "false", *total_changes_p);
++			} else if (truncated && fmt != FMT_NDJSON) {
++				fprintf(stderr, "sqlite: truncated=true rows=%lu\n", nrows);
++			}
++		}
++		sqlite3_finalize(st);
++	}
++	return rc;
+ }
+ 
+ int sqlite_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int sqlite_main(int argc UNUSED_PARAM, char **argv)
+ {
++	int is_sqlite3 = (applet_name && applet_name[0] == 's' && strcmp(applet_name, "sqlite3") == 0);
+ 	int readonly = 0, do_tables = 0, do_schema = 0;
+ 	int fmt = FMT_TEXT;
+-	size_t max_bytes = 65536;
+-	unsigned long max_rows = 1000;
++	int show_hdr = is_sqlite3 ? 0 : 1;
++	const char *sep = is_sqlite3 ? "|" : "\t";
++	size_t max_bytes = is_sqlite3 ? 0 : 65536;
++	unsigned long max_rows = is_sqlite3 ? 0 : 1000;
+ 	const char *sql_file = NULL;
+ 	const char **imports = NULL;
+ 	unsigned n_imports = 0, ii;
++	const char **cmds = NULL;
++	unsigned n_cmds = 0;
+ 	const char *db_path = NULL;
+ 	const char *pos_sql = NULL;
+ 	char *sql_owned = NULL;
+@@ -431,7 +658,7 @@
+ 			end_opts = 1;
+ 			continue;
+ 		}
+-		if (!end_opts && (strcmp(argv[k], "-r") == 0 || strcmp(argv[k], "--readonly") == 0)) {
++		if (!end_opts && (strcmp(argv[k], "-r") == 0 || strcmp(argv[k], "--readonly") == 0 || strcmp(argv[k], "-readonly") == 0)) {
+ 			readonly = 1;
+ 		} else if (!end_opts && strcmp(argv[k], "--tables") == 0) {
+ 			do_tables = 1;
+@@ -440,7 +667,7 @@
+ 		} else if (!end_opts && strcmp(argv[k], "--import") == 0 && argv[k + 1]) {
+ 			imports = xrealloc_vector(imports, 2, n_imports);
+ 			imports[n_imports++] = argv[++k];
+-		} else if (!end_opts && (strcmp(argv[k], "-f") == 0 || strcmp(argv[k], "--file") == 0) && argv[k + 1]) {
++		} else if (!end_opts && (strcmp(argv[k], "-f") == 0 || strcmp(argv[k], "--file") == 0 || strcmp(argv[k], "-init") == 0) && argv[k + 1]) {
+ 			sql_file = argv[++k];
+ 		} else if (!end_opts && (strcmp(argv[k], "-B") == 0 || strcmp(argv[k], "--max-bytes") == 0) && argv[k + 1]) {
+ 			max_bytes = (size_t)strtoull(argv[++k], NULL, 10);
+@@ -452,7 +679,32 @@
+ 			else if (strcmp(f, "json") == 0) fmt = FMT_JSON;
+ 			else if (strcmp(f, "ndjson") == 0) fmt = FMT_NDJSON;
+ 			else if (strcmp(f, "csv") == 0) fmt = FMT_CSV;
++			else if (strcmp(f, "line") == 0) fmt = FMT_LINE;
+ 			else bb_error_msg_and_die("unknown format '%s'", f);
++		} else if (!end_opts && (strcmp(argv[k], "-csv") == 0 || strcmp(argv[k], "--csv") == 0)) {
++			fmt = FMT_CSV;
++		} else if (!end_opts && (strcmp(argv[k], "-json") == 0 || strcmp(argv[k], "--json") == 0)) {
++			fmt = FMT_JSON;
++		} else if (!end_opts && (strcmp(argv[k], "-list") == 0 || strcmp(argv[k], "--list") == 0)) {
++			fmt = FMT_TEXT; sep = "|";
++		} else if (!end_opts && (strcmp(argv[k], "-column") == 0 || strcmp(argv[k], "--column") == 0 || strcmp(argv[k], "-box") == 0 || strcmp(argv[k], "-table") == 0)) {
++			fmt = FMT_TEXT; sep = "  ";
++		} else if (!end_opts && (strcmp(argv[k], "-line") == 0 || strcmp(argv[k], "--line") == 0)) {
++			fmt = FMT_LINE;
++		} else if (!end_opts && (strcmp(argv[k], "-header") == 0 || strcmp(argv[k], "--header") == 0)) {
++			show_hdr = 1;
++		} else if (!end_opts && (strcmp(argv[k], "-noheader") == 0 || strcmp(argv[k], "--noheader") == 0)) {
++			show_hdr = 0;
++		} else if (!end_opts && (strcmp(argv[k], "-separator") == 0 || strcmp(argv[k], "--separator") == 0) && argv[k + 1]) {
++			sep = argv[++k];
++		} else if (!end_opts && (strcmp(argv[k], "-bail") == 0 || strcmp(argv[k], "--bail") == 0 || strcmp(argv[k], "-batch") == 0)) {
++			/* default behavior */
++		} else if (!end_opts && (strcmp(argv[k], "-cmd") == 0 || strcmp(argv[k], "--cmd") == 0) && argv[k + 1]) {
++			cmds = xrealloc_vector(cmds, 2, n_cmds);
++			cmds[n_cmds++] = argv[++k];
++		} else if (!end_opts && (strcmp(argv[k], "-version") == 0 || strcmp(argv[k], "--version") == 0)) {
++			puts(sqlite3_libversion());
++			return 0;
+ 		} else if (!end_opts && (strcmp(argv[k], "-h") == 0 || strcmp(argv[k], "--help") == 0)) {
+ 			bb_show_usage();
+ 		} else if (!end_opts && argv[k][0] == '-' && argv[k][1] != '\0') {
+@@ -492,6 +744,8 @@
+ 		sql = sql_owned;
+ 	} else if (pos_sql) {
+ 		sql = pos_sql;
++	} else if (n_cmds > 0 && isatty(STDIN_FILENO)) {
++		sql = "";
+ 	} else {
+ 		size_t slen = 0;
+ 		sql_owned = bb_read_fd_all(STDIN_FILENO, 16 * 1024 * 1024, &slen);
+@@ -513,17 +767,18 @@
+ 			bb_error_msg("%s: %s", db_path, err);
+ 		}
+ 		if (db) sqlite3_close(db);
++		free(cmds);
++		free(imports);
+ 		free(sql_owned);
+ 		return 1;
+ 	}
+ 	sqlite3_busy_timeout(db, 5000);
+-	/* query path only: let SQLite page through the file with mmap instead of
+-	 * read()ing it, and keep temp b-trees in memory */
+ 	sqlite3_exec(db, "PRAGMA temp_store=MEMORY;" "PRAGMA cache_size=-32000;"
+ 		"PRAGMA mmap_size=268435456;", NULL, NULL, NULL);
+ 	for (ii = 0; ii < n_imports; ii++) {
+ 		if (import_file_into_db(db, imports[ii]) != 0) {
+ 			sqlite3_close(db);
++			free(cmds);
+ 			free(imports);
+ 			free(sql_owned);
+ 			return 1;
+@@ -531,143 +786,19 @@
+ 	}
+ 	free(imports);
+ 
+-	/* Execute statements sequentially; emit results for the statement(s) that produce columns. */
+ 	{
+-		const char *p = sql;
+ 		int emitted_json_result = 0;
+ 		unsigned long total_rows = 0;
+ 		int total_changes = 0;
+ 
+-		while (p && *p) {
+-			sqlite3_stmt *st = NULL;
+-			const char *tail = NULL;
+-			int pr = sqlite3_prepare_v2(db, p, -1, &st, &tail);
+-			int ncols;
+-
+-			if (pr != SQLITE_OK) {
+-				const char *err = sqlite3_errmsg(db);
+-				if (fmt == FMT_JSON) {
+-					fputs("{\"schema\":1,\"status\":\"error\",\"message\":", stdout);
+-					bb_json_write_str(stdout, err);
+-					fputs("}\n", stdout);
+-				} else {
+-					bb_error_msg("SQL error: %s", err);
+-				}
+-				rc = 1;
+-				break;
+-			}
+-			p = tail;
+-			if (!st)
+-				continue;
+-
+-			ncols = sqlite3_column_count(st);
+-			if (ncols == 0) {
+-				int sr = sqlite3_step(st);
+-				if (sr != SQLITE_DONE) {
+-					const char *err = sqlite3_errmsg(db);
+-					if (fmt == FMT_JSON) {
+-						fputs("{\"schema\":1,\"status\":\"error\",\"message\":", stdout);
+-						bb_json_write_str(stdout, err);
+-						fputs("}\n", stdout);
+-					} else {
+-						bb_error_msg("SQL error: %s", err);
+-					}
+-					sqlite3_finalize(st);
+-					rc = 1;
+-					break;
+-				}
+-				total_changes += sqlite3_changes(db);
+-				sqlite3_finalize(st);
+-				continue;
+-			}
+-
+-			/* Query producing rows */
+-			{
+-				int c, sr;
+-				unsigned long nrows = 0;
+-				size_t out_bytes = 0;
+-				int truncated = 0;
+-
+-				if (fmt == FMT_JSON) {
+-					emitted_json_result = 1;
+-					fputs("{\"schema\":1,\"status\":\"ok\",\"columns\":[", stdout);
+-					for (c = 0; c < ncols; c++) {
+-						const char *cn = sqlite3_column_name(st, c);
+-						if (c) putchar(',');
+-						bb_json_write_str(stdout, cn ? cn : "");
+-					}
+-					fputs("],\"rows\":[", stdout);
+-				} else if (fmt == FMT_TEXT || fmt == FMT_CSV) {
+-					for (c = 0; c < ncols; c++) {
+-						const char *cn = sqlite3_column_name(st, c);
+-						if (c) putchar(fmt == FMT_CSV ? ',' : '\t');
+-						if (fmt == FMT_CSV)
+-							csv_write_field(cn ? cn : "", strlen(cn ? cn : ""));
+-						else
+-							fputs(cn ? cn : "", stdout);
+-					}
+-					putchar('\n');
+-				}
+-
+-				while ((sr = sqlite3_step(st)) == SQLITE_ROW) {
+-					if ((max_rows > 0 && nrows >= max_rows)
+-					 || (max_bytes > 0 && out_bytes >= max_bytes)) {
+-						truncated = 1;
+-						break;
+-					}
+-					if (fmt == FMT_JSON) {
+-						if (nrows) putchar(',');
+-						putchar('[');
+-						for (c = 0; c < ncols; c++) {
+-							if (c) putchar(',');
+-							out_bytes += emit_json_cell(st, c) + 1;
+-						}
+-						putchar(']');
+-						out_bytes += 2;
+-					} else if (fmt == FMT_NDJSON) {
+-						putchar('{');
+-						for (c = 0; c < ncols; c++) {
+-							const char *cn = sqlite3_column_name(st, c);
+-							if (c) putchar(',');
+-							bb_json_write_str(stdout, cn ? cn : "");
+-							putchar(':');
+-							out_bytes += emit_json_cell(st, c) + strlen(cn ? cn : "") + 4;
+-						}
+-						fputs("}\n", stdout);
+-					} else {
+-						for (c = 0; c < ncols; c++) {
+-							if (c) putchar(fmt == FMT_CSV ? ',' : '\t');
+-							out_bytes += emit_text_cell(st, c, fmt) + 1;
+-						}
+-						putchar('\n');
+-					}
+-					nrows++;
+-					total_rows++;
+-				}
+-
+-				if (sr != SQLITE_DONE && sr != SQLITE_ROW) {
+-					const char *err = sqlite3_errmsg(db);
+-					if (fmt == FMT_JSON) {
+-						fputs("],\"error\":", stdout);
+-						bb_json_write_str(stdout, err);
+-						fputs("}\n", stdout);
+-					} else {
+-						bb_error_msg("SQL error: %s", err);
+-					}
+-					sqlite3_finalize(st);
+-					rc = 1;
+-					break;
+-				}
+-
+-				if (fmt == FMT_JSON) {
+-					printf("],\"row_count\":%lu,\"truncated\":%s,\"changes\":%d}\n",
+-							nrows, truncated ? "true" : "false", total_changes);
+-				} else if (truncated && fmt != FMT_NDJSON) {
+-					fprintf(stderr, "sqlite: truncated=true rows=%lu\n", nrows);
+-				}
+-			}
+-			sqlite3_finalize(st);
++		for (ii = 0; ii < n_cmds && rc == 0; ii++) {
++			rc = sqlite_run_sql(db, cmds[ii], &fmt, &show_hdr, &sep,
++					max_bytes, max_rows, &emitted_json_result, &total_rows, &total_changes);
+ 		}
++		if (rc == 0 && sql && *sql) {
++			rc = sqlite_run_sql(db, sql, &fmt, &show_hdr, &sep,
++					max_bytes, max_rows, &emitted_json_result, &total_rows, &total_changes);
++		}
+ 
+ 		if (rc == 0 && fmt == FMT_JSON && !emitted_json_result) {
+ 			printf("{\"schema\":1,\"status\":\"ok\",\"columns\":[],\"rows\":[],\"row_count\":%lu,\"truncated\":false,\"changes\":%d}\n",
+@@ -675,6 +806,7 @@
+ 		}
+ 	}
+ 
++	free(cmds);
+ 	sqlite3_close(db);
+ 	free(sql_owned);
+ 	return rc;
+--- a/include/bb_http.h
++++ b/include/bb_http.h
+@@ -20,6 +20,8 @@
+ };
+ 
+ void bb_http_set_tls_opts(int insecure, const char *ca_bundle) FAST_FUNC;
++void bb_http_set_client_cert(const char *cert_file, const char *key_file) FAST_FUNC;
++void bb_http_set_transport(const char *unix_sock, const char *proxy_url) FAST_FUNC;
+ const char *bb_http_last_error(void) FAST_FUNC;
+ int bb_http_do_one(const char *url, const char *method,
+ 		char **req_hdrs, unsigned n_req_hdrs,
+--- a/networking/http.c
++++ b/networking/http.c
+@@ -37,6 +37,7 @@
+ 
+ #include <sys/wait.h>
+ #include "libbb.h"
++#include <sys/un.h>
+ #include "bb_http.h"
+ #include "bb_tls.h"
+ #include "json_write.h"
+@@ -47,6 +48,8 @@
+ static const char *opt_client_key;
+ static int opt_tls_min;
+ static int opt_tls_max;
++static const char *opt_unix_sock;
++static const char *opt_proxy_url;
+ 
+ struct url_parts {
+ 	int is_https;
+@@ -200,6 +203,8 @@
+ 	const char *sep;
+ 	size_t hdr_end;
+ 
++	int using_http_proxy = 0;
++
+ 	g_http_last_err[0] = '\0';
+ 	memset(resp, 0, sizeof(*resp));
+ 	if (parse_url(url, &u) != 0)
+@@ -210,7 +215,40 @@
+ 		return -3;
+ 	}
+ #endif
+-	lsa = host2sockaddr(u.host, u.port);
++	if (opt_unix_sock && opt_unix_sock[0]) {
++		struct sockaddr_un sun;
++		if (strlen(opt_unix_sock) >= sizeof(sun.sun_path)) {
++			free_url(&u);
++			return -1;
++		}
++		fd = socket(AF_UNIX, SOCK_STREAM, 0);
++		if (fd < 0) {
++			free_url(&u);
++			return -1;
++		}
++		memset(&sun, 0, sizeof(sun));
++		sun.sun_family = AF_UNIX;
++		strcpy(sun.sun_path, opt_unix_sock);
++		if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) != 0) {
++			close(fd);
++			free_url(&u);
++			return -1;
++		}
++		iofd = fd;
++		goto connected;
++	}
++	if (opt_proxy_url && opt_proxy_url[0]) {
++		struct url_parts pu;
++		if (parse_url(opt_proxy_url, &pu) != 0) {
++			free_url(&u);
++			return -1;
++		}
++		lsa = host2sockaddr(pu.host, pu.port);
++		free_url(&pu);
++		using_http_proxy = 1;
++	} else {
++		lsa = host2sockaddr(u.host, u.port);
++	}
+ 	if (!lsa) {
+ 		free_url(&u);
+ 		return -1;
+@@ -253,6 +291,30 @@
+ 	free(lsa);
+ 	fcntl(fd, F_SETFL, flags);
+ 	iofd = fd;
++	if (using_http_proxy && u.is_https) {
++		char cbuf[512];
++		int cn = snprintf(cbuf, sizeof(cbuf),
++				"CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n\r\n",
++				u.host, u.port, u.host, u.port);
++		char rbuf[1024];
++		size_t rlen = 0;
++		if (full_write(fd, cbuf, (size_t)cn) != cn) {
++			close(fd); free_url(&u); return -1;
++		}
++		while (rlen + 1 < sizeof(rbuf)) {
++			ssize_t rr = read(fd, rbuf + rlen, 1);
++			if (rr <= 0) break;
++			rlen++;
++			rbuf[rlen] = '\0';
++			if (rlen >= 4 && memcmp(rbuf + rlen - 4, "\r\n\r\n", 4) == 0)
++				break;
++		}
++		if (strncmp(rbuf, "HTTP/", 5) != 0 || !strstr(rbuf, " 200")) {
++			close(fd); free_url(&u); return -1;
++		}
++		using_http_proxy = 0; /* tunnel established */
++	}
++ connected:
+ 
+ #if ENABLE_TLS || defined(BB_VENDOR_MBEDTLS)
+ 	if (u.is_https) {
+@@ -318,12 +380,13 @@
+ 		int has_ua = 0, has_cl = 0;
+ 		int n;
+ 
++		const char *req_target = using_http_proxy ? url : u.path;
+ 		if ((u.is_https && u.port != 443) || (!u.is_https && u.port != 80))
+ 			n = snprintf(hbuf, hcap, "%s %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n",
+-					method, u.path, u.host, u.port);
++					method, req_target, u.host, u.port);
+ 		else
+ 			n = snprintf(hbuf, hcap, "%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n",
+-					method, u.path, u.host);
++					method, req_target, u.host);
+ 		hlen = (size_t)n;
+ 		for (i = 0; i < n_req_hdrs; i++) {
+ 			size_t l = strlen(req_hdrs[i]);
+@@ -493,6 +556,18 @@
+ 	opt_ca_bundle = ca_bundle;
+ }
+ 
++void FAST_FUNC bb_http_set_client_cert(const char *cert_file, const char *key_file)
++{
++	opt_client_cert = cert_file;
++	opt_client_key = key_file;
++}
++
++void FAST_FUNC bb_http_set_transport(const char *unix_sock, const char *proxy_url)
++{
++	opt_unix_sock = unix_sock;
++	opt_proxy_url = proxy_url;
++}
++
+ int FAST_FUNC bb_http_do_one(const char *url, const char *method,
+ 		char **req_hdrs, unsigned n_req_hdrs,
+ 		const char *req_body, size_t req_body_len,
+--- a/networking/curl_applet.c
++++ b/networking/curl_applet.c
+@@ -54,6 +54,7 @@
+ 
+ #include "libbb.h"
+ #include "bb_http.h"
++#include "bb_archive.h"
+ #include "json_write.h"
+ 
+ static char *url_encode_str(const char *s, size_t n)
+@@ -80,7 +81,7 @@
+ 	if (arg[0] == '@') {
+ 		const char *path = arg + 1;
+ 		int fd = strcmp(path, "-") == 0 ? STDIN_FILENO : open(path, O_RDONLY);
+-		if (fd < 0) bb_perror_msg_and_die("curl: %s", path);
++		if (fd < 0) bb_perror_msg_and_die("%s", path);
+ 		char *b = bb_read_fd_all(fd, 64 * 1024 * 1024, out_len);
+ 		if (fd != STDIN_FILENO) close(fd);
+ 		return b ? b : xstrdup("");
+@@ -141,16 +142,18 @@
+ {
+ 	const char *method = NULL, *out_file = NULL, *write_out = NULL;
+ 	const char *cookie_jar = NULL, *ca_file = NULL, *url = NULL;
++	const char *cert_file = NULL, *key_file = NULL, *dump_hdr_file = NULL;
++	const char *unix_sock = NULL, *proxy_url = NULL, *resume_at = NULL;
+ 	int silent = 0, show_err = 0, fail = 0, fail_body = 0, include_hdrs = 0;
+ 	int head_only = 0, follow = 0, max_redirs = 10, remote_name = 0;
+-	int use_get = 0, insecure = 0, retries = 0;
++	int use_get = 0, insecure = 0, retries = 0, verbose = 0, compressed = 0;
+ 	double timeout_s = 30.0;
+-	char **hdrs = xzalloc(sizeof(char *) * ((unsigned)argc * 2 + 16));
+-	char **owned = xzalloc(sizeof(char *) * ((unsigned)argc * 2 + 16));
++	char **hdrs = xzalloc(sizeof(char *) * ((unsigned)argc * 2 + 24));
++	char **owned = xzalloc(sizeof(char *) * ((unsigned)argc * 2 + 24));
+ 	unsigned nhdrs = 0, nowned = 0;
+ 	char *body = NULL;
+ 	size_t body_len = 0;
+-	int has_form = 0;
++	int has_form = 0, is_json = 0;
+ 	const char *boundary = "----BusyBoxCurlBoundary7MA4YWxkTrZu0gW";
+ 
+ 	for (int i = 1; i < argc; i++) {
+@@ -211,6 +214,25 @@
+ 		else if (strcmp(a, "--max-redirs") == 0 && i + 1 < argc) max_redirs = atoi(argv[++i]);
+ 		else if (strcmp(a, "--retry") == 0 && i + 1 < argc) retries = atoi(argv[++i]);
+ 		else if (strcmp(a, "--cacert") == 0 && i + 1 < argc) ca_file = argv[++i];
++		else if ((strcmp(a, "--cert") == 0 || strcmp(a, "-E") == 0) && i + 1 < argc) cert_file = argv[++i];
++		else if (strcmp(a, "--key") == 0 && i + 1 < argc) key_file = argv[++i];
++		else if ((strcmp(a, "-D") == 0 || strcmp(a, "--dump-header") == 0) && i + 1 < argc) dump_hdr_file = argv[++i];
++		else if ((strcmp(a, "-x") == 0 || strcmp(a, "--proxy") == 0) && i + 1 < argc) proxy_url = argv[++i];
++		else if (strcmp(a, "--unix-socket") == 0 && i + 1 < argc) unix_sock = argv[++i];
++		else if ((strcmp(a, "-C") == 0 || strcmp(a, "--continue-at") == 0) && i + 1 < argc) resume_at = argv[++i];
++		else if ((strcmp(a, "-T") == 0 || strcmp(a, "--upload-file") == 0) && i + 1 < argc) {
++			char *at = xasprintf("@%s", argv[++i]);
++			free(body);
++			body = read_at_data(at, &body_len);
++			free(at);
++			if (!method) method = "PUT";
++		} else if (strcmp(a, "--json") == 0 && i + 1 < argc) {
++			size_t dl = 0; char *db = read_at_data(argv[++i], &dl);
++			free(body); body = db; body_len = dl;
++			is_json = 1;
++			if (!method) method = "POST";
++		} else if (strcmp(a, "--compressed") == 0) compressed = 1;
++		else if (strcmp(a, "--verbose") == 0) verbose = 1;
+ 		else if (strcmp(a, "--silent") == 0) silent = 1;
+ 		else if (strcmp(a, "--show-error") == 0) show_err = 1;
+ 		else if (strcmp(a, "--fail") == 0) fail = 1;
+@@ -233,17 +255,43 @@
+ 				case 'G': use_get = 1; break;
+ 				case 'k': insecure = 1; break;
+ 				case 'O': remote_name = 1; break;
+-				default: bb_error_msg_and_die("curl: unknown option -%c", *f);
++				case 'v': verbose = 1; break;
++				default: bb_error_msg_and_die("unknown option -%c", *f);
+ 				}
+ 			}
+ 		} else if (a[0] == '-') {
+-			bb_error_msg_and_die("curl: unknown option %s", a);
++			bb_error_msg_and_die("unknown option %s", a);
+ 		} else {
+ 			url = a;
+ 		}
+ 	}
+ 
+ 	if (!url) bb_show_usage();
++	if (is_json) {
++		int has_ct = 0, has_ac = 0;
++		for (unsigned hi = 0; hi < nhdrs; hi++) {
++			if (strncasecmp(hdrs[hi], "Content-Type:", 13) == 0) has_ct = 1;
++			if (strncasecmp(hdrs[hi], "Accept:", 7) == 0) has_ac = 1;
++		}
++		if (!has_ct) hdrs[nhdrs++] = (char *)"Content-Type: application/json";
++		if (!has_ac) hdrs[nhdrs++] = (char *)"Accept: application/json";
++	}
++	if (compressed)
++		hdrs[nhdrs++] = (char *)"Accept-Encoding: gzip";
++	if (resume_at) {
++		unsigned long long off = 0;
++		if (strcmp(resume_at, "-") == 0) {
++			struct stat st;
++			if (out_file && stat(out_file, &st) == 0 && st.st_size > 0)
++				off = (unsigned long long)st.st_size;
++		} else {
++			off = strtoull(resume_at, NULL, 10);
++		}
++		if (off > 0) {
++			char *rh = xasprintf("Range: bytes=%llu-", off);
++			owned[nowned++] = rh; hdrs[nhdrs++] = rh;
++		}
++	}
+ 	if (has_form && body) {
+ 		char *endb = xasprintf("--%s--\r\n", boundary);
+ 		size_t el = strlen(endb);
+@@ -263,6 +311,13 @@
+ 	const char *eff_method = method ? method : (head_only ? "HEAD" : (body ? "POST" : "GET"));
+ 
+ 	bb_http_set_tls_opts(insecure, ca_file);
++	bb_http_set_client_cert(cert_file, key_file);
++	bb_http_set_transport(unix_sock, proxy_url);
++	if (verbose) {
++		fprintf(stderr, "* Requesting %s %s\n", eff_method, cur_url);
++		for (unsigned hi = 0; hi < nhdrs; hi++)
++			fprintf(stderr, "> %s\n", hdrs[hi]);
++	}
+ 	unsigned long long start_ms = monotonic_us() / 1000ULL;
+ 	unsigned long long deadline_ms = start_ms + (unsigned long long)((timeout_s > 0 ? timeout_s : 30.0) * 1000.0);
+ 
+@@ -300,6 +355,52 @@
+ 			fprintf(stderr, "curl: (%d) %s\n", ccode, cmsg);
+ 		exit_code = ccode;
+ 	} else {
++		if (verbose) {
++			fprintf(stderr, "< %s\n", resp.status_line);
++			if (resp.headers_raw && resp.headers_len)
++				fprintf(stderr, "%.*s\n", (int)resp.headers_len, resp.headers_raw);
++		}
++		if (dump_hdr_file) {
++			FILE *df = strcmp(dump_hdr_file, "-") == 0 ? stdout : fopen(dump_hdr_file, "wb");
++			if (df) {
++				if (resp.headers_raw && resp.headers_len)
++					fwrite(resp.headers_raw, 1, resp.headers_len, df);
++				fputs("\r\n\r\n", df);
++				if (df != stdout) fclose(df);
++			}
++		}
++		if (compressed && resp.body && resp.body_len > 2) {
++			char *ce = find_header_ci(resp.headers_raw, resp.headers_len, "Content-Encoding");
++			if (ce && strcasestr(ce, "gzip")) {
++				int p1[2], p2[2];
++				if (pipe(p1) == 0 && pipe(p2) == 0) {
++					pid_t zpid = fork();
++					if (zpid == 0) {
++						close(p1[1]); close(p2[0]);
++						transformer_state_t xstate;
++						init_transformer_state(&xstate);
++						xstate.src_fd = p1[0];
++						xstate.dst_fd = p2[1];
++						unpack_gz_stream(&xstate);
++						close(p1[0]); close(p2[1]);
++						_exit(0);
++					}
++					close(p1[0]); close(p2[1]);
++					if (zpid > 0) {
++						full_write(p1[1], resp.body, resp.body_len);
++						close(p1[1]);
++						size_t ulen = 0;
++						char *ub = bb_read_fd_all(p2[0], 64 * 1024 * 1024, &ulen);
++						close(p2[0]);
++						waitpid(zpid, NULL, 0);
++						if (ub) { free(resp.body); resp.body = ub; resp.body_len = ulen; }
++					} else {
++						close(p1[1]); close(p2[0]);
++					}
++				}
++			}
++			free(ce);
++		}
+ 		if (cookie_jar && resp.headers_raw) {
+ 			char *sc = find_header_ci(resp.headers_raw, resp.headers_len, "Set-Cookie");
+ 			if (sc) {
+@@ -323,8 +424,8 @@
+ 				out_file = rname;
+ 			}
+ 			if (out_file) {
+-				ofp = fopen(out_file, "wb");
+-				if (!ofp) bb_perror_msg_and_die("curl: %s", out_file);
++				ofp = fopen(out_file, (resume_at && resp.status == 206) ? "ab" : "wb");
++				if (!ofp) bb_perror_msg_and_die("%s", out_file);
+ 			}
+ 			if (include_hdrs) {
+ 				if (resp.headers_raw && resp.headers_len) fwrite(resp.headers_raw, 1, resp.headers_len, ofp);
+--- a/findutils/grep.c
++++ b/findutils/grep.c
+@@ -169,6 +169,7 @@
+ 	IF_FEATURE_GREP_CONTEXT("A:+B:+C:+") \
+ 	"E" \
+ 	IF_EXTRA_COMPAT("z") \
++	"P" \
+ 	"aI"
+ /* ignored: -a "assume all files to be text" */
+ /* ignored: -I "assume binary files have no matches" */
+@@ -197,6 +198,7 @@
+ 	IF_FEATURE_GREP_CONTEXT(    OPTBIT_C ,) /* -C NUM: -A and -B combined */
+ 	OPTBIT_E, /* extended regexp */
+ 	IF_EXTRA_COMPAT(            OPTBIT_z ,) /* input is NUL terminated */
++	OPTBIT_P, /* PCRE2 Perl-compatible regexp */
+ 	OPT_l = 1 << OPTBIT_l,
+ 	OPT_n = 1 << OPTBIT_n,
+ 	OPT_q = 1 << OPTBIT_q,
+@@ -221,6 +223,7 @@
+ 	OPT_C = IF_FEATURE_GREP_CONTEXT(    (1 << OPTBIT_C)) + 0,
+ 	OPT_E = 1 << OPTBIT_E,
+ 	OPT_z = IF_EXTRA_COMPAT(            (1 << OPTBIT_z)) + 0,
++	OPT_P = 1 << OPTBIT_P,
+ };
+ 
+ #define PRINT_LINE_NUM              (option_mask32 & OPT_n)
+@@ -287,6 +290,13 @@
+ #define pattern_head      (G.pattern_head        )
+ #define cur_file          (G.cur_file            )
+ 
++
++#ifdef BB_VENDOR_PCRE2
++# ifndef PCRE2_CODE_UNIT_WIDTH
++#  define PCRE2_CODE_UNIT_WIDTH 8
++# endif
++# include "pcre2.h"
++#endif
+ 
+ typedef struct grep_list_data_t {
+ 	char *pattern;
+@@ -298,10 +308,52 @@
+ 	struct re_pattern_buffer compiled_regex;
+ 	struct re_registers matched_range;
+ #endif
++#ifdef BB_VENDOR_PCRE2
++	pcre2_code *pcre;
++	pcre2_match_data *pcre_mdata;
++#endif
+ #define ALLOCATED 1
+ #define COMPILED 2
+ 	int flg_mem_allocated_compiled;
+ } grep_list_data_t;
++
++#ifdef BB_VENDOR_PCRE2
++static void grep_pcre_compile(grep_list_data_t *gl)
++{
++	int errcode = 0;
++	PCRE2_SIZE erroff = 0;
++	uint32_t opts = PCRE2_UTF | PCRE2_UCP;
++	if (option_mask32 & OPT_i)
++		opts |= PCRE2_CASELESS;
++	gl->pcre = pcre2_compile((PCRE2_SPTR)gl->pattern, PCRE2_ZERO_TERMINATED,
++			opts, &errcode, &erroff, NULL);
++	if (!gl->pcre) {
++		PCRE2_UCHAR msg[128];
++		pcre2_get_error_message(errcode, msg, sizeof(msg));
++		bb_error_msg_and_die("bad PCRE2 regex '%s': %s", gl->pattern, (char *)msg);
++	}
++	pcre2_jit_compile(gl->pcre, PCRE2_JIT_COMPLETE);
++	gl->pcre_mdata = pcre2_match_data_create_from_pattern(gl->pcre, NULL);
++}
++
++static int grep_pcre_exec(grep_list_data_t *gl, const char *str, size_t len,
++		size_t start_off, uint32_t mopts, regoff_t *so_out, regoff_t *eo_out)
++{
++	int rc = pcre2_match(gl->pcre, (PCRE2_SPTR)str, len, start_off, mopts, gl->pcre_mdata, NULL);
++	if (rc >= 0) {
++		PCRE2_SIZE *ov = pcre2_get_ovector_pointer(gl->pcre_mdata);
++		*so_out = (regoff_t)ov[0];
++		*eo_out = (regoff_t)ov[1];
++		return 1;
++	}
++	if (rc != PCRE2_ERROR_NOMATCH) {
++		PCRE2_UCHAR msg[128];
++		pcre2_get_error_message(rc, msg, sizeof(msg));
++		bb_error_msg_and_die("PCRE2 match error: %s", (char *)msg);
++	}
++	return 0;
++}
++#endif
+ 
+ #if !ENABLE_EXTRA_COMPAT
+ #define print_line(line, line_len, linenum, decoration) \
+@@ -435,13 +487,20 @@
+ 
+ 				if (!(gl->flg_mem_allocated_compiled & COMPILED)) {
+ 					gl->flg_mem_allocated_compiled |= COMPILED;
++#ifdef BB_VENDOR_PCRE2
++					if (option_mask32 & OPT_P) {
++						grep_pcre_compile(gl);
++					} else
++#endif
+ #if !ENABLE_EXTRA_COMPAT
+ 					xregcomp(&gl->compiled_regex, gl->pattern, reflags);
+ #else
+-					memset(&gl->compiled_regex, 0, sizeof(gl->compiled_regex));
+-					gl->compiled_regex.translate = case_fold; /* for -i */
+-					if (re_compile_pattern(gl->pattern, strlen(gl->pattern), &gl->compiled_regex))
+-						bb_error_msg_and_die("bad regex '%s'", gl->pattern);
++					{
++						memset(&gl->compiled_regex, 0, sizeof(gl->compiled_regex));
++						gl->compiled_regex.translate = case_fold; /* for -i */
++						if (re_compile_pattern(gl->pattern, strlen(gl->pattern), &gl->compiled_regex))
++							bb_error_msg_and_die("bad regex '%s'", gl->pattern);
++					}
+ #endif
+ 				}
+ #if !ENABLE_EXTRA_COMPAT
+@@ -455,6 +514,12 @@
+  opt_w_again:
+ //bb_error_msg("'%s' start_pos:%d line_len:%d", match_at, start_pos, line_len);
+ 				if (
++#ifdef BB_VENDOR_PCRE2
++					(option_mask32 & OPT_P) ?
++						grep_pcre_exec(gl, match_at, strlen(match_at), 0,
++							(match_at > line) ? PCRE2_NOTBOL : 0,
++							&gl->matched_range.rm_so, &gl->matched_range.rm_eo) :
++#endif
+ #if !ENABLE_EXTRA_COMPAT
+ 					regexec(&gl->compiled_regex, match_at, 1, &gl->matched_range, match_flg) == 0
+ #else
+@@ -600,12 +665,24 @@
+ 						line[end] = old;
+ 						if (len == 0)
+ 							end++;
++#ifdef BB_VENDOR_PCRE2
++						if (option_mask32 & OPT_P) {
++							regoff_t nso = 0, neo = 0;
++							if (!grep_pcre_exec(gl, line, strlen(line), end,
++									PCRE2_NOTBOL, &nso, &neo))
++								break;
++							gl->matched_range.rm_so = nso;
++							gl->matched_range.rm_eo = neo;
++						} else
++#endif
+ #if !ENABLE_EXTRA_COMPAT
+-						if (regexec(&gl->compiled_regex, line + end,
+-								1, &gl->matched_range, REG_NOTBOL) != 0)
+-							break;
+-						gl->matched_range.rm_so += end;
+-						gl->matched_range.rm_eo += end;
++						{
++							if (regexec(&gl->compiled_regex, line + end,
++									1, &gl->matched_range, REG_NOTBOL) != 0)
++								break;
++							gl->matched_range.rm_so += end;
++							gl->matched_range.rm_eo += end;
++						}
+ #else
+ 						if (re_search(&gl->compiled_regex, line, line_len,
+ 								end, line_len - end,
+@@ -787,7 +864,7 @@
+ 	unsigned *litlen;
+ 
+ 	/* Flags whose semantics the block scanner does not model. */
+-	if (mask & (OPT_v | OPT_o | OPT_w | OPT_x | OPT_z))
++	if (mask & (OPT_v | OPT_o | OPT_w | OPT_x | OPT_z | OPT_P))
+ 		return;
+ #if ENABLE_FEATURE_GREP_CONTEXT
+ 	if (mask & (OPT_A | OPT_B | OPT_C))
+@@ -1440,8 +1517,9 @@
+ #endif
+ #if ENABLE_LONG_OPTS
+ 	static const char grep_longopts[] ALIGN1 =
+-		"quiet\0" No_argument       "q"
+-		"color\0" Optional_argument "\xff"
++		"quiet\0"       No_argument       "q"
++		"perl-regexp\0" No_argument       "P"
++		"color\0"       Optional_argument "\xff"
+ 	;
+ # define GETOPT32 getopt32long
+ #else

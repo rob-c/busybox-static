@@ -119,7 +119,10 @@ echo "== D. httpd and wget error paths =="
 # this section stays on the argument and connection failure paths, which are
 # deterministic.
 ckn "httpd rejects a bad -p" "bad address" "$("$BB" httpd -p notaport -f 2>&1)"
-ckn "httpd rejects a missing conffile" "o such" "$("$BB" httpd -c no-such.conf -f 2>&1)"
+# a free high port: httpd binds before reading -c, and port 80 is root-only
+# on FreeBSD (Darwin lets anyone bind it, the Linux container runs as root)
+ckn "httpd rejects a missing conffile" "o such" \
+	"$("$BB" httpd -c no-such.conf -f -p "127.0.0.1:$(free_port)" 2>&1)"
 ck "wget to a dead port fails" "1" "$("$BB" wget -q -O /dev/null 'http://127.0.0.1:1/' >/dev/null 2>&1; echo $?)"
 ckn "wget rejects a non-http URL" "not an http or ftp url" "$("$BB" wget -O - 'file:///no/such/file' 2>&1 | "$BB" head -1)"
 ckn "wget with no URL is a usage error" "Usage" "$("$BB" wget 2>&1 | "$BB" grep -m1 Usage)"

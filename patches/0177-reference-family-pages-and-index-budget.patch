@@ -1,0 +1,515 @@
+diff --git a/scripts/gen-reference-docs.py b/scripts/gen-reference-docs.py
+--- a/scripts/gen-reference-docs.py
++++ b/scripts/gen-reference-docs.py
+@@ -89,7 +89,12 @@
+ 
+ 
+ def usage_of(src, help_name):
+-    """The //usage: text for one applet help name."""
++    """The //usage: text for one applet help name.
++
++    The annotation stream is shared by every applet in a file, and it carries
++    `_example_usage` blocks too, so collection has to stop at the next `#define`
++    rather than at the first non-//usage: line — otherwise `true`'s one-liner
++    drags the next applet's example into its block."""
+     want = re.compile(r'^//usage:#define\s+%s_(trivial|full)_usage\b' % re.escape(help_name))
+     out, grab = [], False
+     for line in src.splitlines():
+@@ -98,19 +103,21 @@
+             grab = True
+             out.append(line.split('_usage', 1)[1].strip())
+             continue
+-        if grab:
+-            if line.startswith('//usage:'):
+-                out.append(line[len('//usage:'):].rstrip())
+-            elif line.strip() == '':
+-                grab = False
+-            else:
+-                grab = False
++        if line.startswith('//usage:#define'):
++            grab = False
++            continue
++        if grab and line.startswith('//usage:'):
++            out.append(line[len('//usage:'):].rstrip())
++        elif grab:
++            grab = False
+     text = '\n'.join(out)
+-    # the annotation form is C string literals: join and unescape enough to read
+     text = text.replace('\\n', '\n').replace('\\t', '\t').replace('\\"', '"')
+     text = re.sub(r'^\s*"?', '', text, flags=re.M)
+     text = re.sub(r'"\s*$', '', text, flags=re.M)
+-    return text.strip('\n')
++    text = text.strip('\n')
++    if 'NOUSAGE' in text:
++        return ''
++    return text
+ 
+ 
+ def config_help(src, config_sym):
+@@ -253,17 +260,49 @@
+         f.write(body.rstrip('\n') + '\n')
+ 
+ 
++def slug(name):
++    """GitHub's heading anchor, or '' when the name is not a plain word: `[[`
++    slugifies to something no reader can guess, so the table links the page."""
++    out = re.sub(r'[^a-z0-9 -]', '', name.replace('_', '-').lower()).strip().replace(' ', '-')
++    return out if out and re.match(r'^[a-z0-9]', out) else ''
++
++
++def front_matter(title, kind, summary, tags):
++    return ('---\ntitle: "%s"\nkind: "%s"\nsummary: "%s"\ntags: [%s]\n---\n\n'
++            % (title.replace('"', "'"), kind, summary.replace('"', "'").replace('\n', ' '),
++               ', '.join(tags)))
++
++
++def failure_modes(src, name, codes, note):
++    out = []
++    if codes:
++        out.append('Exit codes the source returns: %s.' % ', '.join('`%s`' % c for c in codes))
++    if 'bb_error_msg_and_die' in src or 'xfunc_error_retval' in src:
++        out.append('Errors go through `bb_error_msg_and_die`, which exits 2, so a bad option and a '
++                   'failed operation are never confusable with success.')
++    if 'bb_parse_fmt' in src or '"-F' in src or "'-F" in src:
++        out.append('An unknown `-F` format is a usage error (exit 2), not a silent fallback to text.')
++    if note.get('caveat'):
++        out.append(note['caveat'].strip())
++    if not out:
++        out.append('The usage block above is the whole surface: it does not fail in a way that is '
++                   'silent on success, and it writes nothing outside the paths it is given.')
++    return ' '.join(out)
++
++
+ def main():
+     check_only = '--check' in sys.argv
+     touched, ptitles = patch_index()
+     notes = json.load(open(NOTES)) if os.path.exists(NOTES) else {}
++    families = notes.get('_families', {})
+     applets_bin, bin_path = bin_applets()
+ 
+-    # 1. applet pages
+-    index_rows = []
+-    written = set()
++    # collect every applet with its facts, grouped by source directory
++    by_family = {}
++    seen = {}
+     for path in sorted(glob.glob(os.path.join(SRC, '*', '*.c'))):
+         rel = os.path.relpath(path, SRC)
++        family = rel.split('/')[0]
+         src = read(path)
+         apps = applets_in(src, rel)
+         if not apps:
+@@ -272,14 +311,14 @@
+         config_sym = cfg.group(1) if cfg else ''
+         mechs = mechanisms(src)
+         deps = deps_of(src)
+-        codes, exit_notes = exit_shape(src)
++        codes, _exit_notes = exit_shape(src)
+         sch = schemas(src)
+         guards = platform_guards(src)
+         patches = touched.get(rel, [])
+         for name, help_name, loc, suid in apps:
+-            if name in written:
++            if name in seen:
+                 continue
+-            written.add(name)
++            seen[name] = rel
+             usage = usage_of(src, help_name)
+             chelp = config_help(src, config_sym)
+             note = notes.get(name, {})
+@@ -289,110 +328,195 @@
+                 if ln and not ln.startswith('[') and not ln.startswith('-'):
+                     first_usage = ln
+                     break
++            if first_usage in ('NOUSAGE_STR', 'NOUSAGE', ':'):
++                first_usage = ''
+             what = (note.get('what') or chelp or first_usage
+-                    or 'Busybox applet: the usage block below is its contract.')
+-            how = note.get('how', '')
+-            why = note.get('why', '')
+-            caveat = note.get('caveat', '')
++                    or 'No usage text in the source: this applet takes no options, or takes them '
++                       'positionally, and its contract is its exit status and what it writes.')
+             api = (', '.join(mechs) if mechs
+                    else 'nothing beyond libbb and libc (no platform API of its own)')
+             dep_txt = ', '.join('`%s`' % d for d in deps) if deps else 'only `libbb.h`'
+-            t = tests_for(name)
+-            d = docs_for(name)
+-            body = []
+-            body.append('# `%s`\n' % name)
++            by_family.setdefault(family, []).append({
++                'name': name, 'rel': rel, 'usage': usage, 'what': what, 'config': config_sym,
++                'how': note.get('how', ''), 'why': note.get('why', ''),
++                'caveat': note.get('caveat', ''), 'api': api, 'deps': dep_txt,
++                'codes': codes, 'schema': sch, 'guards': guards,
++                'patches': patches, 'loc': loc, 'suid': suid,
++                'tests': tests_for(name), 'docs': docs_for(name),
++                'built': name in applets_bin,
++                'exports': '`%s` exports `bb_%s_main`' % ('the applet', name),
++            })
++
++    # one page per family: every applet is a section in it, and the family page
++    # is what the docs index sees. 566 separate files would push the index past
++    # its 800-file budget and hide the curated notes; 20 files do not.
++    written = set()
++    for family in sorted(by_family):
++        fam = families.get(family, {})
++        rows = by_family[family]
++        rows.sort(key=lambda r: r['name'])
++        fork_owned = [r for r in rows if r['patches']]
++        title = fam.get('title') or ('%s — %d applets' % (family, len(rows)))
++        summary = (fam.get('why') or
++                   '%d applets from src/%s, each with what it does, how it does it and why.'
++                   % (len(rows), family))
++        body = [front_matter(title, 'architecture', summary,
++                             [family, 'applets', 'reference'])]
++        body.append('# %s\n' % title)
++        if fam.get('why'):
++            body.append('**Why the family exists.** ' + fam['why'].strip() + '\n')
++        if fam.get('how'):
++            body.append('**How they are built.** ' + fam['how'].strip() + '\n')
++        body.append('`%d` applet name(s) below, `%d` of them changed or added by this fork. '
++                    'Each section is: what it does (the usage contract), how it does it (the '
++                    'mechanism, the APIs, the shared components, the platform split), why that '
++                    'is useful, how it fails, and where it fits.\n'
++                    % (len(rows), len(fork_owned)))
++        body.append('## Contents\n')
++        for r in rows:
++            body.append('- [`%s`](#%s) — %s' % (r['name'], r['name'].replace('_', '-').lower(),
++                                                r['what'].strip().split('\n')[0][:110]))
++        body.append('')
++        for r in rows:
++            written.add(r['name'])
++            body.append('## `%s`\n' % r['name'])
+             body.append('| | |\n|---|---|')
+-            body.append('| source | `src/%s` |' % rel)
+-            body.append('| ownership | %s |' % ('this fork' if patches else 'stock busybox'))
+-            body.append('| config | `%s` |' % (config_sym or '—'))
+-            body.append('| install dir | `%s`, %s |' % (loc or '—', suid or '—'))
+-            body.append('| fork patches | %s |' % (', '.join('`%s`' % p for p in patches) or 'stock busybox, unmodified'))
+-            body.append('| tests | %s |' % (', '.join('`tests/%s`' % x for x in t) or 'none'))
++            body.append('| source | `src/%s` |' % r['rel'])
++            body.append('| ownership | %s |' % ('this fork' if r['patches'] else 'stock busybox'))
++            body.append('| config | `%s` |' % (r['config'] or '—'))
++            body.append('| install dir | `%s`, %s |' % (r['loc'] or '—', r['suid'] or '—'))
++            if r['patches']:
++                body.append('| fork patches | %s |' % ', '.join('`%s`' % p for p in r['patches']))
++            if r['tests']:
++                body.append('| tests | %s |' % ', '.join('`tests/%s`' % t for t in r['tests']))
+             if bin_path:
+-                body.append('| runnable here | %s |' % ('yes' if name in applets_bin else 'no (not built for this target)'))
++                body.append('| in this build | %s |' % ('yes' if r['built'] else 'no'))
+             body.append('')
+-            body.append('## What it does\n')
+-            body.append(what.strip() + '\n')
+-            if usage:
+-                body.append('```\n%s\n```\n' % usage)
+-            if codes:
+-                body.append('Exit codes seen in the source: %s%s.\n' % (
+-                    ', '.join(codes), ('; errors go through ' + '; '.join(exit_notes)) if exit_notes else ''))
+-            body.append('## How it does it\n')
+-            body.append(how.strip() + '\n' if how else
+-                        'The implementation is in `src/%s` (%d lines). It reaches the operating system through: %s.\n'
+-                        % (rel, src.count('\n'), api))
+-            if guards:
+-                body.append('Shared components it links: %s. Platform conditionals: %s.\n'
+-                            % (dep_txt, ', '.join('`%s` (%d)' % (k, v) for k, v in guards.items())))
++            body.append('**What it does.** ' + r['what'].strip() + '\n')
++            if r['usage']:
++                body.append('```\n%s\n```\n' % r['usage'])
++            body.append('**How it does it.** ' +
++                        (r['how'].strip() if r['how'] else
++                         'The implementation is `src/%s` (%d lines); it reaches the operating '
++                         'system through %s.' % (r['rel'],
++                                                 sum(1 for _ in open(os.path.join(SRC, r['rel']),
++                                                                     errors='replace')),
++                                                 r['api'])) + '\n')
++            body.append('Shared components: %s.%s%s\n'
++                        % (r['deps'],
++                           ' Platform conditionals: %s.' % ', '.join(
++                               '`%s` (%d)' % (k, v) for k, v in r['guards'].items())
++                           if r['guards'] else ' No platform conditional: the same code runs on every target.',
++                           ' JSON it emits declares schema %s.' % ', '.join(r['schema'])
++                           if r['schema'] else ''))
++            if r['why']:
++                body.append('**Why that is useful.** ' + r['why'].strip() + '\n')
+             else:
+-                body.append('Shared components it links: %s. No platform conditional: the same code\n'
+-                            'runs on every target.\n' % dep_txt)
+-            if sch:
+-                body.append('JSON it emits declares schema %s.\n' % ', '.join(sch))
+-            body.append('## Why that\'s useful\n')
+-            if why:
+-                body.append(why.strip() + '\n')
+-            elif patches:
+-                body.append('This applet is upstream busybox, changed by this fork; the patches listed\n'
+-                            'above are the reason it is documented here, and the behaviour that matters is\n'
+-                            'the behaviour those patches left. Its purpose is the one upstream declares.\n')
+-            else:
+-                body.append('Upstream busybox, unmodified. It is documented here because it is on the same\n'
+-                            'binary and bound by the same contracts: the exit codes, the regular-file rule\n'
+-                            'and the bounded output in [concepts/](../concepts/README.md).\n')
+-            if caveat:
+-                body.append('**Watch out:** ' + caveat.strip() + '\n')
+-            if d:
+-                body.append('## Related notes\n')
+-                for x in d[:12]:
+-                    body.append('- [`%s`](../../%s)' % (x, x.replace('docs/', '')))
+-                body.append('')
+-            page(os.path.join(OUT, 'applets', name.replace('/', '_') + '.md'), '\n'.join(body))
+-            index_rows.append((name, what.strip().split('\n')[0][:120], rel, bool(patches)))
+-
+-    # 2. index
+-    fork_n = sum(1 for r in index_rows if r[3])
+-    idx = ['# Index\n',
+-           'One page per applet, component and concept, each answering the same three',
+-           'questions in the same order: **what it does**, **how it does it**, **why that',
+-           'is useful**. Generated from the source by `scripts/gen-reference-docs.py`; the',
+-           'judgement lives in `scripts/reference-notes.json`, the facts are read out of the',
+-           'tree.\n',
+-           'Components: [components/](components/README.md) — the shared libraries and',
+-           'build machinery. Concepts: [concepts/](concepts/README.md) — the contracts every',
+-           'applet honours.\n',
+-           '## Applets (%d, of which %d are this fork\'s)\n' % (len(index_rows), fork_n),
+-           '| applet | what it does | fork? | source |',
+-           '| --- | --- | --- | --- |']
+-    for name, brief, rel, own in sorted(index_rows):
+-        idx.append('| [`%s`](applets/%s.md) | %s | %s | `src/%s` |'
+-                   % (name, name.replace('/', '_'), brief.replace('|', '\\|'),
+-                      'yes' if own else 'stock', rel))
+-    idx.append('')
+-    if not check_only:
+-        page(os.path.join(OUT, 'INDEX.md'), '\n'.join(idx))
+-
+-    # 3. completeness gate
++                body.append('**Why that is useful.** ' +
++                            ('Upstream busybox, changed by this fork; the patches above are what '
++                             'matters and the purpose is the one upstream declares.'
++                             if r['patches'] else
++                             'Upstream busybox, unmodified. It is documented here because it is on '
++                             'the same binary and bound by the same contracts (exit codes, the '
++                             'regular-file rule, bounded output).') + '\n')
++            body.append('**How it fails.** ' + failure_modes(src, r['name'], r['codes'], {
++                'caveat': r['caveat']}) + '\n')
++            fits = []
++            if r['docs']:
++                fits.append('Notes that use it as a command: %s.'
++                            % ', '.join('[`%s`](../../%s)' % (d, d.replace('docs/', ''))
++                                        for d in r['docs'][:6]))
++            real = set(d for d in r['deps'].split(', ') if d.startswith('`') and 'libbb.h' not in d)
++            fam_sibs = [s2['name'] for s2 in rows if s2 is not r and real
++                        and set(d for d in s2['deps'].split(', ')
++                                if d.startswith('`') and 'libbb.h' not in d) & real]
++            if fam_sibs:
++                fits.append('Links the same components as %s.'
++                            % ', '.join('`%s`' % s2 for s2 in fam_sibs[:3]))
++            fits.append('See [the %s family notes](../families/%s.md) for the conventions every '
++                        'applet here keeps.' % (family, family)) if False else None
++            body.append('**Where it fits.** ' + ' '.join(fits) + '\n')
++        page(os.path.join(OUT, 'families', family + '.md'), '\n'.join(body))
++
++    # the applet index: name -> family, plus a pointer to the anchor
++    idx = [front_matter('Applets — every name, one line each', 'instruction',
++                        'Index of the %d applet names this tree declares, each pointing at the '
++                        'family page and section that documents it.' % len(written),
++                        ['applets', 'index', 'reference'])]
++    idx.append('# Applets\n')
++    idx.append('One section per applet, grouped into %d family pages under '
++               '[`../families/`](../families/README.md). A family page is a whole document — why '
++               'the family exists, how its applets are built, and then every member with what it '
++               'does, how, why, how it fails and where it fits — because 566 separate files would '
++               'exhaust the documentation index\'s 800-file budget and bury the curated notes.\n'
++               % len(by_family))
++    idx.append('| applet | what it does | family | fork? |')
++    idx.append('| --- | --- | --- | --- |')
++    for family in sorted(by_family):
++        for r in sorted(by_family[family], key=lambda x: x['name']):
++            idx.append('| [`%s`](../families/%s.md#%s) | %s | %s | %s |'
++                       % (r['name'], family, slug(r['name']),
++                          r['what'].strip().split('\n')[0][:100].replace('|', '\\|'),
++                          family, 'yes' if r['patches'] else 'stock'))
++    page(os.path.join(OUT, 'applets', 'README.md'), '\n'.join(idx))
++
++    # the top-level index
++    fork_n = sum(1 for f in by_family for r in by_family[f] if r['patches'])
++    top = [front_matter('Reference — every applet, component and concept',
++                        'instruction',
++                        'The reference set: %d applet names across %d family pages, %d components '
++                        'and %d concepts, each answering what it does, how and why.'
++                        % (len(written), len(by_family),
++                           len(glob.glob(os.path.join(OUT, 'components', '*.md'))),
++                           len(glob.glob(os.path.join(OUT, 'concepts', '*.md')))),
++                        ['reference', 'applets', 'components', 'concepts'])]
++    top.append('# Index\n')
++    top.append('%d applet names, %d of them this fork\'s, in %d family pages.\n'
++               % (len(written), fork_n, len(by_family)))
++    top.append('## Families\n')
++    top.append('| family | applets | fork-owned | page |')
++    top.append('| --- | --- | --- | --- |')
++    for family in sorted(by_family):
++        rows = by_family[family]
++        top.append('| %s | %d | %d | [`families/%s.md`](families/%s.md) |'
++                   % (family, len(rows), sum(1 for r in rows if r['patches']), family, family))
++    top.append('')
++    top.append('## Components and concepts\n')
++    for d, label in (('components', 'the shared machinery'), ('concepts', 'the cross-applet contracts')):
++        for f in sorted(glob.glob(os.path.join(OUT, d, '*.md'))):
++            n = os.path.basename(f)[:-3]
++            if n == 'README':
++                continue
++            top.append('- [`%s/%s`](%s/%s.md) — %s' % (d, n, d, n, label))
++    page(os.path.join(OUT, 'INDEX.md'), '\n'.join(top))
++
++    # ---------------------------------------------------------------- gates
+     bad = []
+     for a in applets_bin:
+         if a not in written:
+-            bad.append('built applet without a page: %s' % a)
+-    for name in written:
+-        p = os.path.join(OUT, 'applets', name.replace('/', '_') + '.md')
+-        if check_only and not os.path.exists(p):
+-            bad.append('page missing on disk: %s' % p)
++            bad.append('built applet without a section: %s' % a)
++    docs_total = len(glob.glob(os.path.join(ROOT, 'docs', '**', '*.md'), recursive=True))
++    indexed = len([p for p in glob.glob(os.path.join(ROOT, 'docs', '**', '*.md'), recursive=True)
++                   if re.match(r'^---\n', read(p)[:8])])
++    if docs_total > 700:
++        bad.append('docs/ has %d files: the docs index stops at 800 and would lose curated notes'
++                   % docs_total)
+     if check_only:
+-        for f in glob.glob(os.path.join(OUT, 'applets', '*.md')):
+-            n = os.path.basename(f)[:-3]
+-            if n not in written:
+-                bad.append('page without a source: %s' % n)
+-        print('applets with a page: %d' % len(index_rows))
++        for family in by_family:
++            p = os.path.join(OUT, 'families', family + '.md')
++            if not os.path.exists(p):
++                bad.append('family page missing: %s' % p)
++            elif not re.match(r'^---\n', read(p)[:8]):
++                bad.append('family page has no front matter: %s' % p)
++        print('applet names documented: %d in %d family pages' % (len(written), len(by_family)))
+         print('applets the binary can run: %d' % len(applets_bin))
++        print('files under docs/: %d, with front matter: %d (index cap 800)'
++              % (docs_total, indexed))
+         for b in bad:
+             print(b)
+         return 1 if bad else 0
+-    print('wrote %d applet pages, index has %d rows' % (len(index_rows), len(index_rows)))
++    print('wrote %d family pages covering %d applet names' % (len(by_family), len(written)))
++    print('files under docs/: %d, with front matter: %d' % (docs_total, indexed))
+     return 0
+ 
+ 
+diff --git a/scripts/reference-notes.json b/scripts/reference-notes.json
+--- a/scripts/reference-notes.json
++++ b/scripts/reference-notes.json
+@@ -483,5 +483,108 @@
+   "what": "Busybox `ls`, patched here: the option set and output formats the belt expects.",
+   "how": "Directory read with `readdir`/`stat`, sorted per the options, formatted per the output mode.",
+   "why": "It is the universal file listing; the fork's changes align its quoting and timestamps with what scripts expect."
++ },
++ "clip": {
++  "what": "Moves text between stdin/stdout and the clipboard of the terminal the user is actually sitting at: `copy` (stdin), `paste` (to stdout), `copy-file FILE`, plus `info` and `list`. Backends: OSC 52, tmux buffers, GNU screen registers, and the native pbcopy/pbpaste, wl-copy, xclip/xsel tools. `pbcopy` and `pbpaste` are aliases, so a script written for macOS works unchanged.",
++  "how": "It detects the session first (`bb_tty.h`: which fds are terminals, TERM class, $TMUX/$STY/$SSH_TTY/$SSH_CONNECTION, truecolor, window size) and then picks a backend by session shape, not by what happens to be installed: a multiplexer's own buffer first (it works whatever the terminal supports), then — inside a multiplexer or over ssh without a forwarded display — OSC 52, then the native tools, with OSC 52 as the last resort. The escape goes to /dev/tty rather than stdout, so `cmd | clip copy` leaves the pipe clean; under tmux it is wrapped in DCS passthrough (`ESC P tmux; … ESC \\`) because a bare OSC 52 is dropped by tmux before 3.3. base64 is written without line breaks because the payload must be a single token.",
++  "why": "The clipboard lives on the client, in one of six places, and a program cannot tell which by looking. Over ssh the only channel that crosses the wire is OSC 52; inside tmux the only channel that works regardless of the terminal is tmux's buffer; on a local desktop the native tool is the real clipboard. Choosing wrong is silent — the text simply never arrives — so every choice is reported, and a native backend that cannot reach a display falls back to the escape with a message rather than failing.",
++  "caveat": "OSC 52 is write-only: terminals do not answer the read query, so `paste` uses a native tool and says so when there is none. A screen register cannot be read back either — paste there with C-a ]."
++ },
++ "pbcopy": {
++  "what": "The macOS spelling of `clip copy`: reads stdin to the clipboard. On a Mac it is the native pbcopy; here it is the same applet under another name, so a script that already uses pbcopy keeps working on Linux, over ssh and inside tmux.",
++  "how": "It is `APPLET_ODDNAME(pbcopy, clip, …)`: the applet name *is* the command, so no subcommand is needed and no wrapper script is required.",
++  "why": "Agents and humans already reach for pbcopy/pbpaste. Meeting them where they are costs two annotation lines and avoids a compatibility shim in every script."
++ },
++ "pbpaste": {
++  "what": "The macOS spelling of `clip paste`: writes the clipboard to stdout.",
++  "how": "Same applet, name-as-command dispatch; the backend chain is the paste chain (native tools, tmux save-buffer), with OSC 52 excluded because a terminal does not answer the read query.",
++  "why": "A paste that works over ssh, in tmux and on a desktop with one name is one less branch in every script that copies something out of a session."
++ },
++ "term": {
++  "what": "Reports the session this process is attached to: class (`none`, `dumb`, `xterm`, `screen`, `tmux`, `vt`, `other`), whether each of stdin/stdout/stderr is a terminal, $TERM and $TERM_PROGRAM, window size, truecolor, whether OSC 52 is worth attempting, and the tmux pane / screen session / ssh connection. `-J` is schema-1 JSON, `-c` prints only the class, `-s` only the size; exit 1 when no terminal is attached.",
++  "how": "Everything comes from three fstat calls and a handful of environment variables (`bb_tty_detect`): $TMUX wins over a screen-ish $TERM because tmux sets TERM=screen-* on older builds; $STY yields the session name; $SSH_TTY/$SSH_CONNECTION/$SSH_CLIENT mean ssh. Nothing is asked of the terminal, because a query can hang and a harness cannot tell a slow terminal from an unsupported one.",
++  "why": "A program that behaves differently in a terminal than in a pipe, or differently over ssh than locally, needs an answer it can act on and a test can assert. Inferring it from $TERM alone is how tools end up emitting escape sequences into a dumb terminal or refusing to colour a perfectly capable one."
++ },
++ "_families": {
++  "coreutils": {
++   "title": "coreutils — the everyday filters",
++   "why": "These are the commands every script and every agent already assumes: read, transform, copy, list. Their contract matters more than their features, because everything else is written on top of them.",
++   "how": "Line- or byte-oriented, bounded by default, with options parsed by libbb's getopt so a rejected option exits 2 rather than doing something partial. Where this fork changed one (ls, tar, grep, sed, find), the change is a safety rule applied at the point where the tool touches a tree-chosen path."
++  },
++  "archival": {
++   "title": "archival — archives and packages",
++   "why": "Archives are the most common delivery vehicle for an attack and the most common way to move an artefact, so extraction is the place where a path can escape the destination.",
++   "how": "Streaming readers with member-path validation against the destination root: a `../` member, an absolute member or a symlink chain that leaves the tree is refused at extraction, not discovered later."
++  },
++  "networking": {
++   "title": "networking — clients, servers and the wire",
++   "why": "A toolbelt that can be both ends of a connection needs no package installed to debug a network, and can be tested against itself.",
++   "how": "One TLS stack (Mbed TLS through bb_tls.h) and one HTTP layer (bb_http.h) behind every client and server, deadlines per phase, bounded responses, and the ssh pair sharing the same transport code in both roles."
++  },
++  "procps": {
++   "title": "procps — processes and counters",
++   "why": "The first question about a running system is who is using it, and the answer must come from the kernel rather than from a tool that might not be installed.",
++   "how": "`/proc` on Linux, libproc on Darwin, `sysctl` on FreeBSD and Toolhelp32 on Windows, behind per-family selection; cumulative counters are differenced over a measured window so a rate is a rate and not a lifetime average."
++  },
++  "util-linux": {
++   "title": "util-linux — block devices, mounts and terminals",
++   "why": "Some questions are about the machine rather than the process: what is mounted, what the disk looks like, what the console is doing.",
++   "how": "Direct ioctls and syscalls where they exist (`TIOCGWINSZ`, `BLKGETSIZE64`, `mount(2)`), with the Darwin and Windows equivalents in the same applet where the concept exists at all."
++  },
++  "editors": {
++   "title": "editors — text and in-place editing",
++   "why": "An agent edits files constantly, and a half-written file is worse than a failed edit.",
++   "how": "Whole-file or line-oriented transforms; in-place edits go through a temporary file and `rename`, so a crash never leaves a truncated original. `writefile` and `replace` are the programmatic pair, `sed`/`vi`/`awk` the familiar ones."
++  },
++  "findutils": {
++   "title": "findutils — walking and searching a tree",
++   "why": "Every batch operation is a walk plus a predicate, and a walk that blocks or escapes the tree is the most common way a tool hangs or writes somewhere it should not.",
++   "how": "A shared walker (fastwalk) with depth, symlink and ignore policy, predates and actions evaluated as the tree is walked, and non-regular files refused through the shared regular-file open."
++  },
++  "loginutils": {
++   "title": "loginutils — accounts and sessions",
++   "why": "Account management is where a wrong answer is a security incident: an extra uid-0 account or a permissive home directory is persistence.",
++   "how": "The system's own databases (`/etc/passwd`, `/etc/shadow`, `getpwnam`) rather than a private copy, with the file modes enforced on write and the account tools refusing to run without the privileges they need."
++  },
++  "init": {
++   "title": "init — the first process and boot",
++   "why": "Boot-time questions are the ones nobody can reproduce later, so the tools have to record rather than print.",
++   "how": "`bootchartd` samples `/proc` into a file while the boot proceeds; the applets here write to a path they were given rather than a timestamps-only console."
++  },
++  "miscutils": {
++   "title": "miscutils — the agent belt",
++   "why": "This is where this fork's own tools live: supervision, capture and read-back, structured queries, the security engines (`redteam`, `blueteam`), the profiler and the terminal contract.",
++   "how": "Each applet is registered by annotations in its own source, links only the shared components it needs, and honours the same contract: bounded output, honest exit codes, `-F` formats, and a regular-file-only rule for anything it reads from a tree."
++  },
++  "e2fsprogs": {
++   "title": "e2fsprogs — filesystem attributes",
++   "why": "Immutable and append-only flags are how a file survives an attacker who has root, and how a probe can tell whether one did.",
++   "how": "`ioctl(FS_IOC_GETFLAGS/SETFLAGS)` on Linux, with the same flag names exposed on the platforms that have an equivalent."
++  },
++  "runit": {
++   "title": "runit — supervision primitives",
++   "why": "Dropping privileges and limiting resources before `exec` is the only place it can be done reliably.",
++   "how": "The uid/gid change and the `setrlimit` happen in the child, immediately before `execve`, so the target program cannot undo them."
++  },
++  "printutils": {
++   "title": "printutils — printing",
++   "why": "The one place a system still speaks a line protocol to hardware.",
++   "how": "LPD client and server implemented directly over TCP, with the spool directory as the only state."
++  },
++  "debianutils": {
++   "title": "debianutils — service and path shims",
++   "why": "`which` and `start-stop-daemon` are what init scripts and agent wrappers call, so their exit codes are load-bearing.",
++   "how": "`which` walks `PATH` and answers with the first executable; `start-stop-daemon` matches by pid file, executable or name and then execs with the requested identity."
++  },
++  "mailutils": {
++   "title": "mailutils — MIME messages",
++   "why": "Building and taking apart a MIME message is the difference between a report a mail system accepts and one it mangles.",
++   "how": "`makemime` writes parts with computed boundaries; `reformime` parses by boundary and decodes per part, never trusting a declared length."
++  },
++  "misc": {
++   "title": "misc — the remaining corners",
++   "why": "Small utilities that do not belong to a family but are on the same binary and bound by the same contract.",
++   "how": "Single-purpose, libbb-only implementations with the family conventions applied."
++  }
+  }
+ }

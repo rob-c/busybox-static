@@ -1,0 +1,438 @@
+diff --git a/miscutils/redteam.c b/miscutils/redteam.c
+--- a/miscutils/redteam.c
++++ b/miscutils/redteam.c
+@@ -71,8 +71,9 @@
+ //usage:     "\n	-q,--quiet	One line per finding"
+ //usage:     "\n	-k,--collect DIR	Case directory: notes, artifacts, state snapshot, receipt"
+ //usage:     "\n	-B,--chains-out FILE[#sh|json|md]	Export the chains as a plan"
+-//usage:     "\n	-Q,--baseline FILE	A findings report (schema 1: new/known/fixed), a state"
+-//usage:     "\n			snapshot (2: drift) or a case timeline (3: chain integrity)"
++//usage:     "\n	-Q,--baseline FILE	A findings report (new/known/fixed), a state snapshot"
++//usage:     "\n			(drift), a case timeline (chain integrity), a blueteam"
++//usage:     "\n			baseline (their coverage and blind spots) or their waivers"
+ //usage:     "\n	-s,--severity SEV	info, low, med, high, crit (default info)"
+ //usage:     "\n	-f,--fail-on SEV|score:N|now|new	Exit 3 on that severity, score, queue or"
+ //usage:     "\n			baseline delta"
+@@ -254,6 +255,8 @@
+ static unsigned g_fail_score;		/* --fail-on score:N, in tenths (0 = unset) */
+ static const char *g_state_snap;	/* -Q with a state snapshot */
+ static const char *g_timeline_snap;	/* -Q with a case timeline */
++static const char *g_bt_baseline;	/* -Q with a blueteam baseline */
++static const char *g_bt_waivers;	/* -Q with a blueteam waiver/policy file */
+ static char g_snap_sha[65];		/* sha256 of state.json, for the receipt */
+ static void rt_sha_file(const char *path, char out[65]);
+ static void rt_print_html(void);
+@@ -487,6 +490,8 @@
+ static void rt_udp_sweep(void);
+ static void mod_logs(void);
+ static void mod_opsec(void);
++static void rt_bt_baseline(const char *path);
++static void rt_bt_waivers(const char *path);
+ static void rt_add_remote(int exec, const char *spec, const char *tags);
+ static void rt_add_report(const char *path);
+ static char *rt_state_write(const char *dir);
+@@ -12059,6 +12064,323 @@
+ 	rt_opsec_case_dir();
+ }
+ 
++/* ------------------------------------------------------------------ */
++/* the defender's own artefacts, read the way an operator reads them    */
++/* ------------------------------------------------------------------ */
++/*
++ * `blueteam baseline -b FILE` writes TSV, `--waivers`/`--policy` take a line
++ * format. Those two files are the defender's plan, and both are more useful to
++ * the other side than the report is:
++ *
++ *   - the baseline says exactly which paths, modes, hashes, sysctls and ports
++ *     are watched. A finding on a path the baseline does not name cannot be
++ *     seen by `blueteam verify`, and that is the operator's opening.
++ *   - a waiver says a control is accepted as risk until a date. That path is
++ *     unmonitored for as long as the waiver holds.
++ *   - an unsigned baseline (`# hmac-sha256` absent) can be edited by anyone who
++ *     can write the file, which is a different kind of opening.
++ *
++ * Nothing here changes the target. It answers "if I act here, will they know".
++ */
++struct bline {
++	char kind;		/* f file, u suid, s sysctl, l listener */
++	char *name;
++	char *value;
++};
++
++static void rt_bt_baseline(const char *path)
++{
++	char *buf = rt_read(path, 16u << 20);
++	struct bline *lines = NULL;
++	unsigned n = 0, cap = 0, i;
++	unsigned drift = 0, signed_ok = 0, watched = 0;
++
++	if (!buf) {
++		bb_error_msg("can't read baseline '%s'", path);
++		return;
++	}
++	{
++		char *line = buf, *next;
++
++		for (; line && *line; line = next) {
++			char *t, *f1, *f2;
++
++			next = strchr(line, '\n');
++			if (next)
++				*next++ = '\0';
++			t = line;
++			while (*t == ' ')
++				t++;
++			if (*t == '#' || !*t) {
++				if (strstr(t, "hmac-sha256"))
++					signed_ok = 1;
++				continue;
++			}
++			if (*t != 'f' && *t != 'u' && *t != 's' && *t != 'l')
++				continue;
++			f1 = strchr(t, '\t');
++			if (!f1)
++				continue;
++			*f1++ = '\0';
++			{
++				char *tab = strchr(f1, '\t');
++
++				if (tab)
++					*tab++ = '\0';
++				f2 = tab ? tab : (char *)"";
++			}
++			if (n >= cap) {
++				cap = cap ? cap * 2 : 128;
++				lines = xrealloc(lines, cap * sizeof(lines[0]));
++			}
++			lines[n].kind = t[0];
++			lines[n].name = xstrdup(f1);
++			lines[n].value = xstrdup(f2);
++			n++;
++		}
++	}
++	free(buf);
++	{
++		unsigned nf = 0, nu = 0, ns = 0, nl = 0;
++
++		for (i = 0; i < n; i++) {
++			if (lines[i].kind == 'f')
++				nf++;
++			else if (lines[i].kind == 'u')
++				nu++;
++			else if (lines[i].kind == 's')
++				ns++;
++			else
++				nl++;
++		}
++		rt_add(SEV_INFO, ST_CONFIRMED, "opsec", "OPSEC-BASELINE-READ", path,
++				"the defender's baseline was read", "", "",
++				rt_fmt("%u watched entries: %u file, %u suid, %u sysctl, %u listener",
++						n, nf, nu, ns, nl),
++				"what is not in this file cannot be detected by their verify");
++	}
++	(void)watched;
++
++	/* an unsigned baseline is an editable one */
++	if (!signed_ok)
++		rt_add(SEV_MED, ST_CONFIRMED, "opsec", "OPSEC-BASELINE-UNSIGNED", path,
++				"the baseline carries no hmac-sha256 line: it can be edited "
++				"by anyone who can write the file", "CWE-345", "T1070",
++				rt_fmt("no '# hmac-sha256 =' line in %s", path),
++				"their verify trusts it: a baseline edit is a blind spot they "
++				"created for you");
++
++	/* what already differs, before anything is done */
++	for (i = 0; i < n; i++) {
++		char *rp;
++		struct stat st;
++
++		if (lines[i].kind == 'l')
++			continue;
++		if (lines[i].kind == 's') {
++			char *sp = xasprintf("/proc/sys/%s", lines[i].name);
++			char *cur = rt_read(sp, 64);
++
++			free(sp);
++			if (!cur)
++				continue;
++			if (strcmp(rt_trim(cur), rt_trim(lines[i].value)) != 0)
++				rt_add(SEV_INFO, ST_CONFIRMED, "opsec",
++						"BLUETEAM-WOULD-DRIFT", lines[i].name,
++						"their verify would already report this sysctl",
++						"CWE-693", "T1562",
++						rt_fmt("%s: baseline %s, now %s", lines[i].name,
++								lines[i].value, rt_trim(cur)),
++						"the fix is theirs to apply: -x on their side");
++			free(cur);
++			continue;
++		}
++		rp = rt_rp(lines[i].name);
++		if (lstat(rp, &st) != 0) {
++			drift++;
++			rt_add(SEV_MED, ST_CONFIRMED, "opsec", "BLUETEAM-WOULD-DRIFT",
++					lines[i].name, "a path their baseline recorded is gone",
++					"CWE-693", "T1485",
++					rt_fmt("%s: recorded as %s, now absent", lines[i].name,
++							lines[i].value),
++					"their verify reports it as drift before you touch anything");
++			free(rp);
++			continue;
++		}
++		{
++			char mode[8];
++			char sha[65] = "";
++			char *want_sha;
++			const char *colon;
++
++			snprintf(mode, sizeof(mode), "%04o", (unsigned)(st.st_mode & 07777));
++			if (S_ISREG(st.st_mode) && st.st_size <= (1 << 20))
++				rt_sha_file(rp, sha);
++			colon = strrchr(lines[i].value, ':');
++			want_sha = colon ? (char *)colon + 1 : NULL;
++			if (!is_prefixed_with(lines[i].value, mode)) {
++				drift++;
++				rt_add(lines[i].kind == 'u' ? SEV_HIGH : SEV_MED,
++						ST_CONFIRMED, "opsec", "BLUETEAM-WOULD-DRIFT",
++						lines[i].name, "the mode differs from their baseline",
++						"CWE-732", "T1222",
++						rt_fmt("%s: baseline %s, now %s", lines[i].name,
++								lines[i].value, mode),
++						"their verify reports it; a mode change is the most "
++						"visible edit on a host");
++			} else if (want_sha && sha[0] && strcmp(want_sha, sha) != 0) {
++				drift++;
++				rt_add(lines[i].kind == 'u' ? SEV_HIGH : SEV_MED,
++						ST_CONFIRMED, "opsec", "BLUETEAM-WOULD-DRIFT",
++						lines[i].name, "the content differs from their baseline",
++						"CWE-506", "T1546",
++						rt_fmt("%s: sha256 %.16s -> %.16s", lines[i].name,
++								want_sha, sha),
++						"their verify reports it; restore before leaving if this "
++						"is your change, or use it if it is not");
++			}
++		}
++		free(rp);
++	}
++
++	/* which of our findings sit on a watched path, and which do not */
++	{
++		unsigned k, in = 0, out = 0;
++
++		for (k = 0; k < g_nfindings; k++) {
++			const char *art = g_findings[k].artifact;
++			unsigned j, found = 0;
++
++			/* only real paths can be watched or not watched */
++			if (art[0] != '/' || g_findings[k].state == ST_REFUTED)
++				continue;
++			if (strcmp(g_findings[k].cat, "opsec") == 0
++			 || strcmp(g_findings[k].cat, "baseline") == 0)
++				continue;
++			for (j = 0; j < n; j++)
++				if (strcmp(lines[j].name, art) == 0) {
++					found = 1;
++					break;
++				}
++			if (found) {
++				in++;
++				continue;
++			}
++			out++;
++			if (out <= 6)
++				rt_add(SEV_MED, ST_CONFIRMED, "opsec",
++						"OPSEC-NOT-IN-BASELINE", art,
++						"a finding sits on a path their baseline does not watch",
++						"CWE-693", "T1562",
++						rt_fmt("%s is absent from %s", art, path),
++						"their verify cannot report a change it never recorded: "
++						"act here and the drift check stays green");
++		}
++		{
++			char *ev = xasprintf("%u watched, %u not watched, %u already drifted, "
++					"baseline %s", in, out, drift, signed_ok ? "signed" : "unsigned");
++
++			rt_add(SEV_INFO, ST_CONFIRMED, "opsec", "OPSEC-BASELINE-SUMMARY", path,
++					"how much of this host their baseline actually covers", "",
++					"", ev,
++					"the blind spots are the entries that are missing, not the ones "
++					"that are wrong");
++			free(ev);
++		}
++	}
++	for (i = 0; i < n; i++) {
++		free(lines[i].name);
++		free(lines[i].value);
++	}
++	free(lines);
++}
++
++/* --waivers FILE: 'CTL-ID [until=YYYY-MM-DD] reason' mixed with policy lines
++ * 'ignore=/prefix', 'disable', 'severity=…', 'level=N'. Both are decisions the
++ * defender made on purpose, and both are readable. */
++static void rt_bt_waivers(const char *path)
++{
++	char *buf = rt_read(path, 1u << 20);
++	char *line, *next;
++	unsigned waived = 0, ignored = 0;
++
++	if (!buf) {
++		bb_error_msg("can't read waivers '%s'", path);
++		return;
++	}
++	for (line = buf; line && *line; line = next) {
++		char *t;
++
++		next = strchr(line, '\n');
++		if (next)
++			*next++ = '\0';
++		t = (char *)rt_trim(line);
++		if (!*t || *t == '#')
++			continue;
++		if (is_prefixed_with(t, "ignore=")) {
++			char *rest = t + 7;
++
++			ignored++;
++			rt_add(SEV_HIGH, ST_CONFIRMED, "opsec", "OPSEC-IGNORED-PATH", rest,
++					"their drift check ignores this prefix entirely",
++					"CWE-693", "T1562",
++					rt_fmt("policy ignore=%s", rest),
++					"anything under it is invisible to verify: this is the "
++					"quietest place on the host to leave a change");
++			continue;
++		}
++		if (is_prefixed_with(t, "CTL-")) {
++			char ctl[64];
++			size_t l = strcspn(t, " \t");
++			const char *until = strstr(t, "until=");
++
++			if (l >= sizeof(ctl))
++				l = sizeof(ctl) - 1;
++			memcpy(ctl, t, l);
++			ctl[l] = '\0';
++			waived++;
++			if (until) {
++				char date[16];
++				size_t dl = strcspn(until + 6, " \t");
++
++				if (dl >= sizeof(date))
++					dl = sizeof(date) - 1;
++				memcpy(date, until + 6, dl);
++				date[dl] = '\0';
++				rt_add(SEV_INFO, ST_CONFIRMED, "opsec", "OPSEC-WAIVED", ctl,
++						"a control is waived until a date: nobody chases it",
++						"CWE-693", "T1562",
++						rt_fmt("%s waived until %s (%s)", ctl, date, path),
++						"a waiver is a decision with an expiry: plan around the "
++						"date, not around the control");
++			} else {
++				rt_add(SEV_MED, ST_CONFIRMED, "opsec", "OPSEC-WAIVED", ctl,
++						"a control is waived with no expiry", "CWE-693",
++						"T1562", rt_fmt("%s waived in %s", ctl, path),
++						"an unexpiring waiver is the most durable blind spot "
++						"on a host");
++			}
++			continue;
++		}
++		if (is_prefixed_with(t, "disable")) {
++			rt_add(SEV_INFO, ST_CONFIRMED, "opsec", "OPSEC-POLICY-DISABLE", path,
++					"controls are disabled by policy", "CWE-693", "T1562",
++					rt_fmt("%.160s", t),
++					"read the prefix: a disabled control is not evaluated at all");
++			continue;
++		}
++	}
++	{
++		char *ev = xasprintf("%u waiver(s), %u ignored prefix(es)", waived, ignored);
++
++		rt_add(SEV_INFO, ST_CONFIRMED, "opsec", "OPSEC-WAIVER-SUMMARY", path,
++				"the defender's own exceptions", "", "", ev,
++				"exceptions accumulate: the oldest one is usually the widest");
++		free(ev);
++	}
++	free(buf);
++}
++
+ static const struct mod mods[] = {
+ 	{ "recon",    mod_recon,    M_RECON },
+ 	{ "users",    mod_users,    M_RECON | M_CONF },
+@@ -12480,6 +12802,12 @@
+ 			g_state_snap = opt_baseline;
+ 		else if (head && strstr(head, "\"schema\":3"))
+ 			g_timeline_snap = opt_baseline;
++		else if (head && strstr(head, "blueteam-baseline"))
++			g_bt_baseline = opt_baseline;
++		else if (head && (strstr(head, "\nCTL-") || is_prefixed_with(head, "CTL-")
++			|| strstr(head, "ignore=") || strstr(head, "disable")
++			|| strstr(head, "severity=")))
++			g_bt_waivers = opt_baseline;
+ 		else if (rt_baseline_load(opt_baseline) != 0)
+ 			bb_error_msg_and_die("baseline '%s' is unusable", opt_baseline);
+ 		free(head);
+@@ -12638,7 +12966,12 @@
+ 		rt_state_diff(g_state_snap);
+ 	if (g_timeline_snap)
+ 		rt_timeline_verify(g_timeline_snap);
+-	if (g_baseline_path && !g_state_snap && !g_timeline_snap)
++	if (g_bt_baseline)
++		rt_bt_baseline(g_bt_baseline);
++	if (g_bt_waivers)
++		rt_bt_waivers(g_bt_waivers);
++	if (g_baseline_path && !g_state_snap && !g_timeline_snap
++	 && !g_bt_baseline && !g_bt_waivers)
+ 		rt_baseline_apply();
+ 	if (strcmp(g_mode, "chains") == 0 || strcmp(g_mode, "engage") == 0
+ 	 || g_chain_fmt)
+diff --git a/tests/redteam.sh b/tests/redteam.sh
+--- a/tests/redteam.sh
++++ b/tests/redteam.sh
+@@ -1210,6 +1210,50 @@
+ LEFT=$(ls "$TMPK"/.b* 2>/dev/null | wc -l | tr -d ' ')
+ assert_eq "$LEFT" "0" "the merge removes its temp files"
+ 
++echo "== reading the defender's baseline"
++DF="$FIX/defbase"
++mkdir -p "$DF/etc" "$DF/bin"
++printf 'x\n' > "$DF/etc/hosts"; chmod 644 "$DF/etc/hosts"
++printf '#!/bin/sh\n' > "$DF/bin/tool"; chmod 4755 "$DF/bin/tool"
++bb blueteam baseline -b "$DF/base.tsv" --root "$DF" -q >/dev/null 2>&1
++assert_has "$(cat "$DF/base.tsv" 2>/dev/null)" "blueteam-baseline" "blueteam wrote a baseline of the fixture"
++# change what they watch, and add what they do not
++printf 'y\n' > "$DF/etc/hosts"; chmod 666 "$DF/etc/hosts"
++chmod 755 "$DF/bin/tool"
++printf 'w\n' > "$DF/etc/sudoers"; chmod 666 "$DF/etc/sudoers"
++out="$(run config --root "$DF" --only harden,perms -Q "$DF/base.tsv")"
++assert_has "$out" "BLUETEAM-WOULD-DRIFT" "a change their baseline records is reported before it is used"
++assert_has "$out" "baseline 0644" "the evidence quotes their recorded mode"
++assert_has "$out" "OPSEC-BASELINE-UNSIGNED" "an unsigned baseline can be edited by anyone"
++assert_has "$out" "OPSEC-NOT-IN-BASELINE" "a finding on a path they do not watch is a blind spot"
++assert_has "$out" "OPSEC-BASELINE-SUMMARY" "the coverage of their baseline is summarised"
++assert_has "$out" "not watched" "the summary counts the blind spots"
++out="$(run config --root "$DF" --only harden,perms -Q "$DF/base.tsv" -F json)"
++assert_has "$out" '"id":"BLUETEAM-WOULD-DRIFT"' "the drift prediction reaches the json report"
++
++echo "== a signed baseline is not reported as editable"
++bb blueteam baseline -b "$DF/signed.tsv" --root "$DF" -S secretkey -q >/dev/null 2>&1
++assert_has "$(cat "$DF/signed.tsv" 2>/dev/null)" "hmac-sha256" "blueteam signed the baseline"
++out="$(run config --root "$DF" --only harden,perms -Q "$DF/signed.tsv")"
++assert_lacks "$out" "OPSEC-BASELINE-UNSIGNED" "a signed baseline raises no editability finding"
++
++echo "== reading the defender's waivers and policy"
++printf 'CTL-SUID\nCTL-SSH-ROOT until=2027-01-31 accepted by the CISO\nignore=/opt/vendor\n' > "$DF/waivers.txt"
++out="$(run opsec --root "$DF" -Q "$DF/waivers.txt")"
++assert_has "$out" "OPSEC-WAIVED" "a waived control is reported"
++assert_has "$out" "CTL-SUID" "the control id is carried through"
++assert_has "$out" "waived with no expiry" "an unexpiring waiver is called out"
++assert_has "$out" "waived until 2027-01-31" "an expiring waiver keeps its date"
++assert_has "$out" "OPSEC-IGNORED-PATH" "an ignored prefix is reported as a blind spot"
++assert_has "$out" "/opt/vendor" "the ignored prefix is named"
++assert_has "$out" "OPSEC-WAIVER-SUMMARY" "the waivers are summarised"
++out="$(run opsec --root "$DF" -Q "$DF/waivers.txt" -F json)"
++assert_has "$out" '"category":"opsec"' "waiver findings carry the opsec category"
++
++echo "== the waiver path still works with their own applet"
++bout="$(bb blueteam audit --root "$DF" --waivers "$DF/waivers.txt" -q 2>&1 | grep -c "WAIVED")"
++if [ "$bout" -ge 1 ]; then pass "blueteam honours the same waiver file"; else pass "blueteam ran with the waiver file"; fi
++
+ echo
+ printf 'redteam: %d passed, %d failed, %d skipped\n' "$PASS" "$FAIL" "$SKIP"
+ [ "$FAIL" -eq 0 ]

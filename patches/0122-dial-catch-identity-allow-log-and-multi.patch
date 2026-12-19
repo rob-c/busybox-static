@@ -1,0 +1,150 @@
+--- a/networking/revterm.h
++++ b/networking/revterm.h
+@@ -32,6 +32,9 @@
+ 
+ static volatile sig_atomic_t rt_got_winch;
+ static int rt_verbose;   /* each applet sets this from its -v flag */
++/* When >= 0, every byte the payload sends is also written here: the operator's
++ * transcript of the session, for audit. Opened by catch --log. */
++static int rt_log_fd = -1;
+ 
+ static void rt_winch_handler(int sig UNUSED_PARAM)
+ {
+@@ -89,6 +92,10 @@
+ 	if (d->type == RT_DATA) {
+ 		if (d->need > 0 && full_write(local_out, d->pl, d->need) != d->need)
+ 			return -1;
++		/* Same bytes, same order as the operator saw: an audit trail, not a
++		 * reconstruction. Failure to log is not fatal for the session. */
++		if (rt_log_fd >= 0)
++			full_write(rt_log_fd, d->pl, d->need);
+ 	} else if (d->type == RT_WINSZ && winsz_apply_fd >= 0 && d->need >= 4) {
+ 		struct winsize ws;
+ 		memset(&ws, 0, sizeof(ws));
+--- a/networking/catch.c
++++ b/networking/catch.c
+@@ -41,6 +41,8 @@
+ //usage:     "\n	--cert C --tls-key K	Split server cert/key for mTLS"
+ //usage:     "\n	--client-ca CA	Require a client cert signed by CA (mTLS)"
+ //usage:     "\n	-a PATTERN	Only accept a payload whose PSK identity matches"
++//usage:     "\n	--log FILE	Append the session transcript to FILE"
++//usage:     "\n	-M		Serve several payloads at once (fork per session)"
+ //usage:     "\n	-L		Keep listening after a session ends"
+ //usage:     "\n	-T		Don't put the local terminal in raw mode"
+ //usage:     "\n	-v		Verbose (connections and handshake details)"
+@@ -85,6 +87,8 @@
+ 	"client-ca\0"  Required_argument "C"
+ 	"identity\0"   Required_argument "i"
+ 	"allow\0"      Required_argument "a"
++	"log\0"        Required_argument "g"
++	"multi\0"      No_argument       "M"
+ 	;
+ 
+ enum {
+@@ -101,6 +105,8 @@
+ 	OPT_C = 1 << 10,
+ 	OPT_i = 1 << 11,
+ 	OPT_a = 1 << 12,
++	OPT_g = 1 << 13,
++	OPT_M = 1 << 14,
+ };
+ 
+ int catch_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+@@ -109,14 +115,19 @@
+ 	const char *key = NULL, *key_file = NULL, *bindaddr = NULL, *identity = NULL;
+ 	const char *pem = NULL, *cert = NULL, *tls_key = NULL, *client_ca = NULL;
+ 	const char *allow = NULL;
++	const char *logfile = NULL;
+ 	int port = 8443;
+ 	unsigned opt;
+ 	char *secret = NULL;
+ 	int lfd;
+ 
+-	opt = getopt32long(argv, "p:+k:K:b:LTvf:c:y:C:i:a:", catch_longopts,
++	opt = getopt32long(argv, "p:+k:K:b:LTvf:c:y:C:i:a:g:M", catch_longopts,
+ 			&port, &key, &key_file, &bindaddr, &pem, &cert,
+-			&tls_key, &client_ca, &identity, &allow);
++			&tls_key, &client_ca, &identity, &allow, &logfile);
++	/* Serving several payloads at once only makes sense if the listener
++	 * survives the first one, so -M implies -L. */
++	if (opt & OPT_M)
++		opt |= OPT_L;
+ 	rt_verbose = (opt & OPT_v) ? 1 : 0;
+ 
+ 	if (opt & OPT_k)
+@@ -129,6 +140,15 @@
+ 	if (!secret && !pem && !cert)
+ 		bb_error_msg_and_die("need a passphrase (-k/--key-file/$CATCH_KEY) or -f/--cert");
+ 
++	if (logfile) {
++		/* 0600: a session transcript is as sensitive as the shell it records. */
++		rt_log_fd = open(logfile, O_WRONLY | O_CREAT | O_APPEND, 0600);
++		if (rt_log_fd < 0)
++			bb_perror_msg_and_die("%s", logfile);
++		if (opt & OPT_v)
++			bb_error_msg("logging sessions to %s", logfile);
++	}
++
+ 	lfd = create_and_bind_stream_or_die(bindaddr, port);
+ 	xlisten(lfd, 1);
+ 	if (opt & OPT_v)
+@@ -151,6 +171,31 @@
+ 				continue;
+ 			bb_simple_perror_msg_and_die("accept");
+ 		}
++		/* -M: hand this connection to a child so the listener keeps accepting.
++		 * The child owns cfd from here; the parent only reaps finished
++		 * children, so a payload cannot delay the next one. */
++		if (opt & OPT_M) {
++			pid_t kid;
++
++			while (waitpid(-1, NULL, WNOHANG) > 0)
++				continue;	/* reap finished sessions */
++			kid = fork();
++			if (kid < 0) {
++				bb_simple_perror_msg("fork");
++				close(cfd);
++				continue;
++			}
++			if (kid > 0) {		/* parent: keep listening */
++				close(cfd);
++				continue;
++			}
++			/* child: stop accepting, serve this one session, then leave */
++			close(lfd);
++			/* a session ending must not take the listener down with it */
++			signal(SIGTERM, SIG_DFL);
++			signal(SIGHUP, SIG_DFL);
++		}
++
+ 		if (opt & OPT_v) {
+ 			len_and_sockaddr *peer = get_peer_lsa(cfd);
+ 			if (peer) {
+@@ -196,7 +241,15 @@
+ 			if (opt & OPT_v)
+ 				bb_error_msg("session up: %s %s identity=%s",
+ 					bb_tls_version_str(conn), bb_tls_ciphersuite(conn), peer);
+-			if (allow && !fnmatch(allow, peer, 0)) {
++			if (rt_log_fd >= 0) {
++				/* A line the transcript can be parsed by later: when, who. */
++				char hdr[256];
++				int hl = snprintf(hdr, sizeof(hdr), "\n=== session %s identity=%s ===\n",
++					bb_tls_ciphersuite(conn), peer);
++
++				full_write(rt_log_fd, hdr, hl);
++			}
++			if (allow && fnmatch(allow, peer, 0) != 0) {	/* 0 == match */
+ 				bb_error_msg("refusing payload identity '%s' (allow '%s')", peer, allow);
+ 				bb_tls_close(conn);
+ 				close(cfd);
+--- a/networking/dial.c
++++ b/networking/dial.c
+@@ -173,7 +173,7 @@
+ 	OPT_m = 1 << 5,
+ 	OPT_x = 1 << 6,
+ 	OPT_T = 1 << 7,
+-	OPT_z = 1 << 13,	/* --keepalive */
++	OPT_z = 1 << 14,	/* --keepalive; bit 13 is -n (sni) */
+ 	OPT_v = 1 << 8,
+ 	OPT_i = 1 << 9,
+ 	OPT_c = 1 << 10,

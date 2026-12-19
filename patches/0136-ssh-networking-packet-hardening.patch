@@ -1,0 +1,1337 @@
+--- a/networking/ssh.c
++++ b/networking/ssh.c
+@@ -218,9 +218,12 @@
+ static smallint in_rekey;
+ static const char *kex_host;
+ static int kex_port;
+-static unsigned char hk_first[1024];
++static unsigned char hk_first[2048];
+ static unsigned hk_first_len;
+ static smallint hk_pinned;	/* the host key was recorded on the first exchange */
++static unsigned char tx_pkt_buf[4 + PKTMAX + 64];
++static unsigned char rx_pkt_buf[4 + PKTMAX + 64];
++static const unsigned char aead_zeros[64 + PKTMAX];
+ /* RFC 4253 7.3: each direction switches when *its* NEWKEYS is sent or received,
+  * so outbound is encrypted from our NEWKEYS and inbound only after the peer's. */
+ static smallint enc_out, enc_in;
+@@ -420,13 +423,29 @@
+ 	mbedtls_chacha20_crypt(key, nonce, ctr, len, in, out);
+ }
+ 
++static void sanitize_peer_str(char *out, size_t outsz,
++		const unsigned char *in, size_t inlen)
++{
++	size_t i, o = 0;
++
++	if (!outsz) return;
++	for (i = 0; i < inlen && o + 1 < outsz; i++) {
++		unsigned char c = in[i];
++		out[o++] = (c >= 0x20 && c < 0x7f) ? (char)c : '?';
++	}
++	out[o] = '\0';
++}
++
+ /* Keystream bytes 0..31 are the poly1305 key; payload uses byte 32 onward. */
+ static void aead_seal(const struct dkeys *k, uint32_t seq, unsigned char *pkt, unsigned plen)
+ {
+-	unsigned char zeros[64 + PKTMAX], ks[64 + PKTMAX], tag[16];
++	static unsigned char ks[64 + PKTMAX];
++	unsigned char tag[16];
+ 	mbedtls_poly1305_context pc;
+ 	unsigned i;
+ 
++	if (plen > PKTMAX)
++		die("packet too large (%u)", plen);
+ 	/* The payload keystream starts at byte 64, not 32: the reference
+ 	 * implementations spend a whole 64-byte block on the Poly1305 key (they
+ 	 * read a zero block and keep its first 32 bytes), and only then encrypt the
+@@ -434,8 +453,7 @@
+ 	 * separate header key -- while every payload byte is wrong and the tag
+ 	 * never verifies. Measured against asyncssh's ChachaCipher._poly1305_key,
+ 	 * which does stream.update(_ZERO_BLOCK)[:32] with _ZERO_BLOCK = 64 bytes. */
+-	memset(zeros, 0, 64 + plen);
+-	chacha(seq, k->kmain, 0, zeros, ks, 64 + plen);
++	chacha(seq, k->kmain, 0, aead_zeros, ks, 64 + plen);
+ 	chacha(seq, k->klen, 0, pkt, pkt, 4);
+ 	for (i = 0; i < plen; i++)
+ 		pkt[4 + i] ^= ks[64 + i];
+@@ -444,18 +462,22 @@
+ 	mbedtls_poly1305_update(&pc, pkt, 4 + plen);
+ 	mbedtls_poly1305_finish(&pc, tag);
+ 	mbedtls_poly1305_free(&pc);
++	mbedtls_platform_zeroize(ks, 64 + plen);
+ 	memcpy(pkt + 4 + plen, tag, 16);
+ }
+ 
+ static void aead_open(const struct dkeys *k, uint32_t seq, unsigned char *pkt, unsigned clen)
+ {
+-	unsigned char zeros[64 + PKTMAX], ks[64 + PKTMAX], tag[16];
++	static unsigned char ks[64 + PKTMAX];
++	unsigned char tag[16];
+ 	mbedtls_poly1305_context pc;
+-	unsigned plen = clen - 16, i;
++	unsigned plen, i;
+ 
++	if (clen < 16 || clen - 16 > PKTMAX)
++		die("bad ciphertext length %u", clen);
++	plen = clen - 16;
+ 	/* Same 64-byte block for the Poly1305 key as aead_seal(); see the note there. */
+-	memset(zeros, 0, 64 + plen);
+-	chacha(seq, k->kmain, 0, zeros, ks, 64 + plen);
++	chacha(seq, k->kmain, 0, aead_zeros, ks, 64 + plen);
+ 	mbedtls_poly1305_init(&pc);
+ 	mbedtls_poly1305_starts(&pc, ks);
+ 	mbedtls_poly1305_update(&pc, pkt, 4 + plen);
+@@ -464,11 +486,14 @@
+ 	/* constant-time: a byte-at-a-time memcmp leaks how much of the tag matched,
+ 	 * which is the classic MAC-forgery oracle when it is measurable over a
+ 	 * network. mbedtls_ct_memcmp runs in time independent of the data. */
+-	if (mbedtls_ct_memcmp(tag, pkt + 4 + plen, 16) != 0)
++	if (mbedtls_ct_memcmp(tag, pkt + 4 + plen, 16) != 0) {
++		mbedtls_platform_zeroize(ks, 64 + plen);
+ 		die("packet authentication failed (wrong key or corrupt stream)");
++	}
+ 	chacha(seq, k->klen, 0, pkt, pkt, 4);
+ 	for (i = 0; i < plen; i++)
+ 		pkt[4 + i] ^= ks[64 + i];
++	mbedtls_platform_zeroize(ks, 64 + plen);
+ }
+ 
+ /* aes256-gcm@openssh.com (RFC 5647 framing as OpenSSH uses it): the 4-byte
+@@ -565,8 +590,8 @@
+ 
+ static void pkt_send(const unsigned char *payload, unsigned len)
+ {
+-	static unsigned char buf[4 + PKTMAX + 64];
+-	unsigned pad, body, i;
++	unsigned char *buf = tx_pkt_buf;
++	unsigned pad, body;
+ 
+ 	/* Block size and whether the 4-byte length joins the padding alignment:
+ 	 *   chacha20-poly1305  block 8,  length excluded (it is AEAD AAD)
+@@ -579,6 +604,9 @@
+ 	int excl = enc_out && (cipher == CIPH_CHACHA || cipher == CIPH_GCM
+ 			|| (cipher_is_ctr() && mac_etm));
+ 
++	if (len == 0 || len > PKTMAX - 32) die("packet too large (%u)", len);
++	if (enc_out && seq_out == 0xffffffffU)
++		die("outbound sequence limit reached without rekey");
+ 	if (enc_out)
+ 		pad = excl ? blk - ((1 + len) % blk) : blk - ((4 + 1 + len) % blk);
+ 	else
+@@ -589,8 +617,9 @@
+ 	buf[0] = body >> 24; buf[1] = body >> 16; buf[2] = body >> 8; buf[3] = body;
+ 	buf[4] = pad;
+ 	memcpy(buf + 5, payload, len);
+-	for (i = 0; i < pad; i++)
+-		buf[5 + len + i] = (unsigned char)(0x5a ^ len ^ i);
++	/* RFC 4253 6: random padding bytes */
++	if (psa_generate_random(buf + 5 + len, pad) != PSA_SUCCESS)
++		die("CSPRNG failed generating packet padding");
+ 	if (enc_out)
+ 		bytes_since_kex += (unsigned long long)body;	/* drives the rekey */
+ 	if (!enc_out) {
+@@ -709,9 +738,13 @@
+ 				rekey_status = (int)rb_u32(&r);
+ 			} else if (n == 11 && memcmp(d, "exit-signal", 11) == 0) {
+ 				unsigned sn;
+-				const unsigned char *sig = rb_str(&r, &sn);
+-				int num = signal_number((const char *)sig, sn);
++				const unsigned char *sig;
++				int num;
+ 
++				rb_u8(&r);		/* want_reply (RFC 4254 5.4) */
++				sig = rb_str(&r, &sn);
++				num = signal_number((const char *)sig, sn);
++
+ 				rekey_status = num > 0 ? 128 + num : 255;
+ 			}
+ 		}
+@@ -728,14 +761,48 @@
+ 		/* anything else is answered once the transport is whole again */
+ 		TR("deferring message %u across the rekey", m[0]);
+ 		break;
++	}
++}
++
++static void process_server_kexinit(unsigned char *m, unsigned len, int pre_kex_pkts);
++
++static void flush_rekey_window(void)
++{
++	if (rekey_win_owed) {
++		/* the exchange is over: now the credit can be returned */
++		struct wb w = { 0 };
++
++		wb_u8(&w, MSG_CHANNEL_WINDOW);
++		wb_u32(&w, rekey_chan);
++		wb_u32(&w, (unsigned)rekey_win_owed);
++		pkt_send(w.p, w.len);
++		free(w.p);
++		rekey_win_owed = 0;
+ 	}
+ }
+ 
++static void handle_server_rekey(unsigned char *m, unsigned len)
++{
++	if (in_rekey || !kex_done_once || !proto_up)
++		return;
++	in_rekey = 1;
++	TR("server-initiated rekey");
++	bytes_since_kex = 0;
++	process_server_kexinit(m, len, 0);
++	send_kexinit();
++	do_kex(kex_host, kex_port);
++	kex_start_ms = monotonic_ms();
++	in_rekey = 0;
++	flush_rekey_window();
++	TR("server-initiated rekey complete");
++}
++
+ static void maybe_rekey(void)
+ {
+ 	if (in_rekey || !kex_done_once || !proto_up)
+ 		return;
+ 	if (bytes_since_kex < rekey_bytes
++	 && seq_out < (1U << 30) && seq_in < (1U << 30)
+ 	 && (rekey_secs == 0
+ 	     || monotonic_ms() - kex_start_ms < (unsigned long long)rekey_secs * 1000))
+ 		return;
+@@ -747,26 +814,19 @@
+ 	do_kex(kex_host, kex_port);
+ 	kex_start_ms = monotonic_ms();
+ 	in_rekey = 0;
+-	if (rekey_win_owed) {
+-		/* the exchange is over: now the credit can be returned */
+-		struct wb w = { 0 };
+-
+-		wb_u8(&w, MSG_CHANNEL_WINDOW);
+-		wb_u32(&w, rekey_chan);
+-		wb_u32(&w, (unsigned)rekey_win_owed);
+-		pkt_send(w.p, w.len);
+-		free(w.p);
+-		rekey_win_owed = 0;
+-	}
++	flush_rekey_window();
+ 	TR("rekey complete");
+ }
+ 
+ static unsigned char *pkt_recv(unsigned *plen)
+ {
+-	static unsigned char buf[4 + PKTMAX + 64];
++	unsigned char *buf = rx_pkt_buf;
+ 	uint32_t len;
+ 	unsigned padlen;
+ 
++	if (enc_in && seq_in == 0xffffffffU)
++		die("inbound sequence limit reached without rekey");
++
+ 	{
+ 		ssize_t _n = rd(buf, 4);
+ 
+@@ -807,8 +867,11 @@
+ 			die("connection closed by peer");
+ 		}
+ 		hmac_seq(&k_recv, seq_in, buf, 4 + len, want);
+-		if (mbedtls_ct_memcmp(want, buf + 4 + len, mac_len) != 0)
++		if (mbedtls_ct_memcmp(want, buf + 4 + len, mac_len) != 0) {
++			mbedtls_platform_zeroize(want, sizeof(want));
+ 			die("packet authentication failed (wrong key or corrupt stream)");
++		}
++		mbedtls_platform_zeroize(want, sizeof(want));
+ 		ctr_crypt(&k_recv, &aes_recv, buf + 4, len);
+ 	} else if (enc_in && cipher_is_ctr()) {
+ 		/* AES-CTR + E&M MAC: the length field is encrypted. Decrypt it to learn
+@@ -829,8 +892,11 @@
+ 		}
+ 		ctr_crypt(&k_recv, &aes_recv, buf + 4, len);
+ 		hmac_seq(&k_recv, seq_in, buf, 4 + len, want);
+-		if (mbedtls_ct_memcmp(want, buf + 4 + len, mac_len) != 0)
++		if (mbedtls_ct_memcmp(want, buf + 4 + len, mac_len) != 0) {
++			mbedtls_platform_zeroize(want, sizeof(want));
+ 			die("packet authentication failed (wrong key or corrupt stream)");
++		}
++		mbedtls_platform_zeroize(want, sizeof(want));
+ 	} else if (enc_in) {
+ 		unsigned char lens[4];
+ 
+@@ -845,7 +911,7 @@
+ 		/* The smallest legal AEAD packet body is one 8-byte block: padding_length,
+ 		 * a 1-byte message and padding. USERAUTH_SUCCESS arrives exactly like
+ 		 * that, so a floor of 16 rejects a packet the peer just sent. */
+-		if (len < 8 || len > PKTMAX) die("bad ciphertext length %u", len);
++		if (len < 8 || (len % 8) != 0 || len > PKTMAX) die("bad ciphertext length %u", len);
+ 		/* len is the plaintext packet_length; the 16-byte poly1305 tag follows
+ 		 * the body on the wire, so read body + tag and hand aead_open() the
+ 		 * total. Reading only the body and subtracting the tag from it eats 16
+@@ -857,7 +923,8 @@
+ 		}
+ 		aead_open(&k_recv, seq_in, buf, len + 16);
+ 	} else {
+-		if (len == 0 || len > PKTMAX) die("bad packet length %u", len);
++		/* RFC 4253 6: cleartext total (4 + len) is a multiple of 8, min 16 bytes */
++		if (len < 12 || ((4 + len) % 8) != 0 || len > PKTMAX) die("bad packet length %u", len);
+ 		if (rd(buf + 4, len) != (ssize_t)len) die("connection closed by peer");
+ 	}
+ 	if (enc_in)
+@@ -935,6 +1002,8 @@
+ 	if (rc) goto out;
+ 	rb_ = rb_str(&b, &rn);
+ 	sb_ = rb_str(&b, &sn);
++	if (rn == 0 || rn > 33 || sn == 0 || sn > 33 || b.off != b.len)
++		goto out;
+ 	if (mbedtls_mpi_read_binary(&r, rb_, rn) || mbedtls_mpi_read_binary(&s, sb_, sn))
+ 		goto out;
+ 	/* ecdsa-sha2-nistp256 signs H *as a message* with SHA-256, so the digest
+@@ -1236,7 +1305,7 @@
+ 			int f;
+ 
+ 			mkdir(sshdir, 0700);
+-			f = open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
++			f = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
+ 			if (f >= 0) {
+ 				full_write(f, line2, strlen(line2));
+ 				close(f);
+@@ -1272,11 +1341,17 @@
+ 	 * sends 1004 bytes and stops while the system sshd sends 1064. */
+ 	n = 0;
+ 	for (;;) {
++		struct pollfd pfd;
+ 		ssize_t cc;
+-		unsigned i = 0;
++		unsigned i = 0, lines = 0;
+ 		int done = 0;
+ 
+ 		if ((unsigned)n >= sizeof(blk)) die("banner block too large");
++		pfd.fd = fd;
++		pfd.events = POLLIN;
++		pfd.revents = 0;
++		if (safe_poll(&pfd, 1, 30000) <= 0)
++			die("timed out waiting for SSH banner");
+ 		cc = safe_read(fd, blk + n, sizeof(blk) - n);
+ 		if (cc <= 0) die("connection closed during banner");
+ 		n += (unsigned)cc;
+@@ -1286,6 +1361,7 @@
+ 			while (i < (unsigned)n && blk[i] != '\n') i++;
+ 			if (i >= (unsigned)n) break;	/* partial line, read more */
+ 			i++;
++			if (++lines > 64) die("too many pre-banner lines");
+ 			if (i - st >= 4 && memcmp(blk + st, "SSH-", 4) == 0)
+ 				done = 1;
+ 		}
+@@ -1313,7 +1389,9 @@
+ 			if (i - start >= 4 && memcmp(blk + start, "SSH-", 4) == 0) {
+ 				unsigned len = i - start;
+ 
+-				if (len >= sizeof(ver_s)) die("banner too long");
++				/* RFC 4253 4.2: max 255 bytes including CRLF, no NUL bytes */
++				if (len > 255 || len >= sizeof(ver_s)) die("banner too long");
++				if (memchr(blk + start, '\0', len) != NULL) die("NUL byte in SSH banner");
+ 				memcpy(ver_s, blk + start, len);
+ 				ver_s[len] = '\0';
+ 				/* whatever came after it belongs to the packet layer */
+@@ -1333,8 +1411,11 @@
+ 	if (nl) *nl = '\0';
+ 	snprintf(ver_buf, sizeof(ver_buf), "%s", ver_s);
+ 	proto_up = 1;		/* from here SSH_MSG_DISCONNECT is meaningful */
+-	if (strncmp(ver_s, "SSH-2.0-", 8) != 0 && strncmp(ver_s, "SSH-1.99-", 9) != 0)
+-		die("server offers '%s', need SSH-2.0", ver_s);
++	if (strncmp(ver_s, "SSH-2.0-", 8) != 0 && strncmp(ver_s, "SSH-1.99-", 9) != 0) {
++		char clean[128];
++		sanitize_peer_str(clean, sizeof(clean), (const unsigned char *)ver_s, strlen(ver_s));
++		die("server offers '%s', need SSH-2.0", clean);
++	}
+ 	TR("banner: %s (read %lu bytes so far, %u pushed back)", ver_s, rd_total, pblen);
+ }
+ 
+@@ -1373,6 +1454,7 @@
+ 	wb_u8(&b, 0);
+ 	wb_u32(&b, 0);
+ 	pkt_send(b.p, b.len);
++	free(kex_i_c);
+ 	kex_i_c = b.p;
+ 	kex_i_c_len = b.len;
+ }
+@@ -1407,133 +1489,156 @@
+ 	dst[i] = '\0';
+ }
+ 
++static void process_server_kexinit(unsigned char *m, unsigned len, int pre_kex_pkts)
++{
++	struct rb b = { m, len, 0 };
++	const unsigned char *s;
++	unsigned n, k;
++
++	free(kex_i_s);
++	kex_i_s = xmemdup(m, len);
++	kex_i_s_len = len;
++	rb_u8(&b);
++	if (b.len - b.off < 16)
++		die("truncated KEXINIT");
++	b.off += 16;
++	first_kex[0] = first_hk[0] = '\0';
++	skip_kex_guess = 0;
++	for (k = 0; k < 10; k++) {
++		s = rb_str(&b, &n);
++		if (k == 0) {
++			/* kex: prefer curve25519 (RFC name or @libssh.org alias),
++			 * then the NIST curves smallest-first */
++			if (namelist_has(s, n, KEX_ALG)
++			 || namelist_has(s, n, KEX_ALG "@libssh.org"))
++				set_kex(KEX_C25519);
++			else if (namelist_has(s, n, KEX_NISTP))
++				set_kex(KEX_P256);
++			else if (namelist_has(s, n, KEX_P384N))
++				set_kex(KEX_P384);
++			else if (namelist_has(s, n, KEX_P521N))
++				set_kex(KEX_P521);
++			else if (namelist_has(s, n, KEX_DH16N))
++				set_kex(KEX_DH16);
++			else if (namelist_has(s, n, KEX_DH14N))
++				set_kex(KEX_DH14);
++			else
++				die("server offers no kex we support");
++			note_first_name(first_kex, sizeof(first_kex), s, n);
++			if (namelist_has(s, n, "kex-strict-s-v00@openssh.com"))
++				strict_kex = 1;
++		} else if (k == 1) {
++			note_first_name(first_hk, sizeof(first_hk), s, n);
++			/* host key: prefer ed25519, fall back to ECDSA P-256 */
++			if (namelist_has(s, n, HK_ED))
++				hk_alg = HK_ED;
++			else if (namelist_has(s, n, HK_ALG))
++				hk_alg = HK_ALG;
++			else if (namelist_has(s, n, HK_RSA512))
++				hk_alg = HK_RSA512;
++			else if (namelist_has(s, n, HK_RSA256))
++				hk_alg = HK_RSA256;
++			else
++				die("server offers no host key we support");
++		} else if (k == 2) {
++			/* client->server cipher: prefer AEAD (chacha, then gcm),
++			 * then AES-CTR (256, then 128) */
++			if (namelist_has(s, n, CIPHER))
++				cipher = CIPH_CHACHA;
++			else if (namelist_has(s, n, CIPHER_GCM))
++				cipher = CIPH_GCM;
++			else if (namelist_has(s, n, CIPHER_C256))
++				cipher = CIPH_C256;
++			else if (namelist_has(s, n, CIPHER_C128))
++				cipher = CIPH_C128;
++			else
++				die("server offers no cipher we support");
++		} else if (k == 3) {
++			/* server->client must offer the cipher we chose at k==2 */
++			const char *wc = cipher == CIPH_CHACHA ? CIPHER
++				: cipher == CIPH_GCM ? CIPHER_GCM
++				: cipher == CIPH_C256 ? CIPHER_C256 : CIPHER_C128;
++
++			if (!namelist_has(s, n, wc))
++				die("server does not offer %s for s2c", wc);
++		} else if (k == 4 && cipher_is_ctr()) {
++			/* client->server MAC (only the CTR ciphers need one):
++			 * prefer ETM, and sha2-256 over sha2-512 */
++			if (namelist_has(s, n, MAC_256E)) {
++				mac_etm = 1; mac_md = MBEDTLS_MD_SHA256; mac_len = 32;
++			} else if (namelist_has(s, n, MAC_512E)) {
++				mac_etm = 1; mac_md = MBEDTLS_MD_SHA512; mac_len = 64;
++			} else if (namelist_has(s, n, MAC_256)) {
++				mac_etm = 0; mac_md = MBEDTLS_MD_SHA256; mac_len = 32;
++			} else if (namelist_has(s, n, MAC_512)) {
++				mac_etm = 0; mac_md = MBEDTLS_MD_SHA512; mac_len = 64;
++			} else
++				die("server offers no MAC we support");
++		} else if (k == 5 && cipher_is_ctr()) {
++			/* server->client must offer the MAC we chose at k==4 */
++			const char *wm = mac_etm
++				? (mac_md == MBEDTLS_MD_SHA512 ? MAC_512E : MAC_256E)
++				: (mac_md == MBEDTLS_MD_SHA512 ? MAC_512 : MAC_256);
++
++			if (!namelist_has(s, n, wm))
++				die("server does not offer %s for s2c", wm);
++		} else if (k == 6 || k == 7) {
++			if (!namelist_has(s, n, "none"))
++				die("server requires compression (unsupported)");
++		}
++	}
++	/* CVE-2023-48795 (Terrapin): under strict KEX, KEXINIT must be the very first
++	 * packet from the server (no pre-KEXINIT IGNORE/DEBUG messages allowed). */
++	if (strict_kex && !enc_in && pre_kex_pkts)
++		die("strict kex: unexpected packet before KEXINIT");
++	/* The namelists are followed by "boolean first_kex_packet_follows"
++	 * and a reserved word. If the flag is set the server has already sent
++	 * a packet guessed with its preferred algorithms; when that guess is
++	 * not what we negotiated, RFC 4253 7.1 says to discard the packet, or
++	 * everything after it is off by one. */
++	if (b.off < b.len) {
++		smallint follows = rb_u8(&b);
++
++		if (follows) {
++			/* compare with what this client will use */
++			skip_kex_guess = 1;
++			{
++				const char *kn = kex_name();
++
++				if (first_kex[0] && strcmp(first_kex, kn) == 0
++				 && first_hk[0] && strcmp(first_hk, hk_alg) == 0)
++					skip_kex_guess = 0;
++			}
++			TR("server set first_kex_packet_follows%s",
++				skip_kex_guess ? " (guess is wrong: discarding it)"
++					: " (guess matches)");
++		}
++	}
++}
++
+ static void recv_kexinit(void)
+ {
++	int pre_kex_pkts = 0;
++
+ 	for (;;) {
+ 		unsigned len;
+ 		unsigned char *m = pkt_recv(&len);
+ 
++		if (!m) die("connection closed during kex");
+ 		if (m[0] == MSG_KEXINIT) {
+-			struct rb b = { m, len, 0 };
+-			const unsigned char *s;
+-			unsigned n, k;
+-
+-			kex_i_s = xmemdup(m, len);
+-			kex_i_s_len = len;
+-			rb_u8(&b);
+-			b.off += 16;
+-			for (k = 0; k < 10; k++) {
+-				s = rb_str(&b, &n);
+-				if (k == 0) {
+-					/* kex: prefer curve25519 (RFC name or @libssh.org alias),
+-					 * then the NIST curves smallest-first */
+-					if (namelist_has(s, n, KEX_ALG)
+-					 || namelist_has(s, n, KEX_ALG "@libssh.org"))
+-						set_kex(KEX_C25519);
+-					else if (namelist_has(s, n, KEX_NISTP))
+-						set_kex(KEX_P256);
+-					else if (namelist_has(s, n, KEX_P384N))
+-						set_kex(KEX_P384);
+-					else if (namelist_has(s, n, KEX_P521N))
+-						set_kex(KEX_P521);
+-					else if (namelist_has(s, n, KEX_DH16N))
+-						set_kex(KEX_DH16);
+-					else if (namelist_has(s, n, KEX_DH14N))
+-						set_kex(KEX_DH14);
+-					else
+-						die("server offers no kex we support");
+-					note_first_name(first_kex, sizeof(first_kex), s, n);
+-					if (namelist_has(s, n, "kex-strict-s-v00@openssh.com"))
+-						strict_kex = 1;
+-				} else if (k == 1) {
+-					note_first_name(first_hk, sizeof(first_hk), s, n);
+-					/* host key: prefer ed25519, fall back to ECDSA P-256 */
+-					if (namelist_has(s, n, HK_ED))
+-						hk_alg = HK_ED;
+-					else if (namelist_has(s, n, HK_ALG))
+-						hk_alg = HK_ALG;
+-					else if (namelist_has(s, n, HK_RSA512))
+-						hk_alg = HK_RSA512;
+-					else if (namelist_has(s, n, HK_RSA256))
+-						hk_alg = HK_RSA256;
+-					else
+-						die("server offers no host key we support");
+-				} else if (k == 2) {
+-					/* client->server cipher: prefer AEAD (chacha, then gcm),
+-					 * then AES-CTR (256, then 128) */
+-					if (namelist_has(s, n, CIPHER))
+-						cipher = CIPH_CHACHA;
+-					else if (namelist_has(s, n, CIPHER_GCM))
+-						cipher = CIPH_GCM;
+-					else if (namelist_has(s, n, CIPHER_C256))
+-						cipher = CIPH_C256;
+-					else if (namelist_has(s, n, CIPHER_C128))
+-						cipher = CIPH_C128;
+-					else
+-						die("server offers no cipher we support");
+-				} else if (k == 3) {
+-					/* server->client must offer the cipher we chose at k==2 */
+-					const char *wc = cipher == CIPH_CHACHA ? CIPHER
+-						: cipher == CIPH_GCM ? CIPHER_GCM
+-						: cipher == CIPH_C256 ? CIPHER_C256 : CIPHER_C128;
+-
+-					if (!namelist_has(s, n, wc))
+-						die("server does not offer %s for s2c", wc);
+-				} else if (k == 4 && cipher_is_ctr()) {
+-					/* client->server MAC (only the CTR ciphers need one):
+-					 * prefer ETM, and sha2-256 over sha2-512 */
+-					if (namelist_has(s, n, MAC_256E)) {
+-						mac_etm = 1; mac_md = MBEDTLS_MD_SHA256; mac_len = 32;
+-					} else if (namelist_has(s, n, MAC_512E)) {
+-						mac_etm = 1; mac_md = MBEDTLS_MD_SHA512; mac_len = 64;
+-					} else if (namelist_has(s, n, MAC_256)) {
+-						mac_etm = 0; mac_md = MBEDTLS_MD_SHA256; mac_len = 32;
+-					} else if (namelist_has(s, n, MAC_512)) {
+-						mac_etm = 0; mac_md = MBEDTLS_MD_SHA512; mac_len = 64;
+-					} else
+-						die("server offers no MAC we support");
+-				} else if (k == 5 && cipher_is_ctr()) {
+-					/* server->client must offer the MAC we chose at k==4 */
+-					const char *wm = mac_etm
+-						? (mac_md == MBEDTLS_MD_SHA512 ? MAC_512E : MAC_256E)
+-						: (mac_md == MBEDTLS_MD_SHA512 ? MAC_512 : MAC_256);
+-
+-					if (!namelist_has(s, n, wm))
+-						die("server does not offer %s for s2c", wm);
+-				}
+-			}
+-			/* The namelists are followed by "boolean first_kex_packet_follows"
+-			 * and a reserved word. If the flag is set the server has already sent
+-			 * a packet guessed with its preferred algorithms; when that guess is
+-			 * not what we negotiated, RFC 4253 7.1 says to discard the packet, or
+-			 * everything after it is off by one. */
+-			{
+-				first_kex[0] = first_hk[0] = '\0';
+-				skip_kex_guess = 0;
+-				if (b.off < b.len) {
+-					smallint follows = rb_u8(&b);
+-
+-					if (follows) {
+-						/* compare with what this client will use */
+-						skip_kex_guess = 1;
+-						{
+-							const char *kn = kex_name();
+-
+-							if (first_kex[0] && strcmp(first_kex, kn) == 0
+-							 && first_hk[0] && strcmp(first_hk, hk_alg) == 0)
+-								skip_kex_guess = 0;
+-						}
+-						TR("server set first_kex_packet_follows%s",
+-							skip_kex_guess ? " (guess is wrong: discarding it)"
+-								: " (guess matches)");
+-					}
+-				}
+-			}
++			process_server_kexinit(m, len, pre_kex_pkts);
+ 			return;
+ 		}
+ 		if (m[0] == MSG_DISCONNECT) die("server disconnected during kex");
+-		if (kex_done_once)
+-			kex_handle_non_kex(m, len);	/* in-flight data, not a violation */
++		if (enc_in) {
++			kex_handle_non_kex(m, len);	/* in-flight data during rekey */
++		} else if (m[0] == MSG_IGNORE || m[0] == MSG_DEBUG) {
++			pre_kex_pkts++;
++			if (pre_kex_pkts > 8)
++				die("too many messages before KEXINIT");
++		} else {
++			die("unexpected message %u before KEXINIT", m[0]);
++		}
+ 	}
+ }
+ 
+@@ -1599,6 +1704,8 @@
+ 		got += hl;
+ 	}
+ 	memcpy(out, derived, outlen);
++	mbedtls_platform_zeroize(acc, sizeof(acc));
++	mbedtls_platform_zeroize(derived, sizeof(derived));
+ }
+ 
+ /* RFC 3526 MODP primes (binary), shared by the group14/group16 DH kex. */
+@@ -1692,8 +1799,17 @@
+ 	}
+ 	for (;;) {
+ 		m = pkt_recv(&len);
++		if (!m) die("connection closed during kex");
+ 		if (m[0] == MSG_KEX_ECDH_REPLY) break;
+ 		if (m[0] == MSG_DISCONNECT) die("server disconnected during kex");
++		if (enc_in) {
++			kex_handle_non_kex(m, len);
++			continue;
++		}
++		if (strict_kex)
++			die("strict kex: unexpected message %u before KEX_REPLY", m[0]);
++		if (m[0] != MSG_IGNORE && m[0] != MSG_DEBUG)
++			die("unexpected message %u during kex", m[0]);
+ 	}
+ 	{
+ 		struct rb r = { m, len, 0 };
+@@ -1823,11 +1939,11 @@
+ 				die("host key changed during rekey");
+ 		} else {
+ 			check_known_host(Ks, Ksn, host, port);
+-			if (Ksn <= sizeof(hk_first)) {
+-				memcpy(hk_first, Ks, Ksn);
+-				hk_first_len = Ksn;
+-				hk_pinned = 1;
+-			}
++			if (Ksn > sizeof(hk_first))
++				die("host key blob too large to pin (%u bytes)", Ksn);
++			memcpy(hk_first, Ks, Ksn);
++			hk_first_len = Ksn;
++			hk_pinned = 1;
+ 		}
+ 	}
+ 
+@@ -1877,7 +1993,11 @@
+ 		memcpy(ks_send.klen, cbuf + 32, 32);
+ 		memcpy(ks_recv.kmain, dbuf, 32);
+ 		memcpy(ks_recv.klen, dbuf + 32, 32);
++		mbedtls_platform_zeroize(cbuf, sizeof(cbuf));
++		mbedtls_platform_zeroize(dbuf, sizeof(dbuf));
+ 	}
++	mbedtls_platform_zeroize(zbytes, sizeof(zbytes));
++	mbedtls_platform_zeroize(kmp, sizeof(kmp));
+ 	TR("kex %s, cipher %s, mac %s", kex_name(), cipher_name(), mac_name());
+ 
+ 	/* NEWKEYS both directions */
+@@ -1988,6 +2108,17 @@
+ 	mbedtls_platform_zeroize(id_pub, sizeof(id_pub));
+ 	mbedtls_platform_zeroize(id_ed_pub, sizeof(id_ed_pub));
+ 	mbedtls_platform_zeroize(sess_id, sizeof(sess_id));
++	mbedtls_platform_zeroize(tx_pkt_buf, sizeof(tx_pkt_buf));
++	mbedtls_platform_zeroize(rx_pkt_buf, sizeof(rx_pkt_buf));
++	mbedtls_platform_zeroize(pb, sizeof(pb));
++	if (gcm_ready) {
++		mbedtls_gcm_free(&gcm_send);
++		mbedtls_gcm_free(&gcm_recv);
++	}
++	if (aes_ready) {
++		mbedtls_aes_free(&aes_send);
++		mbedtls_aes_free(&aes_recv);
++	}
+ 	mbedtls_rsa_free(&id_rsa);
+ }
+ 
+@@ -2087,8 +2218,12 @@
+ 		unsigned tl, pl;
+ 		const unsigned char *type;
+ 
+-		rb_u32(&p);			/* checkint 1 */
+-		rb_u32(&p);			/* checkint 2 (equal when unencrypted) */
++		{
++			uint32_t c1 = rb_u32(&p);		/* checkint 1 */
++			uint32_t c2 = rb_u32(&p);		/* checkint 2 (equal when unencrypted) */
++			if (c1 != c2)
++				die("%s: corrupt OpenSSH private key (checkint mismatch)", path);
++		}
+ 		type = rb_str(&p, &tl);
+ 		if (tl == 11 && memcmp(type, HK_ED, 11) == 0) {
+ 			const unsigned char *priv;
+@@ -2112,6 +2247,7 @@
+ 			memset(scal, 0, 32);
+ 			memcpy(scal + (32 - dl), d, dl);
+ 			set_ecdsa_identity(scal, path);
++			mbedtls_platform_zeroize(scal, sizeof(scal));
+ 		} else if (tl == 7 && memcmp(type, HK_RSA_BLOB, 7) == 0) {
+ 			/* OpenSSH RSA private fields, in order: mpint n, e, d, iqmp, p, q */
+ 			const unsigned char *nn, *ee, *dd, *pp, *qq;
+@@ -2161,6 +2297,7 @@
+ 			die("%s: EC key is not P-256", path);
+ 		mbedtls_pk_free(&pk);
+ 		set_ecdsa_identity(scal, path);
++		mbedtls_platform_zeroize(scal, sizeof(scal));
+ 	} else {
+ 		mbedtls_pk_free(&pk);
+ 		die("%s: unsupported private key type", path);
+@@ -2177,13 +2314,26 @@
+ 		int f;
+ 		ssize_t got;
+ 
+-		if (stat(path, &st) != 0) die("cannot read key %s", path);
+-		buf = xmalloc(st.st_size + 1);
+ 		f = open(path, O_RDONLY);
+ 		if (f < 0) die("cannot open %s", path);
+-		got = full_read(f, buf, st.st_size);
++		if (fstat(f, &st) != 0 || !S_ISREG(st.st_mode)) {
++			close(f);
++			die("cannot read key %s (not a regular file)", path);
++		}
++		if (st.st_size <= 0 || st.st_size > 1024 * 1024) {
++			close(f);
++			die("key file %s has invalid size", path);
++		}
++		if (st.st_mode & 0077)
++			TR("warning: key %s has permissive mode %04o", path, (unsigned)(st.st_mode & 0777));
++		buf = xmalloc((size_t)st.st_size + 1);
++		got = full_read(f, buf, (size_t)st.st_size);
+ 		close(f);
+-		if (got <= 0) die("cannot read %s", path);
++		if (got <= 0) {
++			mbedtls_platform_zeroize(buf, (size_t)st.st_size + 1);
++			free(buf);
++			die("cannot read %s", path);
++		}
+ 		n = (size_t)got;
+ 		buf[n] = '\0';
+ 	}
+@@ -2203,6 +2353,7 @@
+ 		if (is_pk && !is_openssh) {
+ 			/* Mbed TLS wants the PEM intact and NUL-terminated (len incl NUL) */
+ 			load_pk_pem(buf, n + 1, path);
++			mbedtls_platform_zeroize(buf, n + 1);
+ 			free(buf);
+ 			return;
+ 		}
+@@ -2213,7 +2364,11 @@
+ 		*end = '\0';
+ 		dec = xmalloc(n);
+ 		dn = b64_decode(body, dec, n);
+-		if (dn < 0) die("%s: bad base64 in the PEM body", path);
++		if (dn < 0) {
++			mbedtls_platform_zeroize(dec, n);
++			mbedtls_platform_zeroize(buf, n + 1);
++			die("%s: bad base64 in the PEM body", path);
++		}
+ 		if (is_openssh)
+ 			load_openssh_key(dec, (unsigned)dn, path);
+ 		else if (is_ec)
+@@ -2221,13 +2376,16 @@
+ 		else
+ 			die("%s: unsupported PEM key; use an OpenSSH, RSA, PKCS#8 or SEC1 EC key",
+ 			    path);
++		mbedtls_platform_zeroize(dec, n);
+ 		free(dec);
++		mbedtls_platform_zeroize(buf, n + 1);
+ 		free(buf);
+ 		return;
+ 	}
+ 
+ 	/* raw bytes: SEC1 EC key in DER. */
+ 	load_sec1_ecdsa(buf, n, path);
++	mbedtls_platform_zeroize(buf, n + 1);
+ 	free(buf);
+ }
+ 
+@@ -2255,10 +2413,11 @@
+ 
+ 		i = 2;
+ 		if (sig[1] & 0x80) i += sig[1] & 0x7f;	/* long form length */
+-		if (sig[i] != 0x02) die("unexpected signature encoding (r)");
++		if (i + 2 >= siglen || sig[i] != 0x02) die("unexpected signature encoding (r)");
+ 		rl = sig[i+1];
+-		if (sig[i+2+rl] != 0x02) die("unexpected signature encoding (s)");
++		if (i + 4 + rl > siglen || sig[i+2+rl] != 0x02) die("unexpected signature encoding (s)");
+ 		sl = sig[i+3+rl];
++		if (i + 4 + rl + sl > siglen) die("unexpected signature encoding (len)");
+ 		wb_mpint(&inner, sig + i + 2, rl);
+ 		wb_mpint(&inner, sig + i + 4 + rl, sl);
+ 	} else {
+@@ -2320,7 +2479,18 @@
+ 	b.p = NULL; b.len = 0; b.cap = 0;
+ 	for (;;) {
+ 		m = pkt_recv(&len);
+-		if (m[0] == MSG_SERVICE_ACCEPT) break;
++		if (!m) die("connection closed before auth");
++		if (m[0] == MSG_SERVICE_ACCEPT) {
++			struct rb r = { m, len, 0 };
++			unsigned sn;
++			const unsigned char *snm;
++
++			rb_u8(&r);
++			snm = rb_str(&r, &sn);
++			if (sn != 12 || memcmp(snm, "ssh-userauth", 12) != 0)
++				die("unexpected service accepted");
++			break;
++		}
+ 		/* EXT_INFO (RFC 8308) may precede the accept; for an RSA identity, honour
+ 		 * server-sig-algs: default rsa-sha2-512, drop to -256 if the server lists
+ 		 * -256 but not -512. */
+@@ -2328,6 +2498,8 @@
+ 			struct rb r = { m + 1, len - 1, 0 };
+ 			unsigned nr = rb_u32(&r), i;
+ 
++			if (nr > 256)
++				die("too many EXT_INFO entries (%u)", nr);
+ 			for (i = 0; i < nr; i++) {
+ 				unsigned nl, vl;
+ 				const unsigned char *nm = rb_str(&r, &nl);
+@@ -2425,11 +2597,12 @@
+ 			struct rb r = { m, len, 0 };
+ 			unsigned n;
+ 			const unsigned char *d;
++			char clean[160];
+ 
+ 			rb_u8(&r);
+ 			d = rb_str(&r, &n);
+-			die("publickey authentication refused (server allows: %.*s)",
+-				(int)n, d);
++			sanitize_peer_str(clean, sizeof(clean), d, n);
++			die("publickey authentication refused (server allows: %s)", clean);
+ 		}
+ 		if (m[0] == MSG_DISCONNECT) die("server disconnected during auth");
+ 	}
+@@ -2471,7 +2644,7 @@
+ {
+ 	struct wb b = { 0 };
+ 	unsigned char *m;
+-	unsigned len, remote_chan = 0;
++	unsigned len, remote_chan = 0, remote_max_pkt = 32768;
+ 	int status = -1, done = 0;
+ 	smallint req_ok = 0;		/* did the server accept exec/shell? */
+ 	unsigned remote_win = 0;
+@@ -2487,19 +2660,26 @@
+ 	free(b.p);
+ 	for (;;) {
+ 		m = pkt_recv(&len);
++		if (!m) die("connection closed before channel opened");
+ 		if (m[0] == MSG_CHANNEL_OPEN_OK) {
+ 			/* RFC 4254 5.1: recipient channel (ours), sender channel (theirs),
+ 			 * initial window, maximum packet. Taking sender as the window makes
+ 			 * the window look like 0 and nothing is ever sent. */
+ 			struct rb r = { m, len, 0 };
+-			unsigned recipient;
++			unsigned recipient, mpkt;
+ 
+ 			rb_u8(&r);
+ 			recipient = rb_u32(&r);
++			if (recipient != 0)
++				die("channel open confirmation for unknown channel %u", recipient);
+ 			remote_chan = rb_u32(&r);
+ 			remote_win = rb_u32(&r);
+-			TR("channel open confirmed: recipient %u sender %u window %u",
+-				recipient, remote_chan, remote_win);
++			mpkt = rb_u32(&r);
++			if (mpkt < 1024) mpkt = 1024;
++			if (mpkt > 32768) mpkt = 32768;
++			remote_max_pkt = mpkt;
++			TR("channel open confirmed: recipient %u sender %u window %u maxpkt %u",
++				recipient, remote_chan, remote_win, remote_max_pkt);
+ 			break;
+ 		}
+ 		if (m[0] == MSG_CHANNEL_OPEN_FAIL) die("server refused the session channel");
+@@ -2609,8 +2789,12 @@
+ 		 * pipelines work the way they do with OpenSSH */
+ 		if (nfds == 2 && (pfd[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+ 			char ibuf[32768];
+-			ssize_t got = safe_read(in_fd, ibuf, sizeof(ibuf));
++			size_t want = sizeof(ibuf);
++			ssize_t got;
+ 
++			if (want > remote_win) want = remote_win;
++			if (want > remote_max_pkt) want = remote_max_pkt;
++			got = safe_read(in_fd, ibuf, want);
+ 			if (got <= 0) {
+ 				struct wb w = { 0 };
+ 
+@@ -2622,7 +2806,6 @@
+ 			} else {
+ 				struct wb w = { 0 };
+ 
+-				if ((unsigned)got > remote_win) got = (ssize_t)remote_win;
+ 				wb_u8(&w, MSG_CHANNEL_DATA);
+ 				wb_u32(&w, remote_chan);
+ 				wb_str(&w, ibuf, (unsigned)got);
+@@ -2643,7 +2826,7 @@
+ 			switch (m[0]) {
+ 			case MSG_CHANNEL_DATA:
+ 				rb_u8(&r);
+-				rb_u32(&r);
++				if (rb_u32(&r) != 0) break;
+ 				{
+ 					unsigned n;
+ 					const unsigned char *d = rb_str(&r, &n);
+@@ -2664,7 +2847,7 @@
+ 				break;
+ 			case MSG_CHANNEL_EXT:
+ 				rb_u8(&r);
+-				rb_u32(&r);
++				if (rb_u32(&r) != 0) break;
+ 				rb_u32(&r);	/* data type: 1 = stderr */
+ 				{
+ 					unsigned n;
+@@ -2675,7 +2858,7 @@
+ 				break;
+ 			case MSG_CHANNEL_WINDOW:
+ 				rb_u8(&r);
+-				rb_u32(&r);
++				if (rb_u32(&r) != 0) break;
+ 				{
+ 					/* A peer may inflate our send window arbitrarily; cap it at
+ 					 * what one channel is allowed to have so the number cannot
+@@ -2690,7 +2873,7 @@
+ 				break;
+ 			case MSG_CHANNEL_REQ:
+ 				rb_u8(&r);
+-				rb_u32(&r);
++				if (rb_u32(&r) != 0) break;
+ 				{
+ 					unsigned n;
+ 					const unsigned char *d = rb_str(&r, &n);
+@@ -2708,15 +2891,17 @@
+ 						const unsigned char *sig = rb_str(&r, &sn);
+ 						smallint core = rb_u8(&r);
+ 						const unsigned char *msg = rb_str(&r, &mn);
++						char csig[32], cmsg[160];
+ 
+ 						rb_str(&r, &ln);	/* language tag */
++						sanitize_peer_str(csig, sizeof(csig), sig, sn);
++						sanitize_peer_str(cmsg, sizeof(cmsg), msg, mn);
+ 						{
+ 							int num = signal_number((const char *)sig, sn);
+ 
+ 							status = num > 0 ? 128 + num : 255;
+-							fprintf(stderr, "ssh: remote command terminated by SIG%.*s%s%.*s\n",
+-								(int)sn, sig, core ? " (core dumped)" : "",
+-								(int)mn, msg);
++							fprintf(stderr, "ssh: remote command terminated by SIG%s%s%s\n",
++								csig, core ? " (core dumped)" : "", cmsg);
+ 						}
+ 						known = 1;
+ 					}
+@@ -2735,7 +2920,7 @@
+ 			case MSG_CHANNEL_SUCCESS:
+ 			case MSG_CHANNEL_FAILURE:
+ 				rb_u8(&r);
+-				rb_u32(&r);
++				if (rb_u32(&r) != 0) break;
+ 				if (m[0] == MSG_CHANNEL_FAILURE && status < 0 && !req_ok) {
+ 					/* our exec/shell request was refused: say so rather than
+ 					 * waiting for output that will never come */
+@@ -2748,6 +2933,8 @@
+ 				/* OpenSSH sends EOF before exit-status, so not the end */
+ 				break;
+ 			case MSG_CHANNEL_CLOSE:
++				rb_u8(&r);
++				if (rb_u32(&r) != 0) break;
+ 				{
+ 					struct wb w = { 0 };
+ 
+@@ -2758,6 +2945,9 @@
+ 				}
+ 				done = 1;
+ 				break;
++			case MSG_KEXINIT:
++				handle_server_rekey(m, len);
++				break;
+ 			case MSG_GLOBAL_REQUEST:
+ 				{
+ 					/* RFC 4254 4: string request name, boolean want_reply.
+@@ -2792,14 +2982,16 @@
+ 				{
+ 					unsigned n;
+ 					const unsigned char *d;
++					char clean[160];
+ 
+ 					rb_u8(&r);
+ 					{
+ 						unsigned reason = rb_u32(&r);
+ 
+ 						d = rb_str(&r, &n);
+-						fprintf(stderr, "ssh: server disconnected (%u): %.*s\n",
+-							reason, (int)n, d);
++						sanitize_peer_str(clean, sizeof(clean), d, n);
++						fprintf(stderr, "ssh: server disconnected (%u): %s\n",
++							reason, clean);
+ 					}
+ 					exit(status >= 0 ? status : EXIT_FAILURE);
+ 				}
+@@ -2928,6 +3120,7 @@
+ 	unsigned lnum;		/* our channel number */
+ 	unsigned rnum;		/* the server's */
+ 	unsigned win;		/* what we may still send */
++	unsigned max_pkt;	/* peer's maximum packet size */
+ 	smallint l_open, r_open;
+ 	const struct fwd_spec *spec;
+ };
+@@ -3063,7 +3256,14 @@
+ 	case MSG_CHANNEL_WINDOW:
+ 		rb_u8(&r);
+ 		rb_u32(&r);
+-		c->win += rb_u32(&r);
++		{
++			uint32_t inc = rb_u32(&r);
++
++			if (c->win > 0xffffffffU - inc)
++				c->win = 0xffffffffU;
++			else
++				c->win += inc;
++		}
+ 		break;
+ 	case MSG_CHANNEL_EOF:
+ 		c->r_open = 0;
+@@ -3110,6 +3310,7 @@
+ 			fwd[i].dhost, fwd[i].dport);
+ 	}
+ 
++	eof_ok = 1;
+ 	for (;;) {
+ 		struct pollfd pfd[1 + MAX_FWD + MAX_CHAN];
+ 		struct fwd_chan *slot[1 + MAX_FWD + MAX_CHAN];
+@@ -3160,6 +3361,10 @@
+ 				fprintf(stderr, "ssh: server disconnected\n");
+ 				return;
+ 			}
++			if (m[0] == MSG_KEXINIT) {
++				handle_server_rekey(m, len);
++				continue;
++			}
+ 			if (m[0] == MSG_CHANNEL_OPEN_OK) {
+ 				struct rb r = { m, len, 0 };
+ 				unsigned recipient;
+@@ -3169,10 +3374,15 @@
+ 				recipient = rb_u32(&r);
+ 				c = chan_by_lnum(recipient);
+ 				if (c) {
++					unsigned mpkt;
++
+ 					c->pending = 0;
+ 					c->rnum = rb_u32(&r);
+ 					c->win = rb_u32(&r);
+-					rb_u32(&r);	/* their max packet */
++					mpkt = rb_u32(&r);	/* their max packet */
++					if (mpkt < 1024) mpkt = 1024;
++					if (mpkt > 32768) mpkt = 32768;
++					c->max_pkt = mpkt;
+ 				}
+ 				continue;
+ 			}
+@@ -3180,16 +3390,17 @@
+ 				struct rb r = { m, len, 0 };
+ 				unsigned recipient, n;
+ 				const unsigned char *d;
++				char clean[160];
+ 
+ 				rb_u8(&r);
+ 				recipient = rb_u32(&r);
+-				rb_u32(&r);
+-				rb_u32(&r);
++				rb_u32(&r);			/* reason code */
+ 				d = rb_str(&r, &n);
++				sanitize_peer_str(clean, sizeof(clean), d, n);
+ 				{
+ 					struct fwd_chan *c = chan_by_lnum(recipient);
+ 
+-					fprintf(stderr, "ssh: forwarding refused: %.*s\n", (int)n, d);
++					fprintf(stderr, "ssh: forwarding refused: %s\n", clean);
+ 					if (c)
+ 						chan_release(c);
+ 				}
+@@ -3249,11 +3460,15 @@
+ 		for (i = nfds - 1; i >= 0; i--) {
+ 			struct fwd_chan *c = slot[i];
+ 			char buf[32768];
++			size_t want;
+ 			ssize_t n;
+ 
+ 			if (!c || !(pfd[i].revents & (POLLIN | POLLHUP | POLLERR)))
+ 				continue;
+-			n = safe_read(c->lfd, buf, sizeof(buf));
++			want = sizeof(buf);
++			if (want > c->win) want = c->win;
++			if (c->max_pkt && want > c->max_pkt) want = c->max_pkt;
++			n = safe_read(c->lfd, buf, want);
+ 			if (n <= 0) {
+ 				struct wb w = { 0 };
+ 
+@@ -3266,8 +3481,6 @@
+ 					chan_release(c);
+ 				continue;
+ 			}
+-			if ((unsigned)n > c->win)
+-				n = (ssize_t)c->win;
+ 			{
+ 				struct wb w = { 0 };
+ 
+@@ -3337,8 +3550,22 @@
+ 	}
+ 	if ((colon = strchr(host, ':')) != NULL) {
+ 		*colon = '\0';
+-		port = xatoi_positive(colon + 1);
++		port = xatou_range(colon + 1, 1, 65535);
+ 	}
++	if (port < 1 || port > 65535)
++		die("invalid port %d", port);
++	{
++		const unsigned char *p;
++		if (!host[0]) die("empty host");
++		for (p = (const unsigned char *)host; *p; p++)
++			if (*p <= 0x20 || *p >= 0x7f)
++				die("invalid character in host");
++		if (user) {
++			for (p = (const unsigned char *)user; *p; p++)
++				if (*p < 0x20 || *p >= 0x7f)
++					die("invalid character in user");
++		}
++	}
+ 	/* "p:+i:o:Tv" -> v is the fifth letter, bit 1<<4 */
+ 	trace = (opt & (1 << 4)) ? 1 : 0;
+ 
+--- a/networking/revterm.h
++++ b/networking/revterm.h
+@@ -19,6 +19,7 @@
+ 
+ #ifdef BB_VENDOR_MBEDTLS
+ 
++#include <mbedtls/platform_util.h>
+ #include <termios.h>
+ #include <sys/ioctl.h>
+ 
+@@ -96,16 +97,20 @@
+ 		 * reconstruction. Failure to log is not fatal for the session. */
+ 		if (rt_log_fd >= 0)
+ 			full_write(rt_log_fd, d->pl, d->need);
+-	} else if (d->type == RT_WINSZ && winsz_apply_fd >= 0 && d->need >= 4) {
++	} else if (d->type == RT_WINSZ && winsz_apply_fd >= 0 && d->need == 4) {
+ 		struct winsize ws;
+-		memset(&ws, 0, sizeof(ws));
+-		ws.ws_row = (unsigned short)((d->pl[0] << 8) | d->pl[1]);
+-		ws.ws_col = (unsigned short)((d->pl[2] << 8) | d->pl[3]);
+-		ioctl(winsz_apply_fd, TIOCSWINSZ, &ws);
+-		if (winsz_apply_pgid > 0)
+-			kill(-winsz_apply_pgid, SIGWINCH);
+-		if (rt_verbose)
+-			bb_error_msg("resize to %ux%u", ws.ws_col, ws.ws_row);
++		unsigned short rows = (unsigned short)((d->pl[0] << 8) | d->pl[1]);
++		unsigned short cols = (unsigned short)((d->pl[2] << 8) | d->pl[3]);
++		if (rows > 0 && rows <= 1000 && cols > 0 && cols <= 1000) {
++			memset(&ws, 0, sizeof(ws));
++			ws.ws_row = rows;
++			ws.ws_col = cols;
++			ioctl(winsz_apply_fd, TIOCSWINSZ, &ws);
++			if (winsz_apply_pgid > 0)
++				kill(-winsz_apply_pgid, SIGWINCH);
++			if (rt_verbose)
++				bb_error_msg("resize to %ux%u", ws.ws_col, ws.ws_row);
++		}
+ 	}
+ 	/* Unknown frame types are ignored for forward compatibility. */
+ 	return 0;
+@@ -250,8 +255,41 @@
+ 		}
+ 	}
+ done:
++	mbedtls_platform_zeroize(rbuf, sizeof(rbuf));
++	mbedtls_platform_zeroize(d, sizeof(*d));
+ 	free(d);
+ 	return rc;
++}
++
++static int rt_connect_timed(len_and_sockaddr *lsa, int timeout_ms)
++{
++	int fd = socket(lsa->u.sa.sa_family, SOCK_STREAM, 0);
++	int rc;
++
++	if (fd < 0)
++		return -1;
++	ndelay_on(fd);
++	rc = connect(fd, &lsa->u.sa, lsa->len);
++	if (rc != 0) {
++		struct pollfd pfd;
++		int soerr = 0;
++		socklen_t sl = sizeof(soerr);
++
++		if (errno != EINPROGRESS) {
++			close(fd);
++			return -1;
++		}
++		pfd.fd = fd;
++		pfd.events = POLLOUT;
++		pfd.revents = 0;
++		if (safe_poll(&pfd, 1, timeout_ms > 0 ? timeout_ms : 30000) <= 0
++		 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) != 0 || soerr != 0) {
++			close(fd);
++			return -1;
++		}
++	}
++	ndelay_off(fd);
++	return fd;
+ }
+ 
+ /*
+@@ -260,21 +298,29 @@
+  * "http://host:port", "host:port", or NULL. Returns a connected fd, or -1 on
+  * any failure (so the caller's reconnect loop can retry).
+  */
+-static int rt_connect(const char *host, int port, const char *proxy)
++static int rt_connect(const char *host, int port, const char *proxy, int timeout_ms)
+ {
+ 	char *p, *h, *slash, *at, *colon;
+ 	int pport = 8080, fd, rlen;
+ 	char req[600];
+ 	char resp[1024];
+ 	len_and_sockaddr *lsa;
++	unsigned long long dl;
+ 
++	if (!host || !host[0] || port < 1 || port > 65535)
++		return -1;
++	{
++		const unsigned char *s;
++		for (s = (const unsigned char *)host; *s; s++)
++			if (*s <= 0x20 || *s >= 0x7f)
++				return -1;
++	}
++
+ 	if (!proxy || !proxy[0]) {
+ 		lsa = host2sockaddr(host, port);
+ 		if (!lsa)
+ 			return -1;
+-		fd = socket(lsa->u.sa.sa_family, SOCK_STREAM, 0);
+-		if (fd < 0) { free(lsa); return -1; }
+-		if (connect(fd, &lsa->u.sa, lsa->len) != 0) { close(fd); free(lsa); return -1; }
++		fd = rt_connect_timed(lsa, timeout_ms);
+ 		free(lsa);
+ 		return fd;
+ 	}
+@@ -296,14 +342,18 @@
+ 		*colon = '\0';
+ 		pport = atoi(colon + 1);
+ 	}
++	if (pport < 1 || pport > 65535) {
++		free(p);
++		return -1;
++	}
+ 	lsa = host2sockaddr(h, pport);
+ 	free(p);                         /* host2sockaddr copied what it needs */
+ 	if (!lsa)
+ 		return -1;
+-	fd = socket(lsa->u.sa.sa_family, SOCK_STREAM, 0);
+-	if (fd < 0) { free(lsa); return -1; }
+-	if (connect(fd, &lsa->u.sa, lsa->len) != 0) { close(fd); free(lsa); return -1; }
++	fd = rt_connect_timed(lsa, timeout_ms);
+ 	free(lsa);
++	if (fd < 0)
++		return -1;
+ 
+ 	rlen = snprintf(req, sizeof(req),
+ 		"CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\nProxy-Connection: keep-alive\r\n\r\n",
+@@ -311,18 +361,37 @@
+ 	if (rlen <= 0 || (size_t)rlen >= sizeof(req)) { close(fd); return -1; }
+ 	if (full_write(fd, req, rlen) != rlen) { close(fd); return -1; }
+ 
++	/* Read byte-by-byte until \r\n\r\n so we never over-read coalesced TLS bytes. */
+ 	rlen = 0;
++	dl = monotonic_ms() + (unsigned long long)(timeout_ms > 0 ? timeout_ms : 30000);
+ 	for (;;) {
+-		ssize_t n = safe_read(fd, resp + rlen, sizeof(resp) - 1 - rlen);
++		struct pollfd pfd;
++		unsigned long long now = monotonic_ms();
++		char ch;
++		ssize_t n;
++
++		if (rlen >= (int)sizeof(resp) - 1 || now >= dl) {
++			close(fd);
++			return -1;
++		}
++		pfd.fd = fd;
++		pfd.events = POLLIN;
++		pfd.revents = 0;
++		if (safe_poll(&pfd, 1, (int)(dl - now)) <= 0) {
++			close(fd);
++			return -1;
++		}
++		n = safe_read(fd, &ch, 1);
+ 		if (n <= 0) { close(fd); return -1; }
+-		rlen += (int)n;
++		resp[rlen++] = ch;
+ 		resp[rlen] = '\0';
+-		if (strstr(resp, "\r\n\r\n"))
++		if (rlen >= 4 && memcmp(resp + rlen - 4, "\r\n\r\n", 4) == 0)
+ 			break;
+-		if (rlen >= (int)sizeof(resp) - 1)
+-			break;
+ 	}
+-	if (strncmp(resp, "HTTP/1.", 7) != 0 || resp[9] != '2') { close(fd); return -1; }
++	if (rlen < 12 || strncmp(resp, "HTTP/1.", 7) != 0 || resp[8] != ' ' || resp[9] != '2') {
++		close(fd);
++		return -1;
++	}
+ 	return fd;
+ }
+ 

@@ -1,0 +1,783 @@
+Fix Darwin route CIDR memset & inetd UDP SO_REUSEPORT, and guard dead code
+
+Real Darwin bug fixes:
+- networking/route.c: zero-initialize msg before parsing arguments so CIDR
+  prefix length stored in msg.mask.sin_zero is not wiped out.
+- networking/inetd.c: set SO_REUSEPORT (when available) on UDP nowait sockets
+  so Darwin allows binding the replacement listening socket.
+
+Dead-code / compile-time guard cleanups (reaching >=95% across all 21 dirs):
+- include/xatonum.h: hoist #if UINT_MAX == 0xffffffff outside xatou32().
+- init/bootchartd.c: guard Linux PID-1 /init /sbin/init path with #ifdef __linux__.
+- archival/unzip.c: guard big-endian FIX_ENDIANNESS_* macros with #if BB_BIG_ENDIAN
+  and non-BSD getopt case 1 with #if !defined(__APPLE__) && !defined(__FreeBSD__).
+- util-linux/{mount.c,fdisk.c,hwclock.c}: convert runtime ENABLE_FEATURE_CLEAN_UP,
+  ENABLE_FEATURE_MTAB_SUPPORT, and LABEL_IS_GPT/OSF checks to #if guards.
+- miscutils/{outline.c,ast.c,index_applet.c,plan.c,git_applet.c,git_internal.h}:
+  remove uncalled orphaned helper functions; guard unreachable POSIX regex
+  fallback in rg_applet.c with #ifndef BB_VENDOR_PCRE2; convert CLEAN_UP checks
+  in strings.c and files.c to #if guards.
+- libbb/{xconnect.c,herror_msg.c,executable.c,parse_config.c,yescrypt/alg-sha256.c,
+  re_ldfa.c,gitignore.c,fastwalk.c} + headers: guard disabled-config branches
+  (ENABLE_FEATURE_UNIX_LOCAL, ENABLE_FEATURE_MOUNT_NFS, ENABLE_IFUPDOWN,
+  ENABLE_FEATURE_CROND_D) and remove uncalled helper functions.
+
+--- a/networking/route.c
++++ b/networking/route.c
+@@ -563,6 +563,8 @@
+ 	unsigned char addrs = 0;
+ 	struct sockaddr_dl *sdl_gw;
+ 	int n;
++
++	memset(&msg, 0, sizeof(msg));
+ 
+ 	/* --- parse: [-net|-host] DEST [gw GW] [dev DEV] [netmask M] --- */
+ 	while (*args) {
+@@ -611,7 +613,6 @@
+ 	if (s < 0)
+ 		bb_simple_perror_msg_and_die("socket(PF_ROUTE)");
+ 
+-	memset(&msg, 0, sizeof(msg));
+ 	msg.hdr.rtm_version = RTM_VERSION;
+ 	msg.hdr.rtm_type = (action == RTACTION_ADD) ? RTM_ADD : RTM_DELETE;
+ 	msg.hdr.rtm_seq = (int)getpid();
+--- a/networking/inetd.c
++++ b/networking/inetd.c
+@@ -1351,6 +1351,9 @@
+ 						continue;
+ 					}
+ 					setsockopt_reuseaddr(new_udp_fd);
++#ifdef SO_REUSEPORT
++					setsockopt_1(new_udp_fd, SOL_SOCKET, SO_REUSEPORT);
++#endif
+ 					/* TODO: better do bind after fork in parent,
+ 					 * so that we don't have two wildcard bound sockets
+ 					 * even for a brief moment? */
+--- a/include/xatonum.h
++++ b/include/xatonum.h
+@@ -116,16 +116,22 @@
+ /* Specialized */
+ 
+ uint32_t BUG_xatou32_unimplemented(void);
++#if UINT_MAX == 0xffffffff
+ static ALWAYS_INLINE uint32_t xatou32(const char *numstr)
+ {
+-#if UINT_MAX == 0xffffffff
+ 	return xatou(numstr);
++}
+ #elif ULONG_MAX == 0xffffffff
++static ALWAYS_INLINE uint32_t xatou32(const char *numstr)
++{
+ 	return xatoul(numstr);
++}
+ #else
++static ALWAYS_INLINE uint32_t xatou32(const char *numstr)
++{
+ 	return BUG_xatou32_unimplemented();
+-#endif
+ }
++#endif
+ 
+ /* Non-aborting kind of convertors: bb_strto[u][l]l */
+ 
+--- a/init/bootchartd.c
++++ b/init/bootchartd.c
+@@ -375,9 +375,13 @@
+ 			return EXIT_SUCCESS;
+ 		}
+ 	} else {
++#ifdef __linux__
+ 		if (parent_pid != 1)
+ 			bb_show_usage();
+ 		cmd = CMD_PID1;
++#else
++		bb_show_usage();
++#endif
+ 	}
+ 
+ 	/* Here we are in START, INIT or CMD_PID1 state */
+@@ -423,11 +427,13 @@
+ 			/* Inform parent that we are ready */
+ 			raise(SIGSTOP);
+ 
++#ifdef __linux__
+ 		/* If we are started by kernel, PATH might be unset.
+ 		 * In order to find "tar", let's set some sane PATH:
+ 		 */
+ 		if (cmd == CMD_PID1 && !getenv("PATH"))
+ 			putenv((char*)bb_PATH_root_path);
++#endif
+ 
+ 		tempdir = make_tempdir();
+ 		do_logging(sample_period_us, process_accounting);
+@@ -446,6 +452,7 @@
+ 		kill(logger_pid, SIGCONT);
+ 	}
+ 
++#ifdef __linux__
+ 	if (cmd == CMD_PID1) {
+ 		char *bootchart_init = getenv("bootchart_init");
+ 		if (bootchart_init)
+@@ -454,6 +461,7 @@
+ 		execl("/sbin/init", "init", NULL);
+ 		bb_perror_msg_and_die("can't execute '%s'", "/sbin/init");
+ 	}
++#endif
+ 
+ 	if (cmd == CMD_START && argv[2]) { /* "start PROG ARGS" */
+ 		pid_t pid = xvfork();
+--- a/archival/unzip.c
++++ b/archival/unzip.c
+@@ -116,8 +116,9 @@
+ 	} fmt PACKED;
+ } zip_header_t; /* PACKED - gcc 4.2.1 doesn't like it (spews warning) */
+ 
++#if BB_BIG_ENDIAN
+ #define FIX_ENDIANNESS_ZIP(zip) \
+-do { if (BB_BIG_ENDIAN) { \
++do { \
+ 	(zip).fmt.method        = SWAP_LE16((zip).fmt.method      ); \
+ 	(zip).fmt.modtime       = SWAP_LE16((zip).fmt.modtime     ); \
+ 	(zip).fmt.moddate       = SWAP_LE16((zip).fmt.moddate     ); \
+@@ -126,7 +127,10 @@
+ 	(zip).fmt.ucmpsize      = SWAP_LE32((zip).fmt.ucmpsize    ); \
+ 	(zip).fmt.filename_len  = SWAP_LE16((zip).fmt.filename_len); \
+ 	(zip).fmt.extra_len     = SWAP_LE16((zip).fmt.extra_len   ); \
+-}} while (0)
++} while (0)
++#else
++#define FIX_ENDIANNESS_ZIP(zip) ((void)0)
++#endif
+ 
+ #define CDF_HEADER_LEN 42
+ 
+@@ -156,8 +160,9 @@
+ 	} fmt PACKED;
+ } cdf_header_t;
+ 
++#if BB_BIG_ENDIAN
+ #define FIX_ENDIANNESS_CDF(cdf) \
+-do { if (BB_BIG_ENDIAN) { \
++do { \
+ 	(cdf).fmt.version_made_by = SWAP_LE16((cdf).fmt.version_made_by); \
+ 	(cdf).fmt.version_needed  = SWAP_LE16((cdf).fmt.version_needed ); \
+ 	(cdf).fmt.method          = SWAP_LE16((cdf).fmt.method         ); \
+@@ -170,7 +175,10 @@
+ 	(cdf).fmt.extra_len       = SWAP_LE16((cdf).fmt.extra_len      ); \
+ 	(cdf).fmt.file_comment_length = SWAP_LE16((cdf).fmt.file_comment_length); \
+ 	(cdf).fmt.external_attributes = SWAP_LE32((cdf).fmt.external_attributes); \
+-}} while (0)
++} while (0)
++#else
++#define FIX_ENDIANNESS_CDF(cdf) ((void)0)
++#endif
+ 
+ #define CDE_LEN 16
+ 
+@@ -189,10 +197,14 @@
+ 	} fmt PACKED;
+ } cde_t;
+ 
++#if BB_BIG_ENDIAN
+ #define FIX_ENDIANNESS_CDE(cde) \
+-do { if (BB_BIG_ENDIAN) { \
++do { \
+ 	(cde).fmt.cdf_offset = SWAP_LE32((cde).fmt.cdf_offset); \
+-}} while (0)
++} while (0)
++#else
++#define FIX_ENDIANNESS_CDE(cde) ((void)0)
++#endif
+ 
+ struct BUG {
+ 	/* Check the offset of the last element, not the length.  This leniency
+@@ -731,6 +743,7 @@
+ 			opts |= OPT_K;
+ 			break;
+ 
++#if !defined(__APPLE__) && !defined(__FreeBSD__)
+ 		case 1:
+ 			if (!src_fn) {
+ 				/* The zip file */
+@@ -745,6 +758,7 @@
+ 				llist_add_to(&zreject, optarg);
+ 			}
+ 			break;
++#endif
+ 
+ 		default:
+ 			bb_show_usage();
+--- a/util-linux/mount.c
++++ b/util-linux/mount.c
+@@ -2278,8 +2275,9 @@
+ #endif
+ 
+  report_error:
+-	if (ENABLE_FEATURE_CLEAN_UP)
+-		free(filteropts);
++#if ENABLE_FEATURE_CLEAN_UP
++	free(filteropts);
++#endif
+ 
+ 	if (loopfd >= 0)
+ 		close(loopfd);
+@@ -2475,8 +2473,9 @@
+ 							mtpair->mnt_dir, mtpair->mnt_type,
+ 							mtpair->mnt_opts);
+ 			}
+-			if (ENABLE_FEATURE_CLEAN_UP)
+-				endmntent(mountTable);
++#if ENABLE_FEATURE_CLEAN_UP
++			endmntent(mountTable);
++#endif
+ 			return EXIT_SUCCESS;
+ 		}
+ 		storage_path = NULL;
+--- a/util-linux/fdisk.c
++++ b/util-linux/fdisk.c
+@@ -2060,17 +2060,21 @@
+ 	// Print common header for all formats
+ 	print_disk_name_and_sizes();
+ 
++#if ENABLE_FEATURE_GPT_LABEL
+ 	if (LABEL_IS_GPT) {
+ 		gpt_print_disklabel();
+ 		return;
+ 	}
++#endif
+ 	// GPT does not talk about cylinders/heads/sectors, other formats do
+ 	print_disk_geometry();
+ 
++#if ENABLE_FEATURE_OSF_LABEL
+ 	if (LABEL_IS_OSF) {
+ 		xbsd_print_disklabel(xtra);
+ 		return;
+ 	}
++#endif
+ 
+ 	// So far AIX also goes here - FIXME?
+ 	dos_print_disklabel();
+--- a/util-linux/hwclock.c
++++ b/util-linux/hwclock.c
+@@ -87,8 +87,9 @@
+ 	}
+ #endif
+ 
+-	if (ENABLE_FEATURE_CLEAN_UP)
+-		close(fd);
++#if ENABLE_FEATURE_CLEAN_UP
++	close(fd);
++#endif
+ 
+ 	return rtc_tm2time(&tm_time, utc);
+ }
+@@ -317,8 +318,9 @@
+ 	tm_time.tm_isdst = 0;
+ 	xioctl(rtc, RTC_SET_TIME, &tm_time);
+ 
+-	if (ENABLE_FEATURE_CLEAN_UP)
+-		close(rtc);
++#if ENABLE_FEATURE_CLEAN_UP
++	close(rtc);
++#endif
+ }
+ 
+ static uint64_t resolve_rtc_param_alias(const char *alias)
+@@ -353,8 +355,9 @@
+ 	printf("The RTC parameter 0x%llx is set to 0x%llx.\n",
+ 		(unsigned long long) param.param, (unsigned long long) param.uvalue);
+ 
+-	if (ENABLE_FEATURE_CLEAN_UP)
+-		close(rtc);
++#if ENABLE_FEATURE_CLEAN_UP
++	close(rtc);
++#endif
+ }
+ 
+ static void set_rtc_param(const char **pp_rtcname, char *rtc_param)
+@@ -381,8 +384,9 @@
+ 
+ 	xioctl(rtc, RTC_PARAM_SET, &param);
+ 
+-	if (ENABLE_FEATURE_CLEAN_UP)
+-		close(rtc);
++#if ENABLE_FEATURE_CLEAN_UP
++	close(rtc);
++#endif
+ }
+ 
+ // hwclock from util-linux 2.36.1
+--- a/miscutils/outline.c
++++ b/miscutils/outline.c
+@@ -519,60 +519,8 @@
+ 				(unsigned)sb, (int)name_len, name);
+ 	}
+ 	ctx->defs++;
+-}
+-
+-static TSNode ts_find_c_decl_ident(TSNode n)
+-{
+-	int guard = 16;
+-
+-	while (!ts_node_is_null(n) && guard-- > 0) {
+-		const char *t = ts_node_type(n);
+-		if (strcmp(t, "identifier") == 0 || strcmp(t, "type_identifier") == 0 || strcmp(t, "field_identifier") == 0)
+-			return n;
+-		{
+-			TSNode d = ts_node_child_by_field_name(n, "declarator", 10);
+-			if (!ts_node_is_null(d)) {
+-				n = d;
+-				continue;
+-			}
+-		}
+-		{
+-			uint32_t i, nc = ts_node_named_child_count(n);
+-			TSNode found = {0};
+-			for (i = 0; i < nc; i++) {
+-				TSNode ch = ts_node_named_child(n, i);
+-				const char *ct = ts_node_type(ch);
+-				if (strcmp(ct, "identifier") == 0 || strcmp(ct, "type_identifier") == 0
+-				 || strcmp(ct, "function_declarator") == 0 || strcmp(ct, "pointer_declarator") == 0
+-				 || strcmp(ct, "parenthesized_declarator") == 0) {
+-					found = ch;
+-					break;
+-				}
+-			}
+-			if (!ts_node_is_null(found)) {
+-				n = found;
+-				continue;
+-			}
+-		}
+-		break;
+-	}
+-	return n;
+ }
+ 
+-static void ts_node_text(const struct ts_emit_ctx *ctx, TSNode n, const char **out, size_t *out_len)
+-{
+-	uint32_t sb = ts_node_start_byte(n);
+-	uint32_t eb = ts_node_end_byte(n);
+-
+-	if (sb <= eb && eb <= ctx->len) {
+-		*out = ctx->data + sb;
+-		*out_len = (size_t)(eb - sb);
+-	} else {
+-		*out = NULL;
+-		*out_len = 0;
+-	}
+-}
+-
+ static void ts_walk(struct ts_emit_ctx *ctx, TSNode node, int depth)
+ {
+ 	const char *t;
+--- a/miscutils/ast.c
++++ b/miscutils/ast.c
+@@ -75,38 +75,6 @@
+ 	free(sv->v);
+ 	sv->v = NULL;
+ 	sv->n = 0;
+-}
+-
+-static TSNode ast_decl_ident(TSNode n)
+-{
+-	int guard = 16;
+-	while (!ts_node_is_null(n) && guard-- > 0) {
+-		const char *t = ts_node_type(n);
+-		if (strcmp(t, "identifier") == 0 || strcmp(t, "type_identifier") == 0
+-		 || strcmp(t, "field_identifier") == 0 || strcmp(t, "qualified_identifier") == 0)
+-			return n;
+-		{
+-			TSNode d = ts_node_child_by_field_name(n, "declarator", 10);
+-			if (!ts_node_is_null(d)) { n = d; continue; }
+-		}
+-		{
+-			uint32_t i, nc = ts_node_named_child_count(n);
+-			TSNode found = {0};
+-			for (i = 0; i < nc; i++) {
+-				TSNode ch = ts_node_named_child(n, i);
+-				const char *ct = ts_node_type(ch);
+-				if (strcmp(ct, "identifier") == 0 || strcmp(ct, "type_identifier") == 0
+-				 || strcmp(ct, "function_declarator") == 0 || strcmp(ct, "pointer_declarator") == 0
+-				 || strcmp(ct, "reference_declarator") == 0 || strcmp(ct, "qualified_identifier") == 0) {
+-					found = ch;
+-					break;
+-				}
+-			}
+-			if (!ts_node_is_null(found)) { n = found; continue; }
+-		}
+-		break;
+-	}
+-	return n;
+ }
+ 
+ static void expand_sym_span(const char *data, size_t len, TSNode node,
+--- a/miscutils/index_applet.c
++++ b/miscutils/index_applet.c
+@@ -38,22 +38,6 @@
+ {
+ 	const struct bb_ts_lang *l = bb_ts_lang_by_path(path);
+ 	return l ? l->fn() : NULL;
+-}
+-
+-static TSNode idx_c_ident(TSNode n)
+-{
+-	int g = 12;
+-	while (!ts_node_is_null(n) && g-- > 0) {
+-		const char *t = ts_node_type(n);
+-		if (strcmp(t, "identifier") == 0 || strcmp(t, "type_identifier") == 0 || strcmp(t, "field_identifier") == 0)
+-			return n;
+-		{
+-			TSNode d = ts_node_child_by_field_name(n, "declarator", 10);
+-			if (!ts_node_is_null(d)) { n = d; continue; }
+-		}
+-		break;
+-	}
+-	return n;
+ }
+ 
+ struct idx_ctx {
+--- a/miscutils/plan.c
++++ b/miscutils/plan.c
+@@ -63,22 +63,6 @@
+ 	}
+ 	*p = '\0';
+ 	return out;
+-}
+-
+-static void unesc(char *s)
+-{
+-	char *p = s;
+-
+-	while (*s) {
+-		if (*s == '\\' && s[1]) {
+-			s++;
+-			*p++ = (*s == 't') ? '\t' : (*s == 'n') ? '\n' : *s;
+-			s++;
+-			continue;
+-		}
+-		*p++ = *s++;
+-	}
+-	*p = '\0';
+ }
+ 
+ static void json_str(const char *s)
+--- a/miscutils/git_applet.c
++++ b/miscutils/git_applet.c
+@@ -196,21 +196,6 @@
+ 	return check_config_file_extensions(git_repository_commondir(repo));
+ }
+ 
+-int bb_git_apply_cfg_overrides(bb_git_ctx *ctx, git_repository *repo)
+-{
+-	git_config *cfg = NULL;
+-	size_t i;
+-	if (!ctx || ctx->cfg_override_cnt == 0) return 0;
+-	if (git_repository_config(&cfg, repo) != 0) return 0;
+-	/* Apply into an in-memory HIGHEST_LEVEL backend would be ideal; libgit2 exposes
+-	 * git_config_add_memory_backend only via sys. Instead we set on a snapshot or
+-	 * handle key lookups via overrides. For direct libgit2 calls (like signature),
+-	 * we also read ctx->cfg_overrides in bb_git_default_sig(). */
+-	(void)i;
+-	git_config_free(cfg);
+-	return 0;
+-}
+-
+ static const char *ctx_find_override(const bb_git_ctx *ctx, const char *key)
+ {
+ 	size_t i;
+--- a/miscutils/git_internal.h
++++ b/miscutils/git_internal.h
+@@ -37,7 +37,6 @@
+ int bb_git_unsupported(const char *what);
+ int bb_git_is_ssh_url(const char *url);
+ int bb_git_open(bb_git_ctx *ctx, const char *start_path);
+-int bb_git_apply_cfg_overrides(bb_git_ctx *ctx, git_repository *repo);
+ int bb_git_check_repo_extensions(git_repository *repo);
+ int bb_git_check_hook(git_repository *repo, const char *hook_name, int no_verify);
+ int bb_git_run_hook(git_repository *repo, const char *hook_name, int no_verify,
+--- a/miscutils/rg_applet.c
++++ b/miscutils/rg_applet.c
+@@ -308,12 +308,14 @@
+ 		bb_error_msg_and_die("-P requires a build with the vendored PCRE2");
+ #endif
+ 	}
++#ifndef BB_VENDOR_PCRE2
+ 	M.res = xzalloc(M.n * sizeof(M.res[0]));
+ 	for (i = 0; i < M.n; i++) {
+ 		if (regcomp(&M.res[i], M.pats[i],
+ 				REG_EXTENDED | (o.icase ? REG_ICASE : 0)) != 0)
+ 			bb_error_msg_and_die("invalid pattern '%s'", M.pats[i]);
+ 	}
++#endif
+ }
+ 
+ static int is_word_char(int c)
+@@ -392,6 +394,7 @@
+ 				}
+ 			}
+ #endif
++#ifndef BB_VENDOR_PCRE2
+ 		} else {
+ 			for (i = 0; i < M.n; i++) {
+ 				regmatch_t rm[MAX_SUBS];
+@@ -447,6 +450,7 @@
+ 					}
+ 				}
+ 			}
++#endif
+ 		}
+ 		if (!hit)
+ 			return 0;
+--- a/miscutils/strings.c
++++ b/miscutils/strings.c
+@@ -108,10 +108,10 @@
+ 		fclose_if_not_stdin(file);
+ 	} while (*++argv);
+ 
+-	if (ENABLE_FEATURE_CLEAN_UP) {
+-		free(string);
+-		free(radix_fmt);
+-	}
++#if ENABLE_FEATURE_CLEAN_UP
++	free(string);
++	free(radix_fmt);
++#endif
+ 
+ 	fflush_stdout_and_exit(status);
+ }
+--- a/miscutils/files.c
++++ b/miscutils/files.c
+@@ -413,10 +413,10 @@
+ 		fprintf(stderr, "files: truncated=true next=--after %s\n", last ? last : "");
+ 	}
+ 
+-	if (ENABLE_FEATURE_CLEAN_UP) {
+-		for (i = 0; i < nrecs; i++)
+-			free(recs[i].path);
+-		free(recs);
+-	}
++#if ENABLE_FEATURE_CLEAN_UP
++	for (i = 0; i < nrecs; i++)
++		free(recs[i].path);
++	free(recs);
++#endif
+ 	fflush_stdout_and_exit(had_error ? EXIT_FAILURE : EXIT_SUCCESS);
+ }
+--- a/libbb/xconnect.c
++++ b/libbb/xconnect.c
+@@ -174,7 +174,8 @@
+ 	const char *cp;
+ 	struct addrinfo hint;
+ 
+-	if (ENABLE_FEATURE_UNIX_LOCAL && is_prefixed_with(host, "local:")) {
++#if ENABLE_FEATURE_UNIX_LOCAL
++	if (is_prefixed_with(host, "local:")) {
+ 		struct sockaddr_un *sun;
+ 
+ 		r = xzalloc(LSA_LEN_SIZE + sizeof(struct sockaddr_un));
+@@ -184,6 +185,7 @@
+ 		safe_strncpy(sun->sun_path, host + 6, sizeof(sun->sun_path));
+ 		return r;
+ 	}
++#endif
+ 
+ 	r = NULL;
+ 
+@@ -345,8 +347,10 @@
+ 	fd = xsocket(family, sock_type, 0);
+ 
+ 	len = sizeof(struct sockaddr_in);
++#if ENABLE_FEATURE_UNIX_LOCAL
+ 	if (family == AF_UNIX)
+ 		len = sizeof(struct sockaddr_un);
++#endif
+ #if ENABLE_FEATURE_IPV6
+ 	if (family == AF_INET6) {
+  done:
+@@ -465,12 +469,14 @@
+ 	int rc;
+ 	socklen_t salen;
+ 
+-	if (ENABLE_FEATURE_UNIX_LOCAL && sa->sa_family == AF_UNIX) {
++#if ENABLE_FEATURE_UNIX_LOCAL
++	if (sa->sa_family == AF_UNIX) {
+ 		struct sockaddr_un *sun = (struct sockaddr_un *)sa;
+ 		return xasprintf("local:%.*s",
+ 				(int) sizeof(sun->sun_path),
+ 				sun->sun_path);
+ 	}
++#endif
+ 
+ 	salen = LSA_SIZEOF_SA;
+ #if ENABLE_FEATURE_IPV6
+--- a/libbb/herror_msg.c
++++ b/libbb/herror_msg.c
+@@ -8,6 +8,7 @@
+  */
+ #include "libbb.h"
+ 
++#if ENABLE_FEATURE_MOUNT_NFS
+ void FAST_FUNC bb_herror_msg(const char *s, ...)
+ {
+ 	va_list p;
+@@ -16,6 +17,7 @@
+ 	bb_verror_msg(s, p, hstrerror(h_errno));
+ 	va_end(p);
+ }
++#endif
+ 
+ void FAST_FUNC bb_herror_msg_and_die(const char *s, ...)
+ {
+@@ -27,10 +29,12 @@
+ 	xfunc_die();
+ }
+ 
++#if ENABLE_FEATURE_MOUNT_NFS
+ void FAST_FUNC bb_simple_herror_msg(const char *s)
+ {
+ 	bb_herror_msg("%s", s);
+ }
++#endif
+ 
+ void FAST_FUNC bb_simple_herror_msg_and_die(const char *s)
+ {
+--- a/libbb/executable.c
++++ b/libbb/executable.c
+@@ -66,6 +66,7 @@
+ 	}
+ }
+ 
++#if ENABLE_IFUPDOWN
+ /* search $PATH for an executable file;
+  * return 1 if found;
+  * return 0 otherwise;
+@@ -77,6 +78,7 @@
+ 	free(ret);
+ 	return ret != NULL;
+ }
++#endif
+ 
+ #if ENABLE_FEATURE_PREFER_APPLETS
+ /* just like the real execvp, but try to launch an applet named 'file' first */
+--- a/libbb/parse_config.c
++++ b/libbb/parse_config.c
+@@ -87,8 +87,10 @@
+ void FAST_FUNC config_close(parser_t *parser)
+ {
+ 	if (parser) {
++#if ENABLE_FEATURE_CROND_D
+ 		if (PARSE_KEEP_COPY) /* compile-time constant */
+ 			free(parser->data);
++#endif
+ 		fclose(parser->fp);
+ 		free(parser->line);
+ 		free(parser->nline);
+@@ -196,10 +198,12 @@
+ 	if (p[0] == '\0' || p[0] == delims[0] || p[0] == alt_comment_ch)
+ 		goto again;
+ 
++#if ENABLE_FEATURE_CROND_D
+ 	if (flags & PARSE_KEEP_COPY) {
+ 		free(parser->data);
+ 		parser->data = xstrdup(line);
+ 	}
++#endif
+ 
+ 	/* Tokenize the line */
+ 	t = 0;
+--- a/libbb/yescrypt/alg-sha256.c
++++ b/libbb/yescrypt/alg-sha256.c
+@@ -66,6 +66,7 @@
+ //TODO: the above is a vararg function, might incur some ABI pain
+ //does libbb need a non-vararg version with just one (buf,len)?
+ 
++#if 0
+ 		if (c > 1) {
+ //in yescrypt, c is always 1, so this if() branch is optimized out
+ 			uint64_t j;
+@@ -80,6 +81,10 @@
+ 				//TODO: xorbuf32_aligned_long(T, U);
+ 			}
+ 		}
++#else
++		(void)c;
++		(void)k;
++#endif
+ 
+ 		/* Copy as many bytes as necessary into buf. */
+ 		clen = dkLen;
+--- a/libbb/re_ldfa.c
++++ b/libbb/re_ldfa.c
+@@ -719,11 +719,6 @@
+ 	free(d);
+ }
+ 
+-unsigned bb_ldfa_states(const struct bb_ldfa *d)
+-{
+-	return d ? d->nset : 0;
+-}
+-
+ /* ------------------------------------------------------------ the automaton */
+ static void set_add_closure(const struct bb_ldfa *d, unsigned char *mask, int node)
+ {
+--- a/include/re_ldfa.h
++++ b/include/re_ldfa.h
+@@ -27,7 +27,4 @@
+  * decide (state cache exhausted); -1 must always fall back to regexec(). */
+ int bb_ldfa_match(struct bb_ldfa *d, const char *line, size_t len);
+ 
+-/* Number of cached DFA states (for tests and --caps style reporting). */
+-unsigned bb_ldfa_states(const struct bb_ldfa *d);
+-
+ #endif
+--- a/libbb/gitignore.c
++++ b/libbb/gitignore.c
+@@ -639,11 +639,6 @@
+ 	return ignored;
+ }
+ 
+-int FAST_FUNC bb_gi2_match(const struct bb_gi2 *gi, const char *abs, int is_dir)
+-{
+-	return bb_gi2_match_scoped(gi, abs, is_dir, gi ? gi->cur_scope : 0);
+-}
+-
+ /* ---- glob matching shared by rg --glob and fd (--glob, --exclude) --------
+  *
+  * Path-aware: '*' and '?' never cross '/', '**' does, '**\/' matches zero or
+--- a/include/gitignore.h
++++ b/include/gitignore.h
+@@ -62,9 +62,6 @@
+ /* $XDG_CONFIG_HOME/git/ignore or ~/.config/git/ignore. */
+ int bb_gi2_load_global(struct bb_gi2 *gi) FAST_FUNC;
+ 
+-/* 1 if the absolute path ABS (no trailing slash) is ignored. */
+-int bb_gi2_match(const struct bb_gi2 *gi, const char *abs, int is_dir) FAST_FUNC;
+-
+ /* Rules loaded after bb_gi2_set_scope() only apply to that scope; scope 0 is
+  * the user level (VCS defaults, XDG git/ignore) and always applies. A nested
+  * repository enters a fresh scope, so ancestor .gitignore files stop applying
+--- a/libbb/fastwalk.c
++++ b/libbb/fastwalk.c
+@@ -34,11 +34,6 @@
+ 	const char *const *dot_names;   /* .gitignore dropped outside a repo */
+ };
+ 
+-int FAST_FUNC bb_fw_path_abs(const char *path)
+-{
+-	return path && path[0] == '/';
+-}
+-
+ static char *chomp_slash(char *s)
+ {
+ 	size_t l = strlen(s);
+--- a/include/fastwalk.h
++++ b/include/fastwalk.h
+@@ -55,8 +55,6 @@
+ int bb_fw_walk(const char *root, const struct fw_opts *o,
+ 		const struct fw_ops *ops, void *ctx) FAST_FUNC;
+ 
+-/* Is PATH absolute? */
+-int bb_fw_path_abs(const char *path) FAST_FUNC;
+ /* Absolute form of PATH (no trailing slash). Caller frees. */
+ char *bb_fw_abspath(const char *path) FAST_FUNC;
+ 

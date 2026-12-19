@@ -1,0 +1,683 @@
+--- a/coreutils/env.c
++++ b/coreutils/env.c
+@@ -58,15 +58,54 @@
+ 	unsigned opts;
+ 	llist_t *unset_env = NULL;
+ 	char *chdir_to = NULL;
++	char *split_str = NULL;
+ 
+-	opts = getopt32long(argv, "+i0u:*C:",
++	opts = getopt32long(argv, "+i0u:*C:S:",
+ 			"ignore-environment\0" No_argument       "i"
+ 			"null\0"               No_argument       "0"
+ 			"unset\0"              Required_argument "u"
+ 			"chdir\0"              Required_argument "C"
+-			, &unset_env, &chdir_to
++			"split-string\0"       Required_argument "S"
++			, &unset_env, &chdir_to, &split_str
+ 	);
+ 	argv += optind;
++	if (split_str) {
++		/* Parse GNU/BSD env -S string into tokens and prepend before remaining argv */
++		char **toks = NULL;
++		unsigned ntok = 0, rem = 0;
++		const char *p = split_str;
++		while (*p) {
++			while (*p == ' ' || *p == '\t' || *p == '\n') p++;
++			if (!*p || *p == '#') break;
++			size_t cap = 32, len = 0;
++			char *buf = xmalloc(cap);
++			int sq = 0, dq = 0;
++			while (*p && (sq || dq || (*p != ' ' && *p != '\t' && *p != '\n'))) {
++				if (!sq && *p == '\\' && p[1]) {
++					p++;
++					char ch = *p++;
++					if (ch == 'n') ch = '\n';
++					else if (ch == 't') ch = '\t';
++					else if (ch == '_') ch = ' ';
++					if (len + 2 >= cap) { cap *= 2; buf = xrealloc(buf, cap); }
++					buf[len++] = ch;
++				} else if (!dq && *p == '\'') { sq = !sq; p++; }
++				else if (!sq && *p == '"') { dq = !dq; p++; }
++				else {
++					if (len + 2 >= cap) { cap *= 2; buf = xrealloc(buf, cap); }
++					buf[len++] = *p++;
++				}
++			}
++			buf[len] = '\0';
++			toks = xrealloc(toks, (ntok + 2) * sizeof(char *));
++			toks[ntok++] = buf;
++		}
++		while (argv[rem]) rem++;
++		toks = xrealloc(toks, (ntok + rem + 1) * sizeof(char *));
++		for (unsigned r = 0; r < rem; r++) toks[ntok + r] = argv[r];
++		toks[ntok + rem] = NULL;
++		argv = toks;
++	}
+ 	if (argv[0] && LONE_DASH(argv[0])) {
+ 		opts |= 1;
+ 		++argv;
+--- a/coreutils/timeout.c
++++ b/coreutils/timeout.c
+@@ -86,7 +86,12 @@
+ 
+ 	/* -t SECONDS; -p PARENT_PID */
+ 	/* '+': stop at first non-option */
+-	getopt32(argv, "+s:k:" USE_FOR_NOMMU("p:+"), &opt_s, &opt_k, &parent);
++	getopt32long(argv, "+s:k:" USE_FOR_NOMMU("p:+"),
++		"signal\0"          Required_argument "s"
++		"kill-after\0"      Required_argument "k"
++		"preserve-status\0" No_argument       "\xff"
++		"foreground\0"      No_argument       "\xfe"
++		, &opt_s, &opt_k, &parent);
+ 	/*argv += optind; - no, wait for bb_daemonize_or_rexec! */
+ 
+ 	signo = get_signum(opt_s);
+--- a/findutils/find.c
++++ b/findutils/find.c
+@@ -1314,6 +1314,7 @@
+ #endif
+ 	IF_FEATURE_FIND_PATH(   PARM_ipath     ,)
+ 	IF_FEATURE_FIND_REGEX(  PARM_regex     ,)
++	IF_FEATURE_FIND_REGEX(  PARM_iregex    ,)
+ 	IF_FEATURE_FIND_TYPE(   PARM_type      ,)
+ 	IF_FEATURE_FIND_PERM(   PARM_perm      ,)
+ 	IF_FEATURE_FIND_MTIME(  PARM_mtime     ,)
+@@ -1367,6 +1368,7 @@
+ #endif
+ 	IF_FEATURE_FIND_PATH(   "-ipath\0"  )
+ 	IF_FEATURE_FIND_REGEX(  "-regex\0"  )
++	IF_FEATURE_FIND_REGEX(  "-iregex\0" )
+ 	IF_FEATURE_FIND_TYPE(   "-type\0"   )
+ 	IF_FEATURE_FIND_PERM(   "-perm\0"   )
+ 	IF_FEATURE_FIND_MTIME(  "-mtime\0"  )
+@@ -1635,11 +1637,11 @@
+ 		}
+ #endif
+ #if ENABLE_FEATURE_FIND_REGEX
+-		else if (parm == PARM_regex) {
++		else if (parm == PARM_regex || parm == PARM_iregex) {
+ 			action_regex *ap;
+ 			dbg("%d", __LINE__);
+ 			ap = ALLOC_ACTION(regex);
+-			xregcomp(&ap->compiled_pattern, arg1, 0 /*cflags*/);
++			xregcomp(&ap->compiled_pattern, arg1, (parm == PARM_iregex) ? REG_ICASE : 0);
+ 		}
+ #endif
+ #if ENABLE_FEATURE_FIND_TYPE
+--- a/editors/sed.c
++++ b/editors/sed.c
+@@ -1066,7 +1066,29 @@
+ 		/* Read line up to a newline or NUL byte, inclusive,
+ 		 * return malloc'ed char[]. length of the chunk read
+ 		 * is stored in len. NULL if EOF/error */
+-		temp = bb_get_chunk_from_file(fp, &len);
++		if (option_mask32 & (1 << 6)) { /* -z / --null-data */
++			char *zbuf = NULL;
++			size_t zcap = 0;
++			ssize_t zn = getdelim(&zbuf, &zcap, '\0', fp);
++			if (zn > 0) {
++				temp = zbuf;
++				len = (size_t)zn;
++				if (temp[len - 1] == '\0') {
++					int ch = fgetc(fp);
++					if (ch != EOF) {
++						ungetc(ch, fp);
++						gc = '\0';
++					} else {
++						gc = LAST_IS_NUL;
++					}
++				}
++				break;
++			}
++			free(zbuf);
++			temp = NULL;
++		} else {
++			temp = bb_get_chunk_from_file(fp, &len);
++		}
+ 		if (temp) {
+ 			/* len > 0 here, it's ok to do temp[len-1] */
+ 			char c = temp[len-1];
+@@ -1618,7 +1640,8 @@
+ 		"quiet\0"           No_argument         "n"
+ 		"silent\0"          No_argument         "n"
+ 		"expression\0"      Required_argument   "e"
+-		"file\0"            Required_argument   "f";
++		"file\0"            Required_argument   "f"
++		"null-data\0"       No_argument         "z";
+ #endif
+ 
+ 	INIT_G();
+@@ -1641,7 +1664,7 @@
+ 	 * nor manpage, but does recognize it.
+ 	 */
+ 	opt = getopt32long(argv, "^"
+-			"i::rEne:*f:*"
++			"i::rEne:*f:*z"
+ 			"\0" "nn"/*count -n*/,
+ 			sed_longopts,
+ 			&opt_i, &opt_e, &opt_f,
+--- a/archival/tar.c
++++ b/archival/tar.c
+@@ -992,6 +992,9 @@
+ 			if (strcmp(argv[k], "--zstd") == 0) {
+ 				use_zstd = 1;
+ 				continue;
++			}
++			if (strcmp(argv[k], "--wildcards") == 0 || strcmp(argv[k], "--no-wildcards") == 0) {
++				continue; /* busybox tar's find_list_entry already uses fnmatch */
+ 			}
+ 			argv[j++] = argv[k];
+ 		}
+@@ -1313,9 +1316,18 @@
+ 
+ 	/* Check that every file that should have been extracted was */
+ 	while (tar_handle->accept) {
+-		if (!find_list_entry(tar_handle->reject, tar_handle->accept->data)
+-		 && !find_list_entry(tar_handle->passed, tar_handle->accept->data)
+-		) {
++		int matched = (find_list_entry(tar_handle->reject, tar_handle->accept->data) != NULL)
++			|| (find_list_entry(tar_handle->passed, tar_handle->accept->data) != NULL);
++		if (!matched) {
++			const llist_t *pl;
++			for (pl = tar_handle->passed; pl; pl = pl->link) {
++				if (fnmatch(tar_handle->accept->data, pl->data, 0) == 0) {
++					matched = 1;
++					break;
++				}
++			}
++		}
++		if (!matched) {
+ 			bb_error_msg_and_die("%s: not found in archive",
+ 				tar_handle->accept->data);
+ 		}
+--- a/editors/diff.c
++++ b/editors/diff.c
+@@ -411,22 +411,35 @@
+ #undef l0
+ #undef l1
+ }
++
++static smallint diff_opt_color;
++static smallint diff_opt_side_by_side;
++static int diff_opt_width = 130;
+ 
+ static void fetch(FILE_and_pos_t *ft, const off_t *ix, int a, int b, int ch)
+ {
+ 	int i, j, col;
++	const char *ansi = (diff_opt_color && ch == '-') ? "\033[31m" :
++	                   (diff_opt_color && ch == '+') ? "\033[32m" : NULL;
+ 	for (i = a; i <= b; i++) {
+ 		seek_ft(ft, ix[i - 1]);
++		if (ansi) fputs(ansi, stdout);
+ 		putchar(ch);
+ 		if (option_mask32 & FLAG(T))
+ 			putchar('\t');
+ 		for (j = 0, col = 0; j < ix[i] - ix[i - 1]; j++) {
+ 			int c = fgetc(ft->ft_fp);
+ 			if (c == EOF) {
++				if (ansi) fputs("\033[0m", stdout);
+ 				puts("\n\\ No newline at end of file");
+ 				return;
+ 			}
+ 			ft->ft_pos++;
++			if (c == '\n' && ansi) {
++				fputs("\033[0m", stdout);
++				putchar('\n');
++				continue;
++			}
+ 			if (c == '\t' && (option_mask32 & FLAG(t)))
+ 				do putchar(' '); while (++col & 7);
+ 			else {
+@@ -434,9 +447,39 @@
+ 				col++;
+ 			}
+ 		}
++	}
++}
++
++static char *read_line_at(FILE_and_pos_t *ft, const off_t *ix, int line_no)
++{
++	off_t len = ix[line_no] - ix[line_no - 1];
++	char *buf;
++	int j, n = 0;
++	if (len <= 0) return xstrdup("");
++	buf = xmalloc((size_t)len + 1);
++	seek_ft(ft, ix[line_no - 1]);
++	for (j = 0; j < len; j++) {
++		int c = fgetc(ft->ft_fp);
++		if (c == EOF) break;
++		ft->ft_pos++;
++		if (c == '\n' || c == '\r') continue;
++		buf[n++] = (char)c;
+ 	}
++	buf[n] = '\0';
++	return buf;
+ }
+ 
++static void print_sbs_row(const char *l, char sep, const char *r, int colw)
++{
++	const char *ansi = (diff_opt_color && sep == '<') ? "\033[31m" :
++	                   (diff_opt_color && sep == '>') ? "\033[32m" :
++	                   (diff_opt_color && sep == '|') ? "\033[33m" : NULL;
++	if (ansi) fputs(ansi, stdout);
++	printf("%-*.*s %c %.*s", colw, colw, l ? l : "", sep, colw, r ? r : "");
++	if (ansi) fputs("\033[0m", stdout);
++	putchar('\n');
++}
++
+ /* Creates the match vector J, where J[i] is the index
+  * of the line in the new file corresponding to the line i
+  * in the old file. Lines start at 1 instead of 0, that value
+@@ -613,6 +656,37 @@
+ 	/* note that ft[i].ft_pos is unintitalized, create_J()
+ 	 * must not assume otherwise */
+ 	J = create_J(ft, nlen, ix);
++
++	if (diff_opt_side_by_side && !(option_mask32 & FLAG(q))) {
++		int colw = (diff_opt_width - 3) / 2;
++		int a = 1, b = 1;
++		if (colw < 10) colw = 10;
++		while (a <= nlen[0] || b <= nlen[1]) {
++			if (a <= nlen[0] && J[a] == b) {
++				char *ls = read_line_at(&ft[0], ix[0], a);
++				char *rs = read_line_at(&ft[1], ix[1], b);
++				print_sbs_row(ls, ' ', rs, colw);
++				free(ls); free(rs);
++				a++; b++;
++			} else {
++				int a_end = a, b_end = b;
++				while (a_end <= nlen[0] && !J[a_end]) a_end++;
++				b_end = (a_end <= nlen[0]) ? J[a_end] : (nlen[1] + 1);
++				anychange = true;
++				while (a < a_end || b < b_end) {
++					char *ls = (a < a_end) ? read_line_at(&ft[0], ix[0], a++) : NULL;
++					char *rs = (b < b_end) ? read_line_at(&ft[1], ix[1], b++) : NULL;
++					char sep = (ls && rs) ? '|' : (ls ? '<' : '>');
++					print_sbs_row(ls, sep, rs, colw);
++					free(ls); free(rs);
++				}
++			}
++		}
++		free(ix[0]);
++		free(ix[1]);
++		free(J);
++		return anychange;
++	}
+ 
+ 	do {
+ 		bool nonempty = false;
+@@ -668,10 +742,13 @@
+ 
+ 			if (!anychange) {
+ 				/* Print the context/unidiff header first time through */
++				if (diff_opt_color) fputs("\033[1m", stdout);
+ 				printf("--- %s\n", label[0] ? label[0] : file[0]);
+ 				printf("+++ %s\n", label[1] ? label[1] : file[1]);
++				if (diff_opt_color) fputs("\033[0m", stdout);
+ 			}
+ 
++			if (diff_opt_color) fputs("\033[36m", stdout);
+ 			printf("@@");
+ 			for (j = 0; j < 2; j++) {
+ 				int a = span[j].a = MAX(1, (*cvp)[j].a - opt_U_context);
+@@ -682,7 +759,9 @@
+ 					continue;
+ 				printf(",%d", (a < b) ? b - a + 1 : 0);
+ 			}
+-			puts(" @@");
++			fputs(" @@", stdout);
++			if (diff_opt_color) fputs("\033[0m", stdout);
++			putchar('\n');
+ 			/*
+ 			 * Output changes in "unified" diff format--the old and new lines
+ 			 * are printed together.
+@@ -987,6 +1066,37 @@
+ 
+ 	INIT_G();
+ 
++	/* Pre-scan --color, -y/--side-by-side, -W/--width without disturbing packed FLAG bits */
++	diff_opt_color = 0;
++	diff_opt_side_by_side = 0;
++	diff_opt_width = 130;
++	{
++		int k, j = 1;
++		for (k = 1; argv[k]; k++) {
++			if (strcmp(argv[k], "--") == 0) {
++				while (argv[k]) argv[j++] = argv[k++];
++				break;
++			}
++			if (strcmp(argv[k], "--color") == 0 || strcmp(argv[k], "--color=auto") == 0) {
++				diff_opt_color = isatty(STDOUT_FILENO) ? 1 : 0;
++				continue;
++			}
++			if (strcmp(argv[k], "--color=always") == 0) { diff_opt_color = 1; continue; }
++			if (strcmp(argv[k], "--color=never") == 0) { diff_opt_color = 0; continue; }
++			if (strcmp(argv[k], "-y") == 0 || strcmp(argv[k], "--side-by-side") == 0) {
++				diff_opt_side_by_side = 1; continue;
++			}
++			if (strcmp(argv[k], "-W") == 0 && argv[k + 1]) {
++				diff_opt_width = atoi(argv[++k]); continue;
++			}
++			if (strncmp(argv[k], "--width=", 8) == 0) {
++				diff_opt_width = atoi(argv[k] + 8); continue;
++			}
++			argv[j++] = argv[k];
++		}
++		argv[j] = NULL;
++	}
++
+ 	/* exactly 2 params; collect multiple -L <label>; -U N */
+ 	GETOPT32(argv, "^" "abdiL:*NqrsS:tTU:+wupBE" "\0" "=2"
+ 			LONGOPTS,
+--- a/editors/awk.c
++++ b/editors/awk.c
+@@ -378,7 +378,7 @@
+ /* builtins */
+ enum {
+ 	B_a2,	B_ix,	B_ma,	B_sp,	B_ss,	B_ti,   B_mt,	B_lo,	B_up,
+-	B_ge,	B_gs,	B_su,
++	B_ge,	B_gs,	B_su,	B_as,	B_ai,
+ 	B_an,	B_co,	B_ls,	B_or,	B_rs,	B_xo,
+ };
+ 
+@@ -424,7 +424,7 @@
+ 	"\6gensub"    "\4gsub"      "\5index"   /* "\6length" was here */
+ 	"\5match"     "\5split"     "\7sprintf" "\3sub"
+ 	"\6substr"    "\7systime"   "\10strftime" "\6mktime"
+-	"\7tolower"   "\7toupper"   NTC
++	"\7tolower"   "\7toupper"   "\5asort"   "\6asorti" NTC
+ 	"\6length"    NTC                                   /* TC_LENGTH */
+ 	"\7getline"   NTC                                   /* TC_GETLINE */
+ 	"\4func"      "\10function" NTC                     /* TC_FUNCDECL */
+@@ -511,6 +511,7 @@
+ 	OC_B|B_ma|__s__v|A2,OC_B|B_sp|__s_vv|A2,OC_SPRINTF,         OC_B|B_su|ss_vv_|A2,// match  split   sprintf  sub
+ 	OC_B|B_ss|__svvv|A2,OC_F|F_ti,          OC_B|B_ti|__s_vv,   OC_B|B_mt|__s_vv|A1,// substr systime strftime mktime
+ 	OC_B|B_lo|__s__v|A1,OC_B|B_up|__s__v|A1,                                        // tolower toupper
++	OC_B|B_as|_vv|A1,   OC_B|B_ai|_vv|A1,                                           // asort   asorti
+ 	OC_F|F_le|Sx,   // length
+ 	OC_GETLINE|SV,  // getline
+ 	0, 0, // func function
+@@ -2968,6 +2969,19 @@
+ 	return setvar_i(newvar("RSTART"), start);
+ }
+ 
++static int awk_asort_cmp(const void *a, const void *b)
++{
++	const char *sa = *(const char *const *)a;
++	const char *sb = *(const char *const *)b;
++	char *ea = NULL, *eb = NULL;
++	double da = strtod(sa, &ea), db = strtod(sb, &eb);
++	if (ea != sa && *ea == '\0' && eb != sb && *eb == '\0') {
++		if (da < db) return -1;
++		if (da > db) return 1;
++	}
++	return strcmp(sa, sb);
++}
++
+ /* Reduce stack usage in evaluate() by keeping builtins' code separate */
+ static NOINLINE var *exec_builtin(node *op, var *res)
+ {
+@@ -3145,7 +3159,32 @@
+ 	case B_su: /* sub(regex, repl, string) */
+ 		setvar_i(res, awk_sub(an[0], as[1], /*matchnum:first*/1, /*src:*/av[2], /*dst:*/av[2]/*, FALSE*/));
+ 		break;
++
++	case B_as: /* asort(src [, dst]) */
++	case B_ai: /* asorti(src [, dst]) */ {
++		xhash *h = iamarray(av[0]);
++		var *dst = (nargs >= 2 && av[1]) ? av[1] : av[0];
++		unsigned cap = h->nel + 1, cnt = 0, b;
++		char **vals = xmalloc(cap * sizeof(char *));
++		for (b = 0; b < h->csize; b++) {
++			hash_item *hi;
++			for (hi = h->items[b]; hi; hi = hi->next) {
++				if (cnt >= cap) { cap *= 2; vals = xrealloc(vals, cap * sizeof(char *)); }
++				vals[cnt++] = xstrdup(info == B_ai ? hi->name : getvar_s(&hi->data.v));
++			}
++		}
++		if (cnt > 1)
++			qsort(vals, cnt, sizeof(char *), awk_asort_cmp);
++		clear_array(iamarray(dst));
++		for (b = 0; b < cnt; b++) {
++			setari_u(dst, (int)(b + 1), vals[b]);
++			free(vals[b]);
++		}
++		free(vals);
++		setvar_i(res, (double)cnt);
++		break;
+ 	}
++	}
+ 
+ 	nvfree(tmpvars, 4);
+ #undef TMPVAR0
+--- a/miscutils/git_read.c
++++ b/miscutils/git_read.c
+@@ -1068,7 +1068,7 @@
+ 	git_time_t since_t = 0, until_t = 0;
+ 	int has_since = 0, has_until = 0, decorate = 0, graph = 0;
+ 	int stat_m = 0, name_only = 0, name_status = 0, show_patch = 0;
+-	int first_parent = 0, only_merges = 0, no_merges = 0, reverse = 0;
++	int first_parent = 0, only_merges = 0, no_merges = 0, reverse = 0, follow = 0;
+ 	int all_refs = 0, all_branches = 0, all_tags = 0, json = ctx->json;
+ 	char **revs = NULL, **paths = NULL;
+ 	size_t nrevs = 0, npaths = 0, k;
+@@ -1114,6 +1114,7 @@
+ 			else if (strcmp(a, "--decorate") == 0 || strncmp(a, "--decorate=", 11) == 0) decorate = (strcmp(a, "--decorate=no") != 0);
+ 			else if (strcmp(a, "--no-decorate") == 0) decorate = 0;
+ 			else if (strcmp(a, "--graph") == 0) graph = 1;
++			else if (strcmp(a, "--follow") == 0) follow = 1;
+ 			else if (strcmp(a, "--json") == 0) json = 1;
+ 			else if (strcmp(a, "--no-color") == 0 || strncmp(a, "--color", 7) == 0 || strcmp(a, "--abbrev-commit") == 0) { /* accepted */ }
+ 			else { free(revs); free(paths); return bb_git_unsupported(a); }
+@@ -1173,6 +1174,12 @@
+ 		}
+ 	}
+ 
++	if (follow && npaths != 1) {
++		git_revwalk_free(walk); free(revs); free(paths);
++		bb_simple_error_msg("git log --follow requires exactly one path");
++		return 1;
++	}
++	char *follow_path = (follow && npaths == 1) ? xstrdup(paths[0]) : NULL;
+ 	if (json) putchar('[');
+ 	while (git_revwalk_next(&oid, walk) == 0) {
+ 		git_commit *c = NULL;
+@@ -1187,7 +1194,40 @@
+ 		if (has_since && git_commit_time(c) < since_t) { git_commit_free(c); continue; }
+ 		if (has_until && git_commit_time(c) > until_t) { git_commit_free(c); continue; }
+ 		if (pickaxe && !commit_matches_pickaxe(ctx->repo, c, pickaxe)) { git_commit_free(c); continue; }
+-		if (npaths > 0 && !commit_touches_paths(ctx->repo, c, paths, npaths)) { git_commit_free(c); continue; }
++		if (follow_path) {
++			char *fp_arr[1] = { follow_path };
++			int touched = commit_touches_paths(ctx->repo, c, fp_arr, 1);
++			char *renamed_from = NULL;
++			if (touched && git_commit_parentcount(c) >= 1) {
++				git_commit *par = NULL;
++				git_tree *ct = NULL, *pt = NULL;
++				git_diff *d = NULL;
++				if (git_commit_parent(&par, c, 0) == 0 &&
++				    git_commit_tree(&ct, c) == 0 &&
++				    git_commit_tree(&pt, par) == 0 &&
++				    git_diff_tree_to_tree(&d, ctx->repo, pt, ct, NULL) == 0 && d) {
++					git_diff_find_options fopts = GIT_DIFF_FIND_OPTIONS_INIT;
++					fopts.flags = GIT_DIFF_FIND_RENAMES;
++					git_diff_find_similar(d, &fopts);
++					size_t nd = git_diff_num_deltas(d);
++					for (size_t di = 0; di < nd; di++) {
++						const git_diff_delta *dl = git_diff_get_delta(d, di);
++						if (dl->status == GIT_DELTA_RENAMED &&
++						    dl->new_file.path && strcmp(dl->new_file.path, follow_path) == 0 &&
++						    dl->old_file.path) {
++							renamed_from = xstrdup(dl->old_file.path);
++							break;
++						}
++					}
++					git_diff_free(d);
++				}
++				git_tree_free(ct); git_tree_free(pt); git_commit_free(par);
++			}
++			if (!touched) { git_commit_free(c); continue; }
++			if (renamed_from) { free(follow_path); follow_path = renamed_from; }
++		} else if (npaths > 0 && !commit_touches_paths(ctx->repo, c, paths, npaths)) {
++			git_commit_free(c); continue;
++		}
+ 		if (skipped < skip) { skipped++; git_commit_free(c); continue; }
+ 		if (max_count >= 0 && shown >= max_count) { git_commit_free(c); break; }
+ 
+@@ -1202,6 +1242,7 @@
+ 		git_commit_free(c);
+ 	}
+ 	if (json) puts("]");
++	free(follow_path);
+ 
+ 	git_revwalk_free(walk);
+ 	free(revs);
+--- a/miscutils/duckdb_applet.c
++++ b/miscutils/duckdb_applet.c
+@@ -475,6 +475,14 @@
+ 	size_t cap = strlen(sql) * 2 + 128, olen = 0;
+ 	char *out = xmalloc(cap);
+ 	const char *p = sql;
++
++	/* Fail fast with an unmistakable diagnostic for Parquet (not supported in SQLite backend) */
++	if (strcasestr(sql, "read_parquet(") != NULL || strcasestr(sql, ".parquet'") != NULL || strcasestr(sql, ".parquet\"") != NULL) {
++		bb_simple_error_msg("Parquet (.parquet) is not supported in SQLite-backed busybox duckdb; convert to CSV/NDJSON or use upstream duckdb");
++		*err_code = 1;
++		free(out);
++		return NULL;
++	}
+ 
+ 	while (*p) {
+ 		/* Match read_csv / read_csv_auto / read_json / read_json_auto / read_ndjson / read_text('path') */
+@@ -615,8 +623,130 @@
+ 				free(sql); sql = ns;
+ 			}
+ 			free(gb); free(slist);
++		}
++	}
++	/* 3. expr::TYPE -> CAST(expr AS TYPE) (outside quotes) */
++	if (strstr(sql, "::")) {
++		size_t slen = strlen(sql), cap = slen * 2 + 64, olen = 0;
++		char *out = xmalloc(cap);
++		int sq = 0, dq = 0;
++		for (size_t i = 0; i < slen; ) {
++			char c = sql[i];
++			if (!dq && c == '\'') { sq = !sq; out[olen++] = c; i++; continue; }
++			if (!sq && c == '"') { dq = !dq; out[olen++] = c; i++; continue; }
++			if (!sq && !dq && c == ':' && sql[i + 1] == ':') {
++				/* Backtrack in out over operand token or parenthesized/quoted expr */
++				size_t end = olen;
++				while (end > 0 && (out[end - 1] == ' ' || out[end - 1] == '\t')) end--;
++				size_t start = end;
++				if (start > 0 && out[start - 1] == ')') {
++					int d = 0;
++					while (start > 0) {
++						start--;
++						if (out[start] == ')') d++;
++						else if (out[start] == '(' && --d == 0) break;
++					}
++				} else if (start > 0 && out[start - 1] == '\'') {
++					start--;
++					while (start > 0 && out[--start] != '\'') {}
++				} else {
++					while (start > 0 && (isalnum((unsigned char)out[start - 1]) || out[start - 1] == '_' || out[start - 1] == '.' || out[start - 1] == '"'))
++						start--;
++				}
++				size_t ti = i + 2;
++				while (ti < slen && (sql[ti] == ' ' || sql[ti] == '\t')) ti++;
++				size_t ts = ti;
++				while (ti < slen && (isalnum((unsigned char)sql[ti]) || sql[ti] == '_')) ti++;
++				char *raw_t = xstrndup(sql + ts, ti - ts);
++				const char *mt = raw_t;
++				if (strcasecmp(raw_t, "VARCHAR") == 0 || strcasecmp(raw_t, "STRING") == 0) mt = "TEXT";
++				else if (strcasecmp(raw_t, "INT") == 0 || strcasecmp(raw_t, "INT4") == 0 || strcasecmp(raw_t, "INT8") == 0 || strcasecmp(raw_t, "BIGINT") == 0 || strcasecmp(raw_t, "INT64") == 0 || strcasecmp(raw_t, "BOOLEAN") == 0 || strcasecmp(raw_t, "BOOL") == 0) mt = "INTEGER";
++				else if (strcasecmp(raw_t, "DOUBLE") == 0 || strcasecmp(raw_t, "FLOAT") == 0 || strcasecmp(raw_t, "FLOAT8") == 0) mt = "REAL";
++				char *expr = xstrndup(out + start, end - start);
++				char *rep = xasprintf("CAST(%s AS %s)", expr, mt);
++				size_t rl = strlen(rep);
++				while (start + rl + 16 > cap) { cap *= 2; out = xrealloc(out, cap); }
++				memcpy(out + start, rep, rl);
++				olen = start + rl;
++				free(rep); free(expr); free(raw_t);
++				i = ti;
++				continue;
++			}
++			if (olen + 4 >= cap) { cap *= 2; out = xrealloc(out, cap); }
++			out[olen++] = c;
++			i++;
++		}
++		out[olen] = '\0';
++		free(sql);
++		sql = out;
++	}
++
++	/* 4. ILIKE -> LIKE (SQLite LIKE is ASCII case-insensitive) */
++	{
++		size_t slen = strlen(sql), cap = slen + 32, olen = 0;
++		char *out = xmalloc(cap);
++		int sq = 0, dq = 0;
++		for (size_t i = 0; i < slen; ) {
++			char c = sql[i];
++			if (!dq && c == '\'') { sq = !sq; out[olen++] = c; i++; continue; }
++			if (!sq && c == '"') { dq = !dq; out[olen++] = c; i++; continue; }
++			if (!sq && !dq && strncasecmp(sql + i, "ILIKE", 5) == 0 &&
++			    (i == 0 || !isalnum((unsigned char)sql[i - 1])) &&
++			    !isalnum((unsigned char)sql[i + 5])) {
++				memcpy(out + olen, "LIKE", 4);
++				olen += 4;
++				i += 5;
++				continue;
++			}
++			out[olen++] = c;
++			i++;
++		}
++		out[olen] = '\0';
++		free(sql);
++		sql = out;
++	}
++
++	/* 5. SELECT unnest([a,b,c]) -> SELECT value FROM json_each('[a,b,c]') */
++	{
++		const char *un = strcasestr(sql, "unnest(");
++		if (un) {
++			const char *lb = un + 7;
++			while (*lb == ' ' || *lb == '\t') lb++;
++			if (*lb == '[') {
++				const char *rb = strchr(lb, ']');
++				const char *rp = rb ? strchr(rb + 1, ')') : NULL;
++				if (rb && rp) {
++					char *arr = xstrndup(lb, (size_t)(rb - lb + 1));
++					/* Quote bare single-quoted strings to double-quoted JSON if needed */
++					for (char *q = arr; *q; q++) if (*q == '\'') *q = '"';
++					char *ns = xasprintf("%.*svalue FROM json_each('%s')%s",
++							(int)(un - sql), sql, arr, rp + 1);
++					free(arr);
++					free(sql);
++					sql = ns;
++				}
++			}
+ 		}
+ 	}
++
++	/* 6. QUALIFY <cond> -> SELECT * FROM (<inner>) WHERE <cond> */
++	{
++		const char *qf = strcasestr(sql, " QUALIFY ");
++		if (qf) {
++			const char *cond = qf + 9;
++			const char *ord = strcasestr(cond, " ORDER BY ");
++			const char *lim = strcasestr(cond, " LIMIT ");
++			const char *tail = NULL;
++			if (ord && lim) tail = (ord < lim) ? ord : lim;
++			else tail = ord ? ord : lim;
++			char *inner = xstrndup(sql, (size_t)(qf - sql));
++			char *cpart = tail ? xstrndup(cond, (size_t)(tail - cond)) : xstrdup(cond);
++			char *ns = xasprintf("SELECT * FROM (%s) WHERE %s%s", inner, cpart, tail ? tail : "");
++			free(inner); free(cpart);
++			free(sql);
++			sql = ns;
++		}
++	}
+ 	return sql;
+ }
+ 

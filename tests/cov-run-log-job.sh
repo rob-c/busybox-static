@@ -239,5 +239,20 @@ ck "job start -F json" "1" "$(printf '%s' "$OUT" | "$BB" grep -c '"job":"J')"
 x "$BB job -D $JD start --wait-for x --wait-s 0.1 -- sh -c 'exit 3'"
 
 echo
+# --- numeric options must reject garbage, not silently mean zero -----------------
+# `-T nope` used to parse as 0 via strtod, and run treats 0 as "deadline already
+# passed": the child was killed at once and the caller got exit 3, the code for
+# "your command hung".  A typo in an option must be a usage error (2).  Fixed in
+# patches/0150 so every numeric option validates its end pointer.
+ck "run -T nope is a usage error" "2" "$("$BB" run -D "$D" -T nope -- true >/dev/null 2>&1; echo $?)"
+ck "run -T nope says bad timeout" "1" \
+	"$("$BB" run -D "$D" -T nope -- true 2>&1 | "$BB" grep -c 'bad timeout')"
+ck "run -k nope is a usage error" "2" "$("$BB" run -D "$D" -k nope -- true >/dev/null 2>&1; echo $?)"
+ck "run -B nope is a usage error" "2" "$("$BB" run -D "$D" -B nope -- true >/dev/null 2>&1; echo $?)"
+ck "run -C nope is a usage error" "2" "$("$BB" run -D "$D" -C nope -- true >/dev/null 2>&1; echo $?)"
+ck "run -T 0 still means immediate" "3" "$("$BB" run -D "$D" -T 0 -- sleep 5 >/dev/null 2>&1; echo $?)"
+ck "run -T 1.5 fractional ok" "0" "$("$BB" run -D "$D" -T 1.5 -- true >/dev/null 2>&1; echo $?)"
+ck "run -B 500 is accepted" "0" "$("$BB" run -D "$D" -B 500 -- echo x >/dev/null 2>&1; echo $?)"
+
 echo "cov-run-log-job: $PASS passed, $FAIL failed, $SNIPS snippets, $SIGNALS signal deaths"
 [[ $FAIL -eq 0 && $SIGNALS -eq 0 ]]

@@ -254,8 +254,10 @@ x '$BB ipcalc -s 999.1.1.1/24'
 x '$BB ipcalc 10.0.0.1/33'
 x '$BB ipcalc --help'
 
-ck "ifconfig lists lo0" "1" "$("$BB" ifconfig -a | "$BB" grep -c '^lo0')"
-ck "ifconfig inet" "1" "$("$BB" ifconfig lo0 | "$BB" grep -c '127.0.0.1')"
+# the loopback interface is lo0 on Darwin and FreeBSD, lo on Linux
+LO=lo0; "$BB" ifconfig -a 2>/dev/null | "$BB" grep -q '^lo0' || LO=lo
+ck "ifconfig lists the loopback" "1" "$("$BB" ifconfig -a | "$BB" grep -cE "^$LO[: ]")"
+ck "ifconfig inet" "1" "$("$BB" ifconfig "$LO" | "$BB" grep -c '127.0.0.1')"
 x '$BB ifconfig nosuchiface'
 x '$BB ifconfig --help'
 ck "route -n table" "1" "$("$BB" route -n | "$BB" grep -c 'Kernel IP routing table')"
@@ -263,7 +265,8 @@ x '$BB route add -net 10.99.0.0 netmask 255.255.0.0 dev lo0'
 x '$BB route del -net 10.99.0.0 netmask 255.255.0.0'
 x '$BB route --help'
 ck "ip addr shows lo" "1" "$("$BB" ip addr | "$BB" grep -c '127.0.0.1')"
-ck "ip route shows default" "1" "$("$BB" ip route | "$BB" grep -c 'default')"
+# at least one: a VM host (UTM, Docker) adds a second default route
+ck "ip route shows default" "1" "$([ "$("$BB" ip route | "$BB" grep -c '^default')" -ge 1 ] && echo 1 || echo 0)"
 x '$BB ip link'
 x '$BB ip neigh'
 x '$BB ip link set lo0 up'

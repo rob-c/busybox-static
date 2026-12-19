@@ -1,0 +1,1670 @@
+Add NAT traversal to dial/catch: automatic router port mapping (--nat)
+and a zero-trust end-to-end encrypted rendezvous relay (--relay / --via).
+
+- networking/natmap.h: NAT-PMP (RFC 6886) and UPnP IGD (SSDP + SOAP)
+  port mapper with default-gateway discovery on Linux (/proc/net/route)
+  and Darwin/FreeBSD (PF_ROUTE sysctl), SSRF guard on SSDP URLs, and
+  stack-only port-mapping deletion on exit or signal.
+- networking/revterm.h: 38-byte binary rendezvous protocol (RVR1) with
+  SHA-256 domain-separated room IDs, constant-time room matching, HTTP
+  CONNECT proxy support, and single-process non-blocking poll() relay.
+- networking/catch.c: add --nat (-N), --relay (-R), --via, --room, -x,
+  NAT-mapped WAN:port advertisement, and --via/--fetch dial command hints.
+- networking/dial.c: add --via and --room so dial connects outbound
+  through any NAT/CGNAT/HTTP proxy with full E2E TLS-PSK or mTLS.
+
+diff --git a/networking/natmap.h b/networking/natmap.h
+new file mode 100644
+index 0000000..3cb9e03
+--- /dev/null
++++ b/networking/natmap.h
+@@ -0,0 +1,598 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * natmap.h - Automatic router port mapping for `catch --nat`.
++ *
++ * Supports two zero-dependency LAN router protocols:
++ *   1. NAT-PMP (RFC 6886) over UDP to default gateway port 5351 (~2 ms).
++ *   2. UPnP IGD (SSDP M-SEARCH + SOAP GetExternalIPAddress / AddPortMapping /
++ *      DeletePortMapping) as fallback when NAT-PMP is unavailable.
++ *
++ * Security invariants:
++ *   - NAT-PMP UDP socket is connect()'d to the gateway so off-path replies drop.
++ *   - SSDP LOCATION URLs are restricted to HTTP on RFC1918/CGNAT/link-local LAN
++ *     IPs (or matching gateway) to prevent SSRF to external or loopback targets.
++ *   - All network I/O has tight poll() deadlines; mappings are deleted on exit.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++#ifndef BB_NATMAP_H
++#define BB_NATMAP_H 1
++
++#include "libbb.h"
++#include <arpa/inet.h>
++#include <netinet/in.h>
++
++#if defined(__APPLE__) || defined(__FreeBSD__)
++# include <sys/sysctl.h>
++# include <net/route.h>
++#endif
++
++#define NATMAP_NONE    0
++#define NATMAP_NATPMP  1
++#define NATMAP_UPNP    2
++
++struct natmap_state {
++	int kind;                       /* NATMAP_NONE / NATMAP_NATPMP / NATMAP_UPNP */
++	char wan_ip[INET_ADDRSTRLEN];   /* discovered external IPv4 */
++	char lan_ip[INET_ADDRSTRLEN];   /* local LAN IPv4 */
++	char gw_ip[INET_ADDRSTRLEN];    /* gateway IPv4 (NAT-PMP) */
++	unsigned gw_port;               /* gateway UDP port (default 5351) */
++	unsigned int_port;
++	unsigned ext_port;
++	/* UPnP teardown details */
++	char upnp_host[64];
++	unsigned upnp_port;
++	char upnp_ctrl[256];
++	char upnp_svc[96];
++};
++
++static int natmap_is_lan_ipv4(const char *ip)
++{
++	struct in_addr a;
++	uint32_t v;
++
++	if (inet_pton(AF_INET, ip, &a) != 1)
++		return 0;
++	v = ntohl(a.s_addr);
++	if ((v >> 24) == 10) return 1;                      /* 10.0.0.0/8 */
++	if ((v >> 20) == ((172U << 4) | 1U)) return 1;      /* 172.16.0.0/12 */
++	if ((v >> 16) == ((192U << 8) | 168U)) return 1;    /* 192.168.0.0/16 */
++	if ((v >> 22) == ((100U << 2) | 1U)) return 1;      /* 100.64.0.0/10 */
++	if ((v >> 16) == ((169U << 8) | 254U)) return 1;    /* 169.254.0.0/16 */
++	return 0;
++}
++
++/* Discover the host's default IPv4 gateway without spawning any subprocesses. */
++static int natmap_default_gateway(char *out, size_t outsz, unsigned *port_out)
++{
++	const char *env_gw = getenv("NATPMP_GATEWAY");
++
++	*port_out = 5351;
++	if (env_gw && env_gw[0]) {
++		char *copy = xstrdup(env_gw);
++		char *colon = strrchr(copy, ':');
++		if (colon && colon[1]) {
++			unsigned p = (unsigned)atoi(colon + 1);
++			*colon = '\0';
++			if (p >= 1 && p <= 65535)
++				*port_out = p;
++		}
++		snprintf(out, outsz, "%s", copy);
++		free(copy);
++		return 0;
++	}
++
++#if defined(__linux__)
++	{
++		FILE *fp = fopen("/proc/net/route", "r");
++		char line[256];
++		if (!fp)
++			return -1;
++		if (!fgets(line, sizeof(line), fp)) {
++			fclose(fp);
++			return -1;
++		}
++		while (fgets(line, sizeof(line), fp)) {
++			char iface[32];
++			unsigned long dest = 1, gw = 0;
++			unsigned flags = 0;
++			if (sscanf(line, "%31s %lx %lx %x", iface, &dest, &gw, &flags) == 4) {
++				if (dest == 0 && (flags & 0x0003) == 0x0003 && gw != 0) {
++					struct in_addr a;
++					a.s_addr = (uint32_t)gw;
++					if (inet_ntop(AF_INET, &a, out, (socklen_t)outsz)) {
++						fclose(fp);
++						return 0;
++					}
++				}
++			}
++		}
++		fclose(fp);
++	}
++#elif defined(__APPLE__) || defined(__FreeBSD__)
++	{
++		int mib[6] = { CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_FLAGS, RTF_GATEWAY };
++		size_t needed = 0;
++		char *buf, *lim, *next;
++
++		if (sysctl(mib, 6, NULL, &needed, NULL, 0) != 0 || needed == 0)
++			return -1;
++		buf = xmalloc(needed);
++		if (sysctl(mib, 6, buf, &needed, NULL, 0) != 0) {
++			free(buf);
++			return -1;
++		}
++		lim = buf + needed;
++		for (next = buf; next + sizeof(struct rt_msghdr) <= lim; ) {
++			struct rt_msghdr *rtm = (struct rt_msghdr *)next;
++			const struct sockaddr *sa, *dst = NULL, *gw = NULL;
++			int i;
++
++			if (rtm->rtm_msglen == 0 || next + rtm->rtm_msglen > lim)
++				break;
++			next += rtm->rtm_msglen;
++			if (rtm->rtm_version != RTM_VERSION || !(rtm->rtm_flags & RTF_UP))
++				continue;
++			sa = (const struct sockaddr *)(rtm + 1);
++			for (i = 0; i < RTAX_MAX; i++) {
++				size_t step;
++				if (!(rtm->rtm_addrs & (1 << i)))
++					continue;
++				if ((const char *)sa + sizeof(struct sockaddr) > next)
++					break;
++				if (i == RTAX_DST) dst = sa;
++				else if (i == RTAX_GATEWAY) gw = sa;
++				step = sa->sa_len
++					? ((sa->sa_len + sizeof(uint32_t) - 1) & ~(sizeof(uint32_t) - 1))
++					: sizeof(uint32_t);
++				sa = (const struct sockaddr *)((const char *)sa + step);
++			}
++			if (dst && dst->sa_family == AF_INET && gw && gw->sa_family == AF_INET) {
++				const struct sockaddr_in *ds = (const struct sockaddr_in *)dst;
++				const struct sockaddr_in *gs = (const struct sockaddr_in *)gw;
++				if (ds->sin_addr.s_addr == 0 && gs->sin_addr.s_addr != 0) {
++					if (inet_ntop(AF_INET, &gs->sin_addr, out, (socklen_t)outsz)) {
++						free(buf);
++						return 0;
++					}
++				}
++			}
++		}
++		free(buf);
++	}
++#endif
++	return -1;
++}
++
++/* -------------------- NAT-PMP (RFC 6886) -------------------- */
++
++static int natpmp_rpc(const char *gw_ip, unsigned gw_port,
++		const unsigned char *req, size_t reqlen,
++		unsigned char *resp, size_t respsz, size_t *got_out)
++{
++	struct sockaddr_in sa;
++	int fd, tries;
++
++	memset(&sa, 0, sizeof(sa));
++	sa.sin_family = AF_INET;
++	sa.sin_port = htons((uint16_t)gw_port);
++	if (inet_pton(AF_INET, gw_ip, &sa.sin_addr) != 1)
++		return -1;
++	fd = socket(AF_INET, SOCK_DGRAM, 0);
++	if (fd < 0)
++		return -1;
++	if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
++		close(fd);
++		return -1;
++	}
++	for (tries = 0; tries < 2; tries++) {
++		struct pollfd pfd;
++		if (send(fd, req, reqlen, 0) != (ssize_t)reqlen)
++			break;
++		pfd.fd = fd;
++		pfd.events = POLLIN;
++		pfd.revents = 0;
++		if (safe_poll(&pfd, 1, 250) > 0) {
++			ssize_t n = recv(fd, resp, respsz, 0);
++			if (n > 0) {
++				*got_out = (size_t)n;
++				close(fd);
++				return 0;
++			}
++		}
++	}
++	close(fd);
++	return -1;
++}
++
++static int natmap_try_natpmp(struct natmap_state *st, unsigned int_port)
++{
++	unsigned char req[12], resp[16];
++	size_t got = 0;
++	struct in_addr wan;
++	uint16_t res, ext_p;
++
++	if (natmap_default_gateway(st->gw_ip, sizeof(st->gw_ip), &st->gw_port) != 0)
++		return -1;
++
++	/* 1. Request external IPv4 address (version=0, opcode=0) */
++	req[0] = 0;
++	req[1] = 0;
++	if (natpmp_rpc(st->gw_ip, st->gw_port, req, 2, resp, sizeof(resp), &got) != 0
++	 || got < 12 || resp[0] != 0 || resp[1] != 128)
++		return -1;
++	res = (uint16_t)((resp[2] << 8) | resp[3]);
++	if (res != 0)
++		return -1;
++	memcpy(&wan.s_addr, resp + 8, 4);
++	if (wan.s_addr == 0 || !inet_ntop(AF_INET, &wan, st->wan_ip, sizeof(st->wan_ip)))
++		return -1;
++
++	/* 2. Request TCP port mapping (version=0, opcode=2, lifetime=3600s) */
++	memset(req, 0, sizeof(req));
++	req[0] = 0;
++	req[1] = 2; /* TCP */
++	req[4] = (unsigned char)(int_port >> 8);
++	req[5] = (unsigned char)(int_port & 0xff);
++	req[6] = (unsigned char)(int_port >> 8);
++	req[7] = (unsigned char)(int_port & 0xff);
++	req[8] = 0; req[9] = 0; req[10] = (3600 >> 8) & 0xff; req[11] = 3600 & 0xff;
++
++	got = 0;
++	if (natpmp_rpc(st->gw_ip, st->gw_port, req, 12, resp, sizeof(resp), &got) != 0
++	 || got < 16 || resp[0] != 0 || resp[1] != 130)
++		return -1;
++	res = (uint16_t)((resp[2] << 8) | resp[3]);
++	ext_p = (uint16_t)((resp[10] << 8) | resp[11]);
++	if (res != 0 || ext_p == 0)
++		return -1;
++
++	st->kind = NATMAP_NATPMP;
++	st->int_port = int_port;
++	st->ext_port = ext_p;
++	return 0;
++}
++
++/* -------------------- UPnP IGD (SSDP + SOAP) -------------------- */
++
++static int natmap_http_req(const char *host, unsigned port, const char *req, size_t reqlen,
++		char *resp, size_t respsz, int timeout_ms)
++{
++	len_and_sockaddr *lsa = host2sockaddr(host, port);
++	int fd;
++	size_t got = 0;
++	unsigned long long dl = monotonic_ms() + (unsigned long long)timeout_ms;
++
++	if (!lsa)
++		return -1;
++	fd = socket(lsa->u.sa.sa_family, SOCK_STREAM, 0);
++	if (fd < 0) { free(lsa); return -1; }
++	ndelay_on(fd);
++	if (connect(fd, &lsa->u.sa, lsa->len) != 0) {
++		struct pollfd pfd;
++		int soerr = 0;
++		socklen_t sl = sizeof(soerr);
++		if (errno != EINPROGRESS) { close(fd); free(lsa); return -1; }
++		pfd.fd = fd; pfd.events = POLLOUT; pfd.revents = 0;
++		if (safe_poll(&pfd, 1, timeout_ms) <= 0
++		 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) != 0 || soerr != 0) {
++			close(fd); free(lsa); return -1;
++		}
++	}
++	free(lsa);
++	ndelay_off(fd);
++	if (full_write(fd, req, reqlen) != (ssize_t)reqlen) { close(fd); return -1; }
++
++	while (got + 1 < respsz) {
++		struct pollfd pfd;
++		unsigned long long now = monotonic_ms();
++		ssize_t n;
++		if (now >= dl)
++			break;
++		pfd.fd = fd; pfd.events = POLLIN; pfd.revents = 0;
++		if (safe_poll(&pfd, 1, (int)(dl - now)) <= 0)
++			break;
++		n = safe_read(fd, resp + got, respsz - 1 - got);
++		if (n <= 0)
++			break;
++		got += (size_t)n;
++	}
++	close(fd);
++	resp[got] = '\0';
++	return (got > 0) ? (int)got : -1;
++}
++
++static int natmap_xml_tag(const char *xml, const char *tag, char *out, size_t outsz)
++{
++	char open_t[96], close_t[96];
++	const char *a, *b;
++	size_t n;
++
++	snprintf(open_t, sizeof(open_t), "<%s>", tag);
++	snprintf(close_t, sizeof(close_t), "</%s>", tag);
++	a = strstr(xml, open_t);
++	if (!a) return -1;
++	a += strlen(open_t);
++	b = strstr(a, close_t);
++	if (!b) return -1;
++	while (a < b && (*a == ' ' || *a == '\t' || *a == '\r' || *a == '\n')) a++;
++	while (b > a && (b[-1] == ' ' || b[-1] == '\t' || b[-1] == '\r' || b[-1] == '\n')) b--;
++	n = (size_t)(b - a);
++	if (n == 0 || n >= outsz) return -1;
++	memcpy(out, a, n);
++	out[n] = '\0';
++	return 0;
++}
++
++static int natmap_parse_http_url(const char *url, char *host, size_t hsz,
++		unsigned *port_out, char *path, size_t psz)
++{
++	const char *p, *slash, *colon;
++	size_t hl;
++
++	if (strncasecmp(url, "http://", 7) != 0)
++		return -1;
++	p = url + 7;
++	for (slash = p; *slash; slash++)
++		if ((unsigned char)*slash <= 0x20 || (unsigned char)*slash >= 0x7f)
++			return -1;
++	slash = strchr(p, '/');
++	if (slash) {
++		hl = (size_t)(slash - p);
++		snprintf(path, psz, "%s", slash);
++	} else {
++		hl = strlen(p);
++		snprintf(path, psz, "/");
++	}
++	if (hl == 0 || hl >= hsz)
++		return -1;
++	memcpy(host, p, hl);
++	host[hl] = '\0';
++	*port_out = 80;
++	colon = strrchr(host, ':');
++	if (colon && colon[1]) {
++		unsigned pv = (unsigned)atoi(colon + 1);
++		if (pv < 1 || pv > 65535) return -1;
++		*port_out = pv;
++		*(char *)colon = '\0';
++	}
++	return 0;
++}
++
++static int natmap_upnp_soap(const struct natmap_state *st, const char *action,
++		const char *body_xml, char *resp, size_t respsz)
++{
++	char env[1536];
++	char req[2560];
++	int el, rl, rc;
++
++	el = snprintf(env, sizeof(env),
++		"<?xml version=\"1.0\"?>"
++		"<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
++		"s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">"
++		"<s:Body><u:%s xmlns:u=\"%s\">%s</u:%s></s:Body></s:Envelope>",
++		action, st->upnp_svc, body_xml, action);
++	if (el <= 0 || (size_t)el >= sizeof(env))
++		return -1;
++	rl = snprintf(req, sizeof(req),
++		"POST %s HTTP/1.1\r\n"
++		"Host: %s:%u\r\n"
++		"Content-Type: text/xml; charset=\"utf-8\"\r\n"
++		"SOAPAction: \"%s#%s\"\r\n"
++		"Content-Length: %d\r\n"
++		"Connection: close\r\n\r\n%s",
++		st->upnp_ctrl, st->upnp_host, st->upnp_port,
++		st->upnp_svc, action, el, env);
++	if (rl <= 0 || (size_t)rl >= sizeof(req))
++		return -1;
++	rc = natmap_http_req(st->upnp_host, st->upnp_port, req, (size_t)rl,
++			resp, respsz, 2000);
++	if (rc <= 0)
++		return -1;
++	if (strncmp(resp, "HTTP/1.", 7) != 0 || resp[9] != '2')
++		return -1;
++	return 0;
++}
++
++static int natmap_try_upnp(struct natmap_state *st, const char *lan_ip, unsigned int_port)
++{
++	static const char *const svcs[] = {
++		"urn:schemas-upnp-org:service:WANIPConnection:2",
++		"urn:schemas-upnp-org:service:WANIPConnection:1",
++		"urn:schemas-upnp-org:service:WANPPPConnection:1",
++	};
++	const char *env_loc = getenv("UPNP_IGD_URL");
++	char loc[256] = "";
++	char desc_path[256] = "/";
++	char *xml = NULL, *resp = NULL;
++	unsigned i;
++	int found_svc = 0;
++
++	if (env_loc && env_loc[0]) {
++		snprintf(loc, sizeof(loc), "%s", env_loc);
++	} else {
++		/* SSDP M-SEARCH to 239.255.255.250:1900 */
++		static const char msearch[] =
++			"M-SEARCH * HTTP/1.1\r\n"
++			"HOST: 239.255.255.250:1900\r\n"
++			"MAN: \"ssdp:discover\"\r\n"
++			"MX: 1\r\n"
++			"ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n";
++		struct sockaddr_in dst;
++		int fd = socket(AF_INET, SOCK_DGRAM, 0);
++		if (fd < 0)
++			return -1;
++		memset(&dst, 0, sizeof(dst));
++		dst.sin_family = AF_INET;
++		dst.sin_port = htons(1900);
++		inet_pton(AF_INET, "239.255.255.250", &dst.sin_addr);
++		if (sendto(fd, msearch, sizeof(msearch) - 1, 0,
++				(struct sockaddr *)&dst, sizeof(dst)) > 0) {
++			unsigned long long dl = monotonic_ms() + 600;
++			while (monotonic_ms() < dl) {
++				struct pollfd pfd;
++				char buf[2048];
++				ssize_t n;
++				char *lp, *eol;
++				pfd.fd = fd; pfd.events = POLLIN; pfd.revents = 0;
++				if (safe_poll(&pfd, 1, (int)(dl - monotonic_ms())) <= 0)
++					break;
++				n = recv(fd, buf, sizeof(buf) - 1, 0);
++				if (n <= 0)
++					break;
++				buf[n] = '\0';
++				/* Case-insensitive Location: header */
++				for (lp = buf; *lp; ) {
++					eol = strpbrk(lp, "\r\n");
++					if (strncasecmp(lp, "location:", 9) == 0) {
++						char *v = lp + 9;
++						size_t vl;
++						while (*v == ' ' || *v == '\t') v++;
++						vl = eol ? (size_t)(eol - v) : strlen(v);
++						if (vl > 0 && vl < sizeof(loc)) {
++							memcpy(loc, v, vl);
++							loc[vl] = '\0';
++							break;
++						}
++					}
++					if (!eol) break;
++					lp = eol + 1;
++				}
++				if (loc[0])
++					break;
++			}
++		}
++		close(fd);
++	}
++
++	if (!loc[0])
++		return -1;
++	if (natmap_parse_http_url(loc, st->upnp_host, sizeof(st->upnp_host),
++			&st->upnp_port, desc_path, sizeof(desc_path)) != 0)
++		return -1;
++	/* SSRF guard: SSDP-discovered IGD must be on the private LAN (explicit env_loc allowed for test/override) */
++	if (!env_loc && !natmap_is_lan_ipv4(st->upnp_host))
++		return -1;
++
++	xml = xmalloc(65536);
++	{
++		char *getreq = xasprintf("GET %s HTTP/1.1\r\nHost: %s:%u\r\nConnection: close\r\n\r\n",
++				desc_path, st->upnp_host, st->upnp_port);
++		int r = natmap_http_req(st->upnp_host, st->upnp_port, getreq, strlen(getreq),
++				xml, 65536, 2000);
++		free(getreq);
++		if (r <= 0) { free(xml); return -1; }
++	}
++
++	for (i = 0; i < ARRAY_SIZE(svcs); i++) {
++		const char *p = strstr(xml, svcs[i]);
++		if (p) {
++			char ctrl[256] = "";
++			if (natmap_xml_tag(p, "controlURL", ctrl, sizeof(ctrl)) == 0) {
++				snprintf(st->upnp_svc, sizeof(st->upnp_svc), "%s", svcs[i]);
++				if (ctrl[0] == '/')
++					snprintf(st->upnp_ctrl, sizeof(st->upnp_ctrl), "%s", ctrl);
++				else
++					snprintf(st->upnp_ctrl, sizeof(st->upnp_ctrl), "/%s", ctrl);
++				found_svc = 1;
++				break;
++			}
++		}
++	}
++	free(xml);
++	if (!found_svc)
++		return -1;
++
++	resp = xmalloc(8192);
++	/* 1. GetExternalIPAddress */
++	if (natmap_upnp_soap(st, "GetExternalIPAddress", "", resp, 8192) != 0
++	 || natmap_xml_tag(resp, "NewExternalIPAddress", st->wan_ip, sizeof(st->wan_ip)) != 0) {
++		free(resp);
++		return -1;
++	}
++	{
++		struct in_addr a;
++		if (inet_pton(AF_INET, st->wan_ip, &a) != 1 || a.s_addr == 0) {
++			free(resp);
++			return -1;
++		}
++	}
++
++	/* 2. AddPortMapping */
++	{
++		char *body = xasprintf(
++			"<NewRemoteHost></NewRemoteHost>"
++			"<NewExternalPort>%u</NewExternalPort>"
++			"<NewProtocol>TCP</NewProtocol>"
++			"<NewInternalPort>%u</NewInternalPort>"
++			"<NewInternalClient>%s</NewInternalClient>"
++			"<NewEnabled>1</NewEnabled>"
++			"<NewPortMappingDescription>busybox-catch</NewPortMappingDescription>"
++			"<NewLeaseDuration>3600</NewLeaseDuration>",
++			int_port, int_port, lan_ip);
++		int rc = natmap_upnp_soap(st, "AddPortMapping", body, resp, 8192);
++		free(body);
++		free(resp);
++		if (rc != 0)
++			return -1;
++	}
++
++	st->kind = NATMAP_UPNP;
++	st->int_port = int_port;
++	st->ext_port = int_port;
++	snprintf(st->lan_ip, sizeof(st->lan_ip), "%s", lan_ip);
++	return 0;
++}
++
++static int natmap_open(const char *lan_ip, unsigned int_port, struct natmap_state *st)
++{
++	memset(st, 0, sizeof(*st));
++	snprintf(st->lan_ip, sizeof(st->lan_ip), "%s", lan_ip);
++	/* If operator explicitly set UPNP_IGD_URL, try UPnP first; else NAT-PMP then UPnP */
++	if (getenv("UPNP_IGD_URL")) {
++		if (natmap_try_upnp(st, lan_ip, int_port) == 0)
++			return 0;
++	}
++	if (natmap_try_natpmp(st, int_port) == 0)
++		return 0;
++	if (!getenv("UPNP_IGD_URL") && natmap_try_upnp(st, lan_ip, int_port) == 0)
++		return 0;
++	return -1;
++}
++
++static void natmap_close(struct natmap_state *st)
++{
++	if (!st || st->kind == NATMAP_NONE)
++		return;
++	if (st->kind == NATMAP_NATPMP) {
++		unsigned char req[12], resp[16];
++		size_t got = 0;
++		memset(req, 0, sizeof(req));
++		req[0] = 0;
++		req[1] = 2; /* TCP */
++		req[4] = (unsigned char)(st->int_port >> 8);
++		req[5] = (unsigned char)(st->int_port & 0xff);
++		/* lifetime = 0 deletes the mapping per RFC 6886 3.4 */
++		(void)natpmp_rpc(st->gw_ip, st->gw_port, req, 12, resp, sizeof(resp), &got);
++	} else if (st->kind == NATMAP_UPNP) {
++		char body[256];
++		char resp[1024];
++		int bl = snprintf(body, sizeof(body),
++			"<NewRemoteHost></NewRemoteHost>"
++			"<NewExternalPort>%u</NewExternalPort>"
++			"<NewProtocol>TCP</NewProtocol>",
++			st->ext_port);
++		if (bl > 0 && (size_t)bl < sizeof(body))
++			(void)natmap_upnp_soap(st, "DeletePortMapping", body, resp, sizeof(resp));
++	}
++	st->kind = NATMAP_NONE;
++}
++
++static const char *natmap_proto_name(const struct natmap_state *st)
++{
++	if (st->kind == NATMAP_NATPMP) return "NAT-PMP";
++	if (st->kind == NATMAP_UPNP) return "UPnP-IGD";
++	return "none";
++}
++
++#endif /* BB_NATMAP_H */
+diff --git a/networking/revterm.h b/networking/revterm.h
+index 55e36f8..757224f 100644
+--- a/networking/revterm.h
++++ b/networking/revterm.h
+@@ -20,6 +20,8 @@
+ #ifdef BB_VENDOR_MBEDTLS
+ 
+ #include <mbedtls/platform_util.h>
++#include <mbedtls/sha256.h>
++#include <mbedtls/constant_time.h>
+ #include <termios.h>
+ #include <sys/ioctl.h>
+ #if defined(__APPLE__)
+@@ -577,6 +579,436 @@ static char *rt_read_key_file(const char *path)
+ 	return s;
+ }
+ 
++/* ---------------- Zero-trust E2E rendezvous relay ----------------
++ *
++ * Wire protocol (38 bytes client -> relay, single status bytes relay -> client):
++ *   Client sends: "RVR1" (4) | role ('C' or 'D') (1) | flags (0) (1) | room (32)
++ *   Relay sends:  'W' (waiting) | 'K' (keepalive while waiting)
++ *                 'G' (paired -- next byte is raw E2E TLS between dial & catch)
++ *                 'B' (room busy / relay full) | 'E' (protocol error)
++ *
++ * The relay only ever sees SHA-256(domain || secret/room) and raw ciphertext.
++ */
++#define RT_RELAY_MAGIC    "RVR1"
++#define RT_RELAY_HDR_LEN  38
++#define RT_ROLE_CATCH     'C'
++#define RT_ROLE_DIAL      'D'
++
++static void rt_parse_hostport(const char *spec, int default_port, char **host_out, int *port_out)
++{
++	char *copy = xstrdup(spec);
++	char *colon;
++
++	*port_out = default_port;
++	if (copy[0] == '[') {
++		char *rb = strchr(copy, ']');
++		if (!rb)
++			bb_error_msg_and_die("invalid host:port '%s'", spec);
++		*rb = '\0';
++		*host_out = xstrdup(copy + 1);
++		if (rb[1] == ':' && rb[2])
++			*port_out = xatou_range(rb + 2, 1, 65535);
++		free(copy);
++		return;
++	}
++	colon = strrchr(copy, ':');
++	if (colon && strchr(copy, ':') == colon && colon[1]) {
++		*colon = '\0';
++		*port_out = xatou_range(colon + 1, 1, 65535);
++	}
++	*host_out = copy;
++}
++
++static void rt_derive_room(const char *secret, const char *room_tag, unsigned char out32[32])
++{
++	mbedtls_sha256_context ctx;
++	static const unsigned char nul = 0;
++
++	mbedtls_sha256_init(&ctx);
++	mbedtls_sha256_starts(&ctx, 0);
++	if (secret && secret[0] && room_tag && room_tag[0]) {
++		mbedtls_sha256_update(&ctx, (const unsigned char *)"revterm-room-v1:psk+tag:", 24);
++		mbedtls_sha256_update(&ctx, (const unsigned char *)secret, strlen(secret));
++		mbedtls_sha256_update(&ctx, &nul, 1);
++		mbedtls_sha256_update(&ctx, (const unsigned char *)room_tag, strlen(room_tag));
++	} else if (room_tag && room_tag[0]) {
++		mbedtls_sha256_update(&ctx, (const unsigned char *)"revterm-room-v1:tag:", 20);
++		mbedtls_sha256_update(&ctx, (const unsigned char *)room_tag, strlen(room_tag));
++	} else if (secret && secret[0]) {
++		mbedtls_sha256_update(&ctx, (const unsigned char *)"revterm-room-v1:psk:", 20);
++		mbedtls_sha256_update(&ctx, (const unsigned char *)secret, strlen(secret));
++	}
++	mbedtls_sha256_finish(&ctx, out32);
++	mbedtls_sha256_free(&ctx);
++}
++
++static int rt_rendezvous_connect(const char *relay_host, int relay_port, const char *proxy,
++		int role, const unsigned char room[32],
++		int connect_timeout_ms, int wait_timeout_ms,
++		char *errbuf, size_t errlen)
++{
++	unsigned char hdr[RT_RELAY_HDR_LEN];
++	int fd;
++	unsigned long long dl = wait_timeout_ms > 0
++		? (monotonic_ms() + (unsigned long long)wait_timeout_ms) : 0;
++
++	fd = rt_connect(relay_host, relay_port, proxy, connect_timeout_ms, errbuf, errlen);
++	if (fd < 0)
++		return -1;
++
++	memcpy(hdr, RT_RELAY_MAGIC, 4);
++	hdr[4] = (unsigned char)role;
++	hdr[5] = 0;
++	memcpy(hdr + 6, room, 32);
++	if (full_write(fd, hdr, sizeof(hdr)) != (ssize_t)sizeof(hdr)) {
++		if (errbuf && errlen) snprintf(errbuf, errlen, "relay write failed");
++		close(fd);
++		return -1;
++	}
++
++	for (;;) {
++		struct pollfd pfd;
++		int wms = -1;
++		unsigned char st = 0;
++		ssize_t n;
++
++		if (dl) {
++			unsigned long long now = monotonic_ms();
++			if (now >= dl) {
++				if (errbuf && errlen) snprintf(errbuf, errlen, "relay wait timed out");
++				close(fd);
++				return -1;
++			}
++			wms = (int)(dl - now);
++		}
++		pfd.fd = fd;
++		pfd.events = POLLIN;
++		pfd.revents = 0;
++		if (safe_poll(&pfd, 1, wms) <= 0) {
++			if (errno == EINTR)
++				continue;
++			if (errbuf && errlen) snprintf(errbuf, errlen, "relay wait timed out");
++			close(fd);
++			return -1;
++		}
++		n = safe_read(fd, &st, 1);
++		if (n <= 0) {
++			if (errbuf && errlen) snprintf(errbuf, errlen, "relay closed connection");
++			close(fd);
++			return -1;
++		}
++		if (st == 'W') {
++			if (rt_verbose)
++				bb_error_msg("relay: registered, waiting for peer");
++			continue;
++		}
++		if (st == 'K')
++			continue;
++		if (st == 'G')
++			return fd;
++		if (st == 'B') {
++			if (errbuf && errlen) snprintf(errbuf, errlen, "relay room busy or full");
++		} else {
++			if (errbuf && errlen) snprintf(errbuf, errlen, "relay rejected handshake");
++		}
++		close(fd);
++		return -1;
++	}
++}
++
++#define RT_RELAY_MAX_WAIT  64
++#define RT_RELAY_MAX_PAIRS 64
++#define RT_RELAY_BUF_SZ    32768
++
++struct rt_relay_waiter {
++	int fd;
++	unsigned char hdr[RT_RELAY_HDR_LEN];
++	unsigned hgot;
++	int registered;
++	int role;
++	unsigned char room[32];
++	unsigned long long start_ms;
++	unsigned long long last_ka_ms;
++};
++
++struct rt_relay_pair {
++	int fd[2];
++	int rd_open[2];
++	int shut_wr[2];
++	unsigned char *buf[2]; /* buf[0]: 0->1, buf[1]: 1->0 */
++	size_t off[2], len[2];
++};
++
++static void rt_relay_close_pair(struct rt_relay_pair *p) __attribute__((unused));
++static void rt_relay_close_pair(struct rt_relay_pair *p)
++{
++	int k;
++	for (k = 0; k < 2; k++) {
++		if (p->fd[k] >= 0) close(p->fd[k]);
++		p->fd[k] = -1;
++		free(p->buf[k]);
++		p->buf[k] = NULL;
++		p->off[k] = p->len[k] = 0;
++		p->rd_open[k] = p->shut_wr[k] = 0;
++	}
++}
++
++static int rt_relay_serve(int lfd, int verbose) __attribute__((unused));
++static int rt_relay_serve(int lfd, int verbose)
++{
++	struct rt_relay_waiter *waiters = xzalloc(RT_RELAY_MAX_WAIT * sizeof(*waiters));
++	struct rt_relay_pair *pairs = xzalloc(RT_RELAY_MAX_PAIRS * sizeof(*pairs));
++	struct pollfd *pfds = xzalloc((1 + RT_RELAY_MAX_WAIT + 2 * RT_RELAY_MAX_PAIRS) * sizeof(*pfds));
++	int *pmap_kind = xzalloc((1 + RT_RELAY_MAX_WAIT + 2 * RT_RELAY_MAX_PAIRS) * sizeof(int));
++	int *pmap_idx = xzalloc((1 + RT_RELAY_MAX_WAIT + 2 * RT_RELAY_MAX_PAIRS) * sizeof(int));
++	int *pmap_side = xzalloc((1 + RT_RELAY_MAX_WAIT + 2 * RT_RELAY_MAX_PAIRS) * sizeof(int));
++	int i;
++
++	signal(SIGPIPE, SIG_IGN);
++	ndelay_on(lfd);
++	for (i = 0; i < RT_RELAY_MAX_WAIT; i++) waiters[i].fd = -1;
++	for (i = 0; i < RT_RELAY_MAX_PAIRS; i++) pairs[i].fd[0] = pairs[i].fd[1] = -1;
++
++	for (;;) {
++		int nfds = 0;
++		unsigned long long now = monotonic_ms();
++		int rc;
++
++		/* Expire stale waiters and send periodic keepalives */
++		for (i = 0; i < RT_RELAY_MAX_WAIT; i++) {
++			if (waiters[i].fd < 0) continue;
++			if (!waiters[i].registered && now - waiters[i].start_ms > 5000ULL) {
++				close(waiters[i].fd);
++				waiters[i].fd = -1;
++				continue;
++			}
++			if (waiters[i].registered && now - waiters[i].start_ms > 3600000ULL) {
++				(void)write(waiters[i].fd, "E", 1);
++				close(waiters[i].fd);
++				waiters[i].fd = -1;
++				continue;
++			}
++			if (waiters[i].registered && now - waiters[i].last_ka_ms >= 30000ULL) {
++				if (write(waiters[i].fd, "K", 1) <= 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
++					close(waiters[i].fd);
++					waiters[i].fd = -1;
++					continue;
++				}
++				waiters[i].last_ka_ms = now;
++			}
++		}
++
++		pfds[nfds].fd = lfd; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0;
++		pmap_kind[nfds] = 0; pmap_idx[nfds] = 0; pmap_side[nfds] = 0;
++		nfds++;
++
++		for (i = 0; i < RT_RELAY_MAX_WAIT; i++) {
++			if (waiters[i].fd < 0) continue;
++			pfds[nfds].fd = waiters[i].fd;
++			pfds[nfds].events = POLLIN;
++			pfds[nfds].revents = 0;
++			pmap_kind[nfds] = 1; pmap_idx[nfds] = i; pmap_side[nfds] = 0;
++			nfds++;
++		}
++		for (i = 0; i < RT_RELAY_MAX_PAIRS; i++) {
++			int k;
++			if (pairs[i].fd[0] < 0) continue;
++			for (k = 0; k < 2; k++) {
++				short ev = 0;
++				if (pairs[i].rd_open[k] && pairs[i].len[k] == 0) ev |= POLLIN;
++				if (pairs[i].len[1 - k] > 0) ev |= POLLOUT;
++				if (!ev) continue;
++				pfds[nfds].fd = pairs[i].fd[k];
++				pfds[nfds].events = ev;
++				pfds[nfds].revents = 0;
++				pmap_kind[nfds] = 2; pmap_idx[nfds] = i; pmap_side[nfds] = k;
++				nfds++;
++			}
++		}
++
++		rc = safe_poll(pfds, nfds, 1000);
++		if (rc <= 0)
++			continue;
++
++		for (i = 0; i < nfds; i++) {
++			if (!pfds[i].revents) continue;
++
++			if (pmap_kind[i] == 0) {
++				/* Accept new connection into a waiter slot */
++				int cfd = accept(lfd, NULL, NULL);
++				int slot = -1, j;
++				if (cfd < 0) continue;
++				ndelay_on(cfd);
++				for (j = 0; j < RT_RELAY_MAX_WAIT; j++)
++					if (waiters[j].fd < 0) { slot = j; break; }
++				if (slot < 0) {
++					(void)write(cfd, "B", 1);
++					close(cfd);
++					continue;
++				}
++				memset(&waiters[slot], 0, sizeof(waiters[slot]));
++				waiters[slot].fd = cfd;
++				waiters[slot].start_ms = monotonic_ms();
++				waiters[slot].last_ka_ms = waiters[slot].start_ms;
++				continue;
++			}
++
++			if (pmap_kind[i] == 1) {
++				int wi = pmap_idx[i];
++				struct rt_relay_waiter *w = &waiters[wi];
++				if (w->fd < 0) continue;
++				if (w->registered) {
++					/* Waiting peer closed or sent premature bytes before 'G' */
++					close(w->fd);
++					w->fd = -1;
++					continue;
++				}
++				{
++					ssize_t n = read(w->fd, w->hdr + w->hgot, RT_RELAY_HDR_LEN - w->hgot);
++					if (n <= 0) {
++						if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
++							continue;
++						close(w->fd);
++						w->fd = -1;
++						continue;
++					}
++					w->hgot += (unsigned)n;
++					if (w->hgot < RT_RELAY_HDR_LEN)
++						continue;
++				}
++				/* Complete 38-byte header received */
++				if (memcmp(w->hdr, RT_RELAY_MAGIC, 4) != 0
++				 || (w->hdr[4] != RT_ROLE_CATCH && w->hdr[4] != RT_ROLE_DIAL)
++				 || w->hdr[5] != 0) {
++					(void)write(w->fd, "E", 1);
++					close(w->fd);
++					w->fd = -1;
++					continue;
++				}
++				w->role = w->hdr[4];
++				memcpy(w->room, w->hdr + 6, 32);
++
++				/* Look for matching room in waiter table (constant-time compare) */
++				{
++					int j, match = -1, same_role = 0;
++					for (j = 0; j < RT_RELAY_MAX_WAIT; j++) {
++						if (j == wi || waiters[j].fd < 0 || !waiters[j].registered)
++							continue;
++						if (mbedtls_ct_memcmp(waiters[j].room, w->room, 32) == 0) {
++							if (waiters[j].role == w->role)
++								same_role = 1;
++							else
++								match = j;
++							break;
++						}
++					}
++					if (same_role) {
++						(void)write(w->fd, "B", 1);
++						close(w->fd);
++						w->fd = -1;
++						continue;
++					}
++					if (match >= 0) {
++						int pi = -1;
++						for (j = 0; j < RT_RELAY_MAX_PAIRS; j++)
++							if (pairs[j].fd[0] < 0) { pi = j; break; }
++						if (pi < 0) {
++							(void)write(w->fd, "B", 1);
++							close(w->fd);
++							w->fd = -1;
++							continue;
++						}
++						if (write(waiters[match].fd, "G", 1) != 1
++						 || write(w->fd, "G", 1) != 1) {
++							close(waiters[match].fd); waiters[match].fd = -1;
++							close(w->fd); w->fd = -1;
++							continue;
++						}
++						pairs[pi].fd[0] = waiters[match].fd;
++						pairs[pi].fd[1] = w->fd;
++						pairs[pi].rd_open[0] = pairs[pi].rd_open[1] = 1;
++						pairs[pi].shut_wr[0] = pairs[pi].shut_wr[1] = 0;
++						pairs[pi].buf[0] = xmalloc(RT_RELAY_BUF_SZ);
++						pairs[pi].buf[1] = xmalloc(RT_RELAY_BUF_SZ);
++						pairs[pi].off[0] = pairs[pi].off[1] = 0;
++						pairs[pi].len[0] = pairs[pi].len[1] = 0;
++						waiters[match].fd = -1;
++						w->fd = -1;
++						if (verbose)
++							bb_error_msg("relay: paired slot %d", pi);
++					} else {
++						w->registered = 1;
++						w->last_ka_ms = monotonic_ms();
++						if (write(w->fd, "W", 1) != 1) {
++							close(w->fd);
++							w->fd = -1;
++						} else if (verbose) {
++							bb_error_msg("relay: %c waiting (slot %d)", w->role, wi);
++						}
++					}
++				}
++				continue;
++			}
++
++			if (pmap_kind[i] == 2) {
++				int pi = pmap_idx[i], k = pmap_side[i], peer = 1 - k;
++				struct rt_relay_pair *p = &pairs[pi];
++				if (p->fd[0] < 0) continue;
++
++				/* Drain pending buffer peer->k */
++				if (p->len[peer] > 0 && (pfds[i].revents & (POLLOUT | POLLERR | POLLHUP))) {
++					ssize_t w = write(p->fd[k], p->buf[peer] + p->off[peer], p->len[peer]);
++					if (w > 0) {
++						p->off[peer] += (size_t)w;
++						p->len[peer] -= (size_t)w;
++						if (p->len[peer] == 0) {
++							p->off[peer] = 0;
++							if (!p->rd_open[peer] && !p->shut_wr[k]) {
++								shutdown(p->fd[k], SHUT_WR);
++								p->shut_wr[k] = 1;
++							}
++						}
++					} else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
++						rt_relay_close_pair(p);
++						continue;
++					}
++				}
++
++				/* Read k->peer if buffer empty */
++				if (p->rd_open[k] && p->len[k] == 0 && (pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) {
++					ssize_t n = read(p->fd[k], p->buf[k], RT_RELAY_BUF_SZ);
++					if (n > 0) {
++						ssize_t w = write(p->fd[peer], p->buf[k], (size_t)n);
++						if (w == n) {
++							/* all written immediately */
++						} else if (w > 0) {
++							p->off[k] = (size_t)w;
++							p->len[k] = (size_t)(n - w);
++						} else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
++							p->off[k] = 0;
++							p->len[k] = (size_t)n;
++						} else {
++							rt_relay_close_pair(p);
++							continue;
++						}
++					} else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
++						p->rd_open[k] = 0;
++						if (p->len[k] == 0 && !p->shut_wr[peer]) {
++							shutdown(p->fd[peer], SHUT_WR);
++							p->shut_wr[peer] = 1;
++						}
++					}
++				}
++
++				if (!p->rd_open[0] && !p->rd_open[1] && p->len[0] == 0 && p->len[1] == 0) {
++					if (verbose)
++						bb_error_msg("relay: closed slot %d", pi);
++					rt_relay_close_pair(p);
++				}
++			}
++		}
++	}
++}
+ 
+ #endif /* BB_VENDOR_MBEDTLS */
+ #endif /* BB_REVTERM_H */
+diff --git a/networking/catch.c b/networking/catch.c
+index dae5206..a1e3568 100644
+--- a/networking/catch.c
++++ b/networking/catch.c
+@@ -26,8 +26,10 @@
+ //kbuild:lib-$(CONFIG_CATCH) += catch.o
+ 
+ //usage:#define catch_trivial_usage
+-//usage:       "[-GLMqTv] [-p PORT] [-b ADDR] [-H HOST] [-k SECRET | --key-file F]\n"
++//usage:       "[-GLMqTvN] [-p PORT] [-b ADDR] [-H HOST] [-k SECRET | --key-file F]\n"
+ //usage:       "	[-f PEM | --cert C --tls-key K] [--client-ca CA]\n"
++//usage:       "	[--via RELAY[:PORT] [--room TOKEN] [-x PROXY]]\n"
++//usage:       "	[--relay [-p PORT] [-b ADDR]]\n"
+ //usage:       "	[--ssh [--ssh-port PORT]]\n"
+ //usage:       "	[--fetch get|put PATH PATH]"
+ //usage:#define catch_full_usage "\n\n"
+@@ -38,6 +40,12 @@
+ //usage:     "\n	-p PORT		Listen port (default 8443; 0 = pick a free port)"
+ //usage:     "\n	-b ADDR		Bind address (default: all interfaces)"
+ //usage:     "\n	-H, --host HOST	Host/IP to advertise in the printed dial command"
++//usage:     "\n	-N, --nat	Auto-map port on LAN router (NAT-PMP / UPnP IGD)"
++//usage:     "\n	--via RELAY[:P]	Rendezvous outbound via a 'catch --relay' server"
++//usage:     "\n			(works through double-NAT/CGNAT; E2E TLS-encrypted)"
++//usage:     "\n	--room TOKEN	Optional room tag for --via (auto-derived from PSK)"
++//usage:     "\n	-x PROXY	HTTP CONNECT proxy for --via (also $HTTPS_PROXY)"
++//usage:     "\n	--relay		Run as a zero-trust E2E rendezvous relay server"
+ //usage:     "\n	-k SECRET	Shared passphrase (also $CATCH_KEY)"
+ //usage:     "\n	-G, --gen-key	Generate a random one-time passphrase (192-bit)"
+ //usage:     "\n	--key-file F	Read passphrase from file F (first line)"
+@@ -63,6 +71,7 @@
+ #include "libbb.h"
+ #include "bb_tls.h"
+ #include "revterm.h"
++#include "natmap.h"
+ 
+ #ifdef BB_VENDOR_MBEDTLS
+ 
+@@ -76,8 +85,9 @@
+ 
+ static struct termios catch_oldt;
+ static int catch_raw_active;
++static struct natmap_state catch_natmap;
+ 
+-static void catch_restore(void)
++static void catch_restore_tty(void)
+ {
+ 	if (catch_raw_active) {
+ 		tcsetattr_stdin_TCSANOW(&catch_oldt);
+@@ -85,9 +95,15 @@ static void catch_restore(void)
+ 	}
+ }
+ 
++static void catch_cleanup(void)
++{
++	catch_restore_tty();
++	natmap_close(&catch_natmap);
++}
++
+ static void catch_sig_restore(int sig)
+ {
+-	catch_restore();
++	catch_cleanup();
+ 	_exit(128 + sig);
+ }
+ 
+@@ -221,30 +237,45 @@ static void catch_fprint_sh(FILE *fp, const char *s)
+ 	fputc('\'', fp);
+ }
+ 
+-static void catch_print_dial_hint(const char *bindaddr, const char *adv_host, int port,
++static void catch_print_dial_hint(const char *bindaddr, const char *adv_host,
++		int listen_port, int adv_port,
++		const char *via_ep, const char *room_tag,
+ 		const char *secret, int ephemeral_key, const char *key_file,
+ 		const char *pem, const char *cert, const char *client_ca,
+ 		const char *identity, const char *allow,
+-		int ssh_mode, int ssh_port)
++		int ssh_mode, int ssh_port, int fetch_mode)
+ {
+ 	char host[128];
+ 	char endpoint[160];
+ 	int allow_has_glob = (allow && strpbrk(allow, "*?[") != NULL);
+ 
+-	catch_detect_host(adv_host, bindaddr, host, sizeof(host));
+-	if (strchr(host, ':') && host[0] != '[')
+-		snprintf(endpoint, sizeof(endpoint), "[%s]:%d", host, port);
+-	else
+-		snprintf(endpoint, sizeof(endpoint), "%s:%d", host, port);
+-
+-	fprintf(stderr, "catch: listening on %s:%d (%s%s",
+-		bindaddr ? bindaddr : "*", port,
+-		secret ? (ephemeral_key ? "TLS-PSK, ephemeral key" : "TLS-PSK")
+-		       : (client_ca ? "mTLS" : "TLS cert"),
+-		ssh_mode ? ", reverse-ssh" : "");
+-	if (ssh_mode)
+-		fprintf(stderr, " -> 127.0.0.1:%d", ssh_port);
+-	fputs(")\n", stderr);
++	if (via_ep) {
++		fprintf(stderr, "catch: waiting on relay %s (%s%s%s",
++			via_ep,
++			secret ? (ephemeral_key ? "TLS-PSK, ephemeral key" : "TLS-PSK")
++			       : (client_ca ? "mTLS" : "TLS cert"),
++			ssh_mode ? ", reverse-ssh" : "",
++			fetch_mode ? ", reverse-fetch" : "");
++		if (ssh_mode)
++			fprintf(stderr, " -> 127.0.0.1:%d", ssh_port);
++		fputs(")\n", stderr);
++	} else {
++		catch_detect_host(adv_host, bindaddr, host, sizeof(host));
++		if (strchr(host, ':') && host[0] != '[')
++			snprintf(endpoint, sizeof(endpoint), "[%s]:%d", host, adv_port);
++		else
++			snprintf(endpoint, sizeof(endpoint), "%s:%d", host, adv_port);
++
++		fprintf(stderr, "catch: listening on %s:%d (%s%s%s",
++			bindaddr ? bindaddr : "*", listen_port,
++			secret ? (ephemeral_key ? "TLS-PSK, ephemeral key" : "TLS-PSK")
++			       : (client_ca ? "mTLS" : "TLS cert"),
++			ssh_mode ? ", reverse-ssh" : "",
++			fetch_mode ? ", reverse-fetch" : "");
++		if (ssh_mode)
++			fprintf(stderr, " -> 127.0.0.1:%d", ssh_port);
++		fputs(")\n", stderr);
++	}
+ 
+ 	if (allow_has_glob && !identity)
+ 		fprintf(stderr, "catch: run on the other host (replace NAME to match '%s'):\n  ", allow);
+@@ -267,6 +298,10 @@ static void catch_print_dial_hint(const char *bindaddr, const char *adv_host, in
+ 		catch_fprint_sh(stderr, cert ? cert : "CA.crt");
+ 		if (client_ca)
+ 			fputs(" --cert CLIENT.crt --tls-key CLIENT.key", stderr);
++		if (via_ep && adv_host && adv_host[0]) {
++			fputs(" -n ", stderr);
++			catch_fprint_sh(stderr, adv_host);
++		}
+ 	}
+ 	if (identity) {
+ 		fputs(" -i ", stderr);
+@@ -278,10 +313,22 @@ static void catch_print_dial_hint(const char *bindaddr, const char *adv_host, in
+ 		else
+ 			catch_fprint_sh(stderr, allow);
+ 	}
++	if (via_ep) {
++		fputs(" --via ", stderr);
++		catch_fprint_sh(stderr, via_ep);
++		if (room_tag && room_tag[0]) {
++			fputs(" --room ", stderr);
++			catch_fprint_sh(stderr, room_tag);
++		}
++	}
+ 	if (ssh_mode)
+ 		fputs(" --ssh", stderr);
+-	fputc(' ', stderr);
+-	catch_fprint_sh(stderr, endpoint);
++	if (fetch_mode)
++		fputs(" --fetch", stderr);
++	if (!via_ep) {
++		fputc(' ', stderr);
++		catch_fprint_sh(stderr, endpoint);
++	}
+ 	fputc('\n', stderr);
+ 	fflush(stderr);
+ }
+@@ -308,6 +355,11 @@ static const char catch_longopts[] ALIGN1 =
+ 	"host\0"      Required_argument "H"
+ 	"quiet\0"     No_argument       "q"
+ 	"fetch\0"      No_argument       "F"
++	"nat\0"        No_argument       "N"
++	"relay\0"      No_argument       "R"
++	"via\0"        Required_argument "V"
++	"room\0"       Required_argument "O"
++	"proxy\0"      Required_argument "x"
+ 	;
+ 
+ enum {
+@@ -332,6 +384,11 @@ enum {
+ 	OPT_H = 1 << 18,	/* --host: advertised host/IP for dial command hint */
+ 	OPT_q = 1 << 19,	/* --quiet: suppress startup dial command hint */
+ 	OPT_F = 1 << 20,	/* --fetch: one-shot transfer via the fetch applet */
++	OPT_N = 1 << 21,	/* --nat: auto-map port via NAT-PMP / UPnP IGD */
++	OPT_R = 1 << 22,	/* --relay: zero-trust rendezvous relay server */
++	OPT_V = 1 << 23,	/* --via: connect outbound through a relay server */
++	OPT_O = 1 << 24,	/* --room: optional rendezvous room tag */
++	OPT_x = 1 << 25,	/* --proxy: HTTP CONNECT proxy for --via */
+ };
+ 
+ int catch_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+@@ -343,21 +400,56 @@ int catch_main(int argc UNUSED_PARAM, char **argv)
+ 	const char *logfile = NULL;
+ 	const char *ssh_port_str = NULL;
+ 	const char *adv_host = NULL;
++	const char *via = NULL, *room_tag = NULL, *proxy = NULL;
++	char *relay_host = NULL, *auto_room = NULL;
++	char relay_ep[160] = "";
++	unsigned char room[32];
++	int relay_port = 8443;
+ 	int port = 8443;
++	int adv_port = 8443;
+ 	int ssh_port = 2222;
+ 	int ephemeral_key = 0;
+ 	const char *fetch_action = NULL, *fetch_p1 = NULL, *fetch_p2 = NULL;
+ 	int fetch_rc = 0;
+ 	unsigned opt;
+ 	char *secret = NULL;
+-	int lfd;
++	int lfd = -1;
+ 
+-	opt = getopt32long(argv, "p:+k:K:b:LTvf:c:y:C:i:a:g:MSs:GH:qF", catch_longopts,
++	opt = getopt32long(argv, "p:+k:K:b:LTvf:c:y:C:i:a:g:MSs:GH:qFNRV:O:x:", catch_longopts,
+ 			&port, &key, &key_file, &bindaddr, &pem, &cert,
+ 			&tls_key, &client_ca, &identity, &allow, &logfile, &ssh_port_str,
+-			&adv_host);
++			&adv_host, &via, &room_tag, &proxy);
+ 	if (port < 0 || port > 65535)
+ 		bb_error_msg_and_die("invalid port %d", port);
++
++	/* Standalone zero-trust rendezvous relay mode: pairs catch+dial by opaque room ID. */
++	if (opt & OPT_R) {
++		if (opt & (OPT_V | OPT_N | OPT_S | OPT_F | OPT_M))
++			bb_simple_error_msg_and_die("--relay cannot be combined with --via, --nat, --ssh, --fetch, or -M");
++		lfd = create_and_bind_stream_or_die(bindaddr, port);
++		xlisten(lfd, 16);
++		{
++			struct sockaddr_storage ss;
++			socklen_t sl = sizeof(ss);
++			if (getsockname(lfd, (struct sockaddr *)&ss, &sl) == 0) {
++				unsigned bp = (unsigned)ntohs(get_nport((struct sockaddr *)&ss));
++				if (bp > 0)
++					port = (int)bp;
++			}
++		}
++		if (!(opt & OPT_q)) {
++			fprintf(stderr, "catch: relay listening on %s:%d (zero-trust E2E rendezvous)\n",
++				bindaddr ? bindaddr : "*", port);
++			fflush(stderr);
++		}
++		return rt_relay_serve(lfd, (opt & OPT_v) ? 1 : 0);
++	}
++
++	if ((opt & OPT_V) && (opt & OPT_N))
++		bb_simple_error_msg_and_die("--via and --nat are mutually exclusive");
++	if ((opt & OPT_V) && (opt & OPT_M))
++		bb_simple_error_msg_and_die("--via serves one rendezvous at a time: use -L instead of -M");
++
+ 	/* Serving several payloads at once only makes sense if the listener
+ 	 * survives the first one, so -M implies -L. */
+ 	if (opt & OPT_M)
+@@ -412,29 +504,77 @@ int catch_main(int argc UNUSED_PARAM, char **argv)
+ 			bb_error_msg("logging sessions to %s", logfile);
+ 	}
+ 
+-	lfd = create_and_bind_stream_or_die(bindaddr, port);
+-	xlisten(lfd, 1);
+-	/* Resolve actual bound port (matters when -p 0 picks an ephemeral port) */
+-	{
+-		struct sockaddr_storage ss;
+-		socklen_t sl = sizeof(ss);
+-		if (getsockname(lfd, (struct sockaddr *)&ss, &sl) == 0) {
+-			unsigned bp = (unsigned)ntohs(get_nport((struct sockaddr *)&ss));
+-			if (bp > 0)
+-				port = (int)bp;
+-		}
+-	}
+-	if (!(opt & OPT_q))
+-		catch_print_dial_hint(bindaddr, adv_host, port, secret, ephemeral_key,
+-			(opt & OPT_K) ? key_file : NULL, pem, cert, client_ca,
+-			identity, allow, (opt & OPT_S) ? 1 : 0, ssh_port);
+-	else if (opt & OPT_v)
+-		bb_error_msg("listening on %s:%d (%s)", bindaddr ? bindaddr : "*", port,
+-			secret ? "passphrase" : "mTLS");
+-
+ 	signal(SIGTERM, catch_sig_restore);
+ 	signal(SIGHUP, catch_sig_restore);
+-	atexit(catch_restore);
++	signal(SIGINT, catch_sig_restore);
++	atexit(catch_cleanup);
++
++	if (opt & OPT_V) {
++		rt_parse_hostport(via, 8443, &relay_host, &relay_port);
++		if (strchr(relay_host, ':') && relay_host[0] != '[')
++			snprintf(relay_ep, sizeof(relay_ep), "[%s]:%d", relay_host, relay_port);
++		else
++			snprintf(relay_ep, sizeof(relay_ep), "%s:%d", relay_host, relay_port);
++		if (!secret && (!room_tag || !room_tag[0])) {
++			auto_room = catch_gen_key();
++			room_tag = auto_room;
++		}
++		rt_derive_room(secret, room_tag, room);
++		if (!proxy)
++			proxy = getenv("HTTPS_PROXY");
++		if (!proxy)
++			proxy = getenv("https_proxy");
++
++		if (!(opt & OPT_q))
++			catch_print_dial_hint(bindaddr, adv_host, port, port,
++				relay_ep, room_tag, secret, ephemeral_key,
++				(opt & OPT_K) ? key_file : NULL, pem, cert, client_ca,
++				identity, allow, (opt & OPT_S) ? 1 : 0, ssh_port,
++				(opt & OPT_F) ? 1 : 0);
++		else if (opt & OPT_v)
++			bb_error_msg("waiting on relay %s (%s)", relay_ep,
++				secret ? "passphrase" : "mTLS");
++	} else {
++		const char *eff_host = adv_host;
++
++		lfd = create_and_bind_stream_or_die(bindaddr, port);
++		xlisten(lfd, 1);
++		/* Resolve actual bound port (matters when -p 0 picks an ephemeral port) */
++		{
++			struct sockaddr_storage ss;
++			socklen_t sl = sizeof(ss);
++			if (getsockname(lfd, (struct sockaddr *)&ss, &sl) == 0) {
++				unsigned bp = (unsigned)ntohs(get_nport((struct sockaddr *)&ss));
++				if (bp > 0)
++					port = (int)bp;
++			}
++		}
++		adv_port = port;
++		if (opt & OPT_N) {
++			char lan_ip[128];
++			catch_detect_host(NULL, bindaddr, lan_ip, sizeof(lan_ip));
++			if (natmap_open(lan_ip, (unsigned)port, &catch_natmap) == 0) {
++				if (!eff_host)
++					eff_host = catch_natmap.wan_ip;
++				adv_port = (int)catch_natmap.ext_port;
++				if (!(opt & OPT_q) || (opt & OPT_v))
++					fprintf(stderr, "catch: NAT mapped %s:%d -> %s:%d via %s\n",
++						catch_natmap.wan_ip, adv_port, lan_ip, port,
++						natmap_proto_name(&catch_natmap));
++			} else {
++				bb_simple_error_msg("warning: NAT port mapping failed (no NAT-PMP/UPnP router); advertising local address (or use --via RELAY)");
++			}
++		}
++		if (!(opt & OPT_q))
++			catch_print_dial_hint(bindaddr, eff_host, port, adv_port,
++				NULL, NULL, secret, ephemeral_key,
++				(opt & OPT_K) ? key_file : NULL, pem, cert, client_ca,
++				identity, allow, (opt & OPT_S) ? 1 : 0, ssh_port,
++				(opt & OPT_F) ? 1 : 0);
++		else if (opt & OPT_v)
++			bb_error_msg("listening on %s:%d (%s)", bindaddr ? bindaddr : "*", port,
++				secret ? "passphrase" : "mTLS");
++	}
+ 
+ 	do {
+ 		bb_tls_conn *conn;
+@@ -443,11 +583,28 @@ int catch_main(int argc UNUSED_PARAM, char **argv)
+ 		int cfd, wtty;
+ 		const char *peer = "(none)";
+ 
+-		cfd = accept(lfd, NULL, NULL);
+-		if (cfd < 0) {
+-			if (errno == EINTR)
+-				continue;
+-			bb_simple_perror_msg_and_die("accept");
++		if (opt & OPT_V) {
++			cfd = rt_rendezvous_connect(relay_host, relay_port, proxy,
++				RT_ROLE_CATCH, room, 30000, 0, errbuf, sizeof(errbuf));
++			if (cfd < 0) {
++				if (opt & OPT_L) {
++					bb_error_msg("relay %s: %s; retrying in 2s",
++						relay_ep, errbuf[0] ? errbuf : "failed");
++					sleep(2);
++					continue;
++				}
++				bb_error_msg_and_die("relay %s: %s",
++					relay_ep, errbuf[0] ? errbuf : "connection failed");
++			}
++			if (opt & OPT_v)
++				bb_error_msg("relay %s: paired with dial peer", relay_ep);
++		} else {
++			cfd = accept(lfd, NULL, NULL);
++			if (cfd < 0) {
++				if (errno == EINTR)
++					continue;
++				bb_simple_perror_msg_and_die("accept");
++			}
+ 		}
+ 		/* -M: hand this connection to a child so the listener keeps accepting.
+ 		 * The child owns cfd from here; the parent only reaps finished
+@@ -473,9 +630,11 @@ int catch_main(int argc UNUSED_PARAM, char **argv)
+ 			}
+ 			/* child: stop accepting, serve this one session, then leave */
+ 			close(lfd);
++			catch_natmap.kind = NATMAP_NONE;	/* parent owns router mapping */
+ 			/* a session ending must not take the listener down with it */
+ 			signal(SIGTERM, SIG_DFL);
+ 			signal(SIGHUP, SIG_DFL);
++			signal(SIGINT, SIG_DFL);
+ #endif
+ 		}
+ 
+@@ -627,7 +786,7 @@ int catch_main(int argc UNUSED_PARAM, char **argv)
+ 
+ 			rt_bridge(conn, STDIN_FILENO, STDOUT_FILENO, -1, 0, wtty);
+ 
+-			catch_restore();
++			catch_restore_tty();
+ 		}
+ 		bb_tls_close(conn);
+ 		close(cfd);
+@@ -637,6 +796,13 @@ int catch_main(int argc UNUSED_PARAM, char **argv)
+ 			_exit(0);
+ 	} while (opt & OPT_L);
+ 
++	if (lfd >= 0)
++		close(lfd);
++	free(relay_host);
++	if (auto_room) {
++		mbedtls_platform_zeroize(auto_room, strlen(auto_room));
++		free(auto_room);
++	}
+ 	if (secret) {
+ 		mbedtls_platform_zeroize(secret, strlen(secret));
+ 		free(secret);
+diff --git a/networking/dial.c b/networking/dial.c
+index eb1ebd6..dd419ea 100644
+--- a/networking/dial.c
++++ b/networking/dial.c
+@@ -30,8 +30,9 @@
+ 
+ //usage:#define dial_trivial_usage
+ //usage:       "[-rvT] [-k SECRET | --key-file F] [-w SEC] [-x PROXY]\n"
++//usage:       "	[--via RELAY[:PORT] [--room TOKEN]]\n"
+ //usage:       "	[--cert C --tls-key K --cacert CA -n SNI] [--ssh SSHD_OPTS...]\n"
+-//usage:       "	HOST[:PORT] [PROG [ARGS]]"
++//usage:       "	[HOST[:PORT]] [PROG [ARGS]]"
+ //usage:#define dial_full_usage "\n\n"
+ //usage:       "Connect back to a 'catch' listener over TLS and give it a terminal.\n"
+ //usage:       "Default PROG is an interactive shell. Auth is required: a shared\n"
+@@ -43,6 +44,9 @@
+ //usage:     "\n	-w SEC		Handshake timeout (default 30, 0=none)"
+ //usage:     "\n	-x PROXY	HTTP CONNECT proxy [http://][user:pass@]host:port"
+ //usage:     "\n			(also $HTTPS_PROXY; user:pass sent as Basic auth)"
++//usage:     "\n	--via RELAY[:P]	Rendezvous via a 'catch --relay' server (no HOST needed;"
++//usage:     "\n			works through double-NAT/CGNAT; E2E TLS-encrypted)"
++//usage:     "\n	--room TOKEN	Optional room tag for --via (required in cert mode)"
+ //usage:     "\n	-r		Reconnect if the link drops or isn't up yet"
+ //usage:     "\n	--retry-delay SEC	Seconds between reconnects (default 2)"
+ //usage:     "\n	--max-retries N	Give up after N reconnects (0=forever)"
+@@ -220,6 +224,8 @@ static const char dial_longopts[] ALIGN1 =
+ 	"keepalive\0"   Required_argument "z"
+ 	"ssh\0"        No_argument       "S"
+ 	"fetch\0"      No_argument       "F"
++	"via\0"        Required_argument "V"
++	"room\0"       Required_argument "O"
+ 	;
+ 
+ enum {
+@@ -240,6 +246,8 @@ enum {
+ 	OPT_n = 1 << 13,
+ 	OPT_S = 1 << 15,	/* --ssh: serve sshd -i over the channel */
+ 	OPT_F = 1 << 16,	/* --fetch: serve the fetch file protocol */
++	OPT_V = 1 << 17,	/* --via: connect via rendezvous relay */
++	OPT_O = 1 << 18,	/* --room: optional rendezvous room tag */
+ };
+ 
+ int dial_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+@@ -248,33 +256,37 @@ int dial_main(int argc UNUSED_PARAM, char **argv)
+ 	const char *key = NULL, *key_file = NULL, *proxy = NULL, *identity = NULL;
+ 	const char *cert = NULL, *tls_key = NULL, *cacert = NULL, *sni = NULL;
+ 	const char *keepalive_str = NULL;
++	const char *via = NULL, *room_tag = NULL;
++	unsigned char room[32];
+ 	char *self_exe = NULL;
+ 	int timeout_sec = 30, retry_delay = 2, max_retries = 0;
+ 	int keepalive_sec = 30;	/* TCP keepalive probe interval; 0 disables */
+ 	unsigned opt;
+-	char *host, *colon, *secret = NULL;
++	char *host = NULL, *secret = NULL;
+ 	char *default_prog[] = { (char *)"sh", NULL };
+-	char **prog_argv;
++	char **extra, **prog_argv;
+ 	int port = 443;
+ 	int attempt;
+ 
+-	opt = getopt32long(argv, "+k:K:w:+rR:+m:+x:Tvi:c:y:C:n:z:SF", dial_longopts,
++	opt = getopt32long(argv, "+k:K:w:+rR:+m:+x:Tvi:c:y:C:n:z:SFV:O:", dial_longopts,
+ 		&key, &key_file, &timeout_sec, &retry_delay, &max_retries,
+-		&proxy, &identity, &cert, &tls_key, &cacert, &sni, &keepalive_str);
++		&proxy, &identity, &cert, &tls_key, &cacert, &sni, &keepalive_str,
++		&via, &room_tag);
+ 	argv += optind;
+ 	if (opt & OPT_z)
+ 		keepalive_sec = xatou_range(keepalive_str, 0, 3600);
+ 	rt_verbose = (opt & OPT_v) ? 1 : 0;
+ 
+-	if (!argv[0])
+-		bb_show_usage();
+-	host = xstrdup(argv[0]);
+-	colon = strrchr(host, ':');
+-	if (colon && colon[1]) {
+-		*colon = '\0';
+-		port = xatou16(colon + 1);
++	if (opt & OPT_V) {
++		rt_parse_hostport(via, 8443, &host, &port);
++		extra = argv;
++	} else {
++		if (!argv[0])
++			bb_show_usage();
++		rt_parse_hostport(argv[0], 443, &host, &port);
++		extra = argv + 1;
+ 	}
+-	prog_argv = argv[1] ? argv + 1 : default_prog;
++	prog_argv = extra[0] ? extra : default_prog;
+ 
+ 	if (opt & OPT_F) {
+ 		/* Fetch payload: instead of a shell or sshd, serve the fetch file
+@@ -284,7 +296,7 @@ int dial_main(int argc UNUSED_PARAM, char **argv)
+ 
+ 		if (opt & OPT_S)
+ 			bb_error_msg_and_die("--ssh and --fetch are separate runs");
+-		if (argv[1])
++		if (extra[0])
+ 			bb_error_msg_and_die("--fetch takes no program arguments");
+ 		self_exe = rt_self_exe();
+ 		if (!self_exe || access(self_exe, X_OK) != 0)
+@@ -300,9 +312,7 @@ int dial_main(int argc UNUSED_PARAM, char **argv)
+ 	} else if (opt & OPT_S) {
+ 		/* Reverse-SSH payload: instead of a PTY shell, serve the host's own
+ 		 * sshd over the channel (sshd -i, one session per callback).
+-		 * Args after HOST are passed to sshd (getopt stops at HOST, so
+-		 * `dial --ssh HOST -h KEY` works). The SSH transport only reads
+-		 * and writes its fd, so pipes carry it fine. */
++		 * Args after HOST (or after --via) are passed to sshd. */
+ 		char **a;
+ 		int n, j;
+ 
+@@ -310,15 +320,15 @@ int dial_main(int argc UNUSED_PARAM, char **argv)
+ 		if (!self_exe || access(self_exe, X_OK) != 0)
+ 			bb_error_msg_and_die("cannot locate the busybox binary"
+ 				" (%s) to serve sshd -i", bb_busybox_exec_path);
+-		for (n = 1; argv[n]; n++)
+-			continue;		/* count sshd args; argv[n] is the NULL */
++		for (n = 0; extra[n]; n++)
++			continue;		/* count sshd args; extra[n] is the NULL */
+ 		a = xzalloc((n + 4) * sizeof(a[0]));
+ 		a[0] = self_exe;
+ 		a[1] = (char *)"sshd";
+ 		a[2] = (char *)"-i";
+-		for (j = 1; j <= n; j++)
+-			a[2 + j] = argv[j];
+-		/* a[2 + n] receives argv[n]: the NULL terminator */
++		for (j = 0; j <= n; j++)
++			a[3 + j] = extra[j];
++		/* a[3 + n] receives extra[n]: the NULL terminator */
+ 		prog_argv = a;
+ 		if (opt & OPT_v)
+ 			bb_error_msg("reverse-ssh payload: serving sshd -i over the channel");
+@@ -338,6 +348,12 @@ int dial_main(int argc UNUSED_PARAM, char **argv)
+ 	if (!secret && !cacert)
+ 		bb_error_msg_and_die("need a passphrase (-k/--key-file/$DIAL_KEY) or --cacert to verify the operator");
+ 
++	if (opt & OPT_V) {
++		if ((!secret || !secret[0]) && (!room_tag || !room_tag[0]))
++			bb_simple_error_msg_and_die("--via in cert mode requires --room TOKEN (from catch)");
++		rt_derive_room(secret, room_tag, room);
++	}
++
+ 	if (!proxy)
+ 		proxy = getenv("HTTPS_PROXY");
+ 	if (!proxy)
+@@ -355,9 +371,15 @@ int dial_main(int argc UNUSED_PARAM, char **argv)
+ 		int fd, rc, master = -1, pin = -1, pout = -1, sfd = -1;
+ 		int status;
+ 
+-		fd = rt_connect(host, port, proxy,
+-			(timeout_sec > 0) ? timeout_sec * 1000 : 30000,
+-			proxyerr, sizeof(proxyerr));
++		if (opt & OPT_V)
++			fd = rt_rendezvous_connect(host, port, proxy, RT_ROLE_DIAL, room,
++				(timeout_sec > 0) ? timeout_sec * 1000 : 30000,
++				(timeout_sec > 0) ? timeout_sec * 1000 : 0,
++				proxyerr, sizeof(proxyerr));
++		else
++			fd = rt_connect(host, port, proxy,
++				(timeout_sec > 0) ? timeout_sec * 1000 : 30000,
++				proxyerr, sizeof(proxyerr));
+ 		if (fd >= 0 && keepalive_sec) {
+ 			/* A half-open link would otherwise hang a session with no output
+ 			 * and no error: probe it so the reconnect path (or a clean exit)
+@@ -373,7 +395,8 @@ int dial_main(int argc UNUSED_PARAM, char **argv)
+ 			if ((opt & OPT_r) && (max_retries == 0 || attempt < max_retries)) {
+ 				if (opt & OPT_v) {
+ 					if (proxyerr[0])
+-						bb_error_msg("proxy: %s; retrying in %ds", proxyerr, retry_delay);
++						bb_error_msg("%s: %s; retrying in %ds",
++							(opt & OPT_V) ? "relay" : "proxy", proxyerr, retry_delay);
+ 					else
+ 						bb_perror_msg("connect %s:%d failed, retrying in %ds", host, port, retry_delay);
+ 				}
+@@ -381,7 +404,8 @@ int dial_main(int argc UNUSED_PARAM, char **argv)
+ 				continue;
+ 			}
+ 			if (proxyerr[0])
+-				bb_error_msg_and_die("proxy refused CONNECT: %s", proxyerr);
++				bb_error_msg_and_die("%s: %s",
++					(opt & OPT_V) ? "relay" : "proxy refused CONNECT", proxyerr);
+ 			bb_perror_msg_and_die("can't connect to %s:%d", host, port);
+ 		}
+ 

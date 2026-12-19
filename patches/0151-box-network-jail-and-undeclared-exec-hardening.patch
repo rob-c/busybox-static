@@ -1,0 +1,642 @@
+diff --git a/miscutils/box_darwin.c b/miscutils/box_darwin.c
+--- a/miscutils/box_darwin.c
++++ b/miscutils/box_darwin.c
+@@ -97,24 +97,47 @@
+ 	}
+ }
+ 
++/* One rule for a path, in the two shapes Seatbelt actually needs:
++ *
++ *   (subpath P)   anything UNDER P
++ *   (literal P)   P itself
++ *
++ * "subpath" is a prefix match on "P/" and therefore does NOT match P, so a
++ * write permit expressed only as (subpath /work) let a program modify
++ * /work/x but not CREATE /work/new.txt: the create is checked against the
++ * directory inode itself. And Seatbelt matches vnode paths, so /tmp/x (a
++ * symlink to /private/tmp/x on macOS) never matches a rule written the
++ * short way. Both forms, for both the given and the resolved path. */
+ static void sb_emit_path_rule(char **buf, size_t *len, size_t *cap,
+ 		const char *verb, const char *op, const char *path)
+ {
+ 	char *real = sb_canonicalize_prefix(path);
++	const char *forms[2];
++	int nforms = 1;
++	int k;
+ 
+-	sb_append(buf, len, cap, "(");
+-	sb_append(buf, len, cap, verb);
+-	sb_append(buf, len, cap, " ");
+-	sb_append(buf, len, cap, op);
+-	sb_append(buf, len, cap, " (subpath ");
+-	sb_append_escaped_str(buf, len, cap, path);
+-	sb_append(buf, len, cap, ")");
+-	if (real && strcmp(real, path) != 0) {
++	forms[0] = path;
++	if (real && strcmp(real, path) != 0)
++		forms[nforms++] = real;
++	for (k = 0; k < nforms; k++) {
++		sb_append(buf, len, cap, "(");
++		sb_append(buf, len, cap, verb);
++		sb_append(buf, len, cap, " ");
++		sb_append(buf, len, cap, op);
++		sb_append(buf, len, cap, " (literal ");
++		sb_append_escaped_str(buf, len, cap, forms[k]);
++		sb_append(buf, len, cap, "))");
++	}
++	for (k = 0; k < nforms; k++) {
++		sb_append(buf, len, cap, "(");
++		sb_append(buf, len, cap, verb);
++		sb_append(buf, len, cap, " ");
++		sb_append(buf, len, cap, op);
+ 		sb_append(buf, len, cap, " (subpath ");
+-		sb_append_escaped_str(buf, len, cap, real);
+-		sb_append(buf, len, cap, ")");
++		sb_append_escaped_str(buf, len, cap, forms[k]);
++		sb_append(buf, len, cap, "))");
+ 	}
+-	sb_append(buf, len, cap, ")\n");
++	sb_append(buf, len, cap, "\n");
+ 	free(real);
+ }
+ 
+@@ -125,48 +148,98 @@
+ 	unsigned i;
+ 
+ 	sb_append(&buf, &len, &cap, "(version 1)\n");
++
++	/* Standard Seatbelt precedence is last-matching-rule-wins, with
++	 * (deny default) as the fallback consulted when nothing matched. Both
++	 * branches below are written for that, and every rule names the
++	 * canonical path: Seatbelt matches vnodes, and /tmp, /var, /etc are
++	 * symlinks into /private on macOS, so a rule written "/tmp/x" never
++	 * matches what the kernel checks. */
+ 	if (spec->strict_fs) {
+ 		char exe[PATH_MAX];
+ 		uint32_t exesz = sizeof(exe);
++
++		sb_append(&buf, &len, &cap, "(deny default)\n");
++		/* One operation list per rule, and a filter on a rule applies to
++		 * EVERY operation on it: the old single line
++		 * "(allow process-exec* process-fork signal (target self) sysctl-read)"
++		 * required the target of every exec to be the process itself, so
++		 * strict mode could not start a single command (exec was EPERM for
++		 * /bin/sh and for every other binary) and the feature had never
++		 * worked. signal (target children) keeps a boxed shell able to reap
++		 * and kill its own jobs. */
+ 		sb_append(&buf, &len, &cap,
+-			"(deny default)\n"
+-			"(allow process-exec* process-fork signal (target self) sysctl-read)\n"
+-			"(allow mach-lookup file-ioctl)\n"
+-			"(allow file-read-metadata)\n"
++			"(allow process-exec* process-fork)\n"
++			"(allow signal (target self))\n"
++			"(allow signal (target children))\n"
++			"(allow sysctl-read)\n"
++			"(allow file-ioctl)\n"
++			"(allow file-read-metadata)\n");
++		/* (literal "/") is load-bearing, not decoration: dyld's CacheFinder
++		 * opens the root directory itself before it maps the shared cache,
++		 * and a profile built from subpath rules alone makes EVERY exec die
++		 * with SIGABRT inside dyld (measured with /bin/sh, /bin/echo,
++		 * /bin/ls, /usr/bin/true). /private/var/select is where macOS
++		 * records the default shell; reading it is required at startup and
++		 * it is not under any system tree. */
++		sb_append(&buf, &len, &cap,
+ 			"(allow file-read*\n"
++			"  (literal \"/\")\n"
+ 			"  (subpath \"/usr\") (subpath \"/bin\") (subpath \"/sbin\")\n"
+ 			"  (subpath \"/System\") (subpath \"/Library\") (subpath \"/dev\")\n"
+ 			"  (subpath \"/private/var/db\") (subpath \"/private/etc\")\n"
++			"  (subpath \"/private/var/select\") (subpath \"/private/tmp\")\n"
+ 			"  (subpath \"/opt/homebrew\") (subpath \"/usr/local\"))\n");
+-		if (_NSGetExecutablePath(exe, &exesz) == 0) {
++		if (_NSGetExecutablePath(exe, &exesz) == 0)
+ 			sb_emit_path_rule(&buf, &len, &cap, "allow", "file-read*", exe);
+-		}
++		/* No blanket mach-lookup: a jail that may ask every system service
++		 * to act for it is not confined, because the service writes what the
++		 * process itself may not. Name resolution is re-allowed at the very
++		 * end, and only when the box has a network. */
+ 	} else {
+-		sb_append(&buf, &len, &cap, "(allow default)\n");
++		/* Not a jail, just write-confined: reads and services everywhere,
++		 * then writes taken away and handed back per path. */
++		sb_append(&buf, &len, &cap,
++			"(allow default)\n"
++			"(allow mach-lookup)\n"
++			"(deny file-write*)\n");
+ 	}
+ 
+-	/* Confine all filesystem writes unless explicitly allowed */
++	/* The inherited standard streams must stay writable or a sandboxed
++	 * process cannot print (/dev/tty) or discard (/dev/null) anything. */
+ 	sb_append(&buf, &len, &cap,
+-		"(deny file-write*)\n"
+ 		"(allow file-write*\n"
+ 		"  (literal \"/dev/null\") (literal \"/dev/zero\")\n"
+ 		"  (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))\n");
+ 
+-	/* Network policy */
++	/* Network policy.
++	 *
++	 * The operation names are split on purpose. "network*" spans bind,
++	 * inbound and outbound, and a filter applies to every operation on its
++	 * line, so "(allow network* (local ip \"localhost:*\"))" was not
++	 * loopback-only: it also allowed an OUTBOUND connect from any socket
++	 * whose LOCAL address is loopback, which is what every TCP client has
++	 * after bind(). --net loopback was --net host over TCP: a live
++	 * GET to 1.1.1.1:80 inside such a box returned 200 OK.
++	 *
++	 * Bind and inbound are filtered on the local address, outbound on the
++	 * remote one, which is the address the kernel checks. These rules come
++	 * after the base policy so they win over it. */
+ 	if (spec->net_mode == BOX_NET_NONE) {
+ 		sb_append(&buf, &len, &cap, "(deny network*)\n");
+ 	} else if (spec->net_mode == BOX_NET_LOOPBACK) {
+ 		sb_append(&buf, &len, &cap,
+ 			"(deny network*)\n"
+-			"(allow network* (local ip \"localhost:*\"))\n"
+-			"(allow network* (remote ip \"localhost:*\"))\n"
+-			"(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))\n");
++			"(allow network-bind (local ip \"localhost:*\"))\n"
++			"(allow network-inbound (local ip \"localhost:*\"))\n"
++			"(allow network-outbound (remote ip \"localhost:*\"))\n");
+ 	} else {
+ 		sb_append(&buf, &len, &cap, "(allow network*)\n");
+ 	}
+ 
+-	/* Rule precedence in SBPL: last matching rule wins!
+-	 * Order: --root -> --rw -> --ro (overrides write inside rw) -> --deny (always wins) */
++	/* Precedence: last matching rule wins, so the path rules come after the
++	 * base policy (their allows beat the blanket write deny) and the denials
++	 * come last of all (they beat every earlier allow). */
+ 	if (spec->root && spec->root[0]) {
+ 		sb_emit_path_rule(&buf, &len, &cap, "allow", "file-read*", spec->root);
+ 		sb_emit_path_rule(&buf, &len, &cap, "allow", "file-write*", spec->root);
+@@ -189,6 +262,14 @@
+ 			sb_emit_path_rule(&buf, &len, &cap, "deny", "file-write*", spec->paths[i].src);
+ 		}
+ 	}
++
++	/* Name resolution goes through mDNSResponder, a mach service. Strict mode
++	 * denies mach-lookup by default, so grant exactly that one lookup - and
++	 * only when the box is allowed to use the network at all. */
++	if (spec->strict_fs && spec->net_mode != BOX_NET_NONE)
++		sb_append(&buf, &len, &cap,
++			"(allow mach-lookup (global-name \"com.apple.dnssd.service\"))\n");
++
+ 	return buf;
+ }
+ 
+@@ -342,22 +423,57 @@
+ 
+ static int darwin_spawn_holder(const char *box_dir, bb_box_spec *spec)
+ {
+-	pid_t pid = fork();
+-	if (pid < 0) return -1;
++	int ok_pipe[2];
++	pid_t pid;
++	char ch = 0;
++	int n;
++
++	/* The holder is a paused process the box claims is sandboxed. It used to
++	 * ignore sandbox_init() failure and pause anyway, so `create --persist`
++	 * reported "live_holder" for a holder that never entered a sandbox: a
++	 * fail-open status. The child now reports success over a pipe and the
++	 * parent refuses to record a holder it could not confine. */
++	if (pipe(ok_pipe) != 0)
++		return -1;
++	fflush_all();
++	pid = fork();
++	if (pid < 0) {
++		close(ok_pipe[0]);
++		close(ok_pipe[1]);
++		return -1;
++	}
+ 	if (pid == 0) {
+ 		char *sbpl = darwin_build_sbpl(spec);
+ 		char *err = NULL;
+ 		int nul = open("/dev/null", O_RDWR);
++
++		close(ok_pipe[0]);
+ 		setsid();
+ 		if (nul >= 0) {
+ 			dup2(nul, 0); dup2(nul, 1); dup2(nul, 2);
+ 			if (nul > 2) close(nul);
+ 		}
+-		if (sandbox_init_with_parameters(sbpl, 0, NULL, &err) != 0)
+-			sandbox_free_error(err);
++		if (sandbox_init_with_parameters(sbpl, 0, NULL, &err) != 0) {
++			if (err) sandbox_free_error(err);
++			free(sbpl);
++			_exit(127);
++		}
+ 		free(sbpl);
++		(void)full_write(ok_pipe[1], "1", 1);
++		close(ok_pipe[1]);
+ 		for (;;) pause();
+ 	}
++	close(ok_pipe[1]);
++	n = (int)read(ok_pipe[0], &ch, 1);
++	close(ok_pipe[0]);
++	if (n != 1 || ch != '1') {
++		kill(pid, SIGKILL);
++		while (waitpid(pid, NULL, 0) < 0 && errno == EINTR)
++			continue;
++		spec->holder_pid = 0;
++		bb_error_msg("persist holder could not enter the sandbox (nested sandbox?)");
++		return -1;
++	}
+ 	spec->holder_pid = pid;
+ 	bb_box_record_pid(box_dir, pid, pid);
+ 	return 0;
+@@ -368,7 +484,9 @@
+ 	if (darwin_write_policy(box_dir, spec) != 0)
+ 		bb_perror_msg_and_die("write Seatbelt policy");
+ 	if (spec->persist) {
+-		darwin_spawn_holder(box_dir, spec);
++		if (darwin_spawn_holder(box_dir, spec) != 0)
++			bb_error_msg_and_die("create: persistent holder failed; box '%s' is not live",
++				spec->name ? spec->name : "?");
+ 		*applied_out = "live_holder";
+ 	} else {
+ 		*applied_out = "ready";
+@@ -383,7 +501,8 @@
+ 	if (spec->persist && spec->holder_pid > 1) {
+ 		bb_box_kill_tracked(box_dir, spec->holder_pid, SIGTERM, 1);
+ 		spec->holder_pid = 0;
+-		darwin_spawn_holder(box_dir, spec);
++		if (darwin_spawn_holder(box_dir, spec) != 0)
++			bb_error_msg("set: persistent holder failed to re-enter the sandbox");
+ 	}
+ 	*applied_out = "next_exec";
+ 	return 0;
+@@ -420,6 +539,10 @@
+ 			_exit(126);
+ 		}
+ 		free(sbpl);
++		/* --user last: the sandbox is applied while still privileged (so a
++		 * profile that needs to read a root-only path works), then the
++		 * guest loses the identity it was started with. */
++		bb_box_drop_user(spec);
+ 		bb_box_apply_env_and_cwd(spec, cwd_ov, extra_env, n_extra_env);
+ 		BB_EXECVP(cmd_argv[0], cmd_argv);
+ 		bb_perror_msg("exec '%s'", cmd_argv[0]);
+diff --git a/miscutils/gron_applet.c b/miscutils/gron_applet.c
+--- a/miscutils/gron_applet.c
++++ b/miscutils/gron_applet.c
+@@ -28,9 +28,6 @@
+ 
+ #include "libbb.h"
+ #include "json_write.h"
+-#include <spawn.h>
+-#include <sys/wait.h>
+-extern char **environ;
+ 
+ #ifdef BB_VENDOR_JQ
+ #include "jv.h"
+@@ -298,27 +295,18 @@
+ 	size_t len = 0;
+ 	char *buf = NULL;
+ 	if (file && (strncmp(file, "http://", 7) == 0 || strncmp(file, "https://", 8) == 0)) {
+-		int pfd[2];
+-		if (pipe(pfd) != 0) bb_simple_perror_msg_and_die("gron: pipe");
+-		posix_spawn_file_actions_t fa;
+-		posix_spawn_file_actions_init(&fa);
+-		posix_spawn_file_actions_addclose(&fa, pfd[0]);
+-		posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
+-		posix_spawn_file_actions_addclose(&fa, pfd[1]);
+-		char *hargv[] = { (char *)"busybox", (char *)"http", (char *)"get", (char *)file, NULL };
+-		pid_t pid = -1;
+-		int sp = posix_spawnp(&pid, "busybox", &fa, NULL, hargv, environ);
+-		posix_spawn_file_actions_destroy(&fa);
+-		close(pfd[1]);
+-		buf = bb_read_fd_all(pfd[0], 64 * 1024 * 1024, &len);
+-		close(pfd[0]);
+-		int st = 0;
+-		if (sp == 0 && pid > 0) waitpid(pid, &st, 0);
+-		if (sp != 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+-			free(buf);
+-			bb_error_msg_and_die("gron: failed to fetch %s", file);
+-		}
+-	} else {
++		/* gron is a text transform. It used to fetch URLs by spawning a
++		 * PATH-resolved `busybox http get' with the caller's environment,
++		 * which is two bugs in one line: an outbound request that the
++		 * command line does not show (exfiltration / SSRF from a tool whose
++		 * name says "flatten JSON"), and arbitrary code execution through
++		 * whatever `busybox' is first on $PATH (a repo-local ./busybox with
++		 * "." in PATH ran instead of the real binary). Reading files and
++		 * stdin only, and saying how to fetch visibly, fixes both. */
++		bb_error_msg_and_die("refusing to fetch '%s' (gron reads files and stdin only; "
++			"use `busybox http get %s | busybox gron -')", file, file);
++	}
++	{
+ 		int fd = STDIN_FILENO;
+ 		if (file && strcmp(file, "-") != 0) {
+ 			fd = open(file, O_RDONLY);
+diff --git a/miscutils/duckdb_applet.c b/miscutils/duckdb_applet.c
+--- a/miscutils/duckdb_applet.c
++++ b/miscutils/duckdb_applet.c
+@@ -946,7 +946,7 @@
+ {
+ 	const char *db_path = ":memory:", *sql_file = NULL;
+ 	const char *cmds[64]; int ncmds = 0;
+-	int fmt = DFMT_BOX, noheader = 0, readonly = 0, bail = 0;
++	int fmt = DFMT_BOX, noheader = 0, readonly = 0, bail = 0, db_seen = 0;
+ 
+ 	for (int i = 1; i < argc; i++) {
+ 		const char *a = argv[i];
+@@ -969,7 +969,19 @@
+ 		else if (strcmp(a, "-readonly") == 0) readonly = 1;
+ 		else if (strcmp(a, "-bail") == 0) bail = 1;
+ 		else if (a[0] == '-') bb_error_msg_and_die("duckdb: unknown option %s", a);
+-		else if (strcmp(db_path, ":memory:") == 0) db_path = a;
++		/* "Has a DB been named?" is a flag, not a string comparison against
++		 * the default. The old test was `strcmp(db_path, ":memory:") == 0',
++		 * so the ordinary DuckDB invocation
++		 *
++		 *     duckdb :memory: "select 1 as x;"
++		 *
++		 * kept db_path at ":memory:" and the SQL text was taken as the
++		 * database path instead: sqlite3 created a file literally named
++		 * `select 1 as x;' in the cwd, nothing was executed, and the applet
++		 * exited 0. A caller could not tell that from "the query ran and
++		 * returned no rows", and the working tree silently gained a file
++		 * named after the query (a syntax error produced `selec 1;'). */
++		else if (!db_seen) { db_path = a; db_seen = 1; }
+ 		else if (ncmds < 64) cmds[ncmds++] = a;
+ 	}
+ 
+@@ -983,6 +995,12 @@
+ 			if (r >= 12 && memcmp(hdr + 8, "DUCK", 4) == 0)
+ 				bb_error_msg_and_die("duckdb: native .duckdb binary file '%s' requires standalone duckdb", db_path);
+ 		}
++		/* The positional DB is a filesystem name: creating one on a typo is
++		 * how `duckdb :memory: "<sql>"' used to litter the cwd. Refuse a
++		 * name that is obviously SQL rather than a path. */
++		if (strpbrk(db_path, ";'\"\n\t()") != NULL)
++			bb_error_msg_and_die("duckdb: '%s' is not a database path (pass SQL after -c, or name the DB first)",
++				db_path);
+ 	}
+ 
+ 	sqlite3 *db = NULL;
+diff --git a/miscutils/fd_applet.c b/miscutils/fd_applet.c
+--- a/miscutils/fd_applet.c
++++ b/miscutils/fd_applet.c
+@@ -413,6 +413,7 @@
+ 	struct fd_item *results;
+ 	unsigned cap;
+ 	int stop;
++	int path_error;   /* a search path the caller named could not be walked */
+ };
+ 
+ static void remember(struct fd_state *s, const char *path, const struct fw_entry *e)
+@@ -1138,9 +1139,15 @@
+ 		if (lstat(o.paths.v[i], &pst) != 0 || !S_ISDIR(pst.st_mode)) {
+ 			fprintf(stderr, "[fd error]: Search path \"%s\" is not a directory.\n",
+ 				o.paths.v[i]);
++			/* A search path the caller named and that does not exist is a
++			 * failure, not an empty result: fd used to print this message and
++			 * still exit 0, so `fd pattern /typo/ || echo missing' never fired
++			 * and an agent could not tell "no matches" from "never searched". */
++			st.path_error = 1;
+ 			continue;
+ 		}
+-		bb_fw_walk(o.paths.v[i], &wo, &ops, &st);
++		if (bb_fw_walk(o.paths.v[i], &wo, &ops, &st) != 0)
++			st.path_error = 1;
+ 	}
+ 	if (st.nresults == 0 && o.paths.n) {
+ 		struct stat pst;
+@@ -1173,5 +1180,9 @@
+ 		free(paths);
+ 	}
+ 
++	/* A named search path that does not exist or cannot be walked is an
++	 * error (fd's own exit status), never an empty result. */
++	if (st.path_error)
++		fflush_stdout_and_exit(1);
+ 	fflush_stdout_and_exit(o.quiet && !st.nresults ? 1 : 0);
+ }
+diff --git a/miscutils/scc_applet.c b/miscutils/scc_applet.c
+--- a/miscutils/scc_applet.c
++++ b/miscutils/scc_applet.c
+@@ -375,8 +375,12 @@
+ 	ops.dir_ok = scc_dir_ok;
+ 	ops.hit = scc_hit;
+ 
+-	if (i >= argc) bb_fw_walk(".", &fwo, &ops, &ctx);
+-	else for (; i < argc; i++) bb_fw_walk(argv[i], &fwo, &ops, &ctx);
++	/* A path the caller named but that cannot be walked is a failure: scc
++	 * used to print "No such file or directory" and exit 0, which reads as
++	 * "counted everything, found nothing". */
++	int walk_err = 0;
++	if (i >= argc) { if (bb_fw_walk(".", &fwo, &ops, &ctx) != 0) walk_err = 1; }
++	else for (; i < argc; i++) { if (bb_fw_walk(argv[i], &fwo, &ops, &ctx) != 0) walk_err = 1; }
+ 
+ 	struct scc_stat active[SCC_NLANGS];
+ 	int nactive = 0;
+@@ -490,5 +494,5 @@
+ 	for (size_t f = 0; f < ctx.nfiles; f++) free(ctx.files[f].path);
+ 	free(ctx.files);
+ 	free(ctx.seen_hashes);
+-	return 0;
++	return walk_err ? 1 : 0;
+ }
+diff --git a/miscutils/codestat.c b/miscutils/codestat.c
+--- a/miscutils/codestat.c
++++ b/miscutils/codestat.c
+@@ -164,7 +164,7 @@
+ int codestat_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int codestat_main(int argc UNUSED_PARAM, char **argv)
+ {
+-	int no_ignore = 0, json = 0, k;
++	int no_ignore = 0, json = 0, k, walk_err = 0;
+ 	const char **dirs = NULL;
+ 	unsigned ndirs = 0, i;
+ 	unsigned long tot_files = 0, tot_code = 0, tot_comment = 0, tot_blank = 0;
+@@ -196,11 +196,15 @@
+ 		fo.dot_names = dots;
+ 		memset(&fops, 0, sizeof(fops));
+ 		fops.hit = cs_hit;
++		/* A directory the caller named that cannot be walked is a failure;
++		 * codestat printed the error and exited 0, so a typo looked like an
++		 * empty tree. */
+ 		if (ndirs == 0)
+-			bb_fw_walk(".", &fo, &fops, NULL);
++			walk_err = (bb_fw_walk(".", &fo, &fops, NULL) != 0);
+ 		else
+ 			for (i = 0; i < ndirs; i++)
+-				bb_fw_walk(dirs[i], &fo, &fops, NULL);
++				if (bb_fw_walk(dirs[i], &fo, &fops, NULL) != 0)
++					walk_err = 1;
+ 	}
+ 	free(dirs);
+ 
+@@ -236,5 +240,5 @@
+ 		printf("%-14s %6lu %8lu %8lu %8lu %10llu\n", "Total",
+ 				tot_files, tot_code, tot_comment, tot_blank, tot_bytes);
+ 	}
+-	return 0;
++	return walk_err ? 1 : 0;
+ }
+diff --git a/miscutils/git_applet.c b/miscutils/git_applet.c
+--- a/miscutils/git_applet.c
++++ b/miscutils/git_applet.c
+@@ -209,6 +209,8 @@
+ 	return found;
+ }
+ 
++static int check_repo_owner(git_repository *repo);
++
+ int bb_git_open(bb_git_ctx *ctx, const char *start_path)
+ {
+ 	git_buf discovered = GIT_BUF_INIT;
+@@ -224,6 +226,10 @@
+ 		if (rc) return rc;
+ 		err = git_repository_open(&ctx->repo, gdir);
+ 		if (err != 0) return bb_git_err("cannot open repository");
++		if ((err = check_repo_owner(ctx->repo)) != 0) {
++			ctx->repo = NULL;
++			return err;
++		}
+ 		if (wtree && wtree[0])
+ 			git_repository_set_workdir(ctx->repo, wtree, 0);
+ 		return bb_git_check_repo_extensions(ctx->repo);
+@@ -252,9 +258,49 @@
+ 	err = git_repository_open(&ctx->repo, discovered.ptr);
+ 	git_buf_dispose(&discovered);
+ 	if (err != 0) return bb_git_err("cannot open repository");
++	if ((err = check_repo_owner(ctx->repo)) != 0) {
++		ctx->repo = NULL;
++		return err;
++	}
+ 	if (wtree && wtree[0])
+ 		git_repository_set_workdir(ctx->repo, wtree, 0);
+ 	return bb_git_check_repo_extensions(ctx->repo);
++}
++
++/* Refuse a repository whose administrative directory belongs to another user.
++ *
++ * This is the CVE-2022-24765 shape: `git commit` in someone else's repository
++ * executes .git/hooks/pre-commit, `core.hooksPath`, `filter.*.clean` and a
++ * credential helper with the invoking user's privileges. Upstream git makes
++ * this fatal ("detected dubious ownership in repository at ...") because a
++ * shared or world-writable location (/tmp, /srv, a mounted share) lets one
++ * local user hand another a directory that runs code when they commit.
++ *
++ * GIT_ALLOW_UNSAFE_REPO=1 is the escape hatch, mirroring git's safe.directory,
++ * for the case where a user really does work in a tree owned by someone else
++ * and accepts the risk. It is checked here rather than in .git/config because
++ * a config inside the dubious repository is exactly what the check distrusts.
++ */
++static int check_repo_owner(git_repository *repo)
++{
++	const char *gd = git_repository_path(repo);
++	struct stat st;
++	const char *allow = getenv("GIT_ALLOW_UNSAFE_REPO");
++
++	if (allow && allow[0] && strcmp(allow, "0") != 0)
++		return 0;
++	if (!gd || lstat(gd, &st) != 0)
++		return 0;                 /* cannot tell: do not invent a failure */
++	if (st.st_uid == geteuid())
++		return 0;
++	bb_error_msg("detected dubious ownership in repository at '%s'",
++		git_repository_workdir(repo) ? git_repository_workdir(repo) : gd);
++	fprintf(stderr,
++		"fatal: repository is owned by uid %u but this process runs as uid %u; "
++		"hooks and filters in it would run as you. Set GIT_ALLOW_UNSAFE_REPO=1 to override.\n",
++		(unsigned)st.st_uid, (unsigned)geteuid());
++	git_repository_free(repo);
++	return 128;
+ }
+ 
+ static char *find_hook_path(git_repository *repo, const char *hook_name)
+diff --git a/coreutils/peek.c b/coreutils/peek.c
+--- a/coreutils/peek.c
++++ b/coreutils/peek.c
+@@ -33,6 +33,8 @@
+ //usage:     "\n	-R, --request FILE	Batch request (JSON)"
+ //usage:     "\n	-p, --preview		Hex preview of binary files"
+ //usage:     "\n	-e, --eol		Report line endings (lf, crlf, mixed, none)"
++//usage:     "\n	--diff HASH		Exit 1 unless FILE still hashes to HASH (sha256:HEX)"
++//usage:     "\n	--follow SECS	Tail FILE from --from-byte for SECS seconds (1..86400)"
+ //usage:     "\n	-f, --format FMT	Output format: text (default) or json"
+ //usage:     "\n"
+ //usage:     "\nExit: 0 ok, 1 operation failed, 2 usage error"
+@@ -677,6 +679,7 @@
+ 	putchar('}');
+ }
+ 
++/* peek --diff HASH FILE: did the file change since that version was seen? */
+ static int peek_diff(const char *path, const char *want, int json)
+ {
+ 	char *data = NULL;
+@@ -722,6 +725,7 @@
+ 	return same ? 0 : 1;
+ }
+ 
++/* peek --follow SECS: bounded equivalent of tail -f, driven by fstat only. */
+ static int peek_follow(const char *path, long from, size_t budget,
+ 		long seconds, int json)
+ {
+@@ -876,11 +880,21 @@
+ 	out.budget = budget;
+ 
+ 	if (opt_follow && !opt_req) {
++		long secs;
++
+ 		if (!argv[0])
+ 			bb_show_usage();
++		/* --follow tails a file, so a hostile or fat-fingered value is a
++		 * blocking read that used to be unbounded: `--follow -1' left
++		 * left = -1000, which compares as "time still to go", so the loop
++		 * never ended -- and the option was not in --help at all. Bound it
++		 * and document it. */
++		secs = strtol(opt_follow, NULL, 10);
++		if (secs < 1 || secs > 86400)
++			bb_error_msg_and_die("bad --follow \"%s\" (want 1..86400 seconds)", opt_follow);
+ 		fflush_stdout_and_exit(peek_follow(argv[0],
+ 				opt_from ? strtol(opt_from, NULL, 10) : 0,
+-				budget, strtol(opt_follow, NULL, 10), json));
++				budget, secs, json));
+ 	}
+ 	if (opt_diff && !opt_req) {
+ 		if (!argv[0])
+diff --git a/coreutils/run.c b/coreutils/run.c
+--- a/coreutils/run.c
++++ b/coreutils/run.c
+@@ -111,6 +111,7 @@
+ #include <sys/un.h>
+ #include <netinet/in.h>
+ #include <arpa/inet.h>
++#include <math.h>   /* isfinite() for the numeric option checks */
+ #if defined(__APPLE__)
+ # include <sys/event.h>       /* kqueue: child exit notification without polling */
+ # include <spawn.h>           /* posix_spawn for the guest (no fork) */
+@@ -140,7 +141,6 @@
+ #endif
+ #include "libbb.h"
+ #include "json_write.h"
+-#include "json_write.h"
+ #include "gitignore.h"
+ 
+ enum {
+@@ -3195,6 +3195,14 @@
+ 	double v = strtod(arg, &end);
+ 	if (end == arg || *end)
+ 		bb_error_msg_and_die("bad %s \"%s\"", what, arg);
++	/* strtod() happily returns inf: `-T 1e999' then reached
++	 * `(long)(s * 1000.0)' as an out-of-range conversion, which is undefined
++	 * behaviour (UBSan: "inf is outside the range of representable values of
++	 * type 'long'") and, depending on the target, either wraps the deadline
++	 * into the past - killing the child at once with a timeout nobody asked
++	 * for - or into the next century. Reject what cannot be represented. */
++	if (!isfinite(v) || v < 0 || v > 5e6)
++		bb_error_msg_and_die("bad %s \"%s\" (want 0..5000000 seconds)", what, arg);
+ 	return v;
+ }
+ 

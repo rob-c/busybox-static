@@ -1,0 +1,2755 @@
+Add `dial` and `catch`: a connect-back debug terminal for containers and
+namespaces that can reach out but cannot be reached in — the NAT / egress-only
+case where a forward shell is useless.
+
+`dial` is a payload run inside the target: it opens one *outbound* TLS
+connection to a `catch` listener, allocates a PTY for a program (default `sh`),
+and bridges it back, so the operator gets an interactive terminal across NAT and
+egress firewalls without any inbound port. `catch` is the operator side: it
+listens (default `:8443`), puts the local terminal into raw mode, and bridges it
+to the first payload that connects (`-L` keeps listening for more).
+
+The channel is always authenticated and encrypted — there is no anonymous-shell
+mode. The default is a shared passphrase keying a forward-secret TLS 1.2
+ECDHE-PSK handshake (`-k` / `--key-file` / `$DIAL_KEY` / `$CATCH_KEY`); mutual
+TLS with X.509 (up to TLS 1.3) is used instead when certificates are supplied
+(`catch -f`, `dial --cacert`/`-n`, `--client-ca` to also verify the payload).
+`dial` refuses to start without a credential and always verifies the operator in
+cert mode. In passphrase mode the payload's PSK identity is recovered on the
+verifier side (`bb_tls_peer_psk_identity`), so `catch` can log and allow-list
+which payload connected. `dial -x` (or `$HTTPS_PROXY`) tunnels out through an
+HTTP `CONNECT` proxy, and `--keepalive SEC` probes a half-open link so a wedged
+session reconnects or exits instead of hanging silently. Window size is
+propagated live (`SIGWINCH` -> framed resize -> `TIOCSWINSZ` on the remote PTY);
+`-T` uses plain pipes and `-r` reconnects with backoff.
+
+This is the openly-operated inverse of the covert `nc -e` backdoor removed by
+the security-hardening patches: it authenticates both ends, encrypts the stream,
+and spawns nothing without a key. Shared framing and the poll-driven bridge live
+in `networking/revterm.h`; TLS-PSK support, plus the `bb_tls_fd` /
+`bb_tls_pending` / `bb_tls_read_once` / `bb_tls_peer_psk_identity` accessors the
+bridge and allow-list need, is added to `libbb/bb_tls.c` and `include/bb_tls.h`.
+Both applets are wired in through their own `//config:` / `//applet:` /
+`//kbuild:` / `//usage:` blocks, advertised in the `busybox --caps` feature list,
+and carry a `busybox --caps --tools` discovery record so an agent can find the
+contract without spawning `--help`.
+
+diff --git a/include/bb_tls.h b/include/bb_tls.h
+index 4695af2..2013788 100644
+--- a/include/bb_tls.h
++++ b/include/bb_tls.h
+@@ -32,6 +32,13 @@ typedef struct bb_tls_opts {
+ 	int max_version;         /* 0=default(13), 12=TLS1.2, 13=TLS1.3 */
+ 	int timeout_ms;          /* handshake timeout (0 = default 10000ms) */
+ 	int idle_timeout_ms;     /* proxy loop idle deadline (0 = none) */
++	const unsigned char *psk; /* passphrase-mode pre-shared key (NULL => cert mode) */
++	size_t psk_len;          /* length of psk in bytes */
++	const char *psk_identity; /* PSK identity hint (NULL => "dial") */
++	/* Server side only: accept whatever identity the client presents instead
++	 * of pinning one, so the caller can enforce its own policy (a pattern)
++	 * after the handshake via bb_tls_peer_psk_identity(). */
++	smallint accept_any_psk_identity;
+ } bb_tls_opts;
+ 
+ typedef struct bb_tls_conn bb_tls_conn;
+@@ -49,7 +56,14 @@ int          bb_tls_proxy_loop(bb_tls_conn *c, int local_in_fd, int local_out_fd
+ int          bb_tls_proxy_loop_timeout(bb_tls_conn *c, int local_in_fd, int local_out_fd,
+ 	int exit_on_local_eof, int idle_timeout_ms) FAST_FUNC;
+ int          bb_tls_last_mbed_err(void) FAST_FUNC;
++int          bb_tls_fd(bb_tls_conn *c) FAST_FUNC;
++size_t       bb_tls_pending(bb_tls_conn *c) FAST_FUNC;
++/* Single non-blocking TLS read (polls the socket once): >0 bytes, 0 peer
++ * close, -1 fatal, -2 would-block. For poll-driven framed bridges. */
++ssize_t      bb_tls_read_once(bb_tls_conn *c, void *buf, size_t len) FAST_FUNC;
+ const mbedtls_x509_crt *bb_tls_peer_cert(bb_tls_conn *c) FAST_FUNC;
++/* Identity the peer presented in a PSK handshake (NULL in cert mode). */
++const char *bb_tls_peer_psk_identity(bb_tls_conn *c) FAST_FUNC;
+ const char  *bb_tls_version_str(bb_tls_conn *c) FAST_FUNC;
+ const char  *bb_tls_ciphersuite(bb_tls_conn *c) FAST_FUNC;
+ void         bb_tls_close(bb_tls_conn *c) FAST_FUNC;
+diff --git a/libbb/appletlib.c b/libbb/appletlib.c
+index 8afac0a..ea11919 100644
+--- a/libbb/appletlib.c
++++ b/libbb/appletlib.c
+@@ -1106,6 +1106,12 @@ int busybox_main(int argc UNUSED_PARAM, char **argv)
+ #endif
+ #if ENABLE_GIT
+ 				{ "git", "git [-C DIR] [-c K=V] [--json] SUBCMD [ARGS...]", "0/1/2", 0 },
++#endif
++#if ENABLE_DIAL
++				{ "dial", "dial [-rvT] [-k SECRET|--key-file F] [-w SEC] [-x PROXY] [--cacert CA -n SNI] HOST[:PORT] [PROG [ARGS]]", "0/1", 0 },
++#endif
++#if ENABLE_CATCH
++				{ "catch", "catch [-Lv] [-p PORT] [-b ADDR] [-k SECRET|--key-file F] [-f PEM|--cert C --tls-key K] [--client-ca CA]", "0/1", 0 },
+ #endif
+ 			};
+ 			unsigned i;
+@@ -1258,6 +1264,8 @@ int busybox_main(int argc UNUSED_PARAM, char **argv)
+ 			CAP_FEATURE(ENABLE_MLR, "mlr");
+ 			CAP_FEATURE(ENABLE_CURL, "curl");
+ 			CAP_FEATURE(ENABLE_DUCKDB, "duckdb");
++			CAP_FEATURE(ENABLE_DIAL, "dial");
++			CAP_FEATURE(ENABLE_CATCH, "catch");
+ #ifdef BB_VENDOR_LIBGIT2
+ 			CAP_FEATURE(ENABLE_GIT, "git");
+ #endif
+@@ -1361,6 +1369,8 @@ int busybox_main(int argc UNUSED_PARAM, char **argv)
+ 			CAP_FEATURE(ENABLE_MLR, "mlr");
+ 			CAP_FEATURE(ENABLE_CURL, "curl");
+ 			CAP_FEATURE(ENABLE_DUCKDB, "duckdb");
++			CAP_FEATURE(ENABLE_DIAL, "dial");
++			CAP_FEATURE(ENABLE_CATCH, "catch");
+ #ifdef BB_VENDOR_LIBGIT2
+ 			CAP_FEATURE(ENABLE_GIT, "git");
+ #endif
+diff --git a/libbb/bb_tls.c b/libbb/bb_tls.c
+index cf8a1ad..e48d0a7 100644
+--- a/libbb/bb_tls.c
++++ b/libbb/bb_tls.c
+@@ -110,8 +110,48 @@ struct bb_tls_conn {
+ 	mbedtls_entropy_context entropy;
+ 	mbedtls_ctr_drbg_context drbg;
+ 	const char *alpn_list[2];
++	/* accept_any_psk_identity: identity is not pinned, so the PSK is handed
++	 * to mbedtls through this callback instead of conf_psk(). */
++	const unsigned char *any_psk;
++	size_t any_psk_len;
++	const char *pin_identity;	/* exact identity required, or NULL */
++	size_t pin_identity_len;
++	char *peer_identity;		/* what the payload claimed */
+ };
+ 
++/* mbedtls' callback signature is (payload, ssl, identity, identity_len). */
++static int psk_any_identity_cb(void *payload, mbedtls_ssl_context *ssl,
++		const unsigned char *identity, size_t identity_len)
++{
++	struct bb_tls_conn *c = payload;
++
++	if (!identity || identity_len == 0)
++		return MBEDTLS_ERR_SSL_BAD_INPUT_DATA;
++	/* Reject embedded NUL or control/escape bytes so log lines, stderr and
++	 * fnmatch(--allow) always see the exact wire identity cleanly. */
++	{
++		size_t ii;
++		for (ii = 0; ii < identity_len; ii++) {
++			if (identity[ii] < 0x20 || identity[ii] >= 0x7f)
++				return MBEDTLS_ERR_SSL_BAD_INPUT_DATA;
++		}
++	}
++	/* mbedtls frees the handshake state once the connection is up, and
++	 * mbedtls_ssl_get_psk_identity() reads from it -- so the name must be
++	 * captured here, in the handshake, or it is gone. Enforce an exact pin
++	 * here too; a pattern policy (catch --allow) runs after the handshake
++	 * against the captured name. */
++	if (c->pin_identity
++	 && (c->pin_identity_len != identity_len
++	     || memcmp(c->pin_identity, identity, identity_len) != 0)
++	) {
++		return MBEDTLS_ERR_SSL_UNKNOWN_IDENTITY;
++	}
++	free(c->peer_identity);
++	c->peer_identity = xstrndup((const char *)identity, identity_len);
++	return mbedtls_ssl_set_hs_psk(ssl, c->any_psk, c->any_psk_len);
++}
++
+ static void set_err(char *errbuf, size_t errsz, const char *msg, int mbed_rc)
+ {
+ 	g_last_mbed_err = mbed_rc;
+@@ -192,18 +232,27 @@ int FAST_FUNC bb_tls_load_ca_chain(mbedtls_x509_crt *ca, const char *ca_file, co
+ 		return 0;
+ 	}
+ 
+-	/* 2. Environment variables */
++	/* 2. Environment variables: if explicitly set, fail closed rather than
++	 * silently falling back to the public system trust store. */
+ 	env_file = getenv("SSL_CERT_FILE");
+ 	if (!env_file || !env_file[0]) env_file = getenv("CURL_CA_BUNDLE");
+ 	if (!env_file || !env_file[0]) env_file = getenv("GIT_SSL_CAINFO");
+-	if (env_file && env_file[0] && access(env_file, R_OK) == 0) {
+-		if (mbedtls_x509_crt_parse_file(ca, env_file) >= 0)
+-			return 0;
++	if (env_file && env_file[0]) {
++		r = mbedtls_x509_crt_parse_file(ca, env_file);
++		if (r < 0) {
++			set_err(errbuf, errsz, "cannot load CA bundle from env", r);
++			return -1;
++		}
++		return 0;
+ 	}
+ 	env_dir = getenv("SSL_CERT_DIR");
+-	if (env_dir && env_dir[0] && access(env_dir, R_OK) == 0) {
+-		if (mbedtls_x509_crt_parse_path(ca, env_dir) >= 0)
+-			return 0;
++	if (env_dir && env_dir[0]) {
++		r = mbedtls_x509_crt_parse_path(ca, env_dir);
++		if (r < 0) {
++			set_err(errbuf, errsz, "cannot load CA directory from env", r);
++			return -1;
++		}
++		return 0;
+ 	}
+ 
+ #if defined(__APPLE__)
+@@ -354,9 +403,36 @@ bb_tls_conn * FAST_FUNC bb_tls_client_handshake(int fd, const bb_tls_opts *opts,
+ 	apply_versions(&c->conf, opts);
+ 	mbedtls_ssl_conf_rng(&c->conf, mbedtls_ctr_drbg_random, &c->drbg);
+ 
+-	if (opts && opts->insecure) {
++	if (opts && opts->psk && opts->psk_len) {
++		/* Passphrase mode: restrict strictly to forward-secret PSK suites so a
++		 * rogue server can NEVER downgrade/bypass PSK by offering a certificate
++		 * suite under MBEDTLS_SSL_VERIFY_NONE. */
++		static const int psk_pfs_suites[] = {
++			MBEDTLS_TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256,
++			MBEDTLS_TLS_DHE_PSK_WITH_AES_256_GCM_SHA384,
++			MBEDTLS_TLS_DHE_PSK_WITH_AES_128_GCM_SHA256,
++			MBEDTLS_TLS_DHE_PSK_WITH_CHACHA20_POLY1305_SHA256,
++			MBEDTLS_TLS_ECDHE_PSK_WITH_AES_256_CBC_SHA384,
++			MBEDTLS_TLS_ECDHE_PSK_WITH_AES_128_CBC_SHA256,
++			0
++		};
++		const char *pskid = (opts->psk_identity && opts->psk_identity[0]) ? opts->psk_identity : "dial";
++		if (!opts->min_version) mbedtls_ssl_conf_min_tls_version(&c->conf, MBEDTLS_SSL_VERSION_TLS1_2);
++		if (!opts->max_version) mbedtls_ssl_conf_max_tls_version(&c->conf, MBEDTLS_SSL_VERSION_TLS1_2);
++		mbedtls_ssl_conf_ciphersuites(&c->conf, psk_pfs_suites);
++		mbedtls_ssl_conf_authmode(&c->conf, MBEDTLS_SSL_VERIFY_NONE);
++		r = mbedtls_ssl_conf_psk(&c->conf, opts->psk, opts->psk_len,
++			(const unsigned char *)pskid, strlen(pskid));
++		if (r != 0) { set_err(errbuf, errsz, "cannot configure PSK", r); goto fail; }
++	} else if (opts && opts->insecure) {
+ 		mbedtls_ssl_conf_authmode(&c->conf, MBEDTLS_SSL_VERIFY_NONE);
+ 	} else {
++		/* A verified chain without a name check proves nothing about the
++		 * peer: refuse rather than accept any cert from a trusted CA. */
++		if (!opts || !opts->host || !opts->host[0]) {
++			set_err(errbuf, errsz, "no hostname to verify the peer certificate against (give a host name, or disable verification explicitly)", 0);
++			goto fail;
++		}
+ 		if (bb_tls_load_ca_chain(&c->ca, opts ? opts->ca_file : NULL,
+ 		    opts ? opts->ca_dir : NULL, errbuf, errsz) != 0)
+ 			goto fail;
+@@ -364,8 +440,8 @@ bb_tls_conn * FAST_FUNC bb_tls_client_handshake(int fd, const bb_tls_opts *opts,
+ 		mbedtls_ssl_conf_authmode(&c->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+ 	}
+ 
+-	/* Optional client certificate (mTLS) */
+-	if (opts && opts->cert_file && opts->cert_file[0]) {
++	/* Optional client certificate (mTLS); never in PSK mode */
++	if (!(opts && opts->psk && opts->psk_len) && opts && opts->cert_file && opts->cert_file[0]) {
+ 		const char *kf = (opts->key_file && opts->key_file[0]) ? opts->key_file : opts->cert_file;
+ 		r = mbedtls_x509_crt_parse_file(&c->own_cert, opts->cert_file);
+ 		if (r != 0) { set_err(errbuf, errsz, "cannot load client cert", r); goto fail; }
+@@ -384,13 +460,22 @@ bb_tls_conn * FAST_FUNC bb_tls_client_handshake(int fd, const bb_tls_opts *opts,
+ 	r = mbedtls_ssl_setup(&c->ssl, &c->conf);
+ 	if (r != 0) { set_err(errbuf, errsz, "ssl setup failed", r); goto fail; }
+ 
+-	if (opts && opts->host && opts->host[0])
+-		mbedtls_ssl_set_hostname(&c->ssl, opts->host);
++	if (opts && opts->host && opts->host[0]) {
++		r = mbedtls_ssl_set_hostname(&c->ssl, opts->host);
++		if (r != 0) { set_err(errbuf, errsz, "invalid TLS host name", r); goto fail; }
++	}
+ 
+ 	c->idle_timeout_ms = (opts && opts->idle_timeout_ms > 0) ? opts->idle_timeout_ms : 0;
+ 	mbedtls_ssl_set_bio(&c->ssl, c, bio_send, bio_recv, NULL);
+ 	if (run_handshake(c, opts ? opts->timeout_ms : 0, errbuf, errsz) != 0)
+ 		goto fail;
++	if (opts && opts->psk && opts->psk_len) {
++		const char *cs = mbedtls_ssl_get_ciphersuite(&c->ssl);
++		if (!cs || !strstr(cs, "PSK")) {
++			set_err(errbuf, errsz, "peer did not negotiate a PSK ciphersuite", 0);
++			goto fail;
++		}
++	}
+ 	return c;
+ 
+ fail:
+@@ -403,8 +488,9 @@ bb_tls_conn * FAST_FUNC bb_tls_server_handshake(int fd, const bb_tls_opts *opts,
+ 	bb_tls_conn *c;
+ 	const char *kf;
+ 	int r;
++	int use_psk = (opts && opts->psk && opts->psk_len);
+ 
+-	if (!opts || !opts->cert_file || !opts->cert_file[0]) {
++	if (!use_psk && (!opts || !opts->cert_file || !opts->cert_file[0])) {
+ 		set_err(errbuf, errsz, "server certificate required", 0);
+ 		return NULL;
+ 	}
+@@ -424,6 +510,32 @@ bb_tls_conn * FAST_FUNC bb_tls_server_handshake(int fd, const bb_tls_opts *opts,
+ 	apply_versions(&c->conf, opts);
+ 	mbedtls_ssl_conf_rng(&c->conf, mbedtls_ctr_drbg_random, &c->drbg);
+ 
++	if (use_psk) {
++		static const int psk_pfs_suites[] = {
++			MBEDTLS_TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256,
++			MBEDTLS_TLS_DHE_PSK_WITH_AES_256_GCM_SHA384,
++			MBEDTLS_TLS_DHE_PSK_WITH_AES_128_GCM_SHA256,
++			MBEDTLS_TLS_DHE_PSK_WITH_CHACHA20_POLY1305_SHA256,
++			MBEDTLS_TLS_ECDHE_PSK_WITH_AES_256_CBC_SHA384,
++			MBEDTLS_TLS_ECDHE_PSK_WITH_AES_128_CBC_SHA256,
++			0
++		};
++		/* Passphrase mode: PSK authenticates both ends, no certificate. */
++		/* The server may accept any identity and enforce its own policy after
++		 * the handshake (bb_tls_peer_psk_identity), which is what
++		 * `catch --allow PATTERN` needs. A client must always present one. */
++		const char *pskid = (opts->psk_identity && opts->psk_identity[0]) ? opts->psk_identity : "dial";
++		if (!opts->min_version) mbedtls_ssl_conf_min_tls_version(&c->conf, MBEDTLS_SSL_VERSION_TLS1_2);
++		if (!opts->max_version) mbedtls_ssl_conf_max_tls_version(&c->conf, MBEDTLS_SSL_VERSION_TLS1_2);
++		mbedtls_ssl_conf_ciphersuites(&c->conf, psk_pfs_suites);
++		/* Always through the callback: it is the only place the client's
++		 * identity is visible, and it carries the exact-pin check. */
++		c->any_psk = opts->psk;
++		c->any_psk_len = opts->psk_len;
++		c->pin_identity = opts->accept_any_psk_identity ? NULL : pskid;
++		c->pin_identity_len = c->pin_identity ? strlen(c->pin_identity) : 0;
++		mbedtls_ssl_conf_psk_cb(&c->conf, psk_any_identity_cb, c);
++	} else {
+ 	kf = (opts->key_file && opts->key_file[0]) ? opts->key_file : opts->cert_file;
+ 	r = mbedtls_x509_crt_parse_file(&c->own_cert, opts->cert_file);
+ 	if (r != 0) { set_err(errbuf, errsz, "cannot load server cert", r); goto fail; }
+@@ -439,6 +551,7 @@ bb_tls_conn * FAST_FUNC bb_tls_server_handshake(int fd, const bb_tls_opts *opts,
+ 		mbedtls_ssl_conf_authmode(&c->conf,
+ 			opts->verify_client >= 2 ? MBEDTLS_SSL_VERIFY_REQUIRED : MBEDTLS_SSL_VERIFY_OPTIONAL);
+ 	}
++	}
+ 
+ 	r = mbedtls_ssl_setup(&c->ssl, &c->conf);
+ 	if (r != 0) { set_err(errbuf, errsz, "ssl server setup failed", r); goto fail; }
+@@ -454,6 +567,7 @@ fail:
+ 	return NULL;
+ }
+ 
++#if !defined(__APPLE__)
+ ssize_t FAST_FUNC bb_tls_read(bb_tls_conn *c, void *buf, size_t len)
+ {
+ 	int r;
+@@ -463,6 +577,7 @@ ssize_t FAST_FUNC bb_tls_read(bb_tls_conn *c, void *buf, size_t len)
+ 	if (r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
+ 	return (r < 0) ? -1 : (ssize_t)r;
+ }
++#endif
+ 
+ ssize_t FAST_FUNC bb_tls_write(bb_tls_conn *c, const void *buf, size_t len)
+ {
+@@ -563,6 +678,18 @@ const mbedtls_x509_crt * FAST_FUNC bb_tls_peer_cert(bb_tls_conn *c)
+ 	return c ? mbedtls_ssl_get_peer_cert(&c->ssl) : NULL;
+ }
+ 
++/* mbedtls returns the identity the client sent in its ClientKeyExchange. On the
++ * verifier side this is the only thing that says *which* payload connected, so
++ * catch logs it and can refuse a payload that does not match its allow list. */
++const char * FAST_FUNC bb_tls_peer_psk_identity(bb_tls_conn *c)
++{
++	/* The identity the peer *presented*, captured in the handshake callback --
++	 * not the one we configured, which is NULL when we accept any, and not
++	 * mbedtls_ssl_get_psk_identity(), which reads handshake state that mbedtls
++	 * frees once the connection is up. */
++	return c ? c->peer_identity : NULL;
++}
++
+ const char * FAST_FUNC bb_tls_version_str(bb_tls_conn *c)
+ {
+ 	return c ? mbedtls_ssl_get_version(&c->ssl) : "unknown";
+@@ -573,9 +700,37 @@ const char * FAST_FUNC bb_tls_ciphersuite(bb_tls_conn *c)
+ 	return c ? mbedtls_ssl_get_ciphersuite(&c->ssl) : "unknown";
+ }
+ 
++int FAST_FUNC bb_tls_fd(bb_tls_conn *c)
++{
++	return c ? c->fd : -1;
++}
++
++size_t FAST_FUNC bb_tls_pending(bb_tls_conn *c)
++{
++	return c ? mbedtls_ssl_get_bytes_avail(&c->ssl) : 0;
++}
++
++/* One non-blocking TLS read: polls the socket once via bio_poll_once so a
++ * poll-driven framed bridge never stalls. >0 bytes, 0 close, -1 fatal,
++ * -2 would-block (EAGAIN). */
++ssize_t FAST_FUNC bb_tls_read_once(bb_tls_conn *c, void *buf, size_t len)
++{
++	int r;
++	if (!c) return -1;
++	c->bio_poll_once = 1;
++	r = mbedtls_ssl_read(&c->ssl, (unsigned char *)buf, len);
++	c->bio_poll_once = 0;
++	if (r > 0) return (ssize_t)r;
++	if (r == 0 || r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
++	if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) return -2;
++	return -1;
++}
++
+ void FAST_FUNC bb_tls_close(bb_tls_conn *c)
+ {
+ 	if (!c) return;
++	free(c->peer_identity);
++	c->peer_identity = NULL;
+ 	mbedtls_ssl_close_notify(&c->ssl);
+ 	mbedtls_ssl_free(&c->ssl);
+ 	mbedtls_ssl_config_free(&c->conf);
+diff --git a/networking/catch.c b/networking/catch.c
+new file mode 100644
+index 0000000..796bf4b
+--- /dev/null
++++ b/networking/catch.c
+@@ -0,0 +1,821 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * catch - connect-back TLS debug terminal, operator side.
++ *
++ * Listens for a `dial` payload to connect back over TLS, then bridges the
++ * operator's own terminal to the remote PTY. Authentication is mandatory and
++ * mutual: a shared passphrase over TLS-PSK (default) or an mTLS client cert.
++ *
++ * Run this on a host the payload can reach (a jump box, laptop with a public
++ * port, or the near side of an SSH/`ngrep` tunnel). It is an ordinary listener
++ * you operate yourself; it does not disguise itself.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config CATCH
++//config:	bool "catch (connect-back TLS debug terminal, operator side)"
++//config:	default y
++//config:	help
++//config:	Operator-side listener for the 'dial' connect-back shell. Waits for
++//config:	a payload to connect back over TLS and bridges your terminal to its
++//config:	PTY, propagating window size. Passphrase (TLS-PSK) auth or mTLS.
++//config:	Requires embedded Mbed TLS.
++
++//applet:IF_CATCH(APPLET(catch, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_CATCH) += catch.o
++
++//usage:#define catch_trivial_usage
++//usage:       "[-GLMqTvN] [-p PORT] [-b ADDR] [-H HOST] [-k SECRET | --key-file F]\n"
++//usage:       "	[-f PEM | --cert C --tls-key K] [--client-ca CA]\n"
++//usage:       "	[--via RELAY[:PORT] [--room TOKEN] [-x PROXY]]\n"
++//usage:       "	[--relay [-p PORT] [-b ADDR]]\n"
++//usage:       "	[--ssh [--ssh-port PORT]]\n"
++//usage:       "	[--fetch get|put PATH PATH]"
++//usage:#define catch_full_usage "\n\n"
++//usage:       "Wait for a 'dial' payload to connect back over TLS and attach your\n"
++//usage:       "terminal to its shell. Prints the matching 'dial' command to run on\n"
++//usage:       "the other host. Auth is required: a passphrase (TLS-PSK), -G to\n"
++//usage:       "generate an ephemeral key (automatic on a TTY), or an mTLS cert.\n"
++//usage:     "\n	-p PORT		Listen port (default 8443; 0 = pick a free port)"
++//usage:     "\n	-b ADDR		Bind address (default: all interfaces)"
++//usage:     "\n	-H, --host HOST	Host/IP to advertise in the printed dial command"
++//usage:     "\n	-N, --nat	Auto-map port on LAN router (NAT-PMP / UPnP IGD)"
++//usage:     "\n	--via RELAY[:P]	Rendezvous outbound via a 'catch --relay' server"
++//usage:     "\n			(works through double-NAT/CGNAT; E2E TLS-encrypted)"
++//usage:     "\n	--room TOKEN	Optional room tag for --via (auto-derived from PSK)"
++//usage:     "\n	-x PROXY	HTTP CONNECT proxy for --via (also $HTTPS_PROXY)"
++//usage:     "\n	--relay		Run as a zero-trust E2E rendezvous relay server"
++//usage:     "\n	-k SECRET	Shared passphrase (also $CATCH_KEY)"
++//usage:     "\n	-G, --gen-key	Generate a random one-time passphrase (192-bit)"
++//usage:     "\n	--key-file F	Read passphrase from file F (first line)"
++//usage:     "\n	-i IDENT	PSK identity (default: dial)"
++//usage:     "\n	-f PEM		Server cert+key PEM for mTLS instead of a passphrase"
++//usage:     "\n	--cert C --tls-key K	Split server cert/key for mTLS"
++//usage:     "\n	--client-ca CA	Require a client cert signed by CA (mTLS)"
++//usage:     "\n	-a PATTERN	Only accept a payload whose PSK identity matches"
++//usage:     "\n	--log FILE	Append the session transcript to FILE"
++//usage:     "\n	-M		Serve several payloads at once (fork per session)"
++//usage:     "\n	-L		Keep listening after a session ends"
++//usage:     "\n	-T		Don't put the local terminal in raw mode"
++//usage:     "\n	--ssh		Reverse SSH: relay a `dial --ssh` payload to a"
++//usage:     "\n			loopback port for your ssh client (default 2222;"
++//usage:     "\n			serves one session per callback, pair with -L)"
++//usage:     "\n	--ssh-port PORT	Relay port for --ssh (default 2222)"
++//usage:     "\n	--fetch get REMOTE LOCAL		One-shot fetch from a --fetch"
++//usage:     "\n				payload (one transfer per callback)"
++//usage:     "\n	--fetch put LOCAL REMOTE		One-shot copy to a --fetch payload"
++//usage:     "\n	-q, --quiet	Don't print the startup dial command hint"
++//usage:     "\n	-v		Verbose (connections and handshake details)"
++
++#include "libbb.h"
++#include "bb_tls.h"
++#include "revterm.h"
++#include "natmap.h"
++
++#ifdef BB_VENDOR_MBEDTLS
++
++#include <termios.h>
++#include <fnmatch.h>
++#include <arpa/inet.h>
++#ifndef _WIN32
++# include <ifaddrs.h>
++# include <net/if.h>
++#endif
++
++static struct termios catch_oldt;
++static int catch_raw_active;
++static struct natmap_state catch_natmap;
++
++static void catch_restore_tty(void)
++{
++	if (catch_raw_active) {
++		tcsetattr_stdin_TCSANOW(&catch_oldt);
++		catch_raw_active = 0;
++	}
++}
++
++static void catch_cleanup(void)
++{
++	catch_restore_tty();
++	natmap_close(&catch_natmap);
++}
++
++static void catch_sig_restore(int sig)
++{
++	catch_cleanup();
++	_exit(128 + sig);
++}
++
++/* Generate a 192-bit (32-char URL-safe base64) CSPRNG ephemeral passphrase. */
++static char *catch_gen_key(void)
++{
++	static const char b64u[64] =
++		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
++	unsigned char raw[24];
++	char *out = xmalloc(33);
++	unsigned i, o = 0;
++
++	if (bb_tls_global_init() != 0 || psa_generate_random(raw, sizeof(raw)) != PSA_SUCCESS)
++		bb_simple_error_msg_and_die("CSPRNG failed generating passphrase");
++	for (i = 0; i < sizeof(raw); i += 3) {
++		unsigned v = ((unsigned)raw[i] << 16) | ((unsigned)raw[i + 1] << 8) | raw[i + 2];
++		out[o++] = b64u[(v >> 18) & 63];
++		out[o++] = b64u[(v >> 12) & 63];
++		out[o++] = b64u[(v >> 6) & 63];
++		out[o++] = b64u[v & 63];
++	}
++	out[o] = '\0';
++	mbedtls_platform_zeroize(raw, sizeof(raw));
++	return out;
++}
++
++/* Detect the best reachable host/IP to advertise in the printed dial command.
++ * Sends zero packets: uses a UDP route-table connect() probe, then getifaddrs(). */
++static void catch_detect_host(const char *adv_host, const char *bindaddr,
++		char *out, size_t outsz)
++{
++	if (adv_host && adv_host[0]) {
++		snprintf(out, outsz, "%s", adv_host);
++		return;
++	}
++	if (bindaddr && bindaddr[0]
++	 && strcmp(bindaddr, "0.0.0.0") != 0
++	 && strcmp(bindaddr, "::") != 0
++	 && strcmp(bindaddr, "*") != 0) {
++		snprintf(out, outsz, "%s", bindaddr);
++		return;
++	}
++	/* Primary: ask the OS routing table for our default-route IPv4 address */
++	{
++		int s = socket(AF_INET, SOCK_DGRAM, 0);
++		if (s >= 0) {
++			struct sockaddr_in dst, src;
++			socklen_t sl = sizeof(src);
++			memset(&dst, 0, sizeof(dst));
++			dst.sin_family = AF_INET;
++			dst.sin_port = htons(53);
++			inet_pton(AF_INET, "192.0.2.1", &dst.sin_addr);
++			if (connect(s, (struct sockaddr *)&dst, sizeof(dst)) == 0
++			 && getsockname(s, (struct sockaddr *)&src, &sl) == 0) {
++				char ip[INET_ADDRSTRLEN] = "";
++				if (inet_ntop(AF_INET, &src.sin_addr, ip, sizeof(ip))
++				 && strcmp(ip, "0.0.0.0") != 0
++				 && strncmp(ip, "127.", 4) != 0) {
++					close(s);
++					snprintf(out, outsz, "%s", ip);
++					return;
++				}
++			}
++			close(s);
++		}
++	}
++#ifndef _WIN32
++	/* Fallback: first UP non-loopback non-link-local interface IP */
++	{
++		struct ifaddrs *ifa = NULL, *cur;
++		char v6[INET6_ADDRSTRLEN] = "";
++		if (getifaddrs(&ifa) == 0 && ifa) {
++			for (cur = ifa; cur; cur = cur->ifa_next) {
++				if (!cur->ifa_addr || !(cur->ifa_flags & IFF_UP)
++				 || (cur->ifa_flags & IFF_LOOPBACK))
++					continue;
++				if (cur->ifa_addr->sa_family == AF_INET) {
++					const struct sockaddr_in *sin = (const struct sockaddr_in *)cur->ifa_addr;
++					char ip[INET_ADDRSTRLEN] = "";
++					if (inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip))
++					 && strncmp(ip, "127.", 4) != 0
++					 && strncmp(ip, "169.254.", 8) != 0) {
++						snprintf(out, outsz, "%s", ip);
++						freeifaddrs(ifa);
++						return;
++					}
++				} else if (cur->ifa_addr->sa_family == AF_INET6 && !v6[0]) {
++					const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)cur->ifa_addr;
++					if (!IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)
++					 && !IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr)) {
++						inet_ntop(AF_INET6, &sin6->sin6_addr, v6, sizeof(v6));
++					}
++				}
++			}
++			freeifaddrs(ifa);
++		}
++		if (v6[0]) {
++			snprintf(out, outsz, "%s", v6);
++			return;
++		}
++	}
++#endif
++	snprintf(out, outsz, "127.0.0.1");
++}
++
++/* Write a shell-safe token to fp: bare if strictly safe ASCII, else single-quoted. */
++static void catch_fprint_sh(FILE *fp, const char *s)
++{
++	const unsigned char *p;
++	int safe = (s[0] != '\0');
++
++	for (p = (const unsigned char *)s; *p; p++) {
++		unsigned char c = *p;
++		if (!(isalnum(c) || c == '_' || c == '-' || c == '.' || c == '/'
++		      || c == ':' || c == '@' || c == '+' || c == '=' || c == ',')) {
++			safe = 0;
++			break;
++		}
++	}
++	if (safe) {
++		fputs(s, fp);
++		return;
++	}
++	fputc('\'', fp);
++	for (p = (const unsigned char *)s; *p; p++) {
++		if (*p == '\'')
++			fputs("'\\''", fp);
++		else if (*p >= 0x20 && *p < 0x7f)
++			fputc(*p, fp);
++	}
++	fputc('\'', fp);
++}
++
++static void catch_print_dial_hint(const char *bindaddr, const char *adv_host,
++		int listen_port, int adv_port,
++		const char *via_ep, const char *room_tag,
++		const char *secret, int ephemeral_key, const char *key_file,
++		const char *pem, const char *cert, const char *client_ca,
++		const char *identity, const char *allow,
++		int ssh_mode, int ssh_port, int fetch_mode)
++{
++	char host[128];
++	char endpoint[160];
++	int allow_has_glob = (allow && strpbrk(allow, "*?[") != NULL);
++
++	if (via_ep) {
++		fprintf(stderr, "catch: waiting on relay %s (%s%s%s",
++			via_ep,
++			secret ? (ephemeral_key ? "TLS-PSK, ephemeral key" : "TLS-PSK")
++			       : (client_ca ? "mTLS" : "TLS cert"),
++			ssh_mode ? ", reverse-ssh" : "",
++			fetch_mode ? ", reverse-fetch" : "");
++		if (ssh_mode)
++			fprintf(stderr, " -> 127.0.0.1:%d", ssh_port);
++		fputs(")\n", stderr);
++	} else {
++		catch_detect_host(adv_host, bindaddr, host, sizeof(host));
++		if (strchr(host, ':') && host[0] != '[')
++			snprintf(endpoint, sizeof(endpoint), "[%s]:%d", host, adv_port);
++		else
++			snprintf(endpoint, sizeof(endpoint), "%s:%d", host, adv_port);
++
++		fprintf(stderr, "catch: listening on %s:%d (%s%s%s",
++			bindaddr ? bindaddr : "*", listen_port,
++			secret ? (ephemeral_key ? "TLS-PSK, ephemeral key" : "TLS-PSK")
++			       : (client_ca ? "mTLS" : "TLS cert"),
++			ssh_mode ? ", reverse-ssh" : "",
++			fetch_mode ? ", reverse-fetch" : "");
++		if (ssh_mode)
++			fprintf(stderr, " -> 127.0.0.1:%d", ssh_port);
++		fputs(")\n", stderr);
++	}
++
++	if (allow_has_glob && !identity)
++		fprintf(stderr, "catch: run on the other host (replace NAME to match '%s'):\n  ", allow);
++	else if (!secret && pem && !cert)
++		fputs("catch: run on the other host (copy server cert/CA, not private key):\n  ", stderr);
++	else
++		fputs("catch: run on the other host:\n  ", stderr);
++
++	if (secret && !key_file) {
++		fputs("DIAL_KEY=", stderr);
++		catch_fprint_sh(stderr, secret);
++		fputc(' ', stderr);
++	}
++	fputs("busybox dial", stderr);
++	if (key_file) {
++		fputs(" --key-file ", stderr);
++		catch_fprint_sh(stderr, key_file);
++	} else if (!secret) {
++		fputs(" --cacert ", stderr);
++		catch_fprint_sh(stderr, cert ? cert : "CA.crt");
++		if (client_ca)
++			fputs(" --cert CLIENT.crt --tls-key CLIENT.key", stderr);
++		if (via_ep && adv_host && adv_host[0]) {
++			fputs(" -n ", stderr);
++			catch_fprint_sh(stderr, adv_host);
++		}
++	}
++	if (identity) {
++		fputs(" -i ", stderr);
++		catch_fprint_sh(stderr, identity);
++	} else if (allow) {
++		fputs(" -i ", stderr);
++		if (allow_has_glob)
++			fputs("NAME", stderr);
++		else
++			catch_fprint_sh(stderr, allow);
++	}
++	if (via_ep) {
++		fputs(" --via ", stderr);
++		catch_fprint_sh(stderr, via_ep);
++		if (room_tag && room_tag[0]) {
++			fputs(" --room ", stderr);
++			catch_fprint_sh(stderr, room_tag);
++		}
++	}
++	if (ssh_mode)
++		fputs(" --ssh", stderr);
++	if (fetch_mode)
++		fputs(" --fetch", stderr);
++	if (!via_ep) {
++		fputc(' ', stderr);
++		catch_fprint_sh(stderr, endpoint);
++	}
++	fputc('\n', stderr);
++	fflush(stderr);
++}
++
++static const char catch_longopts[] ALIGN1 =
++	"port\0"       Required_argument "p"
++	"key\0"        Required_argument "k"
++	"key-file\0"   Required_argument "K"
++	"bind\0"       Required_argument "b"
++	"keep\0"       No_argument       "L"
++	"no-raw\0"     No_argument       "T"
++	"verbose\0"    No_argument       "v"
++	"pem\0"        Required_argument "f"
++	"cert\0"       Required_argument "c"
++	"tls-key\0"    Required_argument "y"
++	"client-ca\0"  Required_argument "C"
++	"identity\0"   Required_argument "i"
++	"allow\0"      Required_argument "a"
++	"log\0"        Required_argument "g"
++	"multi\0"      No_argument       "M"
++	"ssh\0"       No_argument       "S"
++	"ssh-port\0"  Required_argument "s"
++	"gen-key\0"   No_argument       "G"
++	"host\0"      Required_argument "H"
++	"quiet\0"     No_argument       "q"
++	"fetch\0"      No_argument       "F"
++	"nat\0"        No_argument       "N"
++	"relay\0"      No_argument       "R"
++	"via\0"        Required_argument "V"
++	"room\0"       Required_argument "O"
++	"proxy\0"      Required_argument "x"
++	;
++
++enum {
++	OPT_p = 1 << 0,
++	OPT_k = 1 << 1,
++	OPT_K = 1 << 2,
++	OPT_b = 1 << 3,
++	OPT_L = 1 << 4,
++	OPT_T = 1 << 5,
++	OPT_v = 1 << 6,
++	OPT_f = 1 << 7,
++	OPT_c = 1 << 8,
++	OPT_y = 1 << 9,
++	OPT_C = 1 << 10,
++	OPT_i = 1 << 11,
++	OPT_a = 1 << 12,
++	OPT_g = 1 << 13,
++	OPT_M = 1 << 14,
++	OPT_S = 1 << 15,	/* --ssh: relay the payload's sshd to a loopback port */
++	OPT_s = 1 << 16,	/* --ssh-port */
++	OPT_G = 1 << 17,	/* --gen-key: generate a random one-time passphrase */
++	OPT_H = 1 << 18,	/* --host: advertised host/IP for dial command hint */
++	OPT_q = 1 << 19,	/* --quiet: suppress startup dial command hint */
++	OPT_F = 1 << 20,	/* --fetch: one-shot transfer via the fetch applet */
++	OPT_N = 1 << 21,	/* --nat: auto-map port via NAT-PMP / UPnP IGD */
++	OPT_R = 1 << 22,	/* --relay: zero-trust rendezvous relay server */
++	OPT_V = 1 << 23,	/* --via: connect outbound through a relay server */
++	OPT_O = 1 << 24,	/* --room: optional rendezvous room tag */
++	OPT_x = 1 << 25,	/* --proxy: HTTP CONNECT proxy for --via */
++};
++
++int catch_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int catch_main(int argc UNUSED_PARAM, char **argv)
++{
++	const char *key = NULL, *key_file = NULL, *bindaddr = NULL, *identity = NULL;
++	const char *pem = NULL, *cert = NULL, *tls_key = NULL, *client_ca = NULL;
++	const char *allow = NULL;
++	const char *logfile = NULL;
++	const char *ssh_port_str = NULL;
++	const char *adv_host = NULL;
++	const char *via = NULL, *room_tag = NULL, *proxy = NULL;
++	char *relay_host = NULL, *auto_room = NULL;
++	char relay_ep[160] = "";
++	unsigned char room[32];
++	int relay_port = 8443;
++	int port = 8443;
++	int adv_port = 8443;
++	int ssh_port = 2222;
++	int ephemeral_key = 0;
++	const char *fetch_action = NULL, *fetch_p1 = NULL, *fetch_p2 = NULL;
++	int fetch_rc = 0;
++	unsigned opt;
++	char *secret = NULL;
++	int lfd = -1;
++
++	opt = getopt32long(argv, "p:+k:K:b:LTvf:c:y:C:i:a:g:MSs:GH:qFNRV:O:x:", catch_longopts,
++			&port, &key, &key_file, &bindaddr, &pem, &cert,
++			&tls_key, &client_ca, &identity, &allow, &logfile, &ssh_port_str,
++			&adv_host, &via, &room_tag, &proxy);
++	if (port < 0 || port > 65535)
++		bb_error_msg_and_die("invalid port %d", port);
++
++	/* Standalone zero-trust rendezvous relay mode: pairs catch+dial by opaque room ID. */
++	if (opt & OPT_R) {
++		if (opt & (OPT_V | OPT_N | OPT_S | OPT_F | OPT_M))
++			bb_simple_error_msg_and_die("--relay cannot be combined with --via, --nat, --ssh, --fetch, or -M");
++		lfd = create_and_bind_stream_or_die(bindaddr, port);
++		xlisten(lfd, 16);
++		{
++			struct sockaddr_storage ss;
++			socklen_t sl = sizeof(ss);
++			if (getsockname(lfd, (struct sockaddr *)&ss, &sl) == 0) {
++				unsigned bp = (unsigned)ntohs(get_nport((struct sockaddr *)&ss));
++				if (bp > 0)
++					port = (int)bp;
++			}
++		}
++		if (!(opt & OPT_q)) {
++			fprintf(stderr, "catch: relay listening on %s:%d (zero-trust E2E rendezvous)\n",
++				bindaddr ? bindaddr : "*", port);
++			fflush(stderr);
++		}
++		return rt_relay_serve(lfd, (opt & OPT_v) ? 1 : 0);
++	}
++
++	if ((opt & OPT_V) && (opt & OPT_N))
++		bb_simple_error_msg_and_die("--via and --nat are mutually exclusive");
++	if ((opt & OPT_V) && (opt & OPT_M))
++		bb_simple_error_msg_and_die("--via serves one rendezvous at a time: use -L instead of -M");
++
++	/* Serving several payloads at once only makes sense if the listener
++	 * survives the first one, so -M implies -L. */
++	if (opt & OPT_M)
++		opt |= OPT_L;
++	rt_verbose = (opt & OPT_v) ? 1 : 0;
++	if (opt & OPT_s)
++		ssh_port = xatou_range(ssh_port_str, 1, 65535);
++	/* Each --ssh/--fetch session binds the same loopback relay port, so
++	 * concurrent forks (-M) would collide on bind. -L is the sequential form. */
++	if ((opt & (OPT_S | OPT_F)) && (opt & OPT_M))
++		bb_error_msg_and_die("--ssh/--fetch relay one callback per local port:"
++			" use -L for more sessions, not -M");
++	if ((opt & OPT_S) && (opt & OPT_F))
++		bb_error_msg_and_die("--ssh and --fetch are separate runs");
++	if (opt & OPT_F) {
++		argv += optind;
++		if (!argv[0] || !argv[1] || !argv[2] || argv[3]
++		 || (strcmp(argv[0], "get") != 0 && strcmp(argv[0], "put") != 0))
++			bb_error_msg_and_die("--fetch takes get|put and exactly two paths");
++		fetch_action = argv[0];
++		fetch_p1 = argv[1];
++		fetch_p2 = argv[2];
++	}
++	/* An SSH client closing its TCP connection must end the session (the
++	 * payload's sshd learns and exits); half-close would instead park the
++	 * bridge relaying a dead link forever. */
++	rt_half_close = (opt & (OPT_S | OPT_F)) ? 0 : 1;
++
++	if (opt & OPT_k)
++		secret = xstrdup(key);
++	else if (opt & OPT_K)
++		secret = rt_read_key_file(key_file);
++	else if (opt & OPT_G) {
++		secret = catch_gen_key();
++		ephemeral_key = 1;
++	} else if (getenv("CATCH_KEY"))
++		secret = xstrdup(getenv("CATCH_KEY"));
++	else if (!pem && !cert && isatty(STDIN_FILENO) && isatty(STDERR_FILENO)) {
++		secret = catch_gen_key();
++		ephemeral_key = 1;
++	}
++
++	if ((!secret || !secret[0]) && !pem && !cert)
++		bb_error_msg_and_die("need a passphrase (-k/--key-file/$CATCH_KEY, -G to generate) or -f/--cert");
++
++	if (logfile) {
++		/* 0600: a session transcript is as sensitive as the shell it records. */
++		rt_log_fd = open(logfile, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
++		if (rt_log_fd < 0)
++			bb_perror_msg_and_die("%s", logfile);
++		if (opt & OPT_v)
++			bb_error_msg("logging sessions to %s", logfile);
++	}
++
++	signal(SIGTERM, catch_sig_restore);
++	signal(SIGHUP, catch_sig_restore);
++	signal(SIGINT, catch_sig_restore);
++	atexit(catch_cleanup);
++
++	if (opt & OPT_V) {
++		rt_parse_hostport(via, 8443, &relay_host, &relay_port);
++		if (strchr(relay_host, ':') && relay_host[0] != '[')
++			snprintf(relay_ep, sizeof(relay_ep), "[%s]:%d", relay_host, relay_port);
++		else
++			snprintf(relay_ep, sizeof(relay_ep), "%s:%d", relay_host, relay_port);
++		if (!secret && (!room_tag || !room_tag[0])) {
++			auto_room = catch_gen_key();
++			room_tag = auto_room;
++		}
++		rt_derive_room(secret, room_tag, room);
++		if (!proxy)
++			proxy = getenv("HTTPS_PROXY");
++		if (!proxy)
++			proxy = getenv("https_proxy");
++
++		if (!(opt & OPT_q))
++			catch_print_dial_hint(bindaddr, adv_host, port, port,
++				relay_ep, room_tag, secret, ephemeral_key,
++				(opt & OPT_K) ? key_file : NULL, pem, cert, client_ca,
++				identity, allow, (opt & OPT_S) ? 1 : 0, ssh_port,
++				(opt & OPT_F) ? 1 : 0);
++		else if (opt & OPT_v)
++			bb_error_msg("waiting on relay %s (%s)", relay_ep,
++				secret ? "passphrase" : "mTLS");
++	} else {
++		const char *eff_host = adv_host;
++
++		lfd = create_and_bind_stream_or_die(bindaddr, port);
++		xlisten(lfd, 1);
++		/* Resolve actual bound port (matters when -p 0 picks an ephemeral port) */
++		{
++			struct sockaddr_storage ss;
++			socklen_t sl = sizeof(ss);
++			if (getsockname(lfd, (struct sockaddr *)&ss, &sl) == 0) {
++				unsigned bp = (unsigned)ntohs(get_nport((struct sockaddr *)&ss));
++				if (bp > 0)
++					port = (int)bp;
++			}
++		}
++		adv_port = port;
++		if (opt & OPT_N) {
++			char lan_ip[128];
++			catch_detect_host(NULL, bindaddr, lan_ip, sizeof(lan_ip));
++			if (natmap_open(lan_ip, (unsigned)port, &catch_natmap) == 0) {
++				if (!eff_host)
++					eff_host = catch_natmap.wan_ip;
++				adv_port = (int)catch_natmap.ext_port;
++				if (!(opt & OPT_q) || (opt & OPT_v))
++					fprintf(stderr, "catch: NAT mapped %s:%d -> %s:%d via %s\n",
++						catch_natmap.wan_ip, adv_port, lan_ip, port,
++						natmap_proto_name(&catch_natmap));
++			} else {
++				bb_simple_error_msg("warning: NAT port mapping failed (no NAT-PMP/UPnP router); advertising local address (or use --via RELAY)");
++			}
++		}
++		if (!(opt & OPT_q))
++			catch_print_dial_hint(bindaddr, eff_host, port, adv_port,
++				NULL, NULL, secret, ephemeral_key,
++				(opt & OPT_K) ? key_file : NULL, pem, cert, client_ca,
++				identity, allow, (opt & OPT_S) ? 1 : 0, ssh_port,
++				(opt & OPT_F) ? 1 : 0);
++		else if (opt & OPT_v)
++			bb_error_msg("listening on %s:%d (%s)", bindaddr ? bindaddr : "*", port,
++				secret ? "passphrase" : "mTLS");
++	}
++
++	do {
++		bb_tls_conn *conn;
++		bb_tls_opts topts;
++		char errbuf[256] = "";
++		int cfd, wtty;
++		const char *peer = "(none)";
++
++		if (opt & OPT_V) {
++			cfd = rt_rendezvous_connect(relay_host, relay_port, proxy,
++				RT_ROLE_CATCH, room, 30000, 0, errbuf, sizeof(errbuf));
++			if (cfd < 0) {
++				if (opt & OPT_L) {
++					bb_error_msg("relay %s: %s; retrying in 2s",
++						relay_ep, errbuf[0] ? errbuf : "failed");
++					sleep(2);
++					continue;
++				}
++				bb_error_msg_and_die("relay %s: %s",
++					relay_ep, errbuf[0] ? errbuf : "connection failed");
++			}
++			if (opt & OPT_v)
++				bb_error_msg("relay %s: paired with dial peer", relay_ep);
++		} else {
++			cfd = accept(lfd, NULL, NULL);
++			if (cfd < 0) {
++				if (errno == EINTR)
++					continue;
++				bb_simple_perror_msg_and_die("accept");
++			}
++			tcp_nodelay(cfd);	/* keystrokes must not wait in Nagle */
++		}
++		/* -M: hand this connection to a child so the listener keeps accepting.
++		 * The child owns cfd from here; the parent only reaps finished
++		 * children, so a payload cannot delay the next one. */
++		if (opt & OPT_M) {
++#ifdef _WIN32
++			/* Serve sequentially on Win32 (cannot fork shared console/TLS state) */
++			opt &= ~OPT_M;
++#else
++			pid_t kid;
++
++			while (waitpid(-1, NULL, WNOHANG) > 0)
++				continue;	/* reap finished sessions */
++			kid = fork();
++			if (kid < 0) {
++				bb_simple_perror_msg("fork");
++				close(cfd);
++				continue;
++			}
++			if (kid > 0) {		/* parent: keep listening */
++				close(cfd);
++				continue;
++			}
++			/* child: stop accepting, serve this one session, then leave */
++			close(lfd);
++			catch_natmap.kind = NATMAP_NONE;	/* parent owns router mapping */
++			/* a session ending must not take the listener down with it */
++			signal(SIGTERM, SIG_DFL);
++			signal(SIGHUP, SIG_DFL);
++			signal(SIGINT, SIG_DFL);
++#endif
++		}
++
++		if (opt & OPT_v) {
++			len_and_sockaddr *peer = get_peer_lsa(cfd);
++			if (peer) {
++				char *s = xmalloc_sockaddr2dotted_noport(&peer->u.sa);
++				bb_error_msg("connection from %s", s ? s : "?");
++				free(s);
++				free(peer);
++			}
++		}
++
++		memset(&topts, 0, sizeof(topts));
++		topts.timeout_ms = 30000;
++		topts.idle_timeout_ms = 0;
++		if (secret) {
++			topts.psk = (const unsigned char *)secret;
++			topts.psk_len = strlen(secret);
++			topts.psk_identity = identity;
++			/* -a without -i: accept any identity, then enforce the pattern */
++			topts.accept_any_psk_identity = (allow && !identity);
++		} else {
++			topts.cert_file = cert ? cert : pem;
++			topts.key_file = tls_key ? tls_key : pem;
++			if (client_ca) {
++				topts.ca_file = client_ca;
++				topts.verify_client = 2;
++			}
++		}
++
++		conn = bb_tls_server_handshake(cfd, &topts, errbuf, sizeof(errbuf));
++		if (!conn) {
++			bb_error_msg("handshake failed: %s", errbuf[0] ? errbuf : "?");
++			close(cfd);
++			if (opt & OPT_M) _exit(1);
++			continue;
++		}
++		/* Who dialled? For PSK the identity is the only claimant, so enforce
++		 * any allowlist BEFORE logging or handing over a PTY. */
++		{
++			const char *claimed = bb_tls_peer_psk_identity(conn);
++
++			if (claimed && claimed[0])
++				peer = claimed;
++			if (allow && fnmatch(allow, peer, 0) != 0) {	/* 0 == match */
++				bb_error_msg("refusing payload identity '%s' (allow '%s')", peer, allow);
++				bb_tls_close(conn);
++				close(cfd);
++				if (opt & OPT_M) _exit(1);
++				continue;
++			}
++			if (opt & OPT_v)
++				bb_error_msg("session up: %s %s identity=%s",
++					bb_tls_version_str(conn), bb_tls_ciphersuite(conn), peer);
++			if (rt_log_fd >= 0) {
++				/* A line the transcript can be parsed by later: when, who. */
++				char hdr[256];
++				int hl = snprintf(hdr, sizeof(hdr), "\n=== session %s identity=%s ===\n",
++					bb_tls_ciphersuite(conn), peer);
++				if (hl > 0) {
++					size_t wlen = (size_t)hl >= sizeof(hdr) ? sizeof(hdr) - 1 : (size_t)hl;
++					full_write(rt_log_fd, hdr, wlen);
++				}
++			}
++		}
++
++		if (opt & (OPT_S | OPT_F)) {
++			/* Reverse-SSH/fetch relay: instead of attaching the operator's
++			 * terminal, expose this callback as a loopback-only TCP
++			 * endpoint. The operator's ssh client (or the fetch applet)
++			 * connects there and speaks its protocol to the payload across
++			 * the TLS channel. Loopback only: the relay must never be
++			 * reachable from the network -- anyone who can reach it gets
++			 * the host. */
++			int rfd, tcfd;
++			pid_t kid = 0;
++			char port_str[16];
++
++			rfd = create_and_bind_stream_or_die("127.0.0.1", ssh_port);
++			xlisten(rfd, 1);
++			if (opt & OPT_F) {
++				/* one-shot: run our own fetch client against the relay so
++				 * `catch --fetch get R L` is a single command. The child
++				 * inherits stderr, so its errors are the operator's. */
++				char *self = rt_self_exe();
++				char *fargv[8];
++
++				if (!self)
++					bb_simple_error_msg_and_die("cannot locate the busybox binary for fetch");
++				snprintf(port_str, sizeof(port_str), "%d", ssh_port);
++				fargv[0] = self;
++				fargv[1] = (char *)"fetch";
++				fargv[2] = (char *)fetch_action;
++				fargv[3] = (char *)"127.0.0.1";
++				fargv[4] = port_str;
++				fargv[5] = (char *)fetch_p1;
++				fargv[6] = (char *)fetch_p2;
++				fargv[7] = NULL;
++				bb_error_msg("reverse fetch: %s %s -> %s (relay 127.0.0.1:%d, identity %s)",
++					fetch_action, fetch_p1, fetch_p2, ssh_port, peer);
++				kid = xfork();
++				if (kid == 0) {
++					execv(fargv[0], fargv);
++					_exit(127);
++				}
++			} else {
++				bb_error_msg("reverse ssh: connect with `ssh -p %d USER@127.0.0.1`"
++					" (payload identity %s)", ssh_port, peer);
++			}
++			tcfd = accept(rfd, NULL, NULL);
++			close(rfd);	/* one local connection per callback */
++			if (tcfd < 0) {
++				bb_simple_perror_msg("accept relay");
++				if (kid) kill(kid, SIGKILL);
++				bb_tls_close(conn);
++				close(cfd);
++				if (opt & OPT_M) _exit(1);
++				continue;
++			}
++			tcp_nodelay(tcfd);	/* the loopback relay carries an SSH/fetch session */
++			rt_bridge(conn, tcfd, tcfd, -1, 0, -1);
++			close(tcfd);
++			if (kid) {
++				int wstat = 0;
++
++				if (waitpid(kid, &wstat, 0) == kid && WIFEXITED(wstat)) {
++					int rc = WEXITSTATUS(wstat);
++
++					if (rc != 0 && fetch_rc == 0)
++						fetch_rc = rc;
++				} else if (fetch_rc == 0) {
++					fetch_rc = 1;
++				}
++			}
++		} else {
++			if (!(opt & OPT_T) && isatty(STDIN_FILENO)) {
++				struct termios newt;
++				/* Full raw: no echo/canon, Ctrl-C et al. pass to the remote
++				 * as bytes, no CR/NL translation either way. */
++				int rawflags = TERMIOS_CLEAR_ISIG | TERMIOS_RAW_INPUT | TERMIOS_RAW_CRNL;
++				if (get_termios_and_make_raw(STDIN_FILENO, &newt, &catch_oldt, rawflags) == 0) {
++					tcsetattr_stdin_TCSANOW(&newt);
++					catch_raw_active = 1;
++				}
++			}
++			wtty = isatty(STDOUT_FILENO) ? STDOUT_FILENO
++				: (isatty(STDIN_FILENO) ? STDIN_FILENO : -1);
++			rt_install_winch();
++
++			rt_bridge(conn, STDIN_FILENO, STDOUT_FILENO, -1, 0, wtty);
++
++			catch_restore_tty();
++		}
++		bb_tls_close(conn);
++		close(cfd);
++		if (opt & OPT_v)
++			bb_error_msg("session ended");
++		if (opt & OPT_M)
++			_exit(0);
++	} while (opt & OPT_L);
++
++	if (lfd >= 0)
++		close(lfd);
++	free(relay_host);
++	if (auto_room) {
++		mbedtls_platform_zeroize(auto_room, strlen(auto_room));
++		free(auto_room);
++	}
++	if (secret) {
++		mbedtls_platform_zeroize(secret, strlen(secret));
++		free(secret);
++	}
++	return fetch_rc;
++}
++
++#else
++int catch_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int catch_main(int argc UNUSED_PARAM, char **argv UNUSED_PARAM)
++{
++	bb_simple_error_msg_and_die("catch requires embedded Mbed TLS");
++}
++#endif
+diff --git a/networking/dial.c b/networking/dial.c
+new file mode 100644
+index 0000000..dd419ea
+--- /dev/null
++++ b/networking/dial.c
+@@ -0,0 +1,510 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * dial - connect-back TLS debug terminal, payload side.
++ *
++ * Runs inside a container/host that you can execute on but cannot reach from
++ * outside (NAT, no ingress, egress-only firewall). It dials OUT over TLS to an
++ * operator running `catch` and hands them an interactive PTY, so a shell is
++ * available for debugging without opening an inbound port.
++ *
++ * Authentication is mandatory and mutual: a shared passphrase over TLS-PSK
++ * (default) or an mTLS client certificate. There is no anonymous mode. This is
++ * an openly operated debug tool: it shows up as `dial` in the process table
++ * and does nothing to conceal itself from the host or the network.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config DIAL
++//config:	bool "dial (connect-back TLS debug terminal, payload side)"
++//config:	default y
++//config:	help
++//config:	Reverse-connect debug shell. Dials out over TLS from inside a
++//config:	container/host to an operator running 'catch', and hands them an
++//config:	interactive PTY. Passphrase (TLS-PSK) auth by default, or mTLS.
++//config:	Outbound-only, so it reaches hosts behind NAT / egress firewalls.
++//config:	Requires embedded Mbed TLS.
++
++//applet:IF_DIAL(APPLET(dial, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_DIAL) += dial.o
++
++//usage:#define dial_trivial_usage
++//usage:       "[-rvT] [-k SECRET | --key-file F] [-w SEC] [-x PROXY]\n"
++//usage:       "	[--via RELAY[:PORT] [--room TOKEN]]\n"
++//usage:       "	[--cert C --tls-key K --cacert CA -n SNI] [--ssh SSHD_OPTS...]\n"
++//usage:       "	[HOST[:PORT]] [PROG [ARGS]]"
++//usage:#define dial_full_usage "\n\n"
++//usage:       "Connect back to a 'catch' listener over TLS and give it a terminal.\n"
++//usage:       "Default PROG is an interactive shell. Auth is required: a shared\n"
++//usage:       "passphrase (TLS-PSK) or an mTLS client certificate.\n"
++//usage:     "\n	-k SECRET	Shared passphrase (also $DIAL_KEY; visible in ps,"
++//usage:     "\n			prefer --key-file on shared hosts)"
++//usage:     "\n	--key-file F	Read passphrase from file F (first line)"
++//usage:     "\n	-i IDENT	PSK identity (default: dial)"
++//usage:     "\n	-w SEC		Handshake timeout (default 30, 0=none)"
++//usage:     "\n	-x PROXY	HTTP CONNECT proxy [http://][user:pass@]host:port"
++//usage:     "\n			(also $HTTPS_PROXY; user:pass sent as Basic auth)"
++//usage:     "\n	--via RELAY[:P]	Rendezvous via a 'catch --relay' server (no HOST needed;"
++//usage:     "\n			works through double-NAT/CGNAT; E2E TLS-encrypted)"
++//usage:     "\n	--room TOKEN	Optional room tag for --via (required in cert mode)"
++//usage:     "\n	-r		Reconnect if the link drops or isn't up yet"
++//usage:     "\n	--retry-delay SEC	Seconds between reconnects (default 2)"
++//usage:     "\n	--max-retries N	Give up after N reconnects (0=forever)"
++//usage:     "\n	-T		No PTY: pipe PROG's stdio instead"
++//usage:     "\n	--ssh		Reverse SSH: serve the host's sshd (sshd -i) over"
++//usage:     "\n			the channel; args after HOST are passed to sshd"
++//usage:     "\n			(e.g. -h KEY, -a AUTHFILE); sshd reads ~/.ssh"
++//usage:     "\n			One SSH connection per callback: dial exits when it ends"
++//usage:     "\n	--fetch		Serve the fetch file protocol instead: the operator"
++//usage:     "\n			copies files with `catch --fetch` (digests verified)"
++//usage:     "\n			(-r only retries until the callback is up)"
++//usage:     "\n	-v		Verbose handshake details to stderr"
++//usage:     "\n	--keepalive SEC	TCP keepalive probe interval (default 30, 0=off)"
++//usage:     "\n	--cacert CA	Verify operator cert against CA (cert mode, no passphrase)"
++//usage:     "\n	--cert C --tls-key K	Present a client cert (if catch uses --client-ca)"
++//usage:     "\n	-n SNI		Operator name to verify in its cert (cert mode)"
++
++#include "libbb.h"
++#include "bb_tls.h"
++#include "revterm.h"
++
++#ifdef BB_VENDOR_MBEDTLS
++
++
++/* Spawn PROG on a fresh PTY; return child pid, store the master fd. The slave
++ * keeps its default (cooked) line discipline: the remote shell echoes and
++ * line-edits, while the operator's terminal is raw and only forwards keys. */
++static pid_t dial_spawn_pty(char **prog_argv, int *master_out)
++{
++	int m, fd;
++	const char *name;
++	char slave[128];
++	pid_t pid;
++	int sync[2];
++
++#ifndef _WIN32
++	/* posix_openpt, not open("/dev/ptmx"): FreeBSD has no /dev/ptmx */
++	m = posix_openpt(O_RDWR | O_NOCTTY);
++#else
++	m = open("/dev/ptmx", O_RDWR | O_NOCTTY);  /* never reached: pipe mode */
++#endif
++	if (m < 0)
++		bb_simple_perror_msg_and_die("posix_openpt");
++	if (grantpt(m) != 0 || unlockpt(m) != 0)
++		bb_simple_perror_msg_and_die("grantpt");
++	name = ptsname(m);
++	if (!name || strlen(name) >= sizeof(slave))
++		bb_simple_error_msg_and_die("ptsname");
++	strcpy(slave, name);
++
++	/* The child signals over this pipe once it has opened the slave and set a
++	 * default size, so the parent never applies the operator's first resize
++	 * before that default exists (which on macOS would be lost when the slave
++	 * is opened and resets its winsize). */
++	if (pipe(sync) != 0)
++		bb_simple_perror_msg_and_die("pipe");
++
++	pid = xfork();
++	if (pid == 0) {
++		close(m);
++		close(sync[0]);
++		setsid();
++		fd = open(slave, O_RDWR | O_NOCTTY);
++		if (fd < 0)
++			_exit(126);
++		ioctl(fd, TIOCSCTTY, 0);
++		{
++			/* Sane default until the operator's first resize frame. */
++			struct winsize ws;
++			memset(&ws, 0, sizeof(ws));
++			ws.ws_col = 80;
++			ws.ws_row = 24;
++			ioctl(fd, TIOCSWINSZ, &ws);
++		}
++		if (write(sync[1], "x", 1) != 1)
++			_exit(126);
++		close(sync[1]);
++		dup2(fd, STDIN_FILENO);
++		dup2(fd, STDOUT_FILENO);
++		dup2(fd, STDERR_FILENO);
++		if (fd > 2)
++			close(fd);
++		BB_EXECVP_or_die(prog_argv);
++	}
++	close(sync[1]);
++	{
++		char b;
++		while (read(sync[0], &b, 1) < 0 && errno == EINTR)
++			continue;
++	}
++	close(sync[0]);
++	*master_out = m;
++	return pid;
++}
++
++/* Spawn PROG on plain pipes (no PTY): return pid, store bidirectional fds. */
++static pid_t dial_spawn_pipe(char **prog_argv, int *in_out, int *out_out)
++{
++	struct fd_pair to_prog, from_prog;
++	pid_t pid;
++
++	xpiped_pair(to_prog);
++	xpiped_pair(from_prog);
++#ifdef _WIN32
++	fflush_all();
++	if (bb_win32_spawn_argv(prog_argv[0], prog_argv, NULL, to_prog.rd, from_prog.wr, -1, 0, &pid) != 0)
++		bb_perror_msg_and_die("can't execute '%s'", prog_argv[0]);
++#else
++	pid = xfork();
++	if (pid == 0) {
++		close(to_prog.wr);
++		close(from_prog.rd);
++		xmove_fd(to_prog.rd, STDIN_FILENO);
++		xmove_fd(from_prog.wr, STDOUT_FILENO);
++		BB_EXECVP_or_die(prog_argv);
++	}
++#endif
++	close(to_prog.rd);
++	close(from_prog.wr);
++	*in_out = from_prog.rd;    /* read PROG stdout here */
++	*out_out = to_prog.wr;     /* write PROG stdin here */
++	return pid;
++}
++
++/* Spawn PROG over ONE bidirectional socketpair and return the peer fd.
++ * The SSH transport reads and writes a single fd, so unlike dial_spawn_pipe's
++ * two one-way pipes it needs one full-duplex channel: the child gets the
++ * socket on stdin AND stdout, and writes to fd 0 (the transport's fd) work. */
++static pid_t dial_spawn_socket(char **prog_argv, int *sfd_out)
++{
++	int sp[2];
++	pid_t pid;
++
++	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0)
++		bb_simple_perror_msg_and_die("socketpair");
++#ifdef _WIN32
++	fflush_all();
++	if (bb_win32_spawn_argv(prog_argv[0], prog_argv, NULL, sp[1], sp[1], -1, 0, &pid) != 0)
++		bb_perror_msg_and_die("can't execute '%s'", prog_argv[0]);
++#else
++	pid = xfork();
++	if (pid == 0) {
++		close(sp[0]);
++		/* Become a process-group leader like the PTY child, so dial's
++		 * teardown kill(-child) reaches the sshd (and anything it
++		 * exec'd) instead of dying on ESRCH and leaving it behind.
++		 * No controlling terminal is given up: this build's sshd
++		 * serves exec channels without a PTY. */
++		setsid();
++		xmove_fd(sp[1], STDIN_FILENO);
++		dup2(STDIN_FILENO, STDOUT_FILENO);
++		BB_EXECVP_or_die(prog_argv);
++	}
++#endif
++	close(sp[1]);
++	*sfd_out = sp[0];
++	return pid;
++}
++
++static const char dial_longopts[] ALIGN1 =
++	"key\0"         Required_argument "k"
++	"key-file\0"    Required_argument "K"
++	"timeout\0"     Required_argument "w"
++	"retry\0"       No_argument       "r"
++	"retry-delay\0" Required_argument "R"
++	"max-retries\0" Required_argument "m"
++	"proxy\0"       Required_argument "x"
++	"no-pty\0"      No_argument       "T"
++	"verbose\0"     No_argument       "v"
++	"identity\0"    Required_argument "i"
++	"cert\0"        Required_argument "c"
++	"tls-key\0"     Required_argument "y"
++	"cacert\0"      Required_argument "C"
++	"sni\0"         Required_argument "n"
++	"keepalive\0"   Required_argument "z"
++	"ssh\0"        No_argument       "S"
++	"fetch\0"      No_argument       "F"
++	"via\0"        Required_argument "V"
++	"room\0"       Required_argument "O"
++	;
++
++enum {
++	OPT_k = 1 << 0,
++	OPT_K = 1 << 1,
++	OPT_w = 1 << 2,
++	OPT_r = 1 << 3,
++	OPT_R = 1 << 4,
++	OPT_m = 1 << 5,
++	OPT_x = 1 << 6,
++	OPT_T = 1 << 7,
++	OPT_z = 1 << 14,	/* --keepalive; bit 13 is -n (sni) */
++	OPT_v = 1 << 8,
++	OPT_i = 1 << 9,
++	OPT_c = 1 << 10,
++	OPT_y = 1 << 11,
++	OPT_C = 1 << 12,
++	OPT_n = 1 << 13,
++	OPT_S = 1 << 15,	/* --ssh: serve sshd -i over the channel */
++	OPT_F = 1 << 16,	/* --fetch: serve the fetch file protocol */
++	OPT_V = 1 << 17,	/* --via: connect via rendezvous relay */
++	OPT_O = 1 << 18,	/* --room: optional rendezvous room tag */
++};
++
++int dial_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int dial_main(int argc UNUSED_PARAM, char **argv)
++{
++	const char *key = NULL, *key_file = NULL, *proxy = NULL, *identity = NULL;
++	const char *cert = NULL, *tls_key = NULL, *cacert = NULL, *sni = NULL;
++	const char *keepalive_str = NULL;
++	const char *via = NULL, *room_tag = NULL;
++	unsigned char room[32];
++	char *self_exe = NULL;
++	int timeout_sec = 30, retry_delay = 2, max_retries = 0;
++	int keepalive_sec = 30;	/* TCP keepalive probe interval; 0 disables */
++	unsigned opt;
++	char *host = NULL, *secret = NULL;
++	char *default_prog[] = { (char *)"sh", NULL };
++	char **extra, **prog_argv;
++	int port = 443;
++	int attempt;
++
++	opt = getopt32long(argv, "+k:K:w:+rR:+m:+x:Tvi:c:y:C:n:z:SFV:O:", dial_longopts,
++		&key, &key_file, &timeout_sec, &retry_delay, &max_retries,
++		&proxy, &identity, &cert, &tls_key, &cacert, &sni, &keepalive_str,
++		&via, &room_tag);
++	argv += optind;
++	if (opt & OPT_z)
++		keepalive_sec = xatou_range(keepalive_str, 0, 3600);
++	rt_verbose = (opt & OPT_v) ? 1 : 0;
++
++	if (opt & OPT_V) {
++		rt_parse_hostport(via, 8443, &host, &port);
++		extra = argv;
++	} else {
++		if (!argv[0])
++			bb_show_usage();
++		rt_parse_hostport(argv[0], 443, &host, &port);
++		extra = argv + 1;
++	}
++	prog_argv = extra[0] ? extra : default_prog;
++
++	if (opt & OPT_F) {
++		/* Fetch payload: instead of a shell or sshd, serve the fetch file
++		 * protocol (fetch.h) over the channel - `catch --fetch` copies
++		 * files through it. One connection per callback, like --ssh. */
++		char **a;
++
++		if (opt & OPT_S)
++			bb_error_msg_and_die("--ssh and --fetch are separate runs");
++		if (extra[0])
++			bb_error_msg_and_die("--fetch takes no program arguments");
++		self_exe = rt_self_exe();
++		if (!self_exe || access(self_exe, X_OK) != 0)
++			bb_error_msg_and_die("cannot locate the busybox binary"
++				" (%s) to serve fetch", bb_busybox_exec_path);
++		a = xzalloc(4 * sizeof(a[0]));
++		a[0] = self_exe;
++		a[1] = (char *)"fetch";
++		a[2] = (char *)"--serve";
++		prog_argv = a;
++		if (opt & OPT_v)
++			bb_error_msg("fetch payload: serving the fetch protocol over the channel");
++	} else if (opt & OPT_S) {
++		/* Reverse-SSH payload: instead of a PTY shell, serve the host's own
++		 * sshd over the channel (sshd -i, one session per callback).
++		 * Args after HOST (or after --via) are passed to sshd. */
++		char **a;
++		int n, j;
++
++		self_exe = rt_self_exe();
++		if (!self_exe || access(self_exe, X_OK) != 0)
++			bb_error_msg_and_die("cannot locate the busybox binary"
++				" (%s) to serve sshd -i", bb_busybox_exec_path);
++		for (n = 0; extra[n]; n++)
++			continue;		/* count sshd args; extra[n] is the NULL */
++		a = xzalloc((n + 4) * sizeof(a[0]));
++		a[0] = self_exe;
++		a[1] = (char *)"sshd";
++		a[2] = (char *)"-i";
++		for (j = 0; j <= n; j++)
++			a[3 + j] = extra[j];
++		/* a[3 + n] receives extra[n]: the NULL terminator */
++		prog_argv = a;
++		if (opt & OPT_v)
++			bb_error_msg("reverse-ssh payload: serving sshd -i over the channel");
++	}
++
++	/* Resolve the passphrase: -k, then --key-file, then $DIAL_KEY. */
++	if (opt & OPT_k)
++		secret = xstrdup(key);
++	else if (opt & OPT_K)
++		secret = rt_read_key_file(key_file);
++	else if (getenv("DIAL_KEY"))
++		secret = xstrdup(getenv("DIAL_KEY"));
++
++	/* Never run unauthenticated: either a shared passphrase, or a CA/pinned
++	 * cert to verify the operator we are about to hand a shell to. A client
++	 * cert alone is not enough (it would not prove who receives the shell). */
++	if (!secret && !cacert)
++		bb_error_msg_and_die("need a passphrase (-k/--key-file/$DIAL_KEY) or --cacert to verify the operator");
++
++	if (opt & OPT_V) {
++		if ((!secret || !secret[0]) && (!room_tag || !room_tag[0]))
++			bb_simple_error_msg_and_die("--via in cert mode requires --room TOKEN (from catch)");
++		rt_derive_room(secret, room_tag, room);
++	}
++
++	if (!proxy)
++		proxy = getenv("HTTPS_PROXY");
++	if (!proxy)
++		proxy = getenv("https_proxy");
++
++	if (!(opt & (OPT_T | OPT_S | OPT_F)))
++		rt_install_winch();   /* only meaningful on the operator side, harmless here */
++
++	for (attempt = 0; ; attempt++) {
++		bb_tls_conn *conn;
++		bb_tls_opts topts;
++		char errbuf[256] = "";
++		char proxyerr[160] = "";
++		pid_t child;
++		int fd, rc, master = -1, pin = -1, pout = -1, sfd = -1;
++		int status;
++
++		if (opt & OPT_V)
++			fd = rt_rendezvous_connect(host, port, proxy, RT_ROLE_DIAL, room,
++				(timeout_sec > 0) ? timeout_sec * 1000 : 30000,
++				(timeout_sec > 0) ? timeout_sec * 1000 : 0,
++				proxyerr, sizeof(proxyerr));
++		else
++			fd = rt_connect(host, port, proxy,
++				(timeout_sec > 0) ? timeout_sec * 1000 : 30000,
++				proxyerr, sizeof(proxyerr));
++		if (fd >= 0 && keepalive_sec) {
++			/* A half-open link would otherwise hang a session with no output
++			 * and no error: probe it so the reconnect path (or a clean exit)
++			 * happens instead. */
++			int one = 1;
++
++			setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
++#ifdef TCP_KEEPALIVE
++			setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &keepalive_sec, sizeof(keepalive_sec));
++#endif
++		}
++		if (fd < 0) {
++			if ((opt & OPT_r) && (max_retries == 0 || attempt < max_retries)) {
++				if (opt & OPT_v) {
++					if (proxyerr[0])
++						bb_error_msg("%s: %s; retrying in %ds",
++							(opt & OPT_V) ? "relay" : "proxy", proxyerr, retry_delay);
++					else
++						bb_perror_msg("connect %s:%d failed, retrying in %ds", host, port, retry_delay);
++				}
++				sleep(retry_delay);
++				continue;
++			}
++			if (proxyerr[0])
++				bb_error_msg_and_die("%s: %s",
++					(opt & OPT_V) ? "relay" : "proxy refused CONNECT", proxyerr);
++			bb_perror_msg_and_die("can't connect to %s:%d", host, port);
++		}
++
++		memset(&topts, 0, sizeof(topts));
++		topts.timeout_ms = (timeout_sec > 0) ? timeout_sec * 1000 : 0;
++		topts.idle_timeout_ms = 0;   /* an interactive session must not idle out */
++		if (secret) {
++			topts.psk = (const unsigned char *)secret;
++			topts.psk_len = strlen(secret);
++			topts.psk_identity = identity;
++		} else {
++			topts.cert_file = cert;      /* optional client identity (mTLS) */
++			topts.key_file = tls_key;
++			topts.ca_file = cacert;      /* required here: verifies the operator */
++			topts.host = sni ? sni : host;
++			topts.insecure = 0;          /* always verify the operator's cert */
++		}
++
++		conn = bb_tls_client_handshake(fd, &topts, errbuf, sizeof(errbuf));
++		if (!conn) {
++			close(fd);
++			if ((opt & OPT_r) && (max_retries == 0 || attempt < max_retries)) {
++				if (opt & OPT_v)
++					bb_error_msg("handshake failed (%s), retrying in %ds",
++						errbuf[0] ? errbuf : "?", retry_delay);
++				sleep(retry_delay);
++				continue;
++			}
++			bb_error_msg_and_die("%s", errbuf[0] ? errbuf : "handshake failed");
++		}
++		if (opt & OPT_v)
++			bb_error_msg("connected: %s %s", bb_tls_version_str(conn), bb_tls_ciphersuite(conn));
++
++		if (opt & (OPT_S | OPT_F)) {
++			/* sshd's/fetch's transport needs one bidirectional fd */
++			child = dial_spawn_socket(prog_argv, &sfd);
++			rc = rt_bridge(conn, sfd, sfd, -1, 0, -1);
++		} else
++#ifdef _WIN32
++		if (1) {
++			child = dial_spawn_pipe(prog_argv, &pin, &pout);
++			rc = rt_bridge(conn, pin, pout, -1, 0, -1);
++		} else {
++			/* pty path unused on Win32 */
++		}
++#else
++		if (opt & OPT_T) {
++			child = dial_spawn_pipe(prog_argv, &pin, &pout);
++			rc = rt_bridge(conn, pin, pout, -1, 0, -1);
++		} else {
++			child = dial_spawn_pty(prog_argv, &master);
++			rc = rt_bridge(conn, master, master, master, child, -1);
++		}
++#endif
++
++		if (opt & (OPT_S | OPT_F)) {
++			/* One SSH/fetch connection per callback. sshd cannot see the
++			 * operator's client leave (this bridge is its peer), so
++			 * when the channel ends - client closed it, or the link
++			 * dropped - the session is over: closing sfd gives sshd
++			 * EOF, the teardown reaps it, and dial exits. -r only
++			 * retries until the callback is up; it must never spawn
++			 * an unattended payload after a served session. */
++			rc = RT_END_LOCAL;
++		}
++		bb_tls_close(conn);
++		if (master >= 0) close(master);
++		if (pin >= 0) close(pin);
++		if (pout >= 0) close(pout);
++		if (sfd >= 0) close(sfd);
++
++		/* Tear down the shell's whole process group, then reap it. */
++		kill(-child, SIGHUP);
++		kill(-child, SIGKILL);
++		waitpid(child, &status, 0);
++
++		/* A clean shell exit ends the session. A dropped link reconnects. */
++		if (rc == RT_END_LOCAL)
++			break;
++		if (!(opt & OPT_r) || (max_retries != 0 && attempt >= max_retries))
++			break;
++		if (opt & OPT_v)
++			bb_error_msg("link dropped, reconnecting in %ds", retry_delay);
++		sleep(retry_delay);
++	}
++
++	free(host);
++	free(self_exe);
++	if (secret) {
++		mbedtls_platform_zeroize(secret, strlen(secret));
++		free(secret);
++	}
++	return EXIT_SUCCESS;
++}
++
++#else
++int dial_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int dial_main(int argc UNUSED_PARAM, char **argv UNUSED_PARAM)
++{
++	bb_simple_error_msg_and_die("dial requires embedded Mbed TLS");
++}
++#endif
+diff --git a/networking/revterm.h b/networking/revterm.h
+new file mode 100644
+index 0000000..6e1620c
+--- /dev/null
++++ b/networking/revterm.h
+@@ -0,0 +1,1015 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * revterm.h - shared transport for the `dial` (payload) and `catch` (operator)
++ * connect-back debug terminal. A tiny length-prefixed frame protocol runs over
++ * one TLS stream so terminal bytes and window-resize events never collide.
++ *
++ * Both ends are busybox-static's own applets and authenticate each other with
++ * TLS (PSK passphrase by default, or mTLS). This is an openly operated
++ * debugging channel: it identifies itself honestly and does nothing to hide
++ * from the host, its process table, or network inspection.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++#ifndef BB_REVTERM_H
++#define BB_REVTERM_H 1
++
++#include "libbb.h"
++#include "bb_tls.h"
++
++#ifdef BB_VENDOR_MBEDTLS
++
++#include <mbedtls/platform_util.h>
++#include <mbedtls/sha256.h>
++#include <mbedtls/constant_time.h>
++#include <termios.h>
++#include <sys/ioctl.h>
++#if defined(__APPLE__)
++# include <mach-o/dyld.h>
++#endif
++
++/* Frame = type(1) | len_hi(1) | len_lo(1) | payload[len], len <= 0xFFFF. */
++#define RT_DATA  'D'   /* terminal bytes */
++#define RT_WINSZ 'W'   /* 4-byte payload: rows_hi, rows_lo, cols_hi, cols_lo */
++#define RT_EOF   'E'   /* no payload: the sender's input ended (half-close) */
++
++/* rt_bridge return codes: which side ended the session. */
++#define RT_END_LOCAL  0  /* our local fd hit EOF (shell exited / stdin closed) */
++#define RT_END_REMOTE 1  /* peer closed the TLS stream or the network dropped */
++
++static volatile sig_atomic_t rt_got_winch;
++static int rt_verbose;   /* each applet sets this from its -v flag */
++/* When >= 0, every byte the payload sends is also written here: the operator's
++ * transcript of the session, for audit. Opened by catch --log. */
++static int rt_log_fd = -1;
++/* Set by catch: when the operator's input ends, send RT_EOF and keep relaying
++ * the payload's output until the payload ends the session. Without it, input
++ * at EOF (catch </dev/null, a script piping commands in) tore the session down
++ * at once and lost output still in flight. dial leaves it 0: its local input
++ * is the program's output, and that ending is the end of the session. */
++static int rt_half_close;
++
++static void rt_winch_handler(int sig UNUSED_PARAM)
++{
++	rt_got_winch = 1;
++}
++
++/* No SA_RESTART, so a resize interrupts poll() and is handled promptly. */
++static void rt_install_winch(void)
++{
++	struct sigaction sa;
++	memset(&sa, 0, sizeof(sa));
++	sa.sa_handler = rt_winch_handler;
++	sigaction(SIGWINCH, &sa, NULL);
++}
++
++static int rt_send(bb_tls_conn *c, int type, const void *payload, size_t len)
++{
++	unsigned char hdr[3];
++	if (len > 0xFFFF)
++		len = 0xFFFF;
++	hdr[0] = (unsigned char)type;
++	hdr[1] = (unsigned char)(len >> 8);
++	hdr[2] = (unsigned char)(len & 0xFF);
++	if (bb_tls_write(c, hdr, 3) < 0)
++		return -1;
++	if (len > 0 && bb_tls_write(c, payload, len) < 0)
++		return -1;
++	return 0;
++}
++
++static int rt_send_winsz(bb_tls_conn *c, int rows, int cols)
++{
++	unsigned char p[4];
++	if (rows < 0) rows = 0;
++	if (cols < 0) cols = 0;
++	p[0] = (unsigned char)(rows >> 8);
++	p[1] = (unsigned char)rows;
++	p[2] = (unsigned char)(cols >> 8);
++	p[3] = (unsigned char)cols;
++	return rt_send(c, RT_WINSZ, p, 4);
++}
++
++/* Incremental frame decoder. pl holds one reassembled payload (<=64 KiB). */
++struct rt_dec {
++	int state;              /* 0 = reading header, 1 = reading payload */
++	int hdrgot;
++	unsigned char hdr[3];
++	int type, need, got;
++	unsigned char pl[0x10000];
++};
++
++static int rt_dispatch(struct rt_dec *d, int local_out,
++	int winsz_apply_fd, pid_t winsz_apply_pgid)
++{
++	if (d->type == RT_DATA) {
++		if (d->need > 0 && full_write(local_out, d->pl, d->need) != d->need)
++			return -1;
++		/* Same bytes, same order as the operator saw: an audit trail, not a
++		 * reconstruction. Failure to log is not fatal for the session. */
++		if (rt_log_fd >= 0)
++			full_write(rt_log_fd, d->pl, d->need);
++	} else if (d->type == RT_WINSZ && winsz_apply_fd >= 0 && d->need == 4) {
++		struct winsize ws;
++		unsigned short rows = (unsigned short)((d->pl[0] << 8) | d->pl[1]);
++		unsigned short cols = (unsigned short)((d->pl[2] << 8) | d->pl[3]);
++		if (rows > 0 && rows <= 1000 && cols > 0 && cols <= 1000) {
++			memset(&ws, 0, sizeof(ws));
++			ws.ws_row = rows;
++			ws.ws_col = cols;
++			ioctl(winsz_apply_fd, TIOCSWINSZ, &ws);
++			if (winsz_apply_pgid > 0)
++				kill(-winsz_apply_pgid, SIGWINCH);
++			if (rt_verbose)
++				bb_error_msg("resize to %ux%u", ws.ws_col, ws.ws_row);
++		}
++	} else if (d->type == RT_EOF) {
++		/* The operator's input ended: the program reads end-of-file. */
++		if (winsz_apply_fd >= 0) {
++			/* a pty: the line discipline's EOF character */
++			static const char eot = 4;
++			full_write(local_out, &eot, 1);
++		} else {
++			/* a pipe: close our write end (the fd stays valid for the
++			 * caller, now pointing at /dev/null) */
++			int nul = open(bb_dev_null, O_WRONLY);
++			if (nul >= 0) {
++				dup2(nul, local_out);
++				close(nul);
++			}
++		}
++		if (rt_verbose)
++			bb_error_msg("peer input ended");
++	}
++	/* Unknown frame types are ignored for forward compatibility. */
++	return 0;
++}
++
++static int rt_feed(struct rt_dec *d, const unsigned char *buf, size_t n,
++	int local_out, int winsz_apply_fd, pid_t winsz_apply_pgid)
++{
++	size_t i = 0;
++	while (i < n) {
++		if (d->state == 0) {
++			d->hdr[d->hdrgot++] = buf[i++];
++			if (d->hdrgot == 3) {
++				d->type = d->hdr[0];
++				d->need = (d->hdr[1] << 8) | d->hdr[2];
++				d->got = 0;
++				d->hdrgot = 0;
++				d->state = 1;
++				if (d->need == 0) {
++					if (rt_dispatch(d, local_out, winsz_apply_fd, winsz_apply_pgid) < 0)
++						return -1;
++					d->state = 0;
++				}
++			}
++		} else {
++			int take = d->need - d->got;
++			if ((size_t)take > n - i)
++				take = (int)(n - i);
++			memcpy(d->pl + d->got, buf + i, (size_t)take);
++			d->got += take;
++			i += (size_t)take;
++			if (d->got == d->need) {
++				if (rt_dispatch(d, local_out, winsz_apply_fd, winsz_apply_pgid) < 0)
++					return -1;
++				d->state = 0;
++			}
++		}
++	}
++	return 0;
++}
++
++/*
++ * Pump bytes between the local fds and the framed TLS stream until one side
++ * ends. local_in/local_out are the PTY master (payload) or stdin/stdout
++ * (operator). When winsz_apply_fd >= 0, incoming WINSZ frames resize that fd
++ * (and SIGWINCH is sent to winsz_apply_pgid). When winsz_send_tty >= 0, the
++ * local terminal's size is sent as a WINSZ frame at start and on every
++ * SIGWINCH.
++ */
++#ifdef _WIN32
++struct rt_w32_in_arg {
++	int rfd;
++	int wfd;
++};
++
++static int rt_w32_in_pump(void *arg)
++{
++	struct rt_w32_in_arg *a = (struct rt_w32_in_arg *)arg;
++	unsigned char buf[4096];
++	for (;;) {
++		ssize_t n = read(a->rfd, buf, sizeof(buf));
++		if (n <= 0)
++			break;
++		if (full_write(a->wfd, buf, (size_t)n) != n)
++			break;
++	}
++	close(a->wfd);
++	free(a);
++	return 0;
++}
++#endif
++
++static int rt_bridge(bb_tls_conn *c, int local_in, int local_out,
++	int winsz_apply_fd, pid_t winsz_apply_pgid, int winsz_send_tty)
++{
++	struct rt_dec *d = xzalloc(sizeof(*d));
++	unsigned char rbuf[16384];
++	int rc = RT_END_REMOTE;
++	int local_eof = 0;
++	int poll_in = local_in;
++#ifdef _WIN32
++	void *in_thr = NULL;
++	int in_sp[2] = { -1, -1 };
++
++	if (local_in >= 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, in_sp) == 0) {
++		struct rt_w32_in_arg *a = xmalloc(sizeof(*a));
++		a->rfd = local_in;
++		a->wfd = in_sp[1];
++		in_thr = bb_win32_thread_start(rt_w32_in_pump, a);
++		if (in_thr) {
++			poll_in = in_sp[0];
++		} else {
++			free(a);
++			close(in_sp[0]);
++			close(in_sp[1]);
++			in_sp[0] = in_sp[1] = -1;
++		}
++	}
++#endif
++
++	if (winsz_send_tty >= 0) {
++		struct winsize ws;
++		if (ioctl(winsz_send_tty, TIOCGWINSZ, &ws) == 0) {
++			if (rt_verbose)
++				bb_error_msg("send size %ux%u", ws.ws_col, ws.ws_row);
++			rt_send_winsz(c, ws.ws_row, ws.ws_col);
++		}
++	}
++
++	for (;;) {
++		struct pollfd pf[2];
++		int pr;
++
++		if (rt_got_winch && winsz_send_tty >= 0) {
++			struct winsize ws;
++			rt_got_winch = 0;
++			if (ioctl(winsz_send_tty, TIOCGWINSZ, &ws) == 0
++			 && rt_send_winsz(c, ws.ws_row, ws.ws_col) < 0) {
++				rc = RT_END_REMOTE;
++				break;
++			}
++		}
++
++		/* Drain plaintext mbedtls already buffered before polling the socket. */
++		while (bb_tls_pending(c) > 0) {
++			ssize_t n = bb_tls_read_once(c, rbuf, sizeof(rbuf));
++			if (n > 0) {
++				if (rt_feed(d, rbuf, (size_t)n, local_out, winsz_apply_fd, winsz_apply_pgid) < 0)
++					goto done;
++			} else if (n == 0) {
++				goto done;
++			} else {
++				break;
++			}
++		}
++
++		pf[0].fd = local_eof ? -1 : poll_in;
++		pf[0].events = POLLIN;
++		pf[0].revents = 0;
++		pf[1].fd = bb_tls_fd(c);
++		pf[1].events = POLLIN;
++		pf[1].revents = 0;
++
++		pr = poll(pf, 2, 1000);
++		if (pr < 0) {
++			if (errno == EINTR)
++				continue;
++			rc = RT_END_REMOTE;
++			break;
++		}
++		if (pr == 0)
++			continue;
++
++		if (pf[0].fd >= 0 && (pf[0].revents & (POLLIN | POLLHUP | POLLERR))) {
++			ssize_t n = read(poll_in, rbuf, sizeof(rbuf));
++			if (n <= 0) {
++				if (rt_half_close) {
++					/* operator input ended: say so, keep relaying */
++					local_eof = 1;
++					if (rt_send(c, RT_EOF, NULL, 0) < 0) {
++						rc = RT_END_REMOTE;
++						break;
++					}
++					continue;
++				}
++				rc = RT_END_LOCAL;   /* shell exited / operator stdin closed */
++				break;
++			}
++			if (rt_send(c, RT_DATA, rbuf, (size_t)n) < 0) {
++				rc = RT_END_REMOTE;
++				break;
++			}
++		}
++		if (pf[1].revents & (POLLIN | POLLHUP | POLLERR)) {
++			for (;;) {
++				ssize_t n = bb_tls_read_once(c, rbuf, sizeof(rbuf));
++				if (n > 0) {
++					if (rt_feed(d, rbuf, (size_t)n, local_out, winsz_apply_fd, winsz_apply_pgid) < 0) {
++						rc = RT_END_REMOTE;
++						goto done;
++					}
++				} else if (n == 0) {
++					rc = RT_END_REMOTE;
++					goto done;
++				} else if (n == -2) {
++					break;            /* would block */
++				} else {
++					rc = RT_END_REMOTE;
++					goto done;
++				}
++				if (bb_tls_pending(c) == 0)
++					break;
++			}
++		}
++	}
++done:
++#ifdef _WIN32
++	if (in_sp[0] >= 0)
++		close(in_sp[0]);
++	if (in_thr) {
++		if (rc == RT_END_LOCAL)
++			bb_win32_thread_join(in_thr, 1000, NULL);
++		else
++			bb_win32_thread_detach(in_thr);
++	}
++#endif
++	mbedtls_platform_zeroize(rbuf, sizeof(rbuf));
++	mbedtls_platform_zeroize(d, sizeof(*d));
++	free(d);
++	return rc;
++}
++
++static int rt_connect_timed(len_and_sockaddr *lsa, int timeout_ms)
++{
++	int fd = socket(lsa->u.sa.sa_family, SOCK_STREAM, 0);
++	int rc;
++
++	if (fd < 0)
++		return -1;
++	ndelay_on(fd);
++	rc = connect(fd, &lsa->u.sa, lsa->len);
++	if (rc != 0) {
++		struct pollfd pfd;
++		int soerr = 0;
++		socklen_t sl = sizeof(soerr);
++
++		if (errno != EINPROGRESS) {
++			close(fd);
++			return -1;
++		}
++		pfd.fd = fd;
++		pfd.events = POLLOUT;
++		pfd.revents = 0;
++		if (safe_poll(&pfd, 1, timeout_ms > 0 ? timeout_ms : 30000) <= 0
++		 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) != 0 || soerr != 0) {
++			close(fd);
++			return -1;
++		}
++	}
++	ndelay_off(fd);
++	tcp_nodelay(fd);	/* the callback carries an interactive terminal */
++	return fd;
++}
++
++/* "user:pass" (len bytes) -> malloced "Proxy-Authorization: Basic <base64>\r\n",
++ * for a proxy that requires authentication (same scheme wget uses). */
++static char *rt_proxy_auth_hdr(const char *userinfo, int len)
++{
++	char *b64 = xzalloc(4 * ((len + 2) / 3) + 1);
++	char *hdr;
++	bb_uuencode(b64, userinfo, len, bb_uuenc_tbl_base64);
++	hdr = xasprintf("Proxy-Authorization: Basic %s\r\n", b64);
++	free(b64);
++	return hdr;
++}
++
++/*
++ * Open a TCP stream to host:port, optionally tunnelling through an HTTP proxy
++ * with CONNECT (for egress that only allows the web proxy out). proxy accepts
++ * "[http://][user:pass@]host:port", "host:port", or NULL; any credentials are
++ * sent as Proxy-Authorization: Basic. Returns a connected fd, or -1 on any
++ * failure (so the caller's reconnect loop can retry); on an HTTP error from
++ * the proxy itself (e.g. 407) the status line is copied into errbuf, which may
++ * be NULL.
++ */
++static int rt_connect(const char *host, int port, const char *proxy, int timeout_ms,
++	char *errbuf, size_t errlen)
++{
++	char *p, *h, *slash, *at, *colon;
++	char *authhdr = NULL;
++	int pport = 8080, fd, rlen;
++	char resp[1024];
++	len_and_sockaddr *lsa;
++	unsigned long long dl;
++
++	if (!host || !host[0] || port < 1 || port > 65535)
++		return -1;
++	{
++		const unsigned char *s;
++		for (s = (const unsigned char *)host; *s; s++)
++			if (*s <= 0x20 || *s >= 0x7f)
++				return -1;
++	}
++
++	if (!proxy || !proxy[0]) {
++		lsa = host2sockaddr(host, port);
++		if (!lsa)
++			return -1;
++		fd = rt_connect_timed(lsa, timeout_ms);
++		free(lsa);
++		return fd;
++	}
++
++	p = xstrdup(proxy);
++	h = p;
++	if (strncmp(h, "http://", 7) == 0)
++		h += 7;
++	else if (strncmp(h, "https://", 8) == 0)
++		h += 8;
++	slash = strchr(h, '/');
++	if (slash)
++		*slash = '\0';
++	at = strrchr(h, '@');            /* [user:pass@]host:port */
++	if (at) {
++		*at = '\0';
++		if (at != h)             /* non-empty userinfo -> Basic auth */
++			authhdr = rt_proxy_auth_hdr(h, (int)(at - h));
++		h = at + 1;
++	}
++	colon = strrchr(h, ':');
++	if (colon) {
++		*colon = '\0';
++		pport = atoi(colon + 1);
++	}
++	if (pport < 1 || pport > 65535) {
++		free(p);
++		free(authhdr);
++		return -1;
++	}
++	lsa = host2sockaddr(h, pport);
++	free(p);                         /* host2sockaddr copied what it needs */
++	if (!lsa) {
++		free(authhdr);
++		return -1;
++	}
++	fd = rt_connect_timed(lsa, timeout_ms);
++	free(lsa);
++	if (fd < 0) {
++		free(authhdr);
++		return -1;
++	}
++
++	{
++		/* The CONNECT request can carry a long credential, so build it on
++		 * the heap rather than a fixed stack buffer. */
++		char *reqs = xasprintf(
++			"CONNECT %s:%d HTTP/1.1\r\n"
++			"Host: %s:%d\r\n"
++			"%s"
++			"Proxy-Connection: keep-alive\r\n"
++			"\r\n",
++			host, port, host, port, authhdr ? authhdr : "");
++		ssize_t rl = (ssize_t)strlen(reqs);
++		ssize_t w = full_write(fd, reqs, rl);
++		free(reqs);
++		free(authhdr);
++		authhdr = NULL;
++		if (w != rl) { close(fd); return -1; }
++	}
++
++	/* Read byte-by-byte until \r\n\r\n so we never over-read coalesced TLS bytes. */
++	rlen = 0;
++	dl = monotonic_ms() + (unsigned long long)(timeout_ms > 0 ? timeout_ms : 30000);
++	for (;;) {
++		struct pollfd pfd;
++		unsigned long long now = monotonic_ms();
++		char ch;
++		ssize_t n;
++
++		if (rlen >= (int)sizeof(resp) - 1 || now >= dl) {
++			close(fd);
++			return -1;
++		}
++		pfd.fd = fd;
++		pfd.events = POLLIN;
++		pfd.revents = 0;
++		if (safe_poll(&pfd, 1, (int)(dl - now)) <= 0) {
++			close(fd);
++			return -1;
++		}
++		n = safe_read(fd, &ch, 1);
++		if (n <= 0) { close(fd); return -1; }
++		resp[rlen++] = ch;
++		resp[rlen] = '\0';
++		if (rlen >= 4 && memcmp(resp + rlen - 4, "\r\n\r\n", 4) == 0)
++			break;
++	}
++	if (rlen < 12 || strncmp(resp, "HTTP/1.", 7) != 0 || resp[8] != ' ' || resp[9] != '2') {
++		if (errbuf && errlen) {
++			/* Report the proxy's status line (e.g. "407 Proxy
++			 * Authentication Required"), trimmed at the first CR. */
++			char *cr = strstr(resp, "\r\n");
++			int n = cr ? (int)(cr - resp) : rlen;
++			if (n > (int)errlen - 1)
++				n = (int)errlen - 1;
++			memcpy(errbuf, resp, n);
++			errbuf[n] = '\0';
++		}
++		close(fd);
++		return -1;
++	}
++	return fd;
++}
++
++/* The binary's own absolute path: CONFIG_BUSYBOX_EXEC_PATH is /proc/self/exe
++ * even on Darwin, where dyld has to be asked (same resolution as run.c's
++ * run_self_exe). Needed to serve `sshd -i` / `fetch --serve` from the same
++ * busybox that is already running. Deliberately no BSD-specific branch:
++ * the FreeBSD port carries its own resolution, and this header must not
++ * grow platform tokens that belong to the port's own patches (the
++ * dial/catch regen script leak-checks for them). */
++static char *rt_self_exe(void)
++{
++#if defined(__APPLE__)
++	uint32_t size = 0;
++	char *buf;
++
++	_NSGetExecutablePath(NULL, &size);
++	buf = xmalloc(size + 1);
++	if (_NSGetExecutablePath(buf, &size) == 0 && buf[0]) {
++		char *real = realpath(buf, NULL);
++
++		if (real) {
++			free(buf);
++			return real;
++		}
++		return buf;
++	}
++	free(buf);
++	return NULL;
++#else
++	/* Linux and procfs-mounted FreeBSD (the fallback the port documents) */
++	char *p = realpath("/proc/self/exe", NULL);
++
++	if (!p)
++		p = realpath("/proc/curproc/file", NULL);
++	return p;
++#endif
++}
++
++/* Read a passphrase from a file (first line, trailing newline stripped). */
++static char *rt_read_key_file(const char *path)
++{
++	char *s = xmalloc_xopen_read_close(path, NULL);
++	char *nl = strchr(s, '\n');
++	if (nl)
++		*nl = '\0';
++	return s;
++}
++
++/* ---------------- Zero-trust E2E rendezvous relay ----------------
++ *
++ * Wire protocol (38 bytes client -> relay, single status bytes relay -> client):
++ *   Client sends: "RVR1" (4) | role ('C' or 'D') (1) | flags (0) (1) | room (32)
++ *   Relay sends:  'W' (waiting) | 'K' (keepalive while waiting)
++ *                 'G' (paired -- next byte is raw E2E TLS between dial & catch)
++ *                 'B' (room busy / relay full) | 'E' (protocol error)
++ *
++ * The relay only ever sees SHA-256(domain || secret/room) and raw ciphertext.
++ */
++#define RT_RELAY_MAGIC    "RVR1"
++#define RT_RELAY_HDR_LEN  38
++#define RT_ROLE_CATCH     'C'
++#define RT_ROLE_DIAL      'D'
++
++static void rt_parse_hostport(const char *spec, int default_port, char **host_out, int *port_out)
++{
++	char *copy = xstrdup(spec);
++	char *colon;
++
++	*port_out = default_port;
++	if (copy[0] == '[') {
++		char *rb = strchr(copy, ']');
++		if (!rb)
++			bb_error_msg_and_die("invalid host:port '%s'", spec);
++		*rb = '\0';
++		*host_out = xstrdup(copy + 1);
++		if (rb[1] == ':' && rb[2])
++			*port_out = xatou_range(rb + 2, 1, 65535);
++		free(copy);
++		return;
++	}
++	colon = strrchr(copy, ':');
++	if (colon && strchr(copy, ':') == colon && colon[1]) {
++		*colon = '\0';
++		*port_out = xatou_range(colon + 1, 1, 65535);
++	}
++	*host_out = copy;
++}
++
++static void rt_derive_room(const char *secret, const char *room_tag, unsigned char out32[32])
++{
++	mbedtls_sha256_context ctx;
++	static const unsigned char nul = 0;
++
++	mbedtls_sha256_init(&ctx);
++	mbedtls_sha256_starts(&ctx, 0);
++	if (secret && secret[0] && room_tag && room_tag[0]) {
++		mbedtls_sha256_update(&ctx, (const unsigned char *)"revterm-room-v1:psk+tag:", 24);
++		mbedtls_sha256_update(&ctx, (const unsigned char *)secret, strlen(secret));
++		mbedtls_sha256_update(&ctx, &nul, 1);
++		mbedtls_sha256_update(&ctx, (const unsigned char *)room_tag, strlen(room_tag));
++	} else if (room_tag && room_tag[0]) {
++		mbedtls_sha256_update(&ctx, (const unsigned char *)"revterm-room-v1:tag:", 20);
++		mbedtls_sha256_update(&ctx, (const unsigned char *)room_tag, strlen(room_tag));
++	} else if (secret && secret[0]) {
++		mbedtls_sha256_update(&ctx, (const unsigned char *)"revterm-room-v1:psk:", 20);
++		mbedtls_sha256_update(&ctx, (const unsigned char *)secret, strlen(secret));
++	}
++	mbedtls_sha256_finish(&ctx, out32);
++	mbedtls_sha256_free(&ctx);
++}
++
++static int rt_rendezvous_connect(const char *relay_host, int relay_port, const char *proxy,
++		int role, const unsigned char room[32],
++		int connect_timeout_ms, int wait_timeout_ms,
++		char *errbuf, size_t errlen)
++{
++	unsigned char hdr[RT_RELAY_HDR_LEN];
++	int fd;
++	unsigned long long dl = wait_timeout_ms > 0
++		? (monotonic_ms() + (unsigned long long)wait_timeout_ms) : 0;
++
++	fd = rt_connect(relay_host, relay_port, proxy, connect_timeout_ms, errbuf, errlen);
++	if (fd < 0)
++		return -1;
++
++	memcpy(hdr, RT_RELAY_MAGIC, 4);
++	hdr[4] = (unsigned char)role;
++	hdr[5] = 0;
++	memcpy(hdr + 6, room, 32);
++	if (full_write(fd, hdr, sizeof(hdr)) != (ssize_t)sizeof(hdr)) {
++		if (errbuf && errlen) snprintf(errbuf, errlen, "relay write failed");
++		close(fd);
++		return -1;
++	}
++
++	for (;;) {
++		struct pollfd pfd;
++		int wms = -1;
++		unsigned char st = 0;
++		ssize_t n;
++
++		if (dl) {
++			unsigned long long now = monotonic_ms();
++			if (now >= dl) {
++				if (errbuf && errlen) snprintf(errbuf, errlen, "relay wait timed out");
++				close(fd);
++				return -1;
++			}
++			wms = (int)(dl - now);
++		}
++		pfd.fd = fd;
++		pfd.events = POLLIN;
++		pfd.revents = 0;
++		if (safe_poll(&pfd, 1, wms) <= 0) {
++			if (errno == EINTR)
++				continue;
++			if (errbuf && errlen) snprintf(errbuf, errlen, "relay wait timed out");
++			close(fd);
++			return -1;
++		}
++		n = safe_read(fd, &st, 1);
++		if (n <= 0) {
++			if (errbuf && errlen) snprintf(errbuf, errlen, "relay closed connection");
++			close(fd);
++			return -1;
++		}
++		if (st == 'W') {
++			if (rt_verbose)
++				bb_error_msg("relay: registered, waiting for peer");
++			continue;
++		}
++		if (st == 'K')
++			continue;
++		if (st == 'G')
++			return fd;
++		if (st == 'B') {
++			if (errbuf && errlen) snprintf(errbuf, errlen, "relay room busy or full");
++		} else {
++			if (errbuf && errlen) snprintf(errbuf, errlen, "relay rejected handshake");
++		}
++		close(fd);
++		return -1;
++	}
++}
++
++#define RT_RELAY_MAX_WAIT  64
++#define RT_RELAY_MAX_PAIRS 64
++#define RT_RELAY_BUF_SZ    32768
++
++struct rt_relay_waiter {
++	int fd;
++	unsigned char hdr[RT_RELAY_HDR_LEN];
++	unsigned hgot;
++	int registered;
++	int role;
++	unsigned char room[32];
++	unsigned long long start_ms;
++	unsigned long long last_ka_ms;
++};
++
++struct rt_relay_pair {
++	int fd[2];
++	int rd_open[2];
++	int shut_wr[2];
++	unsigned char *buf[2]; /* buf[0]: 0->1, buf[1]: 1->0 */
++	size_t off[2], len[2];
++};
++
++static void rt_relay_close_pair(struct rt_relay_pair *p) __attribute__((unused));
++static void rt_relay_close_pair(struct rt_relay_pair *p)
++{
++	int k;
++	for (k = 0; k < 2; k++) {
++		if (p->fd[k] >= 0) close(p->fd[k]);
++		p->fd[k] = -1;
++		free(p->buf[k]);
++		p->buf[k] = NULL;
++		p->off[k] = p->len[k] = 0;
++		p->rd_open[k] = p->shut_wr[k] = 0;
++	}
++}
++
++static int rt_relay_serve(int lfd, int verbose) __attribute__((unused));
++static int rt_relay_serve(int lfd, int verbose)
++{
++	struct rt_relay_waiter *waiters = xzalloc(RT_RELAY_MAX_WAIT * sizeof(*waiters));
++	struct rt_relay_pair *pairs = xzalloc(RT_RELAY_MAX_PAIRS * sizeof(*pairs));
++	struct pollfd *pfds = xzalloc((1 + RT_RELAY_MAX_WAIT + 2 * RT_RELAY_MAX_PAIRS) * sizeof(*pfds));
++	int *pmap_kind = xzalloc((1 + RT_RELAY_MAX_WAIT + 2 * RT_RELAY_MAX_PAIRS) * sizeof(int));
++	int *pmap_idx = xzalloc((1 + RT_RELAY_MAX_WAIT + 2 * RT_RELAY_MAX_PAIRS) * sizeof(int));
++	int *pmap_side = xzalloc((1 + RT_RELAY_MAX_WAIT + 2 * RT_RELAY_MAX_PAIRS) * sizeof(int));
++	int i;
++
++	signal(SIGPIPE, SIG_IGN);
++	ndelay_on(lfd);
++	for (i = 0; i < RT_RELAY_MAX_WAIT; i++) waiters[i].fd = -1;
++	for (i = 0; i < RT_RELAY_MAX_PAIRS; i++) pairs[i].fd[0] = pairs[i].fd[1] = -1;
++
++	for (;;) {
++		int nfds = 0;
++		unsigned long long now = monotonic_ms();
++		int rc;
++
++		/* Expire stale waiters and send periodic keepalives */
++		for (i = 0; i < RT_RELAY_MAX_WAIT; i++) {
++			if (waiters[i].fd < 0) continue;
++			if (!waiters[i].registered && now - waiters[i].start_ms > 5000ULL) {
++				close(waiters[i].fd);
++				waiters[i].fd = -1;
++				continue;
++			}
++			if (waiters[i].registered && now - waiters[i].start_ms > 3600000ULL) {
++				(void)write(waiters[i].fd, "E", 1);
++				close(waiters[i].fd);
++				waiters[i].fd = -1;
++				continue;
++			}
++			if (waiters[i].registered && now - waiters[i].last_ka_ms >= 30000ULL) {
++				if (write(waiters[i].fd, "K", 1) <= 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
++					close(waiters[i].fd);
++					waiters[i].fd = -1;
++					continue;
++				}
++				waiters[i].last_ka_ms = now;
++			}
++		}
++
++		pfds[nfds].fd = lfd; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0;
++		pmap_kind[nfds] = 0; pmap_idx[nfds] = 0; pmap_side[nfds] = 0;
++		nfds++;
++
++		for (i = 0; i < RT_RELAY_MAX_WAIT; i++) {
++			if (waiters[i].fd < 0) continue;
++			pfds[nfds].fd = waiters[i].fd;
++			pfds[nfds].events = POLLIN;
++			pfds[nfds].revents = 0;
++			pmap_kind[nfds] = 1; pmap_idx[nfds] = i; pmap_side[nfds] = 0;
++			nfds++;
++		}
++		for (i = 0; i < RT_RELAY_MAX_PAIRS; i++) {
++			int k;
++			if (pairs[i].fd[0] < 0) continue;
++			for (k = 0; k < 2; k++) {
++				short ev = 0;
++				if (pairs[i].rd_open[k] && pairs[i].len[k] == 0) ev |= POLLIN;
++				if (pairs[i].len[1 - k] > 0) ev |= POLLOUT;
++				if (!ev) continue;
++				pfds[nfds].fd = pairs[i].fd[k];
++				pfds[nfds].events = ev;
++				pfds[nfds].revents = 0;
++				pmap_kind[nfds] = 2; pmap_idx[nfds] = i; pmap_side[nfds] = k;
++				nfds++;
++			}
++		}
++
++		rc = safe_poll(pfds, nfds, 1000);
++		if (rc <= 0)
++			continue;
++
++		for (i = 0; i < nfds; i++) {
++			if (!pfds[i].revents) continue;
++
++			if (pmap_kind[i] == 0) {
++				/* Accept new connection into a waiter slot */
++				int cfd = accept(lfd, NULL, NULL);
++				int slot = -1, j;
++				if (cfd < 0) continue;
++				ndelay_on(cfd);
++				for (j = 0; j < RT_RELAY_MAX_WAIT; j++)
++					if (waiters[j].fd < 0) { slot = j; break; }
++				if (slot < 0) {
++					(void)write(cfd, "B", 1);
++					close(cfd);
++					continue;
++				}
++				memset(&waiters[slot], 0, sizeof(waiters[slot]));
++				waiters[slot].fd = cfd;
++				waiters[slot].start_ms = monotonic_ms();
++				waiters[slot].last_ka_ms = waiters[slot].start_ms;
++				continue;
++			}
++
++			if (pmap_kind[i] == 1) {
++				int wi = pmap_idx[i];
++				struct rt_relay_waiter *w = &waiters[wi];
++				if (w->fd < 0) continue;
++				if (w->registered) {
++					/* Waiting peer closed or sent premature bytes before 'G' */
++					close(w->fd);
++					w->fd = -1;
++					continue;
++				}
++				{
++					ssize_t n = read(w->fd, w->hdr + w->hgot, RT_RELAY_HDR_LEN - w->hgot);
++					if (n <= 0) {
++						if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
++							continue;
++						close(w->fd);
++						w->fd = -1;
++						continue;
++					}
++					w->hgot += (unsigned)n;
++					if (w->hgot < RT_RELAY_HDR_LEN)
++						continue;
++				}
++				/* Complete 38-byte header received */
++				if (memcmp(w->hdr, RT_RELAY_MAGIC, 4) != 0
++				 || (w->hdr[4] != RT_ROLE_CATCH && w->hdr[4] != RT_ROLE_DIAL)
++				 || w->hdr[5] != 0) {
++					(void)write(w->fd, "E", 1);
++					close(w->fd);
++					w->fd = -1;
++					continue;
++				}
++				w->role = w->hdr[4];
++				memcpy(w->room, w->hdr + 6, 32);
++
++				/* Look for matching room in waiter table (constant-time compare) */
++				{
++					int j, match = -1, same_role = 0;
++					for (j = 0; j < RT_RELAY_MAX_WAIT; j++) {
++						if (j == wi || waiters[j].fd < 0 || !waiters[j].registered)
++							continue;
++						if (mbedtls_ct_memcmp(waiters[j].room, w->room, 32) == 0) {
++							if (waiters[j].role == w->role)
++								same_role = 1;
++							else
++								match = j;
++							break;
++						}
++					}
++					if (same_role) {
++						(void)write(w->fd, "B", 1);
++						close(w->fd);
++						w->fd = -1;
++						continue;
++					}
++					if (match >= 0) {
++						int pi = -1;
++						for (j = 0; j < RT_RELAY_MAX_PAIRS; j++)
++							if (pairs[j].fd[0] < 0) { pi = j; break; }
++						if (pi < 0) {
++							(void)write(w->fd, "B", 1);
++							close(w->fd);
++							w->fd = -1;
++							continue;
++						}
++						if (write(waiters[match].fd, "G", 1) != 1
++						 || write(w->fd, "G", 1) != 1) {
++							close(waiters[match].fd); waiters[match].fd = -1;
++							close(w->fd); w->fd = -1;
++							continue;
++						}
++						pairs[pi].fd[0] = waiters[match].fd;
++						pairs[pi].fd[1] = w->fd;
++						pairs[pi].rd_open[0] = pairs[pi].rd_open[1] = 1;
++						pairs[pi].shut_wr[0] = pairs[pi].shut_wr[1] = 0;
++						pairs[pi].buf[0] = xmalloc(RT_RELAY_BUF_SZ);
++						pairs[pi].buf[1] = xmalloc(RT_RELAY_BUF_SZ);
++						pairs[pi].off[0] = pairs[pi].off[1] = 0;
++						pairs[pi].len[0] = pairs[pi].len[1] = 0;
++						waiters[match].fd = -1;
++						w->fd = -1;
++						if (verbose)
++							bb_error_msg("relay: paired slot %d", pi);
++					} else {
++						w->registered = 1;
++						w->last_ka_ms = monotonic_ms();
++						if (write(w->fd, "W", 1) != 1) {
++							close(w->fd);
++							w->fd = -1;
++						} else if (verbose) {
++							bb_error_msg("relay: %c waiting (slot %d)", w->role, wi);
++						}
++					}
++				}
++				continue;
++			}
++
++			if (pmap_kind[i] == 2) {
++				int pi = pmap_idx[i], k = pmap_side[i], peer = 1 - k;
++				struct rt_relay_pair *p = &pairs[pi];
++				if (p->fd[0] < 0) continue;
++
++				/* Drain pending buffer peer->k */
++				if (p->len[peer] > 0 && (pfds[i].revents & (POLLOUT | POLLERR | POLLHUP))) {
++					ssize_t w = write(p->fd[k], p->buf[peer] + p->off[peer], p->len[peer]);
++					if (w > 0) {
++						p->off[peer] += (size_t)w;
++						p->len[peer] -= (size_t)w;
++						if (p->len[peer] == 0) {
++							p->off[peer] = 0;
++							if (!p->rd_open[peer] && !p->shut_wr[k]) {
++								shutdown(p->fd[k], SHUT_WR);
++								p->shut_wr[k] = 1;
++							}
++						}
++					} else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
++						rt_relay_close_pair(p);
++						continue;
++					}
++				}
++
++				/* Read k->peer if buffer empty */
++				if (p->rd_open[k] && p->len[k] == 0 && (pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) {
++					ssize_t n = read(p->fd[k], p->buf[k], RT_RELAY_BUF_SZ);
++					if (n > 0) {
++						ssize_t w = write(p->fd[peer], p->buf[k], (size_t)n);
++						if (w == n) {
++							/* all written immediately */
++						} else if (w > 0) {
++							p->off[k] = (size_t)w;
++							p->len[k] = (size_t)(n - w);
++						} else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
++							p->off[k] = 0;
++							p->len[k] = (size_t)n;
++						} else {
++							rt_relay_close_pair(p);
++							continue;
++						}
++					} else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
++						p->rd_open[k] = 0;
++						if (p->len[k] == 0 && !p->shut_wr[peer]) {
++							shutdown(p->fd[peer], SHUT_WR);
++							p->shut_wr[peer] = 1;
++						}
++					}
++				}
++
++				if (!p->rd_open[0] && !p->rd_open[1] && p->len[0] == 0 && p->len[1] == 0) {
++					if (verbose)
++						bb_error_msg("relay: closed slot %d", pi);
++					rt_relay_close_pair(p);
++				}
++			}
++		}
++	}
++}
++
++#endif /* BB_VENDOR_MBEDTLS */
++#endif /* BB_REVTERM_H */

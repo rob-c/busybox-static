@@ -1,0 +1,663 @@
+--- /dev/null
++++ b/miscutils/box_linux.c
+@@ -0,0 +1,660 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * box_linux.c - Linux backend for `box` / `jail` / `ns`.
++ *
++ * Uses direct Linux kernel syscalls (static musl friendly, 0 NEEDED):
++ *   - unshare(2) / setns(2) with rootless CLONE_NEWUSER uid/gid mapping
++ *   - Persistent rootless holder process (`holder.pid`) so `box exec` enters
++ *     via setns(/proc/<holder>/ns/*) without requiring CAP_SYS_ADMIN on host
++ *   - mount(2) bind/ro/tmpfs + optional chroot/pivot_root
++ *   - Loopback interface bring-up via SIOCSIFFLAGS (zero external `ip` spawn)
++ *   - Optional cgroup v2 resource limits (memory.max, pids.max, cpu.max)
++ *   - /proc/<pid>/ns/*, /proc/<pid>/status, /proc/<pid>/cgroup introspection
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++#include "bb_box.h"
++
++#if defined(__linux__)
++#ifndef _GNU_SOURCE
++# define _GNU_SOURCE
++#endif
++#include "json_write.h"
++#include <sched.h>
++#include <sys/mount.h>
++#include <sys/prctl.h>
++#include <sys/ioctl.h>
++#include <net/if.h>
++#include <dirent.h>
++
++#ifndef CLONE_NEWCGROUP
++# define CLONE_NEWCGROUP 0x02000000
++#endif
++
++static const struct {
++	const char *name;
++	unsigned bit;
++	int clone_flag;
++} linux_ns_table[] = {
++	{ "user",   BOX_NS_USER,   CLONE_NEWUSER   },
++	{ "mnt",    BOX_NS_MNT,    CLONE_NEWNS     },
++	{ "uts",    BOX_NS_UTS,    CLONE_NEWUTS    },
++	{ "ipc",    BOX_NS_IPC,    CLONE_NEWIPC    },
++	{ "net",    BOX_NS_NET,    CLONE_NEWNET    },
++	{ "pid",    BOX_NS_PID,    CLONE_NEWPID    },
++	{ "cgroup", BOX_NS_CGROUP, CLONE_NEWCGROUP },
++};
++
++static int write_proc_str(const char *path, const char *val)
++{
++	int fd = open(path, O_WRONLY);
++	ssize_t w;
++	if (fd < 0) return -1;
++	w = write(fd, val, strlen(val));
++	close(fd);
++	return (w == (ssize_t)strlen(val)) ? 0 : -1;
++}
++
++static void linux_bring_lo_up(void)
++{
++	int s = socket(AF_INET, SOCK_DGRAM, 0);
++	struct ifreq ifr;
++	if (s < 0) return;
++	memset(&ifr, 0, sizeof(ifr));
++	strcpy(ifr.ifr_name, "lo");
++	if (ioctl(s, SIOCGIFFLAGS, &ifr) == 0) {
++		ifr.ifr_flags |= IFF_UP | IFF_RUNNING;
++		ioctl(s, SIOCSIFFLAGS, &ifr);
++	}
++	close(s);
++}
++
++static void linux_bring_lo_down(void)
++{
++	int s = socket(AF_INET, SOCK_DGRAM, 0);
++	struct ifreq ifr;
++	if (s < 0) return;
++	memset(&ifr, 0, sizeof(ifr));
++	strcpy(ifr.ifr_name, "lo");
++	if (ioctl(s, SIOCGIFFLAGS, &ifr) == 0) {
++		ifr.ifr_flags &= ~(short)IFF_UP;
++		ioctl(s, SIOCSIFFLAGS, &ifr);
++	}
++	close(s);
++}
++
++static int linux_probe_userns(void)
++{
++	pid_t p = fork();
++	int st = 0;
++	if (p < 0) return 0;
++	if (p == 0) {
++		_exit(unshare(CLONE_NEWUSER) == 0 ? 0 : 1);
++	}
++	while (waitpid(p, &st, 0) < 0 && errno == EINTR) continue;
++	return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 1 : 0;
++}
++
++static void linux_apply_mounts(const char *box_dir, const bb_box_spec *spec)
++{
++	unsigned i;
++	/* Make mount propagation private so nothing leaks to host */
++	mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL);
++	for (i = 0; i < spec->n_paths; i++) {
++		const bb_box_path_rule *r = &spec->paths[i];
++		const char *target = r->dst ? r->dst : r->src;
++		if (r->kind == BOX_PATH_TMPFS) {
++			mount("tmpfs", target, "tmpfs", MS_NOSUID | MS_NODEV, "size=64m");
++		} else if (r->kind == BOX_PATH_RO) {
++			if (mount(r->src, target, NULL, MS_BIND | MS_REC, NULL) == 0)
++				mount(NULL, target, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY | MS_REC, NULL);
++		} else if (r->kind == BOX_PATH_RW) {
++			if (r->dst)
++				mount(r->src, target, NULL, MS_BIND | MS_REC, NULL);
++		} else if (r->kind == BOX_PATH_DENY) {
++			struct stat st;
++			if (stat(r->src, &st) == 0) {
++				if (S_ISDIR(st.st_mode)) {
++					char *ed = xasprintf("%s/empty_dir", box_dir);
++					mkdir(ed, 0000);
++					if (mount(ed, r->src, NULL, MS_BIND, NULL) == 0)
++						mount(NULL, r->src, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL);
++					free(ed);
++				} else {
++					char *ef = xasprintf("%s/empty_file", box_dir);
++					int fd = open(ef, O_CREAT | O_RDONLY, 0000);
++					if (fd >= 0) close(fd);
++					if (mount(ef, r->src, NULL, MS_BIND, NULL) == 0)
++						mount(NULL, r->src, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL);
++					free(ef);
++				}
++			}
++		}
++	}
++}
++
++static void linux_setup_uidmap(uid_t orig_uid, gid_t orig_gid)
++{
++	char map[64];
++	write_proc_str("/proc/self/setgroups", "deny");
++	snprintf(map, sizeof(map), "0 %u 1\n", (unsigned)orig_uid);
++	write_proc_str("/proc/self/uid_map", map);
++	snprintf(map, sizeof(map), "0 %u 1\n", (unsigned)orig_gid);
++	write_proc_str("/proc/self/gid_map", map);
++}
++
++static int linux_unshare_flags(const bb_box_spec *spec, int include_pid)
++{
++	int flags = 0;
++	if (spec->rootless || (spec->ns_mask & BOX_NS_USER)) flags |= CLONE_NEWUSER;
++	if (spec->ns_mask & BOX_NS_MNT)  flags |= CLONE_NEWNS;
++	if (spec->ns_mask & BOX_NS_UTS)  flags |= CLONE_NEWUTS;
++	if (spec->ns_mask & BOX_NS_IPC)  flags |= CLONE_NEWIPC;
++	if (include_pid && (spec->ns_mask & BOX_NS_PID)) flags |= CLONE_NEWPID;
++	if (spec->net_mode == BOX_NET_NONE || spec->net_mode == BOX_NET_LOOPBACK || spec->net_mode == BOX_NET_VNET)
++		flags |= CLONE_NEWNET;
++	return flags;
++}
++
++static void linux_apply_cgroup_limits(bb_box_spec *spec)
++{
++	if (!spec->cgroup_path) {
++		if (access("/sys/fs/cgroup/cgroup.controllers", W_OK) == 0) {
++			char *cg = xasprintf("/sys/fs/cgroup/busybox-box-%s", spec->name);
++			if (mkdir(cg, 0755) == 0 || errno == EEXIST)
++				spec->cgroup_path = cg;
++			else
++				free(cg);
++		}
++	}
++	if (!spec->cgroup_path) return;
++	if (spec->mem_bytes > 0) {
++		char *p = xasprintf("%s/memory.max", spec->cgroup_path);
++		char v[32]; snprintf(v, sizeof(v), "%llu\n", spec->mem_bytes);
++		write_proc_str(p, v); free(p);
++	}
++	if (spec->pids_max > 0) {
++		char *p = xasprintf("%s/pids.max", spec->cgroup_path);
++		char v[32]; snprintf(v, sizeof(v), "%u\n", spec->pids_max);
++		write_proc_str(p, v); free(p);
++	}
++	if (spec->cpus > 0) {
++		char *p = xasprintf("%s/cpu.max", spec->cgroup_path);
++		char v[64]; snprintf(v, sizeof(v), "%u 100000\n", spec->cpus * 100000U);
++		write_proc_str(p, v); free(p);
++	}
++}
++
++/* ---------------- Introspection ---------------- */
++
++static int linux_describe_host(int json)
++{
++	int userns = linux_probe_userns();
++	int cg2 = (access("/sys/fs/cgroup/cgroup.controllers", R_OK) == 0);
++	int cg2_w = (access("/sys/fs/cgroup/cgroup.controllers", W_OK) == 0);
++	unsigned i;
++
++	if (json) {
++		printf("{\"schema\":1,\"platform\":\"linux\",\"backend\":\"namespaces+cgroupv2\","
++			"\"rootless_supported\":%s,\"euid\":%u,\"cgroup_v2\":%s,\"cgroup_v2_writable\":%s,"
++			"\"self_ns\":{",
++			userns ? "true" : "false", (unsigned)geteuid(),
++			cg2 ? "true" : "false", cg2_w ? "true" : "false");
++		for (i = 0; i < ARRAY_SIZE(linux_ns_table); i++) {
++			char p[64], linkbuf[128] = "";
++			snprintf(p, sizeof(p), "/proc/self/ns/%s", linux_ns_table[i].name);
++			{
++				ssize_t rl = readlink(p, linkbuf, sizeof(linkbuf) - 1);
++				if (rl > 0) linkbuf[rl] = '\0';
++			}
++			if (i) putchar(',');
++			bb_json_write_str(stdout, linux_ns_table[i].name);
++			putchar(':');
++			bb_json_write_str(stdout, linkbuf);
++		}
++		printf("},\"enforcement\":{\"fs\":\"mnt-ns+bind\",\"net\":\"net-ns\","
++			"\"pid\":\"pid-ns\",\"uts\":\"uts-ns\",\"limits\":\"%s\"}}\n",
++			cg2_w ? "cgroupv2+rlimit" : "rlimit");
++	} else {
++		printf("platform:          linux\n");
++		printf("backend:           namespaces + cgroupv2\n");
++		printf("rootless_userns:   %s (euid=%u)\n", userns ? "yes" : "no", (unsigned)geteuid());
++		printf("cgroup_v2:         %s (writable=%s)\n", cg2 ? "yes" : "no", cg2_w ? "yes" : "no");
++		printf("enforcement:       fs=mnt-ns+bind net=net-ns pid=pid-ns uts=uts-ns limits=%s\n",
++			cg2_w ? "cgroupv2+rlimit" : "rlimit");
++		for (i = 0; i < ARRAY_SIZE(linux_ns_table); i++) {
++			char p[64], linkbuf[128] = "(none)";
++			snprintf(p, sizeof(p), "/proc/self/ns/%s", linux_ns_table[i].name);
++			{
++				ssize_t rl = readlink(p, linkbuf, sizeof(linkbuf) - 1);
++				if (rl > 0) linkbuf[rl] = '\0';
++			}
++			printf("  ns.%-8s      %s\n", linux_ns_table[i].name, linkbuf);
++		}
++	}
++	return 0;
++}
++
++static int linux_describe_pid(pid_t pid, int json)
++{
++	char spath[64], cpath[64], rpath[64], rootbuf[PATH_MAX] = "";
++	size_t slen = 0, clen = 0;
++	char *status, *cgroup;
++	unsigned i;
++	ssize_t rrl;
++
++	snprintf(spath, sizeof(spath), "/proc/%ld/status", (long)pid);
++	status = bb_box_read_file(spath, 65536, &slen);
++	if (!status) bb_perror_msg_and_die("pid %ld", (long)pid);
++	snprintf(cpath, sizeof(cpath), "/proc/%ld/cgroup", (long)pid);
++	cgroup = bb_box_read_file(cpath, 8192, &clen);
++	snprintf(rpath, sizeof(rpath), "/proc/%ld/root", (long)pid);
++	rrl = readlink(rpath, rootbuf, sizeof(rootbuf) - 1);
++	if (rrl > 0) rootbuf[rrl] = '\0';
++
++	if (json) {
++		printf("{\"schema\":1,\"platform\":\"linux\",\"pid\":%ld,\"root\":", (long)pid);
++		bb_json_write_str(stdout, rootbuf);
++		fputs(",\"namespaces\":{", stdout);
++		for (i = 0; i < ARRAY_SIZE(linux_ns_table); i++) {
++			char p[64], p1[64], lb[128] = "", lb1[128] = "";
++			ssize_t r1, r2;
++			snprintf(p, sizeof(p), "/proc/%ld/ns/%s", (long)pid, linux_ns_table[i].name);
++			snprintf(p1, sizeof(p1), "/proc/1/ns/%s", linux_ns_table[i].name);
++			r1 = readlink(p, lb, sizeof(lb) - 1); if (r1 > 0) lb[r1] = '\0';
++			r2 = readlink(p1, lb1, sizeof(lb1) - 1); if (r2 > 0) lb1[r2] = '\0';
++			if (i) putchar(',');
++			bb_json_write_str(stdout, linux_ns_table[i].name);
++			fputs(":{\"id\":", stdout); bb_json_write_str(stdout, lb);
++			printf(",\"isolated\":%s}", (lb[0] && lb1[0] && strcmp(lb, lb1) != 0) ? "true" : "false");
++		}
++		fputs("},\"cgroup\":", stdout);
++		bb_json_write_str_or_null(stdout, cgroup);
++		fputs("}\n", stdout);
++	} else {
++		printf("pid:        %ld  root=%s\n", (long)pid, rootbuf[0] ? rootbuf : "(unreadable)");
++		for (i = 0; i < ARRAY_SIZE(linux_ns_table); i++) {
++			char p[64], p1[64], lb[128] = "(none)", lb1[128] = "";
++			ssize_t r1, r2;
++			snprintf(p, sizeof(p), "/proc/%ld/ns/%s", (long)pid, linux_ns_table[i].name);
++			snprintf(p1, sizeof(p1), "/proc/1/ns/%s", linux_ns_table[i].name);
++			r1 = readlink(p, lb, sizeof(lb) - 1); if (r1 > 0) lb[r1] = '\0';
++			r2 = readlink(p1, lb1, sizeof(lb1) - 1); if (r2 > 0) lb1[r2] = '\0';
++			printf("  ns.%-7s %-24s%s\n", linux_ns_table[i].name, lb,
++				(lb[0] && lb1[0] && strcmp(lb, lb1) != 0) ? " [ISOLATED]" : "");
++		}
++		if (cgroup && cgroup[0])
++			printf("cgroup:     %s", cgroup);
++	}
++	free(status);
++	free(cgroup);
++	return 0;
++}
++
++static int linux_describe_box(const char *box_dir, const bb_box_spec *spec, int json)
++{
++	pid_t *pids = NULL;
++	unsigned nlive = bb_box_list_live_pids(box_dir, &pids, NULL);
++	unsigned i;
++	int holder_alive = (spec->holder_pid > 1 && kill(spec->holder_pid, 0) == 0);
++
++	if (json) {
++		printf("{\"schema\":1,\"platform\":\"linux\",\"backend\":\"namespaces+cgroupv2\","
++			"\"holder_alive\":%s,\"enforcement\":{\"fs\":\"mnt-ns+bind\",\"net\":\"net-ns\","
++			"\"pid\":\"pid-ns\",\"uts\":\"uts-ns\",\"limits\":\"%s\"},\"live_pids\":[",
++			holder_alive ? "true" : "false",
++			spec->cgroup_path ? "cgroupv2+rlimit" : "rlimit");
++		for (i = 0; i < nlive; i++) printf("%s%ld", i ? "," : "", (long)pids[i]);
++		fputs("],\"spec\":", stdout);
++		bb_box_emit_spec_json(stdout, spec);
++		fputs("}\n", stdout);
++	} else {
++		printf("box:          %s  (linux/namespaces)\n", spec->name);
++		printf("net:          %s\n", bb_box_net_mode_str(spec->net_mode));
++		printf("holder_pid:   %ld (%s)\n", (long)spec->holder_pid, holder_alive ? "alive" : "stopped");
++		if (spec->hostname)    printf("hostname:     %s\n", spec->hostname);
++		if (spec->root)        printf("root:         %s\n", spec->root);
++		if (spec->cgroup_path) printf("cgroup:       %s\n", spec->cgroup_path);
++		printf("live_pids:    %u\n", nlive);
++		for (i = 0; i < spec->n_paths; i++)
++			printf("  path[%u]:    %-5s %s%s%s\n", i, bb_box_path_kind_str(spec->paths[i].kind),
++				spec->paths[i].src, spec->paths[i].dst ? ":" : "", spec->paths[i].dst ? spec->paths[i].dst : "");
++	}
++	free(pids);
++	return 0;
++}
++
++static int linux_list_host_extra(int json, int *first_item)
++{
++	DIR *dp = opendir("/proc");
++	struct dirent *de;
++	char init_net[128] = "";
++	int iso_cnt = 0;
++	ssize_t rl = readlink("/proc/1/ns/net", init_net, sizeof(init_net) - 1);
++	if (rl > 0) init_net[rl] = '\0';
++	if (!dp) return 0;
++	while ((de = readdir(dp)) != NULL) {
++		char p[64], lb[128] = "";
++		if (!isdigit((unsigned char)de->d_name[0])) continue;
++		snprintf(p, sizeof(p), "/proc/%s/ns/net", de->d_name);
++		rl = readlink(p, lb, sizeof(lb) - 1);
++		if (rl > 0) {
++			lb[rl] = '\0';
++			if (init_net[0] && strcmp(lb, init_net) != 0)
++				iso_cnt++;
++		}
++	}
++	closedir(dp);
++	if (json) {
++		if (!*first_item) putchar(',');
++		*first_item = 0;
++		printf("{\"type\":\"linux-ns-summary\",\"non_init_netns_pids\":%d}", iso_cnt);
++	} else {
++		printf("# host namespaces: %d processes in non-init netns\n", iso_cnt);
++	}
++	return 0;
++}
++
++/* ---------------- Persistent rootless holder & lifecycle ---------------- */
++
++static int linux_spawn_holder(const char *box_dir, bb_box_spec *spec)
++{
++	int p_ready[2];
++	uid_t orig_uid = geteuid();
++	gid_t orig_gid = getegid();
++	pid_t pid;
++	char status_byte = 0;
++
++	if (pipe(p_ready) != 0) return -1;
++	fflush_all();
++	pid = fork();
++	if (pid < 0) {
++		close(p_ready[0]); close(p_ready[1]);
++		return -1;
++	}
++	if (pid == 0) {
++		int flags = linux_unshare_flags(spec, /*include_pid:*/ 0);
++		int nul;
++		char ok = 1;
++		close(p_ready[0]);
++		setsid();
++		if (flags && unshare(flags) != 0) {
++			ok = 0;
++			(void)write(p_ready[1], &ok, 1);
++			_exit(1);
++		}
++		if (flags & CLONE_NEWUSER)
++			linux_setup_uidmap(orig_uid, orig_gid);
++		if ((flags & CLONE_NEWUTS) && spec->hostname && spec->hostname[0])
++			sethostname(spec->hostname, strlen(spec->hostname));
++		if (flags & CLONE_NEWNET) {
++			if (spec->net_mode == BOX_NET_LOOPBACK)
++				linux_bring_lo_up();
++			else
++				linux_bring_lo_down();
++		}
++		if (flags & CLONE_NEWNS)
++			linux_apply_mounts(box_dir, spec);
++		(void)write(p_ready[1], &ok, 1);
++		close(p_ready[1]);
++		nul = open("/dev/null", O_RDWR);
++		if (nul >= 0) {
++			dup2(nul, 0); dup2(nul, 1); dup2(nul, 2);
++			if (nul > 2) close(nul);
++		}
++		for (;;) pause();
++	}
++	close(p_ready[1]);
++	if (read(p_ready[0], &status_byte, 1) != 1 || status_byte != 1) {
++		close(p_ready[0]);
++		kill(pid, SIGKILL);
++		waitpid(pid, NULL, 0);
++		return -1;
++	}
++	close(p_ready[0]);
++	spec->holder_pid = pid;
++	bb_box_record_pid(box_dir, pid, pid);
++	return 0;
++}
++
++static int linux_enter_holder_ns(pid_t holder_pid, const bb_box_spec *spec)
++{
++	/* Must join user namespace FIRST, then mnt/uts/ipc/net */
++	static const char *const order[] = { "user", "uts", "ipc", "net", "mnt" };
++	unsigned i;
++	for (i = 0; i < ARRAY_SIZE(order); i++) {
++		char p[64];
++		int fd;
++		if (strcmp(order[i], "net") == 0 && spec->net_mode == BOX_NET_HOST)
++			continue;
++		snprintf(p, sizeof(p), "/proc/%ld/ns/%s", (long)holder_pid, order[i]);
++		fd = open(p, O_RDONLY);
++		if (fd >= 0) {
++			/* Ignore EINVAL when already in same ns (e.g. userns when root) */
++			(void)setns(fd, 0);
++			close(fd);
++		}
++	}
++	return 0;
++}
++
++static int linux_create_box(const char *box_dir, bb_box_spec *spec, const char **applied_out)
++{
++	linux_apply_cgroup_limits(spec);
++	if (linux_spawn_holder(box_dir, spec) == 0) {
++		*applied_out = "live_holder";
++	} else {
++		/* Fallback when userns disabled in restricted container */
++		spec->holder_pid = 0;
++		*applied_out = "spec_only_unshare_unavailable";
++	}
++	return 0;
++}
++
++static int linux_update_box(const char *box_dir, bb_box_spec *spec, const char **applied_out)
++{
++	linux_apply_cgroup_limits(spec);
++	if (spec->holder_pid > 1 && kill(spec->holder_pid, 0) == 0) {
++		/* Recreate holder cleanly so updated net/mnt/uts take effect atomically */
++		kill(spec->holder_pid, SIGTERM);
++		waitpid(spec->holder_pid, NULL, 0);
++		bb_box_unrecord_pid(box_dir, spec->holder_pid);
++		spec->holder_pid = 0;
++	}
++	if (linux_spawn_holder(box_dir, spec) == 0)
++		*applied_out = "live";
++	else
++		*applied_out = "next_exec";
++	return 0;
++}
++
++static int linux_exec_box(const char *box_dir, const bb_box_spec *spec,
++		const char *cwd_ov, char **extra_env, unsigned n_extra_env,
++		char **cmd_argv)
++{
++	pid_t pid;
++	int status = 0;
++	uid_t orig_uid = geteuid();
++	gid_t orig_gid = getegid();
++
++	fflush_all();
++	pid = fork();
++	if (pid < 0) bb_simple_perror_msg_and_die("fork");
++	if (pid == 0) {
++		setpgid(0, 0);
++		if (spec->cgroup_path) {
++			char *cp = xasprintf("%s/cgroup.procs", spec->cgroup_path);
++			char pb[32]; snprintf(pb, sizeof(pb), "%ld\n", (long)getpid());
++			write_proc_str(cp, pb);
++			free(cp);
++		}
++		if (spec->holder_pid > 1 && kill(spec->holder_pid, 0) == 0) {
++			linux_enter_holder_ns(spec->holder_pid, spec);
++		} else {
++			int flags = linux_unshare_flags(spec, 0);
++			if (flags && unshare(flags) == 0) {
++				if (flags & CLONE_NEWUSER)
++					linux_setup_uidmap(orig_uid, orig_gid);
++				if ((flags & CLONE_NEWUTS) && spec->hostname)
++					sethostname(spec->hostname, strlen(spec->hostname));
++				if (flags & CLONE_NEWNET) {
++					if (spec->net_mode == BOX_NET_LOOPBACK) linux_bring_lo_up();
++					else linux_bring_lo_down();
++				}
++				if (flags & CLONE_NEWNS)
++					linux_apply_mounts(box_dir, spec);
++			}
++		}
++		if (spec->root && spec->root[0]) {
++			if (chroot(spec->root) != 0 || chdir("/") != 0)
++				bb_perror_msg_and_die("chroot '%s'", spec->root);
++		}
++		prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
++		bb_box_apply_rlimits(spec);
++		bb_box_apply_env_and_cwd(spec, cwd_ov, extra_env, n_extra_env);
++		BB_EXECVP(cmd_argv[0], cmd_argv);
++		bb_perror_msg("exec '%s'", cmd_argv[0]);
++		_exit(errno == ENOENT ? 127 : 126);
++	}
++	setpgid(pid, pid);
++	bb_box_record_pid(box_dir, pid, pid);
++	while (waitpid(pid, &status, 0) < 0 && errno == EINTR) continue;
++	bb_box_unrecord_pid(box_dir, pid);
++	if (WIFEXITED(status)) return WEXITSTATUS(status);
++	if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
++	return 1;
++}
++
++static int linux_run_ephemeral(const char *box_dir, bb_box_spec *spec, char **cmd_argv)
++{
++	/* Use direct unshare (including CLONE_NEWPID if requested) */
++	pid_t pid;
++	int status = 0;
++	uid_t orig_uid = geteuid();
++	gid_t orig_gid = getegid();
++
++	fflush_all();
++	pid = fork();
++	if (pid < 0) bb_simple_perror_msg_and_die("fork");
++	if (pid == 0) {
++		int flags = linux_unshare_flags(spec, /*include_pid:*/ 1);
++		setpgid(0, 0);
++		if (flags && unshare(flags) != 0)
++			bb_simple_perror_msg_and_die("unshare");
++		if (flags & CLONE_NEWUSER)
++			linux_setup_uidmap(orig_uid, orig_gid);
++		if ((flags & CLONE_NEWUTS) && spec->hostname)
++			sethostname(spec->hostname, strlen(spec->hostname));
++		if (flags & CLONE_NEWNET) {
++			if (spec->net_mode == BOX_NET_LOOPBACK) linux_bring_lo_up();
++			else linux_bring_lo_down();
++		}
++		if (flags & CLONE_NEWNS)
++			linux_apply_mounts(box_dir, spec);
++		if (flags & CLONE_NEWPID) {
++			pid_t inner = fork();
++			int ist = 0;
++			if (inner < 0) _exit(126);
++			if (inner > 0) {
++				while (waitpid(inner, &ist, 0) < 0 && errno == EINTR) continue;
++				_exit(WIFEXITED(ist) ? WEXITSTATUS(ist) : (WIFSIGNALED(ist) ? 128 + WTERMSIG(ist) : 1));
++			}
++		}
++		if (spec->root && spec->root[0]) {
++			if (chroot(spec->root) != 0 || chdir("/") != 0)
++				bb_perror_msg_and_die("chroot '%s'", spec->root);
++		}
++		prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
++		bb_box_apply_rlimits(spec);
++		bb_box_apply_env_and_cwd(spec, NULL, NULL, 0);
++		BB_EXECVP(cmd_argv[0], cmd_argv);
++		bb_perror_msg("exec '%s'", cmd_argv[0]);
++		_exit(errno == ENOENT ? 127 : 126);
++	}
++	setpgid(pid, pid);
++	bb_box_record_pid(box_dir, pid, pid);
++	while (waitpid(pid, &status, 0) < 0 && errno == EINTR) continue;
++	bb_box_unrecord_pid(box_dir, pid);
++	if (WIFEXITED(status)) return WEXITSTATUS(status);
++	if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
++	return 1;
++}
++
++static int linux_stop_box(const char *box_dir, const bb_box_spec *spec, int sig)
++{
++	return bb_box_kill_tracked(box_dir, spec->holder_pid, sig, 1);
++}
++
++static int linux_destroy_box(const char *box_dir, const bb_box_spec *spec, int force UNUSED_PARAM)
++{
++	char *ed, *ef;
++	bb_box_kill_tracked(box_dir, spec->holder_pid, SIGTERM, 1);
++	if (spec->cgroup_path) {
++		char *kf = xasprintf("%s/cgroup.kill", spec->cgroup_path);
++		write_proc_str(kf, "1\n");
++		free(kf);
++		rmdir(spec->cgroup_path);
++	}
++	ed = xasprintf("%s/empty_dir", box_dir);  rmdir(ed);  free(ed);
++	ef = xasprintf("%s/empty_file", box_dir); unlink(ef); free(ef);
++	return 0;
++}
++
++static int linux_ps_box(const char *box_dir, const bb_box_spec *spec UNUSED_PARAM, int json)
++{
++	pid_t *pids = NULL, *pgids = NULL;
++	unsigned n = bb_box_list_live_pids(box_dir, &pids, &pgids);
++	unsigned i;
++	if (json) {
++		fputs("{\"schema\":1,\"pids\":[", stdout);
++		for (i = 0; i < n; i++) {
++			char cp[64], *comm;
++			size_t cl = 0;
++			snprintf(cp, sizeof(cp), "/proc/%ld/comm", (long)pids[i]);
++			comm = bb_box_read_file(cp, 256, &cl);
++			if (comm && cl > 0 && comm[cl - 1] == '\n') comm[cl - 1] = '\0';
++			if (i) putchar(',');
++			printf("{\"pid\":%ld,\"pgid\":%ld,\"comm\":", (long)pids[i], (long)pgids[i]);
++			bb_json_write_str(stdout, comm ? comm : "");
++			putchar('}');
++			free(comm);
++		}
++		fputs("]}\n", stdout);
++	} else {
++		for (i = 0; i < n; i++) {
++			char cp[64], *comm;
++			size_t cl = 0;
++			snprintf(cp, sizeof(cp), "/proc/%ld/comm", (long)pids[i]);
++			comm = bb_box_read_file(cp, 256, &cl);
++			if (comm && cl > 0 && comm[cl - 1] == '\n') comm[cl - 1] = '\0';
++			printf("%ld\tpgid=%ld\t%s\n", (long)pids[i], (long)pgids[i], comm ? comm : "");
++			free(comm);
++		}
++	}
++	free(pids);
++	free(pgids);
++	return 0;
++}
++
++static const bb_box_ops linux_ops = {
++	.platform_name   = "linux",
++	.backend_name    = "namespaces+cgroupv2",
++	.describe_host   = linux_describe_host,
++	.describe_pid    = linux_describe_pid,
++	.describe_box    = linux_describe_box,
++	.list_host_extra = linux_list_host_extra,
++	.create_box      = linux_create_box,
++	.update_box      = linux_update_box,
++	.exec_box        = linux_exec_box,
++	.run_ephemeral   = linux_run_ephemeral,
++	.stop_box        = linux_stop_box,
++	.destroy_box     = linux_destroy_box,
++	.ps_box          = linux_ps_box,
++};
++
++const bb_box_ops * FAST_FUNC bb_box_platform_ops(void)
++{
++	return &linux_ops;
++}
++
++#endif /* __linux__ */

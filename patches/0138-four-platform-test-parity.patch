@@ -1,0 +1,1963 @@
+Subject: [PATCH] four-platform test parity: darwin, linux, freebsd, windows
+
+Fixes found by running every suite on all four targets (scripts/test-matrix.sh).
+
+Correctness, every platform:
+  grep      the fast path resumed a rejected line at hit+1 and took its line
+            start from there: '^0$' "matched" the line "100" and printed "0".
+  re_ldfa   transition rows were only built for the start state, so any
+            pattern needing a second step gave up and fell back to regexec;
+            the closure stack could overflow (a node is pushed per edge).
+  xxd       -g0 divided by zero in the direct formatter.
+  vi        -H printed its stderr usage before the buffered feature list.
+  pscan     died of SIGPIPE probing a port that answered RST, before the
+            buffered report reached a pipe; the BSDs report that RST as
+            EPIPE/ECONNRESET, which now counts as closed (not a timeout).
+  tar       deferred-link records were built with printf("%c", '\0'),
+            which Windows cuts at the NUL: every such link got an empty
+            target. Built by hand now.
+  run       --pty clears IMAXBEL: FreeBSD rang the bell into the captured
+            output whenever the input queue filled.
+  snapshot  bin2hex() does not terminate; stack garbage made invalid JSON.
+  hush      a heredoc whose pipe() returned the redirect's own fd as the write
+            end lost its body.
+  catch     input at EOF (catch </dev/null, a script piping commands in) tore
+            the session down and lost output in flight; it now half-closes
+            (RT_EOF) and keeps relaying until the payload ends.
+
+Windows:
+  regex     pcre2posix defines REG_EXTENDED as 0 and compiles PCRE: every -E
+            was read as a BRE by grep's literal extractor ("7+" never matched)
+            and every BRE was compiled as PCRE. libbb/win32_regex.c translates
+            POSIX BRE/ERE (with the GNU escapes) to PCRE; REG_EXTENDED gets a
+            bit of its own.
+  hush      $(...) lost $0/$1.. and $$/$! (state passed to the child shell).
+  run       group_cpu_ms through a Job object, so idle detection sees children.
+  procinfo  --tree walks one process snapshot (5.8 s -> 0.25 s).
+  date      %s %k %l %P are expanded before strftime (the CRT has none).
+  spawn     walks PATH itself, so a "#!" script earlier in PATH wins over
+            an .exe later, and runs it through its interpreter.
+  hush      "X=2 cmd" passed the command word as an environment entry
+            (argv_expanded already skips the assignments): every
+            assignment prefix failed with EINVAL. The child now gets the
+            process environment with the assignments on top.
+  hush      takes ash's agent options (--format --timeout --max-bytes
+            --capture-limit --timestamps --pty* --brief) where it is sh.
+  env       -u VAR unsets on Windows (putenv("VAR") is ignored there).
+  envdir    remembers the cwd by path on Windows (open(".") fails).
+  ash       the watchdog child drops its inherited fds before the shell
+            goes on: a short "sh -c" under run --pty could exit while the
+            watchdog still held the pty, and FreeBSD revokes the terminal
+            of an exiting session leader then, discarding unread output.
+  run       the missing-command check agrees with the spawner: applet
+            names (sh for C:/msys64/usr/bin/sh), .exe, ';' in PATH.
+  links     readlink reads the reparse point (it returned the resolved
+            path, and failed on links busybox made); lstat describes the
+            link itself, dangling or not; symlink stores '\\' separators
+            and judges "directory" from the link's directory; realpath
+            resolves links; ln -r copes with drive letters and '\\'.
+
+FreeBSD:
+  sniff     BPF capture (cloning /dev/bpf); Linux names the missing privilege.
+  xconnect  wildcard listeners are dual-stack (IPV6_V6ONLY defaults to 1).
+  xsendto   EISCONN -> send() fallback, as on Darwin (tftpd).
+  ip        a full 0.0.0.0 netmask is the default route.
+  dial      posix_openpt: there is no /dev/ptmx.
+  run       group_cpu_ms counts reaped children; idle_wait names sockets.
+
+Linux and FreeBSD:
+  procinfo, run  a connected unix socket names its peer's path (sock_diag on
+            Linux, kinfo_file on FreeBSD), as Darwin always did.
+
+diff --git a/archival/libarchive/unsafe_symlink_target.c b/archival/libarchive/unsafe_symlink_target.c
+index c30d548..5a694de 100644
+--- a/archival/libarchive/unsafe_symlink_target.c
++++ b/archival/libarchive/unsafe_symlink_target.c
+@@ -14,9 +14,15 @@ void FAST_FUNC create_or_remember_link(llist_t **link_placeholders,
+ 		int hard_link)
+ {
+ 	if ((hard_link & 1) || target[0] == '/' || strstr(target, "..")) {
+-		llist_add_to_end(link_placeholders,
+-			xasprintf("%c%s%c%s", (char)(hard_link | 0x40), linkname, '\0', target)
+-		);
++		/* flag, linkname, NUL, target. Built by hand: printf-ing an
++		 * embedded NUL with %c is not portable (on Windows the record was
++		 * cut at it and every deferred link got an empty target) */
++		size_t ll = strlen(linkname), tl = strlen(target);
++		char *rec = xmalloc(ll + tl + 3);
++		rec[0] = (char)(hard_link | 0x40);
++		memcpy(rec + 1, linkname, ll + 1);
++		memcpy(rec + 2 + ll, target, tl + 1);
++		llist_add_to_end(link_placeholders, rec);
+ 		return;
+ 	}
+ 	if (symlink(target, linkname) != 0) {
+diff --git a/coreutils/date.c b/coreutils/date.c
+index 9acdf6e..6c750e3 100644
+--- a/coreutils/date.c
++++ b/coreutils/date.c
+@@ -783,6 +783,39 @@ int date_main(int argc UNUSED_PARAM, char **argv)
+ 	}
+ #endif
+ 
++#ifdef _WIN32
++	{
++		/* The Windows CRT strftime has none of these GNU specifiers (it
++		 * prints nothing for %s): expand them here from the real values.
++		 * %s in particular needs the time_t, which a struct tm alone
++		 * cannot give back without knowing whether it is local or UTC. */
++		char *p = fmt_dt2str;
++		while ((p = strchr(p, '%')) != NULL) {
++			char rep[24];
++			int m = p - fmt_dt2str;
++
++			if (p[1] == '%') {
++				p += 2;
++				continue;
++			}
++			if (p[1] == 's')
++				sprintf(rep, "%lld", (long long)ts.tv_sec);
++			else if (p[1] == 'k')
++				sprintf(rep, "%2d", tm_time.tm_hour);
++			else if (p[1] == 'l')
++				sprintf(rep, "%2d", (tm_time.tm_hour + 11) % 12 + 1);
++			else if (p[1] == 'P')
++				strcpy(rep, tm_time.tm_hour < 12 ? "am" : "pm");
++			else {
++				p++;
++				continue;
++			}
++			/* copy, never write: fmt_dt2str may be a string literal */
++			fmt_dt2str = xasprintf("%.*s%s%s", m, fmt_dt2str, rep, p + 2);
++			p = fmt_dt2str + m + strlen(rep);
++		}
++	}
++#endif
+ #define date_buf bb_common_bufsiz1
+ 	setup_common_bufsiz();
+ 	if (*fmt_dt2str == '\0') {
+diff --git a/coreutils/env.c b/coreutils/env.c
+index 66f428a..6fad6e0 100644
+--- a/coreutils/env.c
++++ b/coreutils/env.c
+@@ -120,6 +120,13 @@ int env_main(int argc UNUSED_PARAM, char **argv)
+ 		/*unsetenv(var);*/
+ 		/* This does, but uses somewhan undocumented feature that
+ 		 * putenv("name_without_equal_sign") unsets the variable: */
++#ifdef _WIN32
++		/* the CRT's putenv ignores a bare NAME: it unsets only "NAME=" */
++		if (!strchr(var, '=')) {
++			unsetenv(var);
++			continue;
++		}
++#endif
+ 		putenv(var);
+ 	}
+ 
+diff --git a/coreutils/ln.c b/coreutils/ln.c
+index 2e8d73f..f29ef57 100644
+--- a/coreutils/ln.c
++++ b/coreutils/ln.c
+@@ -53,6 +53,13 @@
+ 
+ /* Collapse "//", "." and ".." in an absolute path, lexically.  Symlinks are
+  * not resolved: -r works for dangling targets too. */
++#ifdef _WIN32
++/* "C:/x", "C:\\x", "\\x" are absolute too */
++# define LN_IS_ABS(p) ((p)[0] == '/' || (p)[0] == '\\' || ((p)[0] && (p)[1] == ':'))
++#else
++# define LN_IS_ABS(p) ((p)[0] == '/')
++#endif
++
+ static char *normalize_abs(const char *path)
+ {
+ 	char *copy = xstrdup(path);
+@@ -61,6 +68,14 @@ static char *normalize_abs(const char *path)
+ 	char *p, *out;
+ 	size_t len;
+ 
++#ifdef _WIN32
++	/* realpath() answers "C:\\a\\b", getcwd() joins with '/': one spelling,
++	 * or the two sides share no components (the drive stays as one) */
++	for (p = copy; *p; p++)
++		if (*p == '\\')
++			*p = '/';
++#endif
++
+ 	for (p = strtok(copy, "/"); p; p = strtok(NULL, "/")) {
+ 		if (strcmp(p, ".") == 0)
+ 			continue;
+@@ -97,8 +112,8 @@ static char *normalize_abs(const char *path)
+ static char *relative_to(const char *target, const char *linkpath)
+ {
+ 	char *cwd = xrealloc_getcwd_or_warn(NULL);
+-	char *t = (target[0] == '/') ? xstrdup(target) : concat_path_file(cwd, target);
+-	char *l = (linkpath[0] == '/') ? xstrdup(linkpath) : concat_path_file(cwd, linkpath);
++	char *t = LN_IS_ABS(target) ? xstrdup(target) : concat_path_file(cwd, target);
++	char *l = LN_IS_ABS(linkpath) ? xstrdup(linkpath) : concat_path_file(cwd, linkpath);
+ 	char *ldir = xstrdup(l);
+ 	char *slash, *real, *tres, *lres, *tcopy, *lcopy, *p, *out;
+ 	char *tc[256], *lc[256];
+diff --git a/coreutils/run.c b/coreutils/run.c
+index b31db9c..36ddc08 100644
+--- a/coreutils/run.c
++++ b/coreutils/run.c
+@@ -121,6 +121,7 @@
+ # include <sys/user.h>
+ #elif defined(_WIN32)
+ # include <spawn.h>
++# include <windows.h>
+ #elif defined(__linux__)
+ # include <sys/syscall.h>
+ # include <sys/prctl.h>
+@@ -1478,6 +1479,12 @@ static void pty_apply_termios(int fd)
+ 		tio.c_oflag &= ~(ONLCR | OCRNL);
+ 		tio.c_lflag &= ~(ECHO | ECHONL);
+ 	}
++#ifdef IMAXBEL
++	/* With the input queue full (we feed faster than the guest reads),
++	 * IMAXBEL rings the bell into the OUTPUT: FreeBSD sets it by default,
++	 * and the captured stdout began with stray BELs */
++	tio.c_iflag &= ~IMAXBEL;
++#endif
+ 	tio.c_cc[VMIN] = 1;
+ 	tio.c_cc[VTIME] = 0;
+ 	tcsetattr(fd, TCSANOW, &tio);
+@@ -1668,7 +1675,18 @@ static long long group_cpu_ms(pid_t pgid)
+ 			return -1;
+ 		}
+ 		n = (unsigned)(sz / sizeof(*kp));
+-		for (i = 0; i < n; i++) total_us += (unsigned long long)kp[i].ki_runtime;
++		/* Own runtime plus reaped children's, as the Darwin (ri_child_*)
++		 * and Linux (cutime/cstime) paths count: a shell loop of short
++		 * commands spends its CPU in children that are gone by the next
++		 * sample, and looked idle without it. */
++		for (i = 0; i < n; i++) {
++			const struct rusage *ch = &kp[i].ki_rusage_ch;
++			total_us += (unsigned long long)kp[i].ki_runtime
++				+ (unsigned long long)ch->ru_utime.tv_sec * 1000000ULL
++				+ (unsigned long long)ch->ru_utime.tv_usec
++				+ (unsigned long long)ch->ru_stime.tv_sec * 1000000ULL
++				+ (unsigned long long)ch->ru_stime.tv_usec;
++		}
+ 		free(kp);
+ 		return (long long)(total_us / 1000ULL);
+ 	}
+@@ -1720,6 +1738,40 @@ static long long group_cpu_ms(pid_t pgid)
+ 	if (!seen)
+ 		return -1;
+ 	return (long long)(ticks * 1000ULL / (unsigned long long)hz);
++#elif defined(_WIN32)
++	/* No process groups and no per-process record of exited children:
++	 * put the guest in a Job object on the first sample. Processes it
++	 * starts afterwards join the job, and the job's accounting keeps the
++	 * CPU of members that have exited, which is what the other platforms
++	 * count (reaped children included). Earlier CPU is the baseline. */
++	static HANDLE job;
++	static pid_t job_pid;
++	JOBOBJECT_BASIC_ACCOUNTING_INFORMATION ai;
++
++	if (job_pid != pgid) {
++		HANDLE ph;
++
++		if (job)
++			CloseHandle(job);
++		job_pid = pgid;
++		job = CreateJobObjectA(NULL, NULL);
++		if (!job)
++			return -1;
++		ph = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, (DWORD)pgid);
++		if (!ph || !AssignProcessToJobObject(job, ph)) {
++			if (ph)
++				CloseHandle(ph);
++			CloseHandle(job);
++			job = NULL;
++			return -1;
++		}
++		CloseHandle(ph);
++	}
++	if (!job || !QueryInformationJobObject(job, JobObjectBasicAccountingInformation,
++			&ai, sizeof(ai), NULL))
++		return -1;
++	/* 100 ns units -> ms */
++	return (long long)((ai.TotalUserTime.QuadPart + ai.TotalKernelTime.QuadPart) / 10000);
+ #else
+ 	(void)pgid;
+ 	return -1;
+@@ -1762,7 +1814,8 @@ static int linux_resolve_sock_inode(unsigned long ino, char *out, size_t cap)
+ 					snprintf(out, cap, "unix:%s", path);
+ 					return 1;
+ 				}
+-				return 0;
++				/* an unnamed (connected client) socket: name its peer */
++				return bb_unix_peer_name(ino, out, cap);
+ 			}
+ 		}
+ 		fclose(fp);
+@@ -1957,6 +2010,89 @@ static void snapshot_pgid_wait(pid_t pgid, char *wait_buf, size_t wcap, int *chi
+ 		if (children_out)
+ 			*children_out = cnt;
+ 	}
++#elif defined(__FreeBSD__)
++	{
++		int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PGRP, (int)pgid };
++		size_t len = 0;
++		struct kinfo_proc *kp;
++		int cnt, i;
++
++		if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0 || len == 0)
++			return;
++		len += len / 4;  /* the group may grow between the two calls */
++		kp = xmalloc(len);
++		if (sysctl(mib, 4, kp, &len, NULL, 0) != 0) {
++			free(kp);
++			return;
++		}
++		cnt = (int)(len / sizeof(*kp));
++		if (children_out)
++			*children_out = cnt;
++		for (i = 0; i < cnt && i < 32 && ep_count < 2; i++) {
++			int fmib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_FILEDESC, (int)kp[i].ki_pid };
++			size_t flen = 0;
++			char *fb, *fp, *fe;
++
++			if (sysctl(fmib, 4, NULL, &flen, NULL, 0) != 0 || flen == 0)
++				continue;
++			flen += flen / 4;
++			fb = xmalloc(flen);
++			if (sysctl(fmib, 4, fb, &flen, NULL, 0) != 0) {
++				free(fb);
++				continue;
++			}
++			for (fp = fb, fe = fb + flen; fp < fe && ep_count < 2; ) {
++				struct kinfo_file *kf = (struct kinfo_file *)fp;
++				char ep[160];
++
++				if (kf->kf_structsize <= 0)
++					break;
++				fp += kf->kf_structsize;
++				if (kf->kf_type != KF_TYPE_SOCKET)
++					continue;
++				if (kf->kf_un.kf_sock.kf_sock_domain0 == AF_UNIX) {
++					/* the peer's name, else our own, as on Darwin */
++					const struct sockaddr_un *r = (const void *)&kf->kf_un.kf_sock.kf_sa_peer;
++					const struct sockaddr_un *l = (const void *)&kf->kf_un.kf_sock.kf_sa_local;
++					const char *pth = r->sun_path[0] ? r->sun_path : l->sun_path;
++					if (pth[0]) {
++						snprintf(ep, sizeof(ep), "unix:%.*s", (int)sizeof(r->sun_path), pth);
++						append_wait_ep(wait_buf, wcap, ep, &ep_count);
++					}
++				} else if (kf->kf_un.kf_sock.kf_sock_domain0 == AF_INET
++				        || kf->kf_un.kf_sock.kf_sock_domain0 == AF_INET6) {
++					const struct sockaddr_storage *ss = &kf->kf_un.kf_sock.kf_sa_peer;
++					const char *proto = kf->kf_un.kf_sock.kf_sock_protocol0 == IPPROTO_TCP ? "tcp"
++						: kf->kf_un.kf_sock.kf_sock_protocol0 == IPPROTO_UDP ? "udp" : "ip";
++					char ip[INET6_ADDRSTRLEN] = "";
++					unsigned port;
++					int k;
++
++					for (k = 0; k < 2; k++) {  /* the peer, else the local end */
++						if (ss->ss_family == AF_INET) {
++							const struct sockaddr_in *a4 = (const void *)ss;
++							port = ntohs(a4->sin_port);
++							inet_ntop(AF_INET, &a4->sin_addr, ip, sizeof(ip));
++						} else if (ss->ss_family == AF_INET6) {
++							const struct sockaddr_in6 *a6 = (const void *)ss;
++							port = ntohs(a6->sin6_port);
++							inet_ntop(AF_INET6, &a6->sin6_addr, ip, sizeof(ip));
++						} else
++							port = 0;
++						if (port && ip[0])
++							break;
++						ss = &kf->kf_un.kf_sock.kf_sa_local;
++					}
++					if (port && ip[0]) {
++						snprintf(ep, sizeof(ep), "%s:%s:%u", proto, ip, port);
++						append_wait_ep(wait_buf, wcap, ep, &ep_count);
++					}
++				}
++			}
++			free(fb);
++		}
++		free(kp);
++	}
+ #else
+ 	(void)pgid;
+ 	(void)ep_count;
+@@ -3105,19 +3241,59 @@ int run_main(int argc UNUSED_PARAM, char **argv)
+ 		const char *p2 = path ? path : "/usr/local/bin:/usr/bin:/bin";
+ 		int found = 0;
+ 
+-		if (strchr(argv[0], '/')) {
++#ifdef _WIN32
++		/* Agree with the spawner: "x" runs x.exe, PATH is ';'-separated,
++		 * and a name that is one of our applets (sh for /bin/sh or an
++		 * MSYS C:/msys64/usr/bin/sh) runs the applet when no file does */
++# define RUN_PATH_SEP ';'
++		{
++			const char *b1 = strrchr(argv[0], '/'), *b2 = strrchr(argv[0], '\\');
++			const char *base = b1 > b2 ? b1 + 1 : (b2 ? b2 + 1 : argv[0]);
++			char *nm = xstrdup(base);
++			size_t nl = strlen(nm);
++			if (nl > 4 && strcasecmp(nm + nl - 4, ".exe") == 0)
++				nm[nl - 4] = '\0';
++			found = find_applet_by_name(nm) >= 0;
++			free(nm);
++		}
++		if (!found && (strchr(argv[0], '\\') || (argv[0][0] && argv[0][1] == ':'))) {
++			struct stat st;
++			char *exe = xasprintf("%s.exe", argv[0]);
++			found = (stat(argv[0], &st) == 0 && S_ISREG(st.st_mode))
++				|| (stat(exe, &st) == 0 && S_ISREG(st.st_mode));
++			free(exe);
++			p2 = NULL;
++		}
++#else
++# define RUN_PATH_SEP ':'
++#endif
++		if (!found && strchr(argv[0], '/')) {
+ 			struct stat st;
+ 			found = (stat(argv[0], &st) == 0 && S_ISREG(st.st_mode));
++#ifdef _WIN32
++			if (!found) {
++				char *exe = xasprintf("%s.exe", argv[0]);
++				found = (stat(exe, &st) == 0 && S_ISREG(st.st_mode));
++				free(exe);
++			}
++#endif
+ 			p2 = NULL;
+ 		}
+ 		while (p2 && *p2 && !found) {
+-			const char *colon = strchr(p2, ':');
++			const char *colon = strchr(p2, RUN_PATH_SEP);
+ 			size_t len = colon ? (size_t)(colon - p2) : strlen(p2);
+ 			char *cand = len ? xasprintf("%.*s/%s", (int)len, p2, argv[0])
+ 					: xasprintf("./%s", argv[0]);
+ 			struct stat st;
+ 
+ 			found = (stat(cand, &st) == 0 && S_ISREG(st.st_mode));
++#ifdef _WIN32
++			if (!found) {
++				char *exe = xasprintf("%s.exe", cand);
++				found = (stat(exe, &st) == 0 && S_ISREG(st.st_mode));
++				free(exe);
++			}
++#endif
+ 			free(cand);
+ 			p2 = colon ? colon + 1 : NULL;
+ 		}
+@@ -3598,6 +3774,33 @@ int run_main(int argc UNUSED_PARAM, char **argv)
+ 			unlink(opt_ctl_sock);
+ 		if (feed_from > 0)
+ 			close(feed_from);
++#ifdef _WIN32
++		if (!child_reaped && m.child_exit_ms < 0) {
++			/* A pipe read that blocks until EOF keeps the loop from
++			 * seeing the exit (a grandchild held the pipe): Windows
++			 * remembers when the process ended, so ask it. */
++			HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
++			if (h) {
++				FILETIME fc, fe, fk, fu, fn;
++				if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0
++				 && GetProcessTimes(h, &fc, &fe, &fk, &fu)) {
++					ULARGE_INTEGER ue, un;
++					GetSystemTimeAsFileTime(&fn);
++					ue.LowPart = fe.dwLowDateTime;
++					ue.HighPart = fe.dwHighDateTime;
++					un.LowPart = fn.dwLowDateTime;
++					un.HighPart = fn.dwHighDateTime;
++					if (un.QuadPart >= ue.QuadPart) {
++						long ago = (long)((un.QuadPart - ue.QuadPart) / 10000);
++						long el = (long)(now_ms() - started);
++						if (ago <= el)
++							m.child_exit_ms = el - ago;
++					}
++				}
++				CloseHandle(h);
++			}
++		}
++#endif
+ 		if (!child_reaped) {
+ 			/* If the guest was signalled to death, make sure the whole group
+ 			 * goes; otherwise just wait for it to be reapable. */
+diff --git a/coreutils/yes.c b/coreutils/yes.c
+index e04ad3a..815e0f4 100644
+--- a/coreutils/yes.c
++++ b/coreutils/yes.c
+@@ -48,7 +48,10 @@ int yes_main(int argc UNUSED_PARAM, char **argv)
+ 				break;
+ 			putchar(' ');
+ 		}
+-	} while (putchar('\n') != EOF);
++	/* ferror too: the Windows CRT keeps accepting characters into the
++	 * buffer after a flush failed on a closed pipe, and there is no
++	 * SIGPIPE there, so "yes | head" would never end */
++	} while (putchar('\n') != EOF && !ferror(stdout));
+ 
+ 	bb_perror_nomsg_and_die();
+ }
+diff --git a/editors/vi.c b/editors/vi.c
+index 3dc4406..e7dbe18 100644
+--- a/editors/vi.c
++++ b/editors/vi.c
+@@ -4989,8 +4989,12 @@ int vi_main(int argc, char **argv)
+ #endif
+ 	if (opts & OPT_R)
+ 		SET_READONLY_MODE(readonly_mode);
+-	if (opts & OPT_H)
++	if (opts & OPT_H) {
+ 		show_help();
++		/* the list is on buffered stdout, the usage that follows on stderr:
++		 * through a pipe the usage arrived first */
++		fflush_all();
++	}
+ 	if (opts & (OPT_H | OPT_h)) {
+ 		bb_show_usage();
+ 		return 1;
+diff --git a/findutils/grep.c b/findutils/grep.c
+index 68b07c7..e80a26a 100644
+--- a/findutils/grep.c
++++ b/findutils/grep.c
+@@ -1126,7 +1126,12 @@ static int grep_fast_block(struct grep_w *w, const char *path, char *blk, size_t
+ 		llen = (size_t)(line_end - line_start);
+ 
+ 		if (!gf.pure && !grep_fast_verify(w, line_start, llen)) {
+-			pos = (size_t)(hit - blk) + 1;   /* next hit may be on this line */
++			/* The verdict is for the whole line, so skip all of it. Resuming
++			 * at hit+1 made the next scan take its line start from there:
++			 * '^0$' then "matched" the tail of the line "100" and printed
++			 * "0". */
++			pos = (size_t)(line_end - blk) + 1;
++			nl++;
+ 			continue;
+ 		}
+ 
+diff --git a/include/libbb.h b/include/libbb.h
+index 650471f..1bbc04e 100644
+--- a/include/libbb.h
++++ b/include/libbb.h
+@@ -904,6 +904,10 @@ enum {
+  * This is useful if you plan to bind to resulting local lsa.
+  */
+ int xsocket_type(len_and_sockaddr **lsap, int af, int sock_type) FAST_FUNC;
++#ifdef __linux__
++/* "unix:NAME" for the other end of unix socket inode INO; 0 if unknown */
++int bb_unix_peer_name(unsigned long ino, char *out, size_t cap) FAST_FUNC;
++#endif
+ int xsocket_stream(len_and_sockaddr **lsap) FAST_FUNC;
+ /* Create server socket bound to bindaddr:port. bindaddr can be NULL,
+  * numeric IP ("N.N.N.N") or numeric IPv6 address,
+diff --git a/libbb/Kbuild.src b/libbb/Kbuild.src
+index cc4e10e..4e11a72 100644
+--- a/libbb/Kbuild.src
++++ b/libbb/Kbuild.src
+@@ -24,6 +24,8 @@ lib-y += mntent.o
+ lib-y += darwin_lazy.o
+ /* Win32 only: empty translation unit elsewhere (see win32_compat.c) */
+ lib-y += win32_compat.o
++/* Win32 only: POSIX regcomp over pcre2posix (see win32_regex.c) */
++lib-y += win32_regex.o
+ lib-y += fuse_detect.o
+ #lib-y += bb_strtod.o
+ lib-y += bb_strtonum.o
+diff --git a/libbb/re_ldfa.c b/libbb/re_ldfa.c
+index c175dcb..aab82c5 100644
+--- a/libbb/re_ldfa.c
++++ b/libbb/re_ldfa.c
+@@ -722,7 +722,9 @@ void bb_ldfa_free(struct bb_ldfa *d)
+ /* ------------------------------------------------------------ the automaton */
+ static void set_add_closure(const struct bb_ldfa *d, unsigned char *mask, int node)
+ {
+-	int stack[LDFA_MAX_NFA];
++	/* a node is pushed once per incoming epsilon edge (at most two per
++	 * node), before it is marked: the stack must hold every edge */
++	int stack[2 * LDFA_MAX_NFA + 1];
+ 	int top = 0;
+ 
+ 	if (node < 0)
+@@ -844,7 +846,14 @@ int bb_ldfa_match(struct bb_ldfa *d, const char *line, size_t len)
+ 		return -1;
+ 	}
+ 	for (i = 0; i < (int)len; i++) {
+-		int nxt = d->trans[cur][(unsigned char)line[i]];
++		int nxt;
++		/* rows are built lazily, for every state reached, not just the
++		 * start: otherwise any second step read -1 and gave up */
++		if (!(d->accepting[cur] & 2) && !dfa_row(d, cur)) {
++			d->exhausted = 1;
++			return -1;
++		}
++		nxt = d->trans[cur][(unsigned char)line[i]];
+ 		if (nxt < 0) {
+ 			d->exhausted = 1;
+ 			return -1;
+diff --git a/libbb/win32_compat.c b/libbb/win32_compat.c
+index 45c8d17..723bec8 100644
+--- a/libbb/win32_compat.c
++++ b/libbb/win32_compat.c
+@@ -222,79 +222,169 @@ int bb_win32_pipe(int fds[2])
+ 	return _pipe(fds, 65536, _O_BINARY | _O_NOINHERIT);
+ }
+ 
+-int bb_win32_dup2(int oldfd, int newfd)
++/* A symlink's own contents. REPARSE_DATA_BUFFER lives in the DDK headers,
++ * so the two layouts used here are spelled out. */
++struct bb_reparse {
++	ULONG tag;
++	USHORT data_len;
++	USHORT reserved;
++	USHORT subst_off, subst_len, print_off, print_len;
++	union {
++		struct { ULONG flags; WCHAR path[1]; } sym;   /* IO_REPARSE_TAG_SYMLINK */
++		struct { WCHAR path[1]; } mnt;                /* IO_REPARSE_TAG_MOUNT_POINT */
++	} u;
++};
++#ifndef FSCTL_GET_REPARSE_POINT
++# define FSCTL_GET_REPARSE_POINT 0x000900A8
++#endif
++
++/* Read the link at PATH into OUT (not NUL terminated, '/' separators).
++ * Returns its length, or -1 with errno (EINVAL: not a symlink). */
++static ssize_t win32_read_link(const char *path, char *out, size_t cap)
+ {
+-	/* MSVCRT _dup2 returns 0 on success; POSIX dup2 returns newfd. */
+-	return (_dup2(oldfd, newfd) == 0) ? newfd : -1;
++	union { struct bb_reparse r; char raw[16 * 1024]; } b;
++	DWORD got = 0;
++	const WCHAR *w;
++	int wlen, n;
++	char tmp[PATH_MAX * 2];
++	HANDLE h = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++		NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
++
++	if (h == INVALID_HANDLE_VALUE) {
++		errno = winerr_to_errno(GetLastError());
++		return -1;
++	}
++	if (!DeviceIoControl(h, FSCTL_GET_REPARSE_POINT, NULL, 0, &b, sizeof(b), &got, NULL)) {
++		DWORD e = GetLastError();
++		CloseHandle(h);
++		errno = (e == ERROR_NOT_A_REPARSE_POINT) ? EINVAL : winerr_to_errno(e);
++		return -1;
++	}
++	CloseHandle(h);
++	if (b.r.tag == IO_REPARSE_TAG_SYMLINK)
++		w = b.r.u.sym.path;
++	else if (b.r.tag == IO_REPARSE_TAG_MOUNT_POINT)
++		w = b.r.u.mnt.path;
++	else {
++		errno = EINVAL;
++		return -1;
++	}
++	/* the print name is what was asked for; the substitute name is the
++	 * NT spelling ("\\??\\C:\\x") */
++	if (b.r.print_len) {
++		w = (const WCHAR *)((const char *)w + b.r.print_off);
++		wlen = b.r.print_len / sizeof(WCHAR);
++	} else {
++		w = (const WCHAR *)((const char *)w + b.r.subst_off);
++		wlen = b.r.subst_len / sizeof(WCHAR);
++		if (wlen >= 4 && w[0] == '\\' && w[1] == '?' && w[2] == '?' && w[3] == '\\') {
++			w += 4;
++			wlen -= 4;
++		}
++	}
++	n = WideCharToMultiByte(CP_ACP, 0, w, wlen, tmp, sizeof(tmp), NULL, NULL);
++	if (n <= 0) {
++		errno = EINVAL;
++		return -1;
++	}
++	{
++		int i;
++		for (i = 0; i < n; i++)
++			if (tmp[i] == '\\')
++				tmp[i] = '/';
++	}
++	if ((size_t)n > cap)
++		n = (int)cap;
++	memcpy(out, tmp, (size_t)n);
++	return n;
++}
++
++static time_t win32_ft_to_time(const FILETIME *ft)
++{
++	ULONGLONG t = ((ULONGLONG)ft->dwHighDateTime << 32) | ft->dwLowDateTime;
++	return (time_t)(t / 10000000ULL - 11644473600ULL);
+ }
+ 
+ int lstat(const char *path, struct stat *st)
+ {
+-	DWORD attr;
+-	if (stat(path, st) != 0)
+-		return -1;
+-	attr = GetFileAttributesA(path);
++	DWORD attr = GetFileAttributesA(path);
++
+ 	if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+-		/* Mark symlinks cleanly if caller checks S_ISLNK */
+-		WIN32_FIND_DATAA fd;
+-		HANDLE h = FindFirstFileA(path, &fd);
+-		if (h != INVALID_HANDLE_VALUE) {
+-			FindClose(h);
+-			if (fd.dwReserved0 == IO_REPARSE_TAG_SYMLINK ||
+-			    fd.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT) {
+-				st->st_mode = (st->st_mode & ~S_IFMT) | S_IFLNK;
++		char tgt[PATH_MAX];
++		ssize_t n = win32_read_link(path, tgt, sizeof(tgt));
++		if (n >= 0) {
++			/* the link itself, as POSIX lstat: stat() would follow it
++			 * (and fail outright when the target is missing) */
++			WIN32_FILE_ATTRIBUTE_DATA fa;
++			struct stat t;
++			memset(st, 0, sizeof(*st));
++			if (stat(path, &t) == 0) {
++				st->st_dev = t.st_dev;
++				st->st_uid = t.st_uid;
++				st->st_gid = t.st_gid;
++			}
++			st->st_mode = S_IFLNK | 0777;
++			st->st_nlink = 1;
++			st->st_size = n;
++			if (GetFileAttributesExA(path, GetFileExInfoStandard, &fa)) {
++				st->st_mtime = win32_ft_to_time(&fa.ftLastWriteTime);
++				st->st_atime = win32_ft_to_time(&fa.ftLastAccessTime);
++				st->st_ctime = win32_ft_to_time(&fa.ftCreationTime);
+ 			}
++			return 0;
+ 		}
+ 	}
+-	return 0;
++	return stat(path, st);
+ }
+ 
+ ssize_t readlink(const char *path, char *buf, size_t bufsiz)
+ {
+-	HANDLE h;
+-	DWORD len;
+-	char tmp[PATH_MAX];
+-	const char *p;
+-
+-	h = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+-		NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+-	if (h == INVALID_HANDLE_VALUE) {
+-		errno = winerr_to_errno(GetLastError());
+-		return -1;
+-	}
+-	len = GetFinalPathNameByHandleA(h, tmp, sizeof(tmp) - 1, FILE_NAME_NORMALIZED);
+-	CloseHandle(h);
+-	if (len == 0 || len >= sizeof(tmp)) {
+-		errno = EINVAL;
+-		return -1;
+-	}
+-	tmp[len] = '\0';
+-	p = tmp;
+-	if (strncmp(p, "\\\\?\\UNC\\", 8) == 0) {
+-		p += 6; /* leaves \\server\share */
+-		len = (DWORD)strlen(p);
+-	} else if (strncmp(p, "\\\\?\\", 4) == 0) {
+-		p += 4;
+-		len -= 4;
+-	}
+-	if (len > bufsiz)
+-		len = (DWORD)bufsiz;
+-	memcpy(buf, p, len);
+-	return (ssize_t)len;
++	return win32_read_link(path, buf, bufsiz);
+ }
+ 
+ int symlink(const char *target, const char *linkpath)
+ {
+ 	DWORD flags = 0;
+-	DWORD attr = GetFileAttributesA(target);
++	DWORD attr;
++	char *t = strdup(target), *q;
++	int is_abs = target[0] == '/' || target[0] == '\\' || (target[0] && target[1] == ':');
++	BOOL ok;
++
++	if (!t) {
++		errno = ENOMEM;
++		return -1;
++	}
++
++	/* Windows resolves a relative link target with '\\' only */
++	for (q = t; *q; q++)
++		if (*q == '/')
++			*q = '\\';
++	/* a directory link needs the flag; a relative target is relative to
++	 * the link's directory, not to ours */
++	if (is_abs) {
++		attr = GetFileAttributesA(t);
++	} else {
++		const char *s1 = strrchr(linkpath, '/'), *s2 = strrchr(linkpath, '\\');
++		const char *sl = s1 > s2 ? s1 : s2;
++		size_t dl = sl ? (size_t)(sl + 1 - linkpath) : 0;
++		char *full = malloc(dl + strlen(t) + 1);
++		if (full) {
++			memcpy(full, linkpath, dl);
++			strcpy(full + dl, t);
++			attr = GetFileAttributesA(full);
++			free(full);
++		} else
++			attr = INVALID_FILE_ATTRIBUTES;
++	}
+ 	if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY))
+ 		flags |= SYMBOLIC_LINK_FLAG_DIRECTORY;
+ #ifndef SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
+ # define SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE 0x2
+ #endif
+-	if (CreateSymbolicLinkA(linkpath, target, flags | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE))
+-		return 0;
+-	if (CreateSymbolicLinkA(linkpath, target, flags))
++	ok = CreateSymbolicLinkA(linkpath, t, flags | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)
++	  || CreateSymbolicLinkA(linkpath, t, flags);
++	free(t);
++	if (ok)
+ 		return 0;
+ 	errno = winerr_to_errno(GetLastError());
+ 	return -1;
+@@ -322,7 +412,31 @@ char *realpath(const char *path, char *resolved_path)
+ 		errno = winerr_to_errno(GetLastError());
+ 		return NULL;
+ 	}
+-	n = GetFullPathNameA(path, sizeof(tmp), tmp, NULL);
++	/* POSIX realpath resolves symlinks: ask for the final path of the
++	 * opened file (readlink -f, ln -r and cd -P depend on it); a path we
++	 * cannot open keeps the lexical answer */
++	n = 0;
++	{
++		HANDLE h = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++			NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
++		if (h != INVALID_HANDLE_VALUE) {
++			n = GetFinalPathNameByHandleA(h, tmp, sizeof(tmp), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
++			CloseHandle(h);
++			if (n >= sizeof(tmp))
++				n = 0;
++			if (n && strncmp(tmp, "\\\\?\\UNC\\", 8) == 0) {
++				/* \\?\UNC\server\share -> \\server\share */
++				memmove(tmp + 1, tmp + 7, n - 7 + 1);
++				tmp[0] = '\\';
++				n -= 6;
++			} else if (n && strncmp(tmp, "\\\\?\\", 4) == 0) {
++				memmove(tmp, tmp + 4, n - 4 + 1);
++				n -= 4;
++			}
++		}
++	}
++	if (n == 0)
++		n = GetFullPathNameA(path, sizeof(tmp), tmp, NULL);
+ 	if (n == 0 || n >= sizeof(tmp)) {
+ 		errno = ENAMETOOLONG;
+ 		return NULL;
+@@ -2524,9 +2638,124 @@ static const char *win32_base_name(const char *p)
+ 	return s ? s + 1 : p;
+ }
+ 
++/* PATH lookup as a POSIX shell does it, so that a "#!" script earlier in
++ * PATH wins over an .exe later (CreateProcess finds only .exe files, and
++ * searches the system directories first). A bare name tries, per PATH
++ * entry, NAME.exe then a NAME that starts with "#!"; a name with a
++ * directory is tried as given, then with .exe. */
++static int win32_is_script(const char *path)
++{
++	char b[2];
++	int fd = open(path, O_RDONLY | _O_BINARY);
++	int r = 0;
++	if (fd >= 0) {
++		r = read(fd, b, 2) == 2 && b[0] == '#' && b[1] == '!';
++		close(fd);
++	}
++	return r;
++}
++
++static int win32_is_file(const char *path)
++{
++	DWORD a = GetFileAttributesA(path);
++	return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
++}
++
++static int win32_find_program(const char *name, char *out, size_t cap)
++{
++	const char *path, *p;
++	size_t nl = strlen(name);
++
++	if (!nl || nl + 5 >= cap)
++		return 0;
++	if (strchr(name, '/') || strchr(name, '\\') || name[1] == ':') {
++		if (win32_is_file(name)) {
++			strcpy(out, name);
++			return 1;
++		}
++		snprintf(out, cap, "%s.exe", name);
++		return win32_is_file(out);
++	}
++	path = getenv("PATH");
++	for (p = path; p && *p; ) {
++		const char *e = strchr(p, ';');
++		size_t dl = e ? (size_t)(e - p) : strlen(p);
++		if (dl && dl + nl + 6 < cap) {
++			int sep = p[dl - 1] == '/' || p[dl - 1] == '\\';
++			snprintf(out, cap, "%.*s%s%s.exe", (int)dl, p, sep ? "" : "\\", name);
++			if (win32_is_file(out))
++				return 1;
++			out[strlen(out) - 4] = '\0';
++			if (win32_is_file(out) && win32_is_script(out))
++				return 1;
++		}
++		p = e ? e + 1 : NULL;
++	}
++	return 0;
++}
++
++/* argv for running the "#!" script at PATH: interpreter, its one optional
++ * argument, the script, then the caller's arguments. An absolute POSIX
++ * interpreter that does not exist here (/usr/bin/python3) is looked up by
++ * its basename; /bin/sh and friends are caught by the spawner's self-exec. */
++static char **win32_shebang_argv(const char *path, char *const argv[])
++{
++	char line[256], *q, *interp, *arg = NULL, **nav;
++	int fd = open(path, O_RDONLY | _O_BINARY);
++	int n, argc = 0, i = 0;
++
++	if (fd < 0)
++		return NULL;
++	n = read(fd, line, sizeof(line) - 1);
++	close(fd);
++	if (n < 3 || line[0] != '#' || line[1] != '!')
++		return NULL;
++	line[n] = '\0';
++	q = strpbrk(line, "\r\n");
++	if (q)
++		*q = '\0';
++	interp = line + 2;
++	while (*interp == ' ' || *interp == '\t')
++		interp++;
++	if (!*interp)
++		return NULL;
++	for (q = interp; *q && *q != ' ' && *q != '\t'; q++)
++		continue;
++	if (*q) {
++		*q++ = '\0';
++		while (*q == ' ' || *q == '\t')
++			q++;
++		for (arg = q + strlen(q); arg > q && (arg[-1] == ' ' || arg[-1] == '\t'); arg--)
++			arg[-1] = '\0';
++		arg = *q ? q : NULL;
++	}
++	if (interp[0] == '/' && !win32_is_file(interp)) {
++		const char *bn = win32_base_name(interp);
++		if (strcmp(interp, "/bin/sh") != 0 && strcmp(interp, "/usr/bin/sh") != 0
++		 && strcmp(interp, "/bin/bash") != 0 && strcmp(interp, "/bin/ash") != 0)
++			interp = (char *)bn;
++	}
++	while (argv && argv[argc])
++		argc++;
++	nav = (char **)malloc((argc + 4) * sizeof(nav[0]));
++	if (!nav)
++		return NULL;
++	nav[i++] = strdup(interp);
++	if (arg)
++		nav[i++] = strdup(arg);
++	nav[i++] = strdup(path);
++	for (n = 1; n < argc; n++)
++		nav[i++] = strdup(argv[n]);
++	nav[i] = NULL;
++	return nav;
++}
++
++static int win32_spawn_depth;
++
+ int bb_win32_spawn_argv(const char *prog, char *const argv[], char *const envp[],
+ 	int stdin_fd, int stdout_fd, int stderr_fd, int wait_exit, pid_t *out_pid)
+ {
++	char found_buf[PATH_MAX];
+ 	STARTUPINFOA si;
+ 	PROCESS_INFORMATION pi;
+ 	char *cmdline, *envblk;
+@@ -2544,6 +2773,25 @@ int bb_win32_spawn_argv(const char *prog, char *const argv[], char *const envp[]
+ 		|| strcasecmp(base, "busybox") == 0
+ 		|| strcasecmp(base, "busybox.exe") == 0);
+ 
++	if (!force_self && win32_spawn_depth < 4) {
++		const char *name = prog ? prog : (argv ? argv[0] : NULL);
++		if (name && win32_find_program(name, found_buf, sizeof(found_buf))) {
++			char **nav = win32_is_script(found_buf) ? win32_shebang_argv(found_buf, argv) : NULL;
++			if (nav) {
++				int r, k;
++				win32_spawn_depth++;
++				r = bb_win32_spawn_argv(nav[0], nav, envp, stdin_fd, stdout_fd, stderr_fd, wait_exit, out_pid);
++				win32_spawn_depth--;
++				for (k = 0; nav[k]; k++)
++					free(nav[k]);
++				free(nav);
++				return r;
++			}
++			if (!win32_is_script(found_buf))
++				prog = found_buf;
++		}
++	}
++
+ 	memset(&si, 0, sizeof(si));
+ 	memset(&pi, 0, sizeof(pi));
+ 	si.cb = sizeof(si);
+diff --git a/libbb/win32_regex.c b/libbb/win32_regex.c
+new file mode 100644
+index 0000000..017a123
+--- /dev/null
++++ b/libbb/win32_regex.c
+@@ -0,0 +1,203 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * POSIX regcomp() for the Windows build, on top of PCRE2's POSIX wrapper.
++ *
++ * mingw has no <regex.h>, so win32/include/regex.h routes the POSIX API to the
++ * vendored pcre2posix. That wrapper is not POSIX: REG_EXTENDED is 0 there
++ * (PCRE syntax is always "extended") and the pattern is compiled as PCRE.
++ * Busybox tests (cflags & REG_EXTENDED) and hands over BREs, so on Windows
++ * every -E was read as a BRE by grep's literal extractor ("7+" became the
++ * literal "7+") and every BRE was compiled as PCRE ("\(a\)" matched "(a)").
++ *
++ * win32/include/regex.h gives REG_EXTENDED a bit of its own and sends regcomp
++ * here, where the POSIX pattern (BRE or ERE, with the GNU escapes busybox
++ * supports elsewhere) is rewritten to the PCRE that matches the same strings.
++ *
++ * Licensed under GPLv2 or later, see file LICENSE in this source tree.
++ */
++#ifdef _WIN32
++#include <stdlib.h>
++#include <string.h>
++#include <regex.h>
++
++/* Copy a bracket expression starting at p (p[0] == '['). Inside brackets
++ * POSIX has no escapes, PCRE does: a backslash is doubled. Returns the
++ * position after the closing ']', or NULL if it never closes. */
++static const char *copy_bracket(const char *p, char **op)
++{
++	char *o = *op;
++
++	*o++ = *p++;                /* [ */
++	if (*p == '^')
++		*o++ = *p++;
++	if (*p == ']') {            /* a leading ] is a member */
++		*o++ = '\\';
++		*o++ = *p++;
++	}
++	while (*p && *p != ']') {
++		if (p[0] == '[' && (p[1] == ':' || p[1] == '=' || p[1] == '.')) {
++			/* [:class:] [=e=] [.c.]: copy through the matching close */
++			char d = p[1];
++			const char *q = p + 2;
++			while (*q && !(q[0] == d && q[1] == ']'))
++				q++;
++			if (!*q)
++				return NULL;
++			if (d == ':') {
++				memcpy(o, p, (size_t)(q + 2 - p));
++				o += q + 2 - p;
++			} else {
++				/* PCRE has no [=e=] / [.c.]: a single character stands
++				 * for itself, which is what they mean in the C locale */
++				const char *c;
++				for (c = p + 2; c < q; c++) {
++					if (*c == '\\' || *c == ']' || *c == '[' || *c == '^' || *c == '-')
++						*o++ = '\\';
++					*o++ = *c;
++				}
++			}
++			p = q + 2;
++			continue;
++		}
++		if (*p == '\\' || *p == '[')
++			*o++ = '\\';
++		*o++ = *p++;
++	}
++	if (*p != ']')
++		return NULL;
++	*o++ = *p++;
++	*op = o;
++	return p;
++}
++
++/* POSIX BRE/ERE -> PCRE. NULL on an unterminated bracket (let PCRE report
++ * the original pattern's error). */
++static char *posix_to_pcre(const char *p, int ere)
++{
++	/* worst case "\<" -> "\b(?=\w)" (4x); brackets double backslashes */
++	char *out = malloc(strlen(p) * 4 + 8);
++	char *o = out;
++	/* at the start of an alternative or group: where '*' is literal and,
++	 * in a BRE, '^' is an anchor */
++	int at_start = 1;
++
++	if (!out)
++		return NULL;
++	while (*p) {
++		int was_start = at_start;
++		at_start = 0;
++
++		if (*p == '[') {
++			p = copy_bracket(p, &o);
++			if (!p) {
++				free(out);
++				return NULL;
++			}
++			continue;
++		}
++		if (*p == '\\' && p[1]) {
++			char c = p[1];
++			p += 2;
++			if (!ere && (c == '(' || c == ')' || c == '{' || c == '}'
++			          || c == '|' || c == '+' || c == '?')) {
++				/* BRE operators (\+ \? \| are GNU extensions) */
++				*o++ = c;
++				if (c == '(' || c == '|')
++					at_start = 1;
++				continue;
++			}
++			switch (c) {
++			case '<':
++				memcpy(o, "\\b(?=\\w)", 8); o += 8;
++				continue;
++			case '>':
++				memcpy(o, "\\b(?<=\\w)", 9); o += 9;
++				continue;
++			case '`':
++				memcpy(o, "\\A", 2); o += 2;
++				continue;
++			case '\'':
++				memcpy(o, "\\z", 2); o += 2;
++				continue;
++			case 'w': case 'W': case 's': case 'S': case 'b': case 'B':
++			case '1': case '2': case '3': case '4': case '5':
++			case '6': case '7': case '8': case '9':
++				*o++ = '\\';
++				*o++ = c;
++				continue;
++			}
++			if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
++				/* an escaped letter POSIX gives no meaning: the letter
++				 * (PCRE would read \d, \n, \x... as escapes) */
++				*o++ = c;
++			} else {
++				*o++ = '\\';    /* \. \* \\ \/ ...: the character itself */
++				*o++ = c;
++			}
++			continue;
++		}
++		if (ere) {
++			if (*p == '*' && was_start) {
++				/* GNU: a leading * is literal; PCRE rejects it */
++				*o++ = '\\';
++				*o++ = *p++;
++				continue;
++			}
++			if (*p == '(' || *p == '|')
++				at_start = 1;
++			if (*p == '^')
++				at_start = 1;   /* "^*" is a literal * too */
++			*o++ = *p++;
++			continue;
++		}
++		/* BRE */
++		switch (*p) {
++		case '(': case ')': case '{': case '}': case '|': case '+': case '?':
++			*o++ = '\\';
++			*o++ = *p++;
++			continue;
++		case '*':
++			if (was_start)
++				*o++ = '\\';
++			*o++ = *p++;
++			continue;
++		case '^':
++			if (was_start)
++				at_start = 1;   /* an anchor; a following * is literal */
++			else
++				*o++ = '\\';
++			*o++ = *p++;
++			continue;
++		case '$': {
++			/* an anchor only at the end of the RE or of a group/branch */
++			int anchor = p[1] == '\0'
++				|| (p[1] == '\\' && (p[2] == ')' || p[2] == '|'));
++			if (!anchor)
++				*o++ = '\\';
++			*o++ = *p++;
++			continue;
++		}
++		}
++		*o++ = *p++;
++	}
++	*o = '\0';
++	return out;
++}
++
++#undef regcomp
++int bb_win32_regcomp(regex_t *preg, const char *pattern, int cflags)
++{
++	int ere = (cflags & REG_EXTENDED) != 0;
++	char *pcre;
++	int r;
++
++	cflags &= ~REG_EXTENDED;
++	/* POSIX '.' and bracket negations match a newline unless REG_NEWLINE */
++	if (!(cflags & REG_NEWLINE))
++		cflags |= REG_DOTALL;
++	pcre = posix_to_pcre(pattern, ere);
++	r = pcre2_regcomp(preg, pcre ? pcre : pattern, cflags);
++	free(pcre);
++	return r;
++}
++#endif
+diff --git a/libbb/xconnect.c b/libbb/xconnect.c
+index 0a7228c..ceedfe7 100644
+--- a/libbb/xconnect.c
++++ b/libbb/xconnect.c
+@@ -337,6 +337,14 @@ int FAST_FUNC xsocket_type(len_and_sockaddr **lsap, int family, int sock_type)
+ #if ENABLE_FEATURE_IPV6
+ 		fd = socket(AF_INET6, sock_type, 0);
+ 		if (fd >= 0) {
++# ifdef IPV6_V6ONLY
++			/* "Any family" means dual-stack: a wildcard listener
++			 * must take IPv4 too. Linux and Darwin default to that,
++			 * but FreeBSD (net.inet6.ip6.v6only=1) and Windows do
++			 * not, so "nc -l -p N" was unreachable at 127.0.0.1. */
++			int off = 0;
++			setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off));
++# endif
+ 			family = AF_INET6;
+ 			goto done;
+ 		}
+@@ -538,3 +546,110 @@ char* FAST_FUNC xmalloc_sockaddr2dotted_noport(const struct sockaddr *sa)
+ {
+ 	return sockaddr2str(sa, NI_NUMERICHOST | NI_NUMERICSCOPE | IGNORE_PORT);
+ }
++
++#ifdef __linux__
++# include <linux/netlink.h>
++# include <linux/rtnetlink.h>
++# include <linux/sock_diag.h>
++# include <linux/unix_diag.h>
++/*
++ * The name on the other end of unix socket INO. /proc/net/unix names only
++ * bound sockets, so a connected client's socket shows no path; Darwin and
++ * FreeBSD report the peer's (procinfo --fds and run's idle_wait use this). sock_diag gives every unix socket's name, its
++ * peer, and a listener's pending connections ("icons"): the other end is the
++ * named socket whose peer is INO (accepted), the named listener holding INO
++ * in its queue (not yet accepted), or the named socket that is INO's peer.
++ */
++int FAST_FUNC bb_unix_peer_name(unsigned long ino, char *out, size_t cap)
++{
++	struct {
++		struct nlmsghdr nlh;
++		struct unix_diag_req r;
++	} req;
++	struct named { unsigned ino; char *name; } *nm = NULL;
++	unsigned nnm = 0, my_peer = 0, i;
++	char *found = NULL;
++	char buf[16384];
++	int fd, done = 0;
++
++	fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_SOCK_DIAG);
++	if (fd < 0)
++		return 0;
++	memset(&req, 0, sizeof(req));
++	req.nlh.nlmsg_len = sizeof(req);
++	req.nlh.nlmsg_type = SOCK_DIAG_BY_FAMILY;
++	req.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
++	req.r.sdiag_family = AF_UNIX;
++	req.r.udiag_states = -1;
++	req.r.udiag_show = UDIAG_SHOW_NAME | UDIAG_SHOW_PEER | UDIAG_SHOW_ICONS;
++	if (send(fd, &req, sizeof(req), 0) != (ssize_t)sizeof(req)) {
++		close(fd);
++		return 0;
++	}
++	while (!done) {
++		ssize_t n = recv(fd, buf, sizeof(buf), 0);
++		struct nlmsghdr *h = (struct nlmsghdr *)buf;
++		int len = (int)n;
++		if (n <= 0)
++			break;
++		for (; NLMSG_OK(h, len); h = NLMSG_NEXT(h, len)) {
++			struct unix_diag_msg *m;
++			struct rtattr *a;
++			int alen;
++			char *name = NULL;
++			unsigned peer = 0, *icons = NULL, nicons = 0;
++
++			if (h->nlmsg_type == NLMSG_DONE || h->nlmsg_type == NLMSG_ERROR) {
++				done = 1;
++				break;
++			}
++			m = NLMSG_DATA(h);
++			a = (struct rtattr *)(m + 1);
++			alen = (int)h->nlmsg_len - NLMSG_LENGTH(sizeof(*m));
++			for (; RTA_OK(a, alen); a = RTA_NEXT(a, alen)) {
++				int plen = (int)RTA_PAYLOAD(a);
++				if (a->rta_type == UNIX_DIAG_NAME && plen > 0) {
++					const char *p = RTA_DATA(a);
++					/* an abstract name starts with NUL: show it as "@" */
++					name = xasprintf("%s%.*s", p[0] ? "" : "@",
++						p[0] ? plen : plen - 1, p[0] ? p : p + 1);
++				} else if (a->rta_type == UNIX_DIAG_PEER && plen >= 4) {
++					memcpy(&peer, RTA_DATA(a), 4);
++				} else if (a->rta_type == UNIX_DIAG_ICONS) {
++					icons = RTA_DATA(a);
++					nicons = (unsigned)plen / 4;
++				}
++			}
++			if (m->udiag_ino == ino)
++				my_peer = peer;
++			if (name && !found) {
++				if (peer == ino)
++					found = xstrdup(name);
++				for (i = 0; i < nicons && !found; i++) {
++					unsigned ic;
++					memcpy(&ic, &icons[i], 4);
++					if (ic == ino)
++						found = xstrdup(name);
++				}
++			}
++			if (name) {
++				nm = xrealloc_vector(nm, 4, nnm);
++				nm[nnm].ino = m->udiag_ino;
++				nm[nnm++].name = name;
++			}
++		}
++	}
++	close(fd);
++	for (i = 0; i < nnm; i++) {
++		if (!found && my_peer && nm[i].ino == my_peer)
++			found = xstrdup(nm[i].name);
++		free(nm[i].name);
++	}
++	free(nm);
++	if (!found)
++		return 0;
++	snprintf(out, cap, "unix:%s", found);
++	free(found);
++	return 1;
++}
++#endif
+diff --git a/libbb/xfuncs_printf.c b/libbb/xfuncs_printf.c
+index 480773b..a8096aa 100644
+--- a/libbb/xfuncs_printf.c
++++ b/libbb/xfuncs_printf.c
+@@ -532,7 +532,9 @@ ssize_t FAST_FUNC xsendto(int s, const void *buf, size_t len, const struct socka
+ 				socklen_t tolen)
+ {
+ 	ssize_t ret = sendto(s, buf, len, 0, to, tolen);
+-#if defined(__APPLE__)
++	/* BSD kernels refuse a destination on a connected socket (tftpd
++	 * connects its transfer socket to the peer, then sends to it). */
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ 	if (ret < 0 && errno == EISCONN)
+ 		ret = send(s, buf, len, 0);
+ #endif
+diff --git a/miscutils/box_win32.c b/miscutils/box_win32.c
+index e0f93e6..48e93b6 100644
+--- a/miscutils/box_win32.c
++++ b/miscutils/box_win32.c
+@@ -31,8 +31,11 @@ static int win32_describe_host(int json)
+ 		      "\"mem_limit\":true,\"pids_limit\":true,\"cpu_limit\":true,"
+ 		      "\"fs_isolation\":false,\"net_isolation\":false}}\n", stdout);
+ 	} else {
+-		puts("platform=windows\nbackend=win32-job\n"
+-		     "capabilities=job_objects,kill_on_close,mem_limit,pids_limit,cpu_limit");
++		/* the same "key:" column layout as the other backends */
++		puts("platform:          windows\n"
++		     "backend:           win32-job (Job Objects)\n"
++		     "rootless:          yes (no privilege needed)\n"
++		     "capabilities:      job_objects,kill_on_close,mem_limit,pids_limit,cpu_limit");
+ 	}
+ 	return 0;
+ }
+diff --git a/miscutils/snapshot.c b/miscutils/snapshot.c
+index 995f027..d3fb6c4 100644
+--- a/miscutils/snapshot.c
++++ b/miscutils/snapshot.c
+@@ -83,7 +83,9 @@ static void hash_file(const char *full, char *out64)
+ 		sha256_hash(&ctx, buf, r);
+ 	close(fd);
+ 	sha256_end(&ctx, res);
+-	bin2hex(out64, (char *)res, 32);
++	/* bin2hex() does not terminate: the caller's buffer is uninitialized,
++	 * and on Linux the stack garbage after the 64 digits made invalid JSON */
++	*bin2hex(out64, (char *)res, 32) = '\0';
+ }
+ 
+ static void walk(struct entlist *l, struct bb_gitignore *gi, const char *base, const char *rel, int depth)
+diff --git a/networking/ip.c b/networking/ip.c
+index 8640d04..63aa97a 100644
+--- a/networking/ip.c
++++ b/networking/ip.c
+@@ -594,7 +594,10 @@ static void darwin_ip_route(void)
+ 		}
+ 
+ 		/* destination */
+-		is_default = (!mask || mask->sa_len <= (int)offsetof(struct sockaddr_in, sin_addr))
++		/* Darwin trims an all-zero netmask to a short sockaddr; FreeBSD sends
++		 * a full one holding 0.0.0.0. Either way it is a /0. */
++		is_default = (!mask || mask->sa_len <= (int)offsetof(struct sockaddr_in, sin_addr)
++				|| ((const struct sockaddr_in *)mask)->sin_addr.s_addr == 0)
+ 			&& dst && dst->sa_family == AF_INET
+ 			&& ((const struct sockaddr_in *)dst)->sin_addr.s_addr == 0;
+ 		if (is_default) {
+diff --git a/networking/pscan.c b/networking/pscan.c
+index 454dba3..22ec349 100644
+--- a/networking/pscan.c
++++ b/networking/pscan.c
+@@ -92,6 +92,9 @@ int pscan_main(int argc UNUSED_PARAM, char **argv)
+ 
+ 	DMSG("min_rtt %u timeout %u", min_rtt, timeout);
+ 
++	/* the probe write() to a port that answered with RST must fail with
++	 * EPIPE (a closed port), not kill us before the buffered report is out */
++	signal(SIGPIPE, SIG_IGN);
+ 	lsap = xhost2sockaddr(*argv, port);
+ 	printf("Scanning %s ports %u to %u\n Port\tProto\tState\tService\n",
+ 			*argv, port, max_port);
+@@ -149,6 +152,11 @@ int pscan_main(int argc UNUSED_PARAM, char **argv)
+ 				result_str = "open";
+ 				break;
+ 			}
++			/* The RST of a closed port: Linux reports ECONNREFUSED, the
++			 * BSDs EPIPE or ECONNRESET. Without this a closed port waited
++			 * out the whole timeout (and was called "blocked"). */
++			if (errno == EPIPE || errno == ECONNRESET)
++				errno = ECONNREFUSED;
+ 		}
+ 		DMSG("out of loop @%u", diff);
+ 		if (result_str)
+diff --git a/networking/revterm.h b/networking/revterm.h
+index c9e93b9..757224f 100644
+--- a/networking/revterm.h
++++ b/networking/revterm.h
+@@ -739,6 +739,7 @@ struct rt_relay_pair {
+ 	size_t off[2], len[2];
+ };
+ 
++static void rt_relay_close_pair(struct rt_relay_pair *p) __attribute__((unused));
+ static void rt_relay_close_pair(struct rt_relay_pair *p)
+ {
+ 	int k;
+@@ -752,6 +753,7 @@ static void rt_relay_close_pair(struct rt_relay_pair *p)
+ 	}
+ }
+ 
++static int rt_relay_serve(int lfd, int verbose) __attribute__((unused));
+ static int rt_relay_serve(int lfd, int verbose)
+ {
+ 	struct rt_relay_waiter *waiters = xzalloc(RT_RELAY_MAX_WAIT * sizeof(*waiters));
+diff --git a/networking/sniff.c b/networking/sniff.c
+index 3634082..b869da4 100644
+--- a/networking/sniff.c
++++ b/networking/sniff.c
+@@ -843,7 +843,13 @@ static int capture_open(const char *iface, int *dlt, unsigned *bufsize)
+ 	ifindex = if_nametoindex(iface);
+ 	if (!ifindex)
+ 		bb_error_msg_and_die("no such interface: %s", iface);
+-	fd = xsocket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
++	fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
++	if (fd < 0) {
++		/* say what would make it work, as the BPF path does */
++		if (errno == EPERM || errno == EACCES)
++			bb_perror_msg_and_die("socket (capturing needs root or CAP_NET_RAW)");
++		bb_simple_perror_msg_and_die("socket");
++	}
+ #ifdef PACKET_IGNORE_OUTGOING
+ 	/* AF_PACKET on loopback delivers each packet twice, once as outgoing and once
+ 	 * as incoming, so a capture on lo shows every frame in duplicate. Asking the
+diff --git a/procps/procinfo.c b/procps/procinfo.c
+index 7e88777..89230c7 100644
+--- a/procps/procinfo.c
++++ b/procps/procinfo.c
+@@ -34,6 +34,8 @@
+ #elif defined(__FreeBSD__)
+ # include <sys/sysctl.h>
+ # include <sys/user.h>
++# include <sys/socket.h>
++# include <sys/un.h>
+ #elif defined(_WIN32)
+ # include <win32_net_prelude.h>
+ # include <windows.h>
+@@ -57,7 +59,7 @@ static int procinfo_resolve_linux_sock(unsigned long ino, char *out, size_t cap)
+ 				fclose(fp);
+ 				if (n == 2 && path[0])
+ 					snprintf(out, cap, "unix:%s", path);
+-				else
++				else if (!bb_unix_peer_name(ino, out, cap))
+ 					snprintf(out, cap, "unix");
+ 				return 1;
+ 			}
+@@ -271,7 +273,19 @@ static int inspect_pid(pid_t pid, int want_fds, struct pinfo *out)
+ 							char desc[PATH_MAX + 32];
+ 							if (kf->kf_type == KF_TYPE_VNODE && kf->kf_path[0])
+ 								snprintf(desc, sizeof(desc), "%d:file:%s", kf->kf_fd, kf->kf_path);
+-							else if (kf->kf_type == KF_TYPE_SOCKET)
++							else if (kf->kf_type == KF_TYPE_SOCKET
++							      && kf->kf_un.kf_sock.kf_sock_domain0 == AF_UNIX) {
++								/* its own name, else the peer's (a connected
++								 * client's socket is unnamed), as on Darwin */
++								const struct sockaddr_un *l = (const void *)&kf->kf_un.kf_sock.kf_sa_local;
++								const struct sockaddr_un *r = (const void *)&kf->kf_un.kf_sock.kf_sa_peer;
++								const char *pth = l->sun_path[0] ? l->sun_path : r->sun_path;
++								if (pth[0])
++									snprintf(desc, sizeof(desc), "%d:unix:%.*s", kf->kf_fd,
++										(int)sizeof(l->sun_path), pth);
++								else
++									snprintf(desc, sizeof(desc), "%d:unix", kf->kf_fd);
++							} else if (kf->kf_type == KF_TYPE_SOCKET)
+ 								snprintf(desc, sizeof(desc), "%d:socket", kf->kf_fd);
+ 							else if (kf->kf_type == KF_TYPE_PIPE)
+ 								snprintf(desc, sizeof(desc), "%d:pipe", kf->kf_fd);
+@@ -427,6 +441,7 @@ static void collect_children(pid_t root_pid, pid_t **pids_out, unsigned *npids_o
+ {
+ 	/* Collect all pids and add descendants of root_pid */
+ 	pid_t *all = NULL;
++	pid_t *ppid_of = NULL;	/* parent of all[i], -1 = not looked up yet */
+ 	unsigned nall = 0;
+ #ifdef __APPLE__
+ 	int nbytes = proc_listallpids(NULL, 0);
+@@ -457,13 +472,17 @@ static void collect_children(pid_t root_pid, pid_t **pids_out, unsigned *npids_o
+ 			PROCESSENTRY32 pe;
+ 			unsigned cap = 64;
+ 			all = xmalloc(cap * sizeof(pid_t));
++			ppid_of = xmalloc(cap * sizeof(pid_t));
+ 			pe.dwSize = sizeof(pe);
+ 			if (Process32First(snap, &pe)) {
+ 				do {
+ 					if (nall >= cap) {
+ 						cap *= 2;
+ 						all = xrealloc(all, cap * sizeof(pid_t));
++						ppid_of = xrealloc(ppid_of, cap * sizeof(pid_t));
+ 					}
++					/* the snapshot has the parent: no per-process lookup */
++					ppid_of[nall] = (pid_t)pe.th32ParentProcessID;
+ 					all[nall++] = (pid_t)pe.th32ProcessID;
+ 				} while (Process32Next(snap, &pe));
+ 			}
+@@ -483,6 +502,18 @@ static void collect_children(pid_t root_pid, pid_t **pids_out, unsigned *npids_o
+ 		closedir(d);
+ 	}
+ #endif
++	/* Parent of every process, looked up once. The walk used to inspect
++	 * every process once per tree node, and on Windows each inspection
++	 * takes a full process snapshot: --tree took ~6 s with 150 processes,
++	 * long enough for short-lived children to be gone before it looked. */
++	if (!ppid_of) {
++		unsigned i;
++		ppid_of = xmalloc((nall ? nall : 1) * sizeof(pid_t));
++		for (i = 0; i < nall; i++) {
++			struct pinfo tmp;
++			ppid_of[i] = (all[i] > 0 && inspect_pid(all[i], 0, &tmp) == 0) ? tmp.ppid : -1;
++		}
++	}
+ 	/* BFS over ppid */
+ 	{
+ 		unsigned start = *npids_out, cur;
+@@ -492,9 +523,8 @@ static void collect_children(pid_t root_pid, pid_t **pids_out, unsigned *npids_o
+ 			pid_t target = (*pids_out)[cur];
+ 			unsigned i;
+ 			for (i = 0; i < nall; i++) {
+-				struct pinfo tmp;
+ 				if (all[i] <= 0 || all[i] == target) continue;
+-				if (inspect_pid(all[i], 0, &tmp) == 0 && tmp.ppid == target) {
++				if (ppid_of[i] == target) {
+ 					unsigned j, dup = 0;
+ 					for (j = 0; j < *npids_out; j++)
+ 						if ((*pids_out)[j] == all[i]) { dup = 1; break; }
+@@ -506,6 +536,7 @@ static void collect_children(pid_t root_pid, pid_t **pids_out, unsigned *npids_o
+ 			}
+ 		}
+ 	}
++	free(ppid_of);
+ 	free(all);
+ }
+ 
+diff --git a/runit/chpst.c b/runit/chpst.c
+index 63eff4d..2ba9d7b 100644
+--- a/runit/chpst.c
++++ b/runit/chpst.c
+@@ -206,7 +206,15 @@ static NOINLINE void edir(const char *directory_name)
+ 	struct dirent *d;
+ 	int fd;
+ 
++#ifdef _WIN32
++	/* Windows cannot open() a directory: remember the path instead */
++	char *wpath = xrealloc_getcwd_or_warn(NULL);
++	(void)wdir;
++	if (!wpath)
++		bb_perror_msg_and_die("getcwd");
++#else
+ 	wdir = xopen(".", O_RDONLY | O_NDELAY);
++#endif
+ 	xchdir(directory_name);
+ 	dir = xopendir(".");
+ 	for (;;) {
+@@ -256,8 +264,13 @@ static NOINLINE void edir(const char *directory_name)
+ 		xsetenv(d->d_name, buf);
+ 	}
+ 	closedir(dir);
++#ifdef _WIN32
++	xchdir(wpath);
++	free(wpath);
++#else
+ 	xfchdir(wdir);
+ 	close(wdir);
++#endif
+ }
+ 
+ static void limit(int what, long l)
+diff --git a/shell/ash.c b/shell/ash.c
+index f61e907..1c99e93 100644
+--- a/shell/ash.c
++++ b/shell/ash.c
+@@ -16944,6 +16944,12 @@ static void ash_reaper(pid_t target_group)
+ 		if (fd > 2)
+ 			close(fd);
+ 	}
++	/* This also closes the handshake pipe, which is what lets the shell
++	 * go on: we must not hold its terminal at any moment it could exit.
++	 * A session leader that exits while another process still has the
++	 * pty open has the terminal revoked, and FreeBSD discards what the
++	 * reader has not drained yet ("sh -c 'echo hi'" under run --pty
++	 * lost its output about one run in six). */
+ 	for (i = 3; i < 256; i++)
+ 		close(i);
+ 	for (;;) {
+@@ -16978,9 +16984,21 @@ static void ash_install_reaper(void)
+ 	if (getpgrp() != getpid())
+ 		setpgid(0, 0);          /* our own group, so the kill covers children */
+ 	group = getpid();
+-	r = fork();
+-	if (r == 0)
+-		ash_reaper(group);      /* the group, not the reaper's own pid */
++	{
++		int hs[2], have_hs = (pipe(hs) == 0);
++		r = fork();
++		if (r == 0)
++			ash_reaper(group);      /* the group, not the reaper's own pid */
++		if (have_hs) {
++			char c;
++			close(hs[1]);
++			/* EOF once the reaper has let go of every inherited fd */
++			if (r > 0)
++				while (safe_read(hs[0], &c, 1) > 0)
++					continue;
++			close(hs[0]);
++		}
++	}
+ 	ash_reaper_pid = r;
+ 	atexit(ash_stop_reaper);
+ }
+diff --git a/shell/hush.c b/shell/hush.c
+index bd47123..fa1bc45 100644
+--- a/shell/hush.c
++++ b/shell/hush.c
+@@ -8238,15 +8238,30 @@ static int generate_stream_from_string(const char *s, pid_t *pid_p)
+ 	xpipe(channel);
+ #ifdef _WIN32
+ 	{
+-		char *shv[4] = { (char *)"sh", (char *)"-c", (char *)s, NULL };
++		/* No fork: the substitution runs in a fresh "sh -c S". Give it
++		 * what a forked subshell would inherit: $0 and the positional
++		 * parameters ("sh -c S ARG0 ARG1..." sets $0 $1...), and $$/$!
++		 * of this shell through __BB_HUSH_STATE (read at startup), or
++		 * "$(dirname "$0")" and "$(echo $1)" saw an empty $0/$1 and
++		 * $(echo $$) printed the child's pid. */
++		char **shv = xzalloc((4 + G.global_argc) * sizeof(shv[0]));
++		char *state = xasprintf("__BB_HUSH_STATE=%x:%x:%x",
++			(unsigned)G.root_pid, (unsigned)G.root_ppid, (unsigned)G.last_bg_pid);
+ 		struct variable *cur;
+ 		size_t n = 0;
+ 		char **envp;
++		int i;
++		shv[0] = (char *)"sh";
++		shv[1] = (char *)"-c";
++		shv[2] = (char *)s;
++		for (i = 0; i < G.global_argc; i++)
++			shv[3 + i] = G.global_argv[i];
+ 		for (cur = G.top_var; cur; cur = cur->next)
+ 			if (cur->varstr && strchr(cur->varstr, '='))
+ 				n++;
+-		envp = xzalloc((n + 1) * sizeof(envp[0]));
++		envp = xzalloc((n + 2) * sizeof(envp[0]));
+ 		n = 0;
++		envp[n++] = state;
+ 		for (cur = G.top_var; cur; cur = cur->next) {
+ 			if (cur->varstr && strchr(cur->varstr, '=')) {
+ 				/* Skip shadowed duplicate variable names */
+@@ -8271,6 +8286,8 @@ static int generate_stream_from_string(const char *s, pid_t *pid_p)
+ 			bb_simple_perror_msg_and_die("spawn");
+ 		}
+ 		free(envp);
++		free(shv);
++		free(state);
+ 		close(channel[1]);
+ 		*pid_p = pid;
+ 		return channel[0];
+@@ -8468,6 +8485,14 @@ static void setup_heredoc(struct redir_struct *redir)
+ 	}
+ #endif
+ 	xpiped_pair(pair);
++	/* rd_fd was closed above, so pipe() may hand it back as the WRITE
++	 * end (hush -c 'exec 4<<EOF' with only 0-2 open gets rd=3, wr=4).
++	 * Moving the read end onto it would then destroy the write end:
++	 * the heredoc came out empty on Linux/Darwin, and on FreeBSD,
++	 * whose pipes are bidirectional, the write hit the read end and
++	 * the shell died of SIGPIPE. Move the write end out of the way. */
++	if (pair.wr == redir->rd_fd)
++		pair.wr = xdup_CLOEXEC_and_close(pair.wr, redir->rd_fd);
+ 	xmove_fd(pair.rd, redir->rd_fd);
+ 
+ 	/* Try writing without forking. Newer kernels have
+@@ -10352,13 +10377,19 @@ static NOINLINE int run_pipe(struct pipe *pi)
+ 			const struct function *funcp = NULL;
+ #endif
+ 			int is_inproc = 0;
++			char **asg_av = NULL;
+ 
+ 			if (!av && command->argv) {
+ 				av = expand_strvec_to_strvec(command->argv);
+ 				own_av = 1;
+ 			}
++			/* argv_expanded starts at the command word (it was made from
++			 * argv + assignment_cnt); only our own expansion has the
++			 * NAME=value words in front */
+ 			if (av)
+-				cmd_av = av + command->assignment_cnt;
++				cmd_av = own_av ? av + command->assignment_cnt : av;
++			if (command->assignment_cnt > 0)
++				asg_av = own_av ? NULL : expand_assignments(command->argv, command->assignment_cnt);
+ 			if (command->group) {
+ 				is_inproc = 1;
+ 			} else if (cmd_av && cmd_av[0]) {
+@@ -10447,29 +10478,32 @@ static NOINLINE int run_pipe(struct pipe *pi)
+ 				int redir_err;
+ 				char **spawn_env = NULL;
+ 				if (command->assignment_cnt > 0) {
+-					struct variable *cur;
++					/* "X=2 cmd": the process environment (what a
++					 * plain "cmd" inherits; exported variables are
++					 * putenv()ed into it) with the assignments on
++					 * top. Unexported shell variables stay out. */
++					char **e;
+ 					size_t n = (size_t)command->assignment_cnt, idx = 0;
+-					for (cur = G.top_var; cur; cur = cur->next)
+-						if (cur->varstr && strchr(cur->varstr, '='))
+-							n++;
++					for (e = environ; *e; e++)
++						n++;
+ 					spawn_env = xzalloc((n + 1) * sizeof(spawn_env[0]));
+ 					for (idx = 0; idx < (size_t)command->assignment_cnt; idx++)
+-						spawn_env[idx] = av[idx];
+-					for (cur = G.top_var; cur; cur = cur->next) {
+-						if (cur->varstr && strchr(cur->varstr, '=')) {
+-							const char *eq = strchr(cur->varstr, '=');
+-							size_t klen = (size_t)(eq - cur->varstr);
+-							size_t j;
+-							int dup = 0;
+-							for (j = 0; j < idx; j++) {
+-								if (strncmp(spawn_env[j], cur->varstr, klen) == 0 && spawn_env[j][klen] == '=') {
+-									dup = 1;
+-									break;
+-								}
++						spawn_env[idx] = asg_av ? asg_av[idx] : av[idx];
++					for (e = environ; *e; e++) {
++						const char *eq = strchr(*e, '=');
++						size_t klen, j;
++						int dup = 0;
++						if (!eq || eq == *e)
++							continue;	/* "=C:=C:\\x" cwd-of-drive entries: never ours to pass */
++						klen = (size_t)(eq - *e);
++						for (j = 0; j < (size_t)command->assignment_cnt; j++) {
++							if (strncasecmp(spawn_env[j], *e, klen) == 0 && spawn_env[j][klen] == '=') {
++								dup = 1;
++								break;
+ 							}
+-							if (!dup)
+-								spawn_env[idx++] = cur->varstr;
+ 						}
++						if (!dup)
++							spawn_env[idx++] = *e;
+ 					}
+ 					spawn_env[idx] = NULL;
+ 				}
+@@ -10495,6 +10529,7 @@ static NOINLINE int run_pipe(struct pipe *pi)
+ 			if (orig1 >= 0) { dup2(orig1, 1); close(orig1); }
+ 			if (orig2 >= 0) { dup2(orig2, 2); close(orig2); }
+ 			if (own_av) free(av);
++			if (asg_av) free_strings(asg_av);
+ 		}
+ 		free(argv_expanded);
+ 		argv_expanded = NULL;
+@@ -11224,6 +11259,105 @@ static int set_mode(int state, char mode, const char *o_opt)
+ 	return EXIT_SUCCESS;
+ }
+ 
++/* The agent options ash takes (--timeout --format --max-bytes
++ * --capture-limit --timestamps --stamp-ns --pty* --brief): hush is "sh" on
++ * Windows, so it takes them too, and hands the shell to `run` the same
++ * way. Only words before -c CMD, a script name or -- are ours. */
++#if defined(_WIN32) || ENABLE_SH_IS_HUSH
++static void hush_dispatch_agent_opts(char **argv)
++{
++	static const char with_val[] ALIGN1 =
++		"--timeout\0--format\0--max-bytes\0--capture-limit\0--pty-size\0";
++	static const char flags[] ALIGN1 =
++		"--timestamps\0--stamp-ns\0--pty\0--pty-raw\0--pty-split\0--brief-json\0";
++	char **mine, **rest, **av;
++	char *fmt = NULL;
++	int i, nm = 0, nr = 0, k = 0, quiet = 1, any = 0, applet;
++
++	for (i = 1; argv[i]; i++)
++		continue;
++	mine = xzalloc(sizeof(mine[0]) * (i + 2));
++	rest = xzalloc(sizeof(rest[0]) * (i + 2));
++	for (i = 1; argv[i]; i++) {
++		char *a = argv[i];
++		if (strcmp(a, "--") == 0 || a[0] != '-') {
++			while (argv[i])
++				rest[nr++] = argv[i++];
++			break;
++		}
++		if (strcmp(a, "-c") == 0) {
++			rest[nr++] = argv[i];
++			while (argv[++i])
++				rest[nr++] = argv[i];
++			break;
++		}
++		if (index_in_strings(with_val, a) >= 0 && argv[i + 1]) {
++			if (strcmp(a, "--format") == 0)
++				fmt = argv[i + 1];
++			if (strcmp(a, "--timeout") != 0 && strcmp(a, "--pty-size") != 0
++			 && strcmp(a, "--max-bytes") != 0 && strcmp(a, "--capture-limit") != 0)
++				quiet = 0;
++			mine[nm++] = a;
++			mine[nm++] = argv[++i];
++			any = 1;
++			continue;
++		}
++		if (index_in_strings(flags, a) >= 0) {
++			if (strncmp(a, "--pty", 5) == 0 && strcmp(a, "--pty") != 0)
++				mine[nm++] = (char *)"--pty";
++			if (strcmp(a, "--timestamps") == 0 || strcmp(a, "--stamp-ns") == 0)
++				quiet = 0;
++			if (strcmp(a, "--stamp-ns") == 0)
++				mine[nm++] = (char *)"--timestamps";
++			mine[nm++] = a;
++			any = 1;
++			continue;
++		}
++		if (strcmp(a, "--brief") == 0) {
++			char *nx = argv[i + 1];
++			mine[nm++] = a;
++			if (nx && (strcmp(nx, "stdout") == 0 || strcmp(nx, "stderr") == 0
++			 || strcmp(nx, "both") == 0))
++				mine[nm++] = argv[++i];
++			else
++				mine[nm++] = (char *)"stdout";
++			any = 1;
++			continue;
++		}
++		rest[nr++] = a;
++	}
++	if (!any) {
++		free(mine);
++		free(rest);
++		return;
++	}
++	xfunc_error_retval = 2;
++	if (fmt && strcmp(fmt, "text") != 0 && strcmp(fmt, "json") != 0)
++		bb_error_msg_and_die("--format is text or json");
++	if (!nr)
++		bb_error_msg_and_die("--timeout/--format/--pty need -c CMD or a script");
++	applet = find_applet_by_name("run");
++	if (applet < 0)
++		bb_error_msg_and_die("--timeout/--format need the run applet");
++	xfunc_error_retval = 1;
++	av = xzalloc(sizeof(av[0]) * (nm + nr + 6));
++	av[k++] = (char *)"run";
++	for (i = 0; i < nm; i++)
++		av[k++] = mine[i];
++	if (quiet)
++		av[k++] = (char *)"--quiet";
++	av[k++] = (char *)"--";
++# ifdef _WIN32
++	av[k++] = (char *)applet_name;	/* the spawner resolves applet names */
++# else
++	av[k++] = (char *)"sh";
++# endif
++	for (i = 0; i < nr; i++)
++		av[k++] = rest[i];
++	run_applet_no_and_exit(applet, "run", av);
++}
++#endif
++
+ int hush_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int hush_main(int argc, char **argv)
+ {
+@@ -11238,6 +11372,9 @@ int hush_main(int argc, char **argv)
+ 	struct variable *cur_var;
+ 	struct variable *shell_ver;
+ 
++#if defined(_WIN32) || ENABLE_SH_IS_HUSH
++	hush_dispatch_agent_opts(argv);
++#endif
+ 	INIT_G();
+ #if ENABLE_HUSH_JOB
+ 	die_func = fflush_restore_ttypgrp_and__exit;
+@@ -11271,6 +11408,19 @@ int hush_main(int argc, char **argv)
+ #endif
+ 	G.root_pid = getpid();   /* for $PID  (NOMMU can override via -$HEXPID:HEXPPID:...) */
+ 	G.root_ppid = getppid(); /* for $PPID (NOMMU can override) */
++#ifdef _WIN32
++	{
++		/* a command substitution: keep the parent shell's $$ $PPID $! */
++		char *st = getenv("__BB_HUSH_STATE");
++		if (st) {
++			char *p = st;
++			G.root_pid = bb_strtou(p, &p, 16);
++			if (*p == ':') G.root_ppid = bb_strtou(p + 1, &p, 16);
++			if (*p == ':') G.last_bg_pid = bb_strtou(p + 1, &p, 16);
++			unsetenv("__BB_HUSH_STATE");
++		}
++	}
++#endif
+ 
+ 	/* Deal with HUSH_VERSION */
+ 	debug_printf_env("unsetenv '%s'\n", "HUSH_VERSION");
+diff --git a/util-linux/hexdump_xxd.c b/util-linux/hexdump_xxd.c
+index f32fb6e..138b6d3 100644
+--- a/util-linux/hexdump_xxd.c
++++ b/util-linux/hexdump_xxd.c
+@@ -473,7 +473,10 @@ int xxd_main(int argc UNUSED_PARAM, char **argv)
+ 		FILE *in = xfopen_stdin(argv[0] ? argv[0] : "-");
+ 		off_t limit = (opt & OPT_l) ? (off_t)dumper->dump_length : (off_t)-1;
+ 
+-		r = xxd_plain(in, cols, bytes, (opt & OPT_u) != 0, limit);
++		/* -g0 (or a group wider than a line) means one group per line, as
++		 * the dumper path does; group 0 would divide by zero in xxd_plain */
++		r = xxd_plain(in, cols, (bytes < 1 || bytes >= cols) ? cols : bytes,
++				(opt & OPT_u) != 0, limit);
+ 		fclose_if_not_stdin(in);
+ 		bb_dump_free(dumper);
+ 		return r;
+diff --git a/win32/include/regex.h b/win32/include/regex.h
+index 4c3e2a1..2ecb423 100644
+--- a/win32/include/regex.h
++++ b/win32/include/regex.h
+@@ -5,4 +5,13 @@
+ # define PCRE2_STATIC 1
+ #endif
+ #include <pcre2posix.h>
++/* pcre2posix defines REG_EXTENDED as 0 and compiles every pattern as PCRE.
++ * Busybox tests (cflags & REG_EXTENDED) and passes POSIX BREs, so give it a
++ * bit pcre2posix does not use and translate POSIX to PCRE in
++ * libbb/win32_regex.c. */
++#undef REG_EXTENDED
++#define REG_EXTENDED 0x10000
++#undef regcomp
++#define regcomp bb_win32_regcomp
++int bb_win32_regcomp(regex_t *preg, const char *pattern, int cflags);
+ #endif

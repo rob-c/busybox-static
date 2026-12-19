@@ -1,0 +1,4202 @@
+Retire redundant libbb/re_ldfa and libbb/parwalk engines and consolidate deep duplicates.
+
+- Retire libbb/re_ldfa.c + include/re_ldfa.h (-898 lines): grep's fast-path
+  candidate verification uses thread-safe stack-local regmatch_t with POSIX
+  regexec() (and already ships PCRE2 10.45 for -P).
+- Retire libbb/parwalk.c (-307 lines): provide the parwalk.h compatibility
+  adapter (bb_walk_parallel / bb_walk_worker_count) directly on top of
+  libbb/fastwalk.c (+56 lines).
+- Move Linux /proc/net/{unix,tcp,tcp6,udp} socket inode resolution into
+  libbb/xconnect.c (bb_linux_resolve_sock_inode) shared by coreutils/run.c
+  and procps/procinfo.c.
+- Route miscutils/codestat.c and miscutils/ast.c query walks through
+  bb_fw_walk() instead of hand-rolled opendir/lstat/gitignore loops.
+- Unify editors/replace.c target open/verify/mismatch helpers + bb_read_fd_all;
+  collapse duplicate IPv4/IPv6/port decoding in networking/sniff.c; add
+  stack-allocated pkt_send_chan1()/pkt_send_chan_win() + parse_rekey_limit() +
+  srv_send_auth_fail() in networking/ssh.c; unify run_emit_effects() in
+  coreutils/run.c; deduplicate coreutils/json.c, coreutils/yaml_applet.c,
+  miscutils/outline.c, miscutils/mlr_applet.c, miscutils/sqlite_applet.c,
+  and networking/catch.c.
+
+diff --git a/coreutils/json.c b/coreutils/json.c
+index 3b3e675..237b5cd 100644
+--- a/coreutils/json.c
++++ b/coreutils/json.c
+@@ -242,19 +242,26 @@ static const json_value_t *walk_parent(const json_value_t *root, const char *pat
+ }
+ 
+ /* Replace a member's *payload*, keeping the node and its siblings intact. */
++static void replace_node_val(json_value_t *dst, json_value_t *nv)
++{
++	free(dst->str);
++	if (dst->child)
++		json_free(dst->child);
++	dst->str = nv->str;
++	dst->child = nv->child;
++	dst->type = nv->type;
++	nv->str = NULL;
++	nv->child = NULL;
++	json_free(nv);
++}
++
+ static int set_member(json_value_t *obj, const char *key, json_value_t *nv)
+ {
+ 	json_value_t *c, *last = NULL;
+ 
+ 	for (c = obj->child; c; c = c->next) {
+ 		if (c->key && strcmp(c->key, key) == 0) {
+-			free(c->str);
+-			c->str = nv->str;
+-			c->child = nv->child;
+-			c->type = nv->type;
+-			nv->str = NULL;
+-			nv->child = NULL;
+-			json_free(nv);
++			replace_node_val(c, nv);
+ 			return 0;
+ 		}
+ 		last = c;
+@@ -277,13 +284,7 @@ static int set_index(json_value_t *arr, long idx, json_value_t *nv)
+ 		k++;
+ 	if (!c)
+ 		return -1;
+-	free(c->str);
+-	c->str = nv->str;
+-	c->child = nv->child;
+-	c->type = nv->type;
+-	nv->str = NULL;
+-	nv->child = NULL;
+-	json_free(nv);
++	replace_node_val(c, nv);
+ 	return 0;
+ }
+ 
+@@ -397,23 +398,11 @@ static void emit_gron(const json_value_t *v, const char *prefix)
+ 			free(np);
+ 		}
+ 		break;
+-	case JSON_STRING:
++	default:
+ 		printf("%s = ", prefix);
+-		bb_json_write_str(stdout, v->str ? v->str : "");
++		jw_value(v);
+ 		fputs(";\n", stdout);
+ 		break;
+-	case JSON_NUMBER:
+-		printf("%s = %s;\n", prefix, v->str ? v->str : "0");
+-		break;
+-	case JSON_TRUE:
+-		printf("%s = true;\n", prefix);
+-		break;
+-	case JSON_FALSE:
+-		printf("%s = false;\n", prefix);
+-		break;
+-	case JSON_NULL:
+-		printf("%s = null;\n", prefix);
+-		break;
+ 	}
+ }
+ 
+@@ -456,41 +445,6 @@ static json_value_t *jv_get_or_add_arr(json_value_t *arr, unsigned idx, json_typ
+ 	return *pp;
+ }
+ 
+-static void emit_jv_compact(const json_value_t *v)
+-{
+-	const json_value_t *ch;
+-	int first = 1;
+-	if (!v) { fputs("null", stdout); return; }
+-	switch (v->type) {
+-	case JSON_NULL: fputs("null", stdout); break;
+-	case JSON_TRUE: fputs("true", stdout); break;
+-	case JSON_FALSE: fputs("false", stdout); break;
+-	case JSON_NUMBER: fputs(v->str ? v->str : "0", stdout); break;
+-	case JSON_STRING: bb_json_write_str(stdout, v->str ? v->str : ""); break;
+-	case JSON_ARRAY:
+-		putchar('[');
+-		for (ch = v->child; ch; ch = ch->next) {
+-			if (!first) putchar(',');
+-			first = 0;
+-			emit_jv_compact(ch);
+-		}
+-		putchar(']');
+-		break;
+-	case JSON_OBJECT:
+-		putchar('{');
+-		for (ch = v->child; ch; ch = ch->next) {
+-			if (!ch->key) continue;
+-			if (!first) putchar(',');
+-			first = 0;
+-			bb_json_write_str(stdout, ch->key);
+-			putchar(':');
+-			emit_jv_compact(ch);
+-		}
+-		putchar('}');
+-		break;
+-	}
+-}
+-
+ static int run_ungron(const char *buf, size_t len)
+ {
+ 	json_value_t *root = NULL;
+@@ -569,19 +523,10 @@ static int run_ungron(const char *buf, size_t len)
+ 					json_value_t *slot = is_idx
+ 						? jv_get_or_add_arr(cur, idx, val->type)
+ 						: jv_get_or_add_obj(cur, key, val->type);
+-					if (slot->type != val->type || (val->type != JSON_OBJECT && val->type != JSON_ARRAY)) {
+-						/* Replace leaf value in place preserving key/next */
+-						char *saved_key = slot->key;
+-						json_value_t *saved_next = slot->next;
+-						free(slot->str);
+-						if (slot->child) json_free(slot->child);
+-						*slot = *val;
+-						slot->key = saved_key;
+-						slot->next = saved_next;
+-						free(val);
+-					} else {
++					if (slot->type != val->type || (val->type != JSON_OBJECT && val->type != JSON_ARRAY))
++						replace_node_val(slot, val);
++					else
+ 						json_free(val);
+-					}
+ 				} else {
+ 					json_type_t nt = (*p == '[' && p[1] != '"') ? JSON_ARRAY : JSON_OBJECT;
+ 					cur = is_idx ? jv_get_or_add_arr(cur, idx, nt) : jv_get_or_add_obj(cur, key, nt);
+@@ -592,7 +537,7 @@ static int run_ungron(const char *buf, size_t len)
+ 		free(line);
+ 	}
+ 	if (!root) root = jv_new(JSON_OBJECT);
+-	emit_jv_compact(root);
++	jw_value(root);
+ 	putchar('\n');
+ 	json_free(root);
+ 	return 0;
+diff --git a/coreutils/run.c b/coreutils/run.c
+index 2aca818..d3c4ccc 100644
+--- a/coreutils/run.c
++++ b/coreutils/run.c
+@@ -654,106 +654,51 @@ static void run_inputs_hash(char **argv, const char *cwd, char *out65)
+ 	out65[64] = '\0';
+ }
+ 
+-static void run_emit_effects_json(struct efflist *before, struct efflist *after)
+-{
+-	unsigned i = 0, j = 0, emitted = 0;
+-	int first = 1;
+-
+-	printf(",\"effects_scanned\":%u,\"effects_truncated\":%s,\"effects\":[",
+-			after->scanned + before->scanned,
+-			(before->truncated || after->truncated) ? "true" : "false");
+-	while (i < before->n || j < after->n) {
+-		int cmp;
+-
+-		if (i >= before->n)
+-			cmp = 1;
+-		else if (j >= after->n)
+-			cmp = -1;
+-		else
+-			cmp = strcmp(before->v[i].path, after->v[j].path);
+-
+-		if (emitted < 200) {
+-			if (cmp < 0) {
+-				printf("%s{\"op\":\"removed\",\"path\":", first ? "" : ",");
+-				json_write_str(before->v[i].path);
+-				putchar('}');
+-				first = 0;
+-				emitted++;
+-			} else if (cmp > 0) {
+-				printf("%s{\"op\":\"added\",\"path\":", first ? "" : ",");
+-				json_write_str(after->v[j].path);
+-				printf(",\"size\":%lld}", after->v[j].size);
+-				first = 0;
+-				emitted++;
+-			} else {
+-				if (before->v[i].mtime != after->v[j].mtime
+-				 || before->v[i].size != after->v[j].size) {
+-					printf("%s{\"op\":\"changed\",\"path\":", first ? "" : ",");
+-					json_write_str(after->v[j].path);
+-					printf(",\"size\":%lld}", after->v[j].size);
+-					first = 0;
+-					emitted++;
+-				}
+-			}
+-		}
+-		if (cmp < 0)
+-			i++;
+-		else if (cmp > 0)
+-			j++;
+-		else {
+-			i++;
+-			j++;
+-		}
+-	}
+-	putchar(']');
+-}
+-
+-static void run_emit_effects_text(struct efflist *before, struct efflist *after)
++static void run_emit_effects(struct efflist *before, struct efflist *after, int json)
+ {
+ 	unsigned i = 0, j = 0, emitted = 0, total = 0;
++	unsigned limit = json ? 200 : 20;
+ 	int first = 1;
+ 
++	if (json)
++		printf(",\"effects_scanned\":%u,\"effects_truncated\":%s,\"effects\":[",
++				after->scanned + before->scanned,
++				(before->truncated || after->truncated) ? "true" : "false");
+ 	while (i < before->n || j < after->n) {
+-		int cmp;
+-
+-		if (i >= before->n)
+-			cmp = 1;
+-		else if (j >= after->n)
+-			cmp = -1;
+-		else
+-			cmp = strcmp(before->v[i].path, after->v[j].path);
++		int cmp = (i >= before->n) ? 1 : (j >= after->n) ? -1
++			: strcmp(before->v[i].path, after->v[j].path);
++		const char *op = NULL, *path = NULL;
++		char sym = 0;
++		long long sz = -1;
+ 
+ 		if (cmp < 0) {
+-			total++;
+-			if (emitted < 20) {
+-				printf("%s-%s", first ? "effects: " : ", ", before->v[i].path);
+-				first = 0;
+-				emitted++;
+-			}
+-			i++;
++			op = "removed"; sym = '-'; path = before->v[i++].path;
+ 		} else if (cmp > 0) {
+-			total++;
+-			if (emitted < 20) {
+-				printf("%s+%s", first ? "effects: " : ", ", after->v[j].path);
+-				first = 0;
+-				emitted++;
+-			}
+-			j++;
++			op = "added"; sym = '+'; path = after->v[j].path; sz = after->v[j++].size;
+ 		} else {
+-			if (before->v[i].mtime != after->v[j].mtime
+-			 || before->v[i].size != after->v[j].size) {
+-				total++;
+-				if (emitted < 20) {
+-					printf("%s~%s", first ? "effects: " : ", ", after->v[j].path);
+-					first = 0;
+-					emitted++;
+-				}
++			if (before->v[i].mtime != after->v[j].mtime || before->v[i].size != after->v[j].size) {
++				op = "changed"; sym = '~'; path = after->v[j].path; sz = after->v[j].size;
+ 			}
+-			i++;
+-			j++;
++			i++; j++;
++		}
++		if (!op) continue;
++		total++;
++		if (emitted < limit) {
++			if (json) {
++				printf("%s{\"op\":\"%s\",\"path\":", first ? "" : ",", op);
++				json_write_str(path);
++				if (sz >= 0) printf(",\"size\":%lld", sz);
++				putchar('}');
++			} else {
++				printf("%s%c%s", first ? "effects: " : ", ", sym, path);
++			}
++			first = 0;
++			emitted++;
+ 		}
+ 	}
+-	if (total > 0) {
++	if (json) {
++		putchar(']');
++	} else if (total > 0) {
+ 		if (total > emitted)
+ 			printf(" ... (+%u more)", total - emitted);
+ 		if (before->truncated || after->truncated)
+@@ -764,6 +709,9 @@ static void run_emit_effects_text(struct efflist *before, struct efflist *after)
+ 	}
+ }
+ 
++#define run_emit_effects_json(b, a) run_emit_effects((b), (a), 1)
++#define run_emit_effects_text(b, a) run_emit_effects((b), (a), 0)
++
+ /* Inline stream scanner: exact equivalent of reading the artifact file back
+  * after pump(), eliminating two open()+read()+close() round-trips per run. */
+ struct stream_scan {
+@@ -1778,76 +1726,7 @@ static void append_wait_ep(char *buf, size_t cap, const char *ep, int *count)
+ }
+ 
+ #if defined(__linux__)
+-static int linux_resolve_sock_inode(unsigned long ino, char *out, size_t cap)
+-{
+-	FILE *fp;
+-	char line[512];
+-
+-	/* 1. /proc/net/unix */
+-	fp = fopen("/proc/net/unix", "r");
+-	if (fp) {
+-		while (fgets(line, sizeof(line), fp)) {
+-			unsigned long uino = 0;
+-			char path[256] = "";
+-			int n = sscanf(line, "%*x: %*x %*x %*x %*x %*x %lu %255s", &uino, path);
+-			if (n >= 1 && uino == ino) {
+-				fclose(fp);
+-				if (n == 2 && path[0]) {
+-					snprintf(out, cap, "unix:%s", path);
+-					return 1;
+-				}
+-				/* an unnamed (connected client) socket: name its peer */
+-				return bb_unix_peer_name(ino, out, cap);
+-			}
+-		}
+-		fclose(fp);
+-	}
+-	/* 2. /proc/net/tcp */
+-	fp = fopen("/proc/net/tcp", "r");
+-	if (fp) {
+-		while (fgets(line, sizeof(line), fp)) {
+-			unsigned lip = 0, lport = 0, rip = 0, rport = 0;
+-			unsigned long tino = 0;
+-			if (sscanf(line, "%*d: %8x:%4x %8x:%4x %*x %*x:%*x %*x:%*x %*x %*u %*u %lu",
+-					&lip, &lport, &rip, &rport, &tino) == 5 && tino == ino) {
+-				struct in_addr a;
+-				char ip[INET_ADDRSTRLEN];
+-				fclose(fp);
+-				a.s_addr = rport ? rip : lip;
+-				if (inet_ntop(AF_INET, &a, ip, sizeof(ip))) {
+-					snprintf(out, cap, "tcp:%s:%u", ip, rport ? rport : lport);
+-					return 1;
+-				}
+-				return 0;
+-			}
+-		}
+-		fclose(fp);
+-	}
+-	/* 3. /proc/net/tcp6 */
+-	fp = fopen("/proc/net/tcp6", "r");
+-	if (fp) {
+-		while (fgets(line, sizeof(line), fp)) {
+-			uint32_t l6[4], r6[4];
+-			unsigned lport = 0, rport = 0;
+-			unsigned long tino = 0;
+-			if (sscanf(line, "%*d: %8x%8x%8x%8x:%4x %8x%8x%8x%8x:%4x %*x %*x:%*x %*x:%*x %*x %*u %*u %lu",
+-					&l6[0], &l6[1], &l6[2], &l6[3], &lport,
+-					&r6[0], &r6[1], &r6[2], &r6[3], &rport, &tino) == 11 && tino == ino) {
+-				char ip[INET6_ADDRSTRLEN];
+-				struct in6_addr a6;
+-				fclose(fp);
+-				memcpy(&a6, rport ? r6 : l6, 16);
+-				if (inet_ntop(AF_INET6, &a6, ip, sizeof(ip))) {
+-					snprintf(out, cap, "tcp:[%s]:%u", ip, rport ? rport : lport);
+-					return 1;
+-				}
+-				return 0;
+-			}
+-		}
+-		fclose(fp);
+-	}
+-	return 0;
+-}
++#define linux_resolve_sock_inode(ino, out, cap) bb_linux_resolve_sock_inode((ino), (out), (cap), 0)
+ #endif
+ 
+ static void snapshot_pgid_wait(pid_t pgid, char *wait_buf, size_t wcap, int *children_out)
+diff --git a/coreutils/yaml_applet.c b/coreutils/yaml_applet.c
+index c7b70f9..c66bfaf 100644
+--- a/coreutils/yaml_applet.c
++++ b/coreutils/yaml_applet.c
+@@ -140,6 +140,19 @@ static void emit_node_json(yaml_document_t *doc, yaml_node_t *n, int depth)
+ 	}
+ }
+ 
++static yaml_node_pair_t *yaml_map_find(yaml_document_t *doc, yaml_node_t *map, const char *key, size_t klen)
++{
++	yaml_node_pair_t *pr;
++	for (pr = map->data.mapping.pairs.start; pr < map->data.mapping.pairs.top; pr++) {
++		yaml_node_t *kn = yaml_document_get_node(doc, pr->key);
++		if (kn && kn->type == YAML_SCALAR_NODE
++		 && kn->data.scalar.length == klen
++		 && memcmp(kn->data.scalar.value, key, klen) == 0)
++			return pr;
++	}
++	return NULL;
++}
++
+ /* Walk .a.b[0] path; returns 1-based node id or 0 if not found. */
+ static int yaml_walk_path(yaml_document_t *doc, int root_id, const char *path,
+ 		int *parent_id_out, char **last_key_out)
+@@ -184,15 +197,8 @@ static int yaml_walk_path(yaml_document_t *doc, int root_id, const char *path,
+ 				free(*last_key_out);
+ 				*last_key_out = xstrndup(seg, sl);
+ 			}
+-			for (pr = n->data.mapping.pairs.start; pr < n->data.mapping.pairs.top; pr++) {
+-				yaml_node_t *kn = yaml_document_get_node(doc, pr->key);
+-				if (kn && kn->type == YAML_SCALAR_NODE
+-				 && kn->data.scalar.length == sl
+-				 && memcmp(kn->data.scalar.value, seg, sl) == 0) {
+-					next = pr->value;
+-					break;
+-				}
+-			}
++			pr = yaml_map_find(doc, n, seg, sl);
++			next = pr ? pr->value : 0;
+ 			if (!next) {
+ 				if (!*p && last_key_out) return 0; /* caller may create key under *parent_id_out */
+ 				return 0;
+@@ -346,49 +352,25 @@ int yaml_main(int argc UNUSED_PARAM, char **argv)
+ 		if (do_set) {
+ 			int vid = yaml_document_add_scalar(&doc, NULL, (const yaml_char_t *)opt_val, (int)strlen(opt_val), YAML_PLAIN_SCALAR_STYLE);
+ 			yaml_node_pair_t *pr;
+-			int updated = 0;
+ 			/* Re-fetch parent pointer after add_scalar (realloc!) */
+ 			parent = yaml_document_get_node(&doc, parent_id);
+-			for (pr = parent->data.mapping.pairs.start; pr < parent->data.mapping.pairs.top; pr++) {
+-				yaml_node_t *kn = yaml_document_get_node(&doc, pr->key);
+-				if (kn && kn->type == YAML_SCALAR_NODE
+-				 && kn->data.scalar.length == strlen(last_key)
+-				 && memcmp(kn->data.scalar.value, last_key, kn->data.scalar.length) == 0) {
+-					pr->value = vid;
+-					updated = 1;
+-					break;
+-				}
+-			}
+-			if (!updated) {
++			pr = yaml_map_find(&doc, parent, last_key, strlen(last_key));
++			if (pr) {
++				pr->value = vid;
++			} else {
+ 				int kid = yaml_document_add_scalar(&doc, NULL, (const yaml_char_t *)last_key, (int)strlen(last_key), YAML_PLAIN_SCALAR_STYLE);
+ 				yaml_document_append_mapping_pair(&doc, parent_id, kid, vid);
+ 			}
+ 		} else {
+-			yaml_node_pair_t *pr;
+-			int found = 0;
+-			if (!target_id) {
+-				free(last_key);
+-				yaml_document_delete(&doc);
+-				bb_error_msg("NOT_FOUND: %s", opt_path);
+-				return 1;
+-			}
+-			for (pr = parent->data.mapping.pairs.start; pr < parent->data.mapping.pairs.top; pr++) {
+-				yaml_node_t *kn = yaml_document_get_node(&doc, pr->key);
+-				if (kn && kn->type == YAML_SCALAR_NODE
+-				 && kn->data.scalar.length == strlen(last_key)
+-				 && memcmp(kn->data.scalar.value, last_key, kn->data.scalar.length) == 0) {
+-					memmove(pr, pr + 1, (size_t)(parent->data.mapping.pairs.top - (pr + 1)) * sizeof(*pr));
+-					parent->data.mapping.pairs.top--;
+-					found = 1;
+-					break;
+-				}
+-			}
+-			if (!found) {
++			yaml_node_pair_t *pr = target_id ? yaml_map_find(&doc, parent, last_key, strlen(last_key)) : NULL;
++			if (!pr) {
+ 				free(last_key);
+ 				yaml_document_delete(&doc);
+ 				bb_error_msg("NOT_FOUND: %s", opt_path);
+ 				return 1;
+ 			}
++			memmove(pr, pr + 1, (size_t)(parent->data.mapping.pairs.top - (pr + 1)) * sizeof(*pr));
++			parent->data.mapping.pairs.top--;
+ 		}
+ 		free(last_key);
+ 		dumped = dump_doc_to_str(&doc);
+diff --git a/editors/replace.c b/editors/replace.c
+index e0e686c..5686a3f 100644
+--- a/editors/replace.c
++++ b/editors/replace.c
+@@ -879,79 +879,123 @@ static int atomic_write_target(const char *target, const char *out, size_t outle
+ 	return 0;
+ }
+ 
+-static int do_edit(const struct edit *e, struct outcome *o)
++static int open_and_verify_target(const struct edit *e, const char **target_out,
++		char **resolved_out, char **data_out, size_t *len_out, struct stat *st_out,
++		struct outcome *o)
+ {
+-	struct stat st, lst;
+-	const char *target;
+-	char *resolved = NULL;
+-	char *data = NULL;
+-	size_t len = 0;
+-	struct match *m = NULL;
+-	unsigned nm = 0, i;
+-	int fd = -1;
+-	char *out = NULL;
+-	size_t outlen = 0;
+-
+-	{
+-		/* the caller owns the diff budget: memset() must not wipe it */
+-		size_t keep_limit = o->diff.limit;
+-
+-		memset(o, 0, sizeof(*o));
+-		o->diff.limit = keep_limit;
+-	}
++	struct stat lst;
++	const char *target = e->path;
++	int fd;
+ 
++	*resolved_out = NULL;
+ 	if (lstat(e->path, &lst) != 0) {
+ 		o->code = (char *)"NOT_FOUND";
+-		o->msg = xasprintf("%s", strerror(errno));
+-		return 1;
+-	}
+-	if (S_ISLNK(lst.st_mode) && !e->follow) {
+-		o->code = (char *)"INVALID_ARGUMENT";
+-		o->msg = xstrdup("is a symlink; pass --follow to edit the target");
+-		return 1;
++		o->msg = xstrdup(strerror(errno));
++		return -1;
+ 	}
+-	target = e->path;
+ 	if (S_ISLNK(lst.st_mode)) {
+-		/* --follow: edit the target in place, never replace the link */
+-		resolved = realpath(e->path, NULL);
+-		if (!resolved) {
++		if (!e->follow) {
++			o->code = (char *)"INVALID_ARGUMENT";
++			o->msg = xstrdup("is a symlink; pass --follow to edit the target");
++			return -1;
++		}
++		*resolved_out = realpath(e->path, NULL);
++		if (!*resolved_out) {
+ 			o->code = (char *)"NOT_FOUND";
+ 			o->msg = xasprintf("cannot resolve symlink: %s", strerror(errno));
+-			return 1;
++			return -1;
+ 		}
+-		target = resolved;
++		target = *resolved_out;
+ 	}
+-	if (stat(target, &st) != 0) {
++	if (stat(target, st_out) != 0) {
+ 		o->code = (char *)"NOT_FOUND";
+-		o->msg = xasprintf("%s", strerror(errno));
+-		return 1;
++		o->msg = xstrdup(strerror(errno));
++		return -1;
+ 	}
+-	fd = read_locked(target, e->follow, &data, &len, &st);
++	fd = read_locked(target, e->follow, data_out, len_out, st_out);
+ 	if (fd < 0) {
+ 		int err = errno;
+ 		o->code = (char *)((err == ENOENT) ? "NOT_FOUND" : "INVALID_ARGUMENT");
+-		o->msg = xasprintf("%s", strerror(err));
+-		return 1;
++		o->msg = xstrdup(strerror(err));
++		return -1;
+ 	}
+-	sha256_hex(data, len, o->old_ver);
+-
++	*target_out = target;
++	sha256_hex(*data_out, *len_out, o->old_ver);
+ 	if (e->has_sha) {
+ 		size_t sl = strlen(e->sha256);
+-
+-		/* A short hash is a prefix: peek prints the first 12 hex digits. */
+ 		if (sl < 64)
+ 			o->sha_prefix_len = sl;
++		if (sl == 0 || sl > 64
++		 || (o->sha_prefix_len
++		     ? strncasecmp(e->sha256, o->old_ver, o->sha_prefix_len) != 0
++		     : strcasecmp(e->sha256, o->old_ver) != 0)
++		) {
++			o->code = (char *)"STALE_INPUT";
++			o->msg = xasprintf("content version is sha256:%s", o->old_ver);
++			close(fd);
++			return -1;
++		}
+ 	}
+-	if (e->has_sha
+-	 && (o->sha_prefix_len
+-	     ? strncasecmp(e->sha256, o->old_ver, o->sha_prefix_len) != 0
+-	     : strcasecmp(e->sha256, o->old_ver) != 0)
+-	) {
+-		o->code = (char *)"STALE_INPUT";
+-		o->msg = xasprintf("content version is sha256:%s", o->old_ver);
+-		goto fail;
++	return fd;
++}
++
++static void report_match_mismatch(const char *data, size_t len, const char *old_s,
++		int is_re, long exp, const struct match *m, unsigned nm, int edit_idx,
++		struct outcome *o)
++{
++	char pfx[32] = "";
++	if (edit_idx >= 0)
++		snprintf(pfx, sizeof(pfx), "edit %d: ", edit_idx);
++	if (nm == 0) {
++		o->code = (char *)"NOT_FOUND";
++		if (find_near_matches(data, len, old_s, is_re, o) > 0) {
++			char near_s[128];
++			format_near_lines(o, near_s, sizeof(near_s));
++			if (exp < 0)
++				o->msg = xasprintf("%sexpected at least 1 occurrence, found none; nearest lines: %s (%s)",
++						pfx, near_s, near_hint_desc(o->near_hint));
++			else
++				o->msg = xasprintf("%sexpected %ld occurrence(s), found none; nearest lines: %s (%s)",
++						pfx, exp, near_s, near_hint_desc(o->near_hint));
++		} else if (exp < 0) {
++			o->msg = xasprintf("%sexpected at least 1 occurrence, found none", pfx);
++		} else {
++			o->msg = xasprintf("%sexpected %ld occurrence(s), found none", pfx, exp);
++		}
++	} else {
++		char cand[128];
++		record_candidates(data, len, m, nm, o, cand, sizeof(cand));
++		o->code = (char *)"AMBIGUOUS_MATCH";
++		o->msg = xasprintf("%sexpected %ld occurrence(s), found %u; candidate lines: %s",
++				pfx, exp, nm, cand);
++	}
++}
++
++static int do_edit(const struct edit *e, struct outcome *o)
++{
++	struct stat st;
++	const char *target = e->path;
++	char *resolved = NULL;
++	char *data = NULL;
++	size_t len = 0;
++	struct match *m = NULL;
++	unsigned nm = 0, i;
++	int fd = -1;
++	char *out = NULL;
++	size_t outlen = 0;
++
++	{
++		/* the caller owns the diff budget: memset() must not wipe it */
++		size_t keep_limit = o->diff.limit;
++
++		memset(o, 0, sizeof(*o));
++		o->diff.limit = keep_limit;
+ 	}
+ 
++	fd = open_and_verify_target(e, &target, &resolved, &data, &len, &st, o);
++	if (fd < 0)
++		goto fail;
++
+ 	m = collect_matches(e, data, len, &nm, o);
+ 	if (!m && o->code)
+ 		goto fail;                /* a real parse/regex error */
+@@ -960,31 +1004,7 @@ static int do_edit(const struct edit *e, struct outcome *o)
+ 
+ 	o->changes = nm;
+ 	if ((e->expect < 0 && nm == 0) || (e->expect >= 0 && (long)nm != e->expect)) {
+-		if (nm == 0) {
+-			o->code = (char *)"NOT_FOUND";
+-			if (find_near_matches(data, len, e->old, e->regex, o) > 0) {
+-				char near_s[128];
+-				format_near_lines(o, near_s, sizeof(near_s));
+-				if (e->expect < 0)
+-					o->msg = xasprintf("expected at least 1 occurrence, found none; nearest lines: %s (%s)",
+-							near_s, near_hint_desc(o->near_hint));
+-				else
+-					o->msg = xasprintf("expected %ld occurrence(s), found none; nearest lines: %s (%s)",
+-							e->expect, near_s, near_hint_desc(o->near_hint));
+-			} else {
+-				if (e->expect < 0)
+-					o->msg = xstrdup("expected at least 1 occurrence, found none");
+-				else
+-					o->msg = xasprintf("expected %ld occurrence(s), found none",
+-							e->expect);
+-			}
+-		} else {
+-			char cand[128];
+-			record_candidates(data, len, m, nm, o, cand, sizeof(cand));
+-			o->code = (char *)"AMBIGUOUS_MATCH";
+-			o->msg = xasprintf("expected %ld occurrence(s), found %u; candidate lines: %s",
+-					e->expect, nm, cand);
+-		}
++		report_match_mismatch(data, len, e->old, e->regex, e->expect, m, nm, -1, o);
+ 		goto fail;
+ 	}
+ 
+@@ -1264,28 +1284,11 @@ static char *line_slice(const char *data, size_t len, const char *spec, size_t *
+ 
+ static char *read_whole(const char *path, size_t *lenp)
+ {
+-	struct stat st;
+-	char *buf;
+-	ssize_t n;
+-	int fd = open(path, O_RDONLY);
+-
+-	if (fd < 0)
+-		bb_perror_msg_and_die("%s", path);
+-	if (fstat(fd, &st) != 0)
+-		bb_perror_msg_and_die("%s", path);
+-	if (st.st_size < 0 || (unsigned long long)st.st_size > (unsigned long long)MAX_FILE) {
+-		close(fd);
+-		bb_error_msg_and_die("%s: file too large", path);
+-	}
+-	buf = xmalloc((size_t)st.st_size + 1);
+-	n = full_read(fd, buf, (size_t)st.st_size);
++	int fd = xopen(path, O_RDONLY);
++	char *buf = bb_read_fd_all(fd, MAX_FILE, lenp);
+ 	close(fd);
+-	if (n < 0) {
+-		free(buf);
++	if (!buf)
+ 		bb_perror_msg_and_die("%s", path);
+-	}
+-	*lenp = (size_t)n;
+-	buf[*lenp] = '\0';
+ 	return buf;
+ }
+ 
+@@ -1320,40 +1323,9 @@ static int do_edit_tx(const struct edit *base, const json_value_t *edits,
+ 	struct tx_span *spans = NULL;
+ 	unsigned nspans = 0, cap_spans = 0;
+ 
+-	if (lstat(base->path, &st) != 0) {
+-		o->code = (char *)"NOT_FOUND";
+-		o->msg = xstrdup(strerror(errno));
+-		return 1;
+-	}
+-	if (S_ISLNK(st.st_mode)) {
+-		if (!base->follow) {
+-			o->code = (char *)"INVALID_ARGUMENT";
+-			o->msg = xstrdup("refusing to edit symlink without --follow");
+-			return 1;
+-		}
+-		resolved = realpath(base->path, NULL);
+-		if (!resolved) {
+-			o->code = (char *)"NOT_FOUND";
+-			o->msg = xstrdup(strerror(errno));
+-			return 1;
+-		}
+-		target = resolved;
+-	}
+-	fd = read_locked(target, base->follow, &data, &len, &st);
+-	if (fd < 0) {
+-		o->code = (char *)"NOT_FOUND";
+-		o->msg = xstrdup(strerror(errno));
++	fd = open_and_verify_target(base, &target, &resolved, &data, &len, &st, o);
++	if (fd < 0)
+ 		goto fail;
+-	}
+-	sha256_hex(data, len, o->old_ver);
+-	if (base->has_sha) {
+-		size_t slen = strlen(base->sha256);
+-		if (slen < 4 || slen > 64 || strncasecmp(o->old_ver, base->sha256, slen) != 0) {
+-			o->code = (char *)"STALE_INPUT";
+-			o->msg = xasprintf("content version is sha256:%s", o->old_ver);
+-			goto fail;
+-		}
+-	}
+ 	if (ne == 0) {
+ 		o->code = (char *)"INVALID_ARGUMENT";
+ 		o->msg = xstrdup("edits array is empty");
+@@ -1385,30 +1357,7 @@ static int do_edit_tx(const struct edit *base, const json_value_t *edits,
+ 		if (!m)
+ 			nm = 0;
+ 		if ((exp < 0 && nm == 0) || (exp >= 0 && (long)nm != exp)) {
+-			if (nm == 0) {
+-				o->code = (char *)"NOT_FOUND";
+-				if (find_near_matches(data, len, old_s, is_re, o) > 0) {
+-					char near_s[128];
+-					format_near_lines(o, near_s, sizeof(near_s));
+-					if (exp < 0)
+-						o->msg = xasprintf("edit %u: expected at least 1 occurrence, found none; nearest lines: %s (%s)",
+-								ei, near_s, near_hint_desc(o->near_hint));
+-					else
+-						o->msg = xasprintf("edit %u: expected %ld occurrence(s), found none; nearest lines: %s (%s)",
+-								ei, exp, near_s, near_hint_desc(o->near_hint));
+-				} else {
+-					if (exp < 0)
+-						o->msg = xasprintf("edit %u: expected at least 1 occurrence, found none", ei);
+-					else
+-						o->msg = xasprintf("edit %u: expected %ld occurrence(s), found none", ei, exp);
+-				}
+-			} else {
+-				char cand[128];
+-				record_candidates(data, len, m, nm, o, cand, sizeof(cand));
+-				o->code = (char *)"AMBIGUOUS_MATCH";
+-				o->msg = xasprintf("edit %u: expected %ld occurrence(s), found %u; candidate lines: %s",
+-						ei, exp, nm, cand);
+-			}
++			report_match_mismatch(data, len, old_s, is_re, exp, m, nm, (int)ei, o);
+ 			free(m);
+ 			goto fail;
+ 		}
+diff --git a/findutils/grep.c b/findutils/grep.c
+index e80a26a..4cd87aa 100644
+--- a/findutils/grep.c
++++ b/findutils/grep.c
+@@ -58,7 +58,6 @@
+ #include "xregex.h"
+ #include "simd_search.h"
+ #include "parwalk.h"
+-#include "re_ldfa.h"
+ #include <pthread.h>
+ #include <fcntl.h>
+ #include <fnmatch.h>
+@@ -776,7 +775,6 @@ struct grep_fast_pat {
+ 	char *lit;            /* required literal (prefix or whole pattern) */
+ 	unsigned len;
+ 	unsigned flags;       /* BB_LIT_* */
+-	struct bb_ldfa *dfa;  /* linear-time verifier, NULL when unsupported */
+ };
+ 
+ /* Per-worker state: no globals are touched while scanning. */
+@@ -818,14 +816,13 @@ static void grep_fast_free(void)
+ {
+ 	unsigned i;
+ 
++#if ENABLE_FEATURE_CLEAN_UP
+ 	if (gf.mset)
+ 		bb_mset_free(gf.mset);
++#endif
+ 	gf.mset = NULL;
+-	for (i = 0; i < gf.npats; i++) {
++	for (i = 0; i < gf.npats; i++)
+ 		free(gf.pat[i].lit);
+-		if (gf.pat[i].dfa)
+-			bb_ldfa_free(gf.pat[i].dfa);
+-	}
+ 	free(gf.pat);
+ 	gf.pat = NULL;
+ 	gf.npats = 0;
+@@ -910,12 +907,8 @@ static void grep_fast_init(void)
+ 			gf.pat[i].flags = lp.flags;
+ 			free(lp.pat);
+ 			free(lp.len);
+-			if (!(lp.flags & BB_LIT_PURE)) {
++			if (!(lp.flags & BB_LIT_PURE))
+ 				gf.pure = 0;
+-				/* Candidate lines still need the regex. Prefer the linear-time
+-				 * automaton; NULL means "use regexec()" (see re_ldfa.c). */
+-				gf.pat[i].dfa = bb_ldfa_new(gl->pattern, extended, gf.icase);
+-			}
+ 		}
+ 		lit[i] = gf.pat[i].lit;
+ 		litlen[i] = gf.pat[i].len;
+@@ -1045,7 +1038,6 @@ static void grep_w_putnum(struct grep_w *w, long v)
+ static int grep_fast_verify(struct grep_w *w, const char *line, size_t len)
+ {
+ 	llist_t *pp;
+-	unsigned i;
+ 	int found = 0;
+ 
+ 	if (len + 1 > w->linesz) {
+@@ -1055,31 +1047,25 @@ static int grep_fast_verify(struct grep_w *w, const char *line, size_t len)
+ 	memcpy(w->line, line, len);
+ 	w->line[len] = '\0';
+ 
+-	for (pp = pattern_head, i = 0; pp && !found; pp = pp->link, i++) {
++	for (pp = pattern_head; pp && !found; pp = pp->link) {
+ 		grep_list_data_t *gl = (grep_list_data_t *)pp->data;
+-		struct bb_ldfa *dfa = (i < gf.npats) ? gf.pat[i].dfa : NULL;
+ 
+-		if (dfa) {
+-			int r = bb_ldfa_match(dfa, line, len);
+-			if (r >= 0) {
+-				if (r)
+-					found = 1;
+-				continue;       /* decided: no regexec needed */
+-			}
+-			/* -1: cache exhausted or unsupported, drop to regexec */
+-		}
+ 		/* patterns are compiled once, before any worker exists */
+ 		if (!(gl->flg_mem_allocated_compiled & COMPILED))
+ 			continue;
+ #if !ENABLE_EXTRA_COMPAT
+-		gl->matched_range.rm_so = 0;
+-		gl->matched_range.rm_eo = 0;
+-		if (regexec(&gl->compiled_regex, w->line, 1, &gl->matched_range, 0) == 0)
+-			found = 1;
++		{
++			regmatch_t pm = { 0, 0 };
++			if (regexec(&gl->compiled_regex, w->line, 1, &pm, 0) == 0)
++				found = 1;
++		}
+ #else
+-		if (re_search(&gl->compiled_regex, w->line, len, 0, len,
+-				&gl->matched_range) >= 0)
+-			found = 1;
++		{
++			struct re_registers regs;
++			memset(&regs, 0, sizeof(regs));
++			if (re_search(&gl->compiled_regex, w->line, len, 0, len, &regs) >= 0)
++				found = 1;
++		}
+ #endif
+ 	}
+ 	return found;
+@@ -1692,7 +1678,8 @@ int grep_main(int argc UNUSED_PARAM, char **argv)
+ 	} while (*argv && *++argv);
+ 
+ 	/* destroy all the elements in the pattern list */
+-	if (ENABLE_FEATURE_CLEAN_UP) {
++#if ENABLE_FEATURE_CLEAN_UP
++	{
+ 		grep_fast_free();
+ 		while (pattern_head) {
+ 			llist_t *pattern_head_ptr = pattern_head;
+@@ -1707,6 +1694,7 @@ int grep_main(int argc UNUSED_PARAM, char **argv)
+ 			free(pattern_head_ptr);
+ 		}
+ 	}
++#endif
+ 	/* 0 = success, 1 = failed, 2 = error */
+ 	if (open_errors)
+ 		return 2;
+diff --git a/include/libbb.h b/include/libbb.h
+index 737db4b..f6871a5 100644
+--- a/include/libbb.h
++++ b/include/libbb.h
+@@ -907,6 +907,8 @@ int xsocket_type(len_and_sockaddr **lsap, int af, int sock_type) FAST_FUNC;
+ #ifdef __linux__
+ /* "unix:NAME" for the other end of unix socket inode INO; 0 if unknown */
+ int bb_unix_peer_name(unsigned long ino, char *out, size_t cap) FAST_FUNC;
++/* Resolve Linux socket inode INO via /proc/net/{unix,tcp,tcp6[,udp]} */
++int bb_linux_resolve_sock_inode(unsigned long ino, char *out, size_t cap, int include_udp) FAST_FUNC;
+ #endif
+ int xsocket_stream(len_and_sockaddr **lsap) FAST_FUNC;
+ /* Create server socket bound to bindaddr:port. bindaddr can be NULL,
+@@ -925,6 +927,7 @@ int create_and_connect_stream_or_die(const char *peer, int port) FAST_FUNC;
+ /* Connect to peer identified by lsa */
+ int xconnect_stream(const len_and_sockaddr *lsa) FAST_FUNC;
+ void tcp_nodelay(int fd) FAST_FUNC;
++void tcp_bufsize(int fd) FAST_FUNC;
+ /* Get local address of bound or accepted socket */
+ len_and_sockaddr *get_sock_lsa(int fd) FAST_FUNC RETURNS_MALLOC;
+ /* Get remote address of connected or accepted socket */
+diff --git a/include/re_ldfa.h b/include/re_ldfa.h
+deleted file mode 100644
+index 872d27e..0000000
+--- a/include/re_ldfa.h
++++ /dev/null
+@@ -1,30 +0,0 @@
+-/* re_ldfa.h - linear-time POSIX ERE/BRE verifier used on grep's hot path.
+- *
+- * This is not a general regex library: it answers exactly one question -- "does
+- * this line contain a match?" -- for the subset of POSIX ERE/BRE that the
+- * literal extractor cannot decide on its own. Anything outside the subset makes
+- * bb_re_ldfa_new() return NULL, and the caller keeps using regexec().
+- *
+- * The point is the worst case: a Thompson NFA simulated as a lazy DFA is
+- * O(len) per line regardless of pattern shape, so `grep -E '(a*)*b'` cannot be
+- * made to backtrack exponentially the way a backtracking engine can.
+- *
+- * SPDX-License-Identifier: GPL-2.0
+- */
+-#ifndef BB_RE_LDFA_H
+-#define BB_RE_LDFA_H 1
+-
+-#include <stddef.h>
+-
+-struct bb_ldfa;
+-
+-/* extended: 1 for ERE (-E), 0 for BRE (default). Returns NULL when the pattern
+- * uses a construct outside the supported subset. */
+-struct bb_ldfa *bb_ldfa_new(const char *pattern, int extended, int icase);
+-void bb_ldfa_free(struct bb_ldfa *d);
+-
+-/* 1 = the line contains a match, 0 = it does not, -1 = this automaton cannot
+- * decide (state cache exhausted); -1 must always fall back to regexec(). */
+-int bb_ldfa_match(struct bb_ldfa *d, const char *line, size_t len);
+-
+-#endif
+diff --git a/libbb/Kbuild.src b/libbb/Kbuild.src
+index 4e11a72..22163f1 100644
+--- a/libbb/Kbuild.src
++++ b/libbb/Kbuild.src
+@@ -107,10 +107,7 @@ lib-y += signals.o
+ # simd_search: SIMD substring / multi-literal / newline engine (patch 0060).
+ # Kbuild parse rules allow '#' comments only; a C comment here is a hard error.
+ lib-y += simd_search.o
+-# parwalk: pthread work-stealing walk shared by grep -r and search (0062)
+-lib-y += parwalk.o
+-# re_ldfa: linear-time ERE/BRE verifier for grep's candidate path (0063)
+-lib-y += re_ldfa.o
++# fastwalk (also provides parwalk.h adapter for grep -r and search)
+ lib-y += simplify_path.o
+ lib-y += single_argv.o
+ lib-y += skip_whitespace.o
+diff --git a/libbb/fastwalk.c b/libbb/fastwalk.c
+index 9aad910..b941633 100644
+--- a/libbb/fastwalk.c
++++ b/libbb/fastwalk.c
+@@ -13,6 +13,7 @@
+ #include "libbb.h"
+ #include "gitignore.h"
+ #include "fastwalk.h"
++#include "parwalk.h"
+ #include <dirent.h>
+ 
+ struct wdir {
+@@ -115,8 +116,6 @@ static int is_cycle(const struct walk_state *w, const struct stat *st)
+ {
+ 	const struct wdir *d;
+ 
+-	if (!w->o->follow)
+-		return 0;
+ 	for (d = w->ancestors; d; d = d->up)
+ 		if (d->dev == st->st_dev && d->ino == st->st_ino)
+ 			return 1;
+@@ -382,3 +381,58 @@ int FAST_FUNC bb_fw_walk(const char *root_path, const struct fw_opts *o,
+ 	free(root_abs);
+ 	return rc;
+ }
++
++/* parwalk.h compatibility adapter backed by bb_fw_walk() */
++struct pw_bridge {
++	const struct bb_walk_ops *ops;
++	void *ctx;
++	unsigned files;
++};
++
++static int pw_dir_ok(void *v, const struct fw_entry *e)
++{
++	struct pw_bridge *b = v;
++	return b->ops->dir_ok ? b->ops->dir_ok(b->ctx, e->path, e->rel, 0) : 1;
++}
++
++static void pw_hit(void *v, const struct fw_entry *e)
++{
++	struct pw_bridge *b = v;
++	if (e->is_dir)
++		return;
++	b->files++;
++	if (b->ops->file_hit)
++		b->ops->file_hit(b->ctx, e->path, e->rel, 0);
++}
++
++static int pw_stop(void *v)
++{
++	struct pw_bridge *b = v;
++	return b->ops->stop ? b->ops->stop(b->ctx) : 0;
++}
++
++unsigned bb_walk_worker_count(unsigned requested UNUSED_PARAM)
++{
++	return 1;
++}
++
++unsigned bb_walk_parallel(const char *root, const struct bb_walk_ops *ops, void *ctx)
++{
++	struct fw_opts fo;
++	struct fw_ops fops;
++	struct pw_bridge br;
++
++	memset(&fo, 0, sizeof(fo));
++	fo.hidden = 1;
++	fo.no_ignore = 1;
++	fo.follow = ops->follow_links;
++	memset(&fops, 0, sizeof(fops));
++	fops.dir_ok = pw_dir_ok;
++	fops.hit = pw_hit;
++	fops.stop = pw_stop;
++	br.ops = ops;
++	br.ctx = ctx;
++	br.files = 0;
++	bb_fw_walk(root, &fo, &fops, &br);
++	return br.files;
++}
+diff --git a/libbb/parwalk.c b/libbb/parwalk.c
+deleted file mode 100644
+index 61ccc1d..0000000
+--- a/libbb/parwalk.c
++++ /dev/null
+@@ -1,317 +0,0 @@
+-/* parwalk.c - pthread work-stealing directory walk (patch 0062).
+- *
+- * One stack of directories guarded by a mutex; every worker pops a directory,
+- * reads it with openat()/fstatat() using the d_type readdir() already gave us,
+- * pushes subdirectories back, and calls file_hit() for regular files. A file
+- * never costs more than one openat(); nothing is lstat()ed unless the
+- * filesystem refuses to report the type.
+- *
+- * The pool owns no output: ordering guarantees belong to the callers, which is
+- * why every callback gets a worker index to key its own buffers on.
+- *
+- * SPDX-License-Identifier: GPL-2.0
+- */
+-#include "libbb.h"
+-#include "parwalk.h"
+-
+-#include <pthread.h>
+-#include <dirent.h>
+-#include <fcntl.h>
+-#include <sys/stat.h>
+-
+-#if defined(__APPLE__) || defined(__FreeBSD__)
+-# include <sys/sysctl.h>
+-#endif
+-
+-struct bb_walk {
+-	pthread_mutex_t mu;
+-	pthread_cond_t cv;
+-	struct par_task {
+-		char *path;
+-		char *rel;
+-	} *dirs;
+-	unsigned ndirs, cap;
+-	unsigned active;         /* workers inside the loop with a task */
+-	int done;
+-	const struct bb_walk_ops *ops;
+-	void *ctx;
+-	unsigned nfiles;
+-	unsigned max_workers;
+-};
+-
+-static void dirs_push(struct bb_walk *w, char *path, char *rel)
+-{
+-	if (w->ndirs == w->cap) {
+-		w->cap = w->cap ? w->cap * 2 : 64;
+-		w->dirs = xrealloc(w->dirs, w->cap * sizeof(w->dirs[0]));
+-	}
+-	w->dirs[w->ndirs].path = path;
+-	w->dirs[w->ndirs].rel = rel;
+-	w->ndirs++;
+-}
+-
+-static unsigned online_cpus(void)
+-{
+-#if defined(__APPLE__) || defined(__FreeBSD__)
+-	int mib[2] = { CTL_HW, HW_NCPU };
+-	int n = 0;
+-	size_t len = sizeof(n);
+-	if (sysctl(mib, 2, &n, &len, NULL, 0) == 0 && n > 0)
+-		return (unsigned)n;
+-	return 1;
+-#elif defined(_SC_NPROCESSORS_ONLN)
+-	{
+-		long n = sysconf(_SC_NPROCESSORS_ONLN);
+-		return n > 0 ? (unsigned)n : 1;
+-	}
+-#else
+-	return 1;
+-#endif
+-}
+-
+-unsigned bb_walk_worker_count(unsigned requested)
+-{
+-	unsigned n = requested ? requested : online_cpus();
+-	/* AFPS/VirtioFS queue saturation: more than 8 openat() threads stop
+-	 * helping and start costing pthread creation and VFS lock traffic. */
+-	if (n > 8)
+-		n = 8;
+-	if (n < 1)
+-		n = 1;
+-	return n;
+-}
+-
+-static int walk_stopped(struct bb_walk *w)
+-{
+-	return w->ops->stop && w->ops->stop(w->ctx);
+-}
+-
+-/* Process one directory. Returns 1 if more work may remain. */
+-static void walk_dir(struct bb_walk *w, char *path, char *rel, unsigned worker)
+-{
+-	int dfd;
+-	DIR *d;
+-	struct dirent *de;
+-	struct par_task *subdirs = NULL;
+-	unsigned nsub = 0, capsub = 0;
+-
+-#ifdef _WIN32
+-	dfd = -1;
+-	d = opendir(path);
+-	if (!d) {
+-		bb_perror_msg("%s", path);
+-		free(path);
+-		return;
+-	}
+-#else
+-	dfd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+-	if (dfd < 0) {
+-		bb_perror_msg("%s", path);
+-		free(path);
+-		return;
+-	}
+-	d = fdopendir(dfd);
+-	if (!d) {
+-		bb_perror_msg("%s", path);
+-		close(dfd);
+-		free(path);
+-		return;
+-	}
+-#endif
+-	while (!walk_stopped(w) && (de = readdir(d)) != NULL) {
+-		const char *name = de->d_name;
+-#ifdef _WIN32
+-		unsigned char dtype = DT_UNKNOWN;
+-#else
+-		unsigned char dtype = de->d_type;
+-#endif
+-		char *child;
+-
+-		if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0')))
+-			continue;
+-		child = concat_path_file(path, name);
+-		if (dtype == DT_UNKNOWN || dtype == DT_LNK) {
+-			struct stat st;
+-#ifdef _WIN32
+-			int sr = w->ops->follow_links ? stat(child, &st) : lstat(child, &st);
+-			if (sr != 0) {
+-				free(child);
+-				continue;
+-			}
+-#else
+-			int flags = w->ops->follow_links ? 0 : AT_SYMLINK_NOFOLLOW;
+-			if (fstatat(dfd, name, &st, flags) != 0) {
+-				free(child);
+-				continue;
+-			}
+-#endif
+-			if (S_ISDIR(st.st_mode))
+-				dtype = DT_DIR;
+-			else if (S_ISREG(st.st_mode))
+-				dtype = DT_REG;
+-			else
+-				dtype = DT_UNKNOWN;
+-		}
+-		if (dtype == DT_DIR) {
+-			{
+-				char *crel = rel[0] ? xasprintf("%s/%s", rel, name) : xstrdup(name);
+-				if (w->ops->dir_ok && !w->ops->dir_ok(w->ctx, child, crel, worker)) {
+-					free(child);
+-					free(crel);
+-					continue;
+-				}
+-				if (nsub == capsub) {
+-					capsub = capsub ? capsub * 2 : 16;
+-					subdirs = xrealloc(subdirs, capsub * sizeof(subdirs[0]));
+-				}
+-				subdirs[nsub].path = child;
+-				subdirs[nsub].rel = crel;
+-				nsub++;
+-			}
+-			continue;
+-		}
+-		if (dtype == DT_REG || dtype == DT_LNK) {
+-			/* DT_LNK with follow_links: regular files only */
+-			if (dtype == DT_LNK) {
+-				struct stat st;
+-				if (fstatat(dfd, name, &st, 0) != 0 || !S_ISREG(st.st_mode)) {
+-					free(child);
+-					continue;
+-				}
+-			}
+-			{
+-				char *crel = rel[0] ? xasprintf("%s/%s", rel, name) : xstrdup(name);
+-				w->nfiles++;
+-				w->ops->file_hit(w->ctx, child, crel, worker);
+-				free(crel);
+-			}
+-			free(child);
+-			continue;
+-		}
+-		free(child);
+-	}
+-	closedir(d);    /* closes dfd */
+-	free(path);
+-	free(rel);
+-
+-	if (nsub) {
+-		pthread_mutex_lock(&w->mu);
+-		{
+-			unsigned i;
+-			/* push in reverse so the first entry is popped first */
+-			for (i = nsub; i > 0; i--)
+-				dirs_push(w, subdirs[i - 1].path, subdirs[i - 1].rel);
+-		}
+-		pthread_cond_broadcast(&w->cv);
+-		pthread_mutex_unlock(&w->mu);
+-	} else {
+-		pthread_mutex_lock(&w->mu);
+-		pthread_cond_broadcast(&w->cv);      /* active count changed */
+-		pthread_mutex_unlock(&w->mu);
+-	}
+-	free(subdirs);
+-}
+-
+-struct worker_arg {
+-	struct bb_walk *w;
+-	unsigned idx;
+-};
+-
+-static void *worker_main(void *arg)
+-{
+-	struct worker_arg *wa = arg;
+-	struct bb_walk *w = wa->w;
+-	unsigned worker = wa->idx;
+-
+-	for (;;) {
+-		char *path;
+-		char *rel;
+-		pthread_mutex_lock(&w->mu);
+-		for (;;) {
+-			if (walk_stopped(w)) {
+-				w->done = 1;
+-				pthread_cond_broadcast(&w->cv);
+-				pthread_mutex_unlock(&w->mu);
+-				return NULL;
+-			}
+-			if (w->ndirs > 0) {
+-				path = w->dirs[w->ndirs - 1].path;
+-				rel = w->dirs[w->ndirs - 1].rel;
+-				w->ndirs--;
+-				w->active++;
+-				break;
+-			}
+-			if (w->active == 0) {
+-				w->done = 1;
+-				pthread_cond_broadcast(&w->cv);
+-				pthread_mutex_unlock(&w->mu);
+-				return NULL;
+-			}
+-			pthread_cond_wait(&w->cv, &w->mu);
+-		}
+-		pthread_mutex_unlock(&w->mu);
+-		walk_dir(w, path, rel, worker);
+-		pthread_mutex_lock(&w->mu);
+-		w->active--;
+-		pthread_cond_broadcast(&w->cv);
+-		pthread_mutex_unlock(&w->mu);
+-	}
+-}
+-
+-unsigned bb_walk_parallel(const char *root, const struct bb_walk_ops *ops, void *ctx)
+-{
+-	static struct bb_walk w;     /* one walk per process */
+-	struct worker_arg args[8];
+-	pthread_t tids[8];
+-	unsigned n, i;
+-
+-	memset(&w, 0, sizeof(w));
+-	w.ops = ops;
+-	w.ctx = ctx;
+-	pthread_mutex_init(&w.mu, NULL);
+-	pthread_cond_init(&w.cv, NULL);
+-	n = bb_walk_worker_count(ops->nworkers);
+-	w.max_workers = n;
+-
+-	dirs_push(&w, xstrdup(root), xstrdup(""));
+-	if (n <= 1) {
+-		/* stay on the calling thread: single-file and small trees must not
+-		 * pay for a pool, and ordering stays obvious */
+-		char *path = w.dirs[--w.ndirs].path;
+-		char *rel = w.dirs[w.ndirs].rel;
+-		walk_dir(&w, path, rel, 0);
+-		pthread_mutex_destroy(&w.mu);
+-		pthread_cond_destroy(&w.cv);
+-		free(w.dirs);
+-		return w.nfiles;
+-	}
+-	for (i = 0; i < n; i++) {
+-		args[i].w = &w;
+-		args[i].idx = i;
+-		if (pthread_create(&tids[i], NULL, worker_main, &args[i]) != 0) {
+-			bb_simple_perror_msg("pthread_create");
+-			tids[i] = 0;
+-			if (i == 0) {
+-				/* no worker started: fall back to the calling thread */
+-				char *path = w.dirs[--w.ndirs].path;
+-				char *rel = w.dirs[w.ndirs].rel;
+-				walk_dir(&w, path, rel, 0);
+-				goto out;
+-			}
+-		}
+-	}
+-	for (i = 0; i < n; i++)
+-		if (tids[i])
+-			pthread_join(tids[i], NULL);
+-
+- out:
+-	while (w.ndirs) {
+-		w.ndirs--;
+-		free(w.dirs[w.ndirs].path);
+-		free(w.dirs[w.ndirs].rel);
+-	}
+-	free(w.dirs);
+-	pthread_mutex_destroy(&w.mu);
+-	pthread_cond_destroy(&w.cv);
+-	return w.nfiles;
+-}
+diff --git a/libbb/re_ldfa.c b/libbb/re_ldfa.c
+deleted file mode 100644
+index aab82c5..0000000
+--- a/libbb/re_ldfa.c
++++ /dev/null
+@@ -1,868 +0,0 @@
+-/* re_ldfa.c - linear-time POSIX ERE/BRE verifier (patch 0063).
+- *
+- * Pipeline: parse -> Thompson NFA -> lazy DFA over 256-byte transition rows.
+- * Only "does this line contain a match" is answered, which is what grep needs
+- * on its candidate-verification path (grep -o, -w and -x stay on regexec()).
+- *
+- * Anchors are handled outside the automaton: a leading ^ injects the start only
+- * at offset 0, and a trailing $ moves acceptance to the end of the line. An
+- * anchor anywhere else makes the pattern unsupported.
+- *
+- * The result is tri-state: 1 match, 0 no match, -1 cannot decide (state cache
+- * exhausted). -1 always means the caller falls back to regexec(), so the
+- * automaton can never turn an unsupported pattern into a wrong answer.
+- *
+- * SPDX-License-Identifier: GPL-2.0
+- */
+-#include "re_ldfa.h"
+-
+-#include <stdlib.h>
+-#include <string.h>
+-#include <stdio.h>
+-
+-static void *ldfa_zalloc(size_t n)
+-{
+-	return calloc(1, n);
+-}
+-
+-#define LDFA_MAX_STATES 512
+-#define LDFA_MAX_NFA    200
+-#define LDFA_HASH       1024
+-
+-enum {
+-	N_CHAR = 1,     /* one byte from cls[] */
+-	N_SPLIT,        /* epsilon to a and b */
+-	N_EPS,          /* epsilon to a */
+-	N_ACCEPT,
+-};
+-
+-struct nnode {
+-	unsigned char kind;
+-	int a, b;
+-	unsigned char cls[32];   /* 256-bit set for N_CHAR */
+-};
+-
+-struct bb_ldfa {
+-	struct nnode n[LDFA_MAX_NFA];
+-	int nstates;
+-	int start;
+-	int accept;
+-	int anchor_start;
+-	int anchor_end;
+-	/* lazy DFA */
+-	unsigned nset;
+-	unsigned char startmask[32];
+-	unsigned char (*setmask)[32];
+-	short (*trans)[256];
+-	unsigned char *accepting;
+-	int *hash;
+-	int exhausted;
+-};
+-
+-/* ------------------------------------------------------------------ parser */
+-struct pc {
+-	const char *p;
+-	const char *end;
+-	int ere;
+-	int icase;
+-	struct bb_ldfa *d;
+-	int error;
+-};
+-
+-static int node_new(struct pc *pc, unsigned kind)
+-{
+-	struct bb_ldfa *d = pc->d;
+-	int i;
+-
+-	if (d->nstates >= LDFA_MAX_NFA) {
+-		pc->error = 1;
+-		return -1;
+-	}
+-	i = d->nstates++;
+-	memset(&d->n[i], 0, sizeof(d->n[i]));
+-	d->n[i].kind = (unsigned char)kind;
+-	d->n[i].a = d->n[i].b = -1;
+-	return i;
+-}
+-
+-static void cls_add(struct nnode *n, unsigned char c)
+-{
+-	n->cls[c >> 3] |= (unsigned char)(1u << (c & 7));
+-}
+-
+-static void cls_add_fold(struct pc *pc, struct nnode *n, unsigned char c)
+-{
+-	cls_add(n, c);
+-	if (pc->icase) {
+-		if (c >= 'a' && c <= 'z')
+-			cls_add(n, (unsigned char)(c - 32));
+-		else if (c >= 'A' && c <= 'Z')
+-			cls_add(n, (unsigned char)(c + 32));
+-	}
+-}
+-
+-static int cls_named(struct pc *pc, struct nnode *n, const char *name)
+-{
+-	unsigned c;
+-	int known = 1;
+-
+-	for (c = 0; c < 256; c++) {
+-		int ch = (int)c;
+-		int ok = 0;
+-		if (strcmp(name, "alpha") == 0) ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+-		else if (strcmp(name, "digit") == 0) ok = (ch >= '0' && ch <= '9');
+-		else if (strcmp(name, "alnum") == 0) ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9');
+-		else if (strcmp(name, "space") == 0) ok = ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\v';
+-		else if (strcmp(name, "blank") == 0) ok = ch == ' ' || ch == '\t';
+-		else if (strcmp(name, "upper") == 0) ok = (ch >= 'A' && ch <= 'Z');
+-		else if (strcmp(name, "lower") == 0) ok = (ch >= 'a' && ch <= 'z');
+-		else if (strcmp(name, "xdigit") == 0) ok = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+-		else if (strcmp(name, "punct") == 0) ok = ch > 32 && ch < 127 && !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'));
+-		else if (strcmp(name, "print") == 0) ok = ch >= 32 && ch < 127;
+-		else if (strcmp(name, "graph") == 0) ok = ch > 32 && ch < 127;
+-		else if (strcmp(name, "cntrl") == 0) ok = ch < 32 || ch == 127;
+-		else { known = 0; break; }
+-		if (ok)
+-			cls_add(n, (unsigned char)c);
+-	}
+-	if (!known)
+-		return 0;
+-	if (pc->icase) {
+-		/* folding a whole class: add the opposite case of every member */
+-		for (c = 'a'; c <= 'z'; c++)
+-			if (n->cls[c >> 3] & (1u << (c & 7)))
+-				cls_add(n, (unsigned char)(c - 32));
+-		for (c = 'A'; c <= 'Z'; c++)
+-			if (n->cls[c >> 3] & (1u << (c & 7)))
+-				cls_add(n, (unsigned char)(c + 32));
+-	}
+-	return 1;
+-}
+-
+-struct frag {
+-	int in;
+-	int out;
+-};
+-
+-static void patch(struct bb_ldfa *d, int from, int to)
+-{
+-	if (from < 0)
+-		return;
+-	if (d->n[from].kind == N_SPLIT) {
+-		if (d->n[from].a == -1)
+-			d->n[from].a = to;
+-		else
+-			d->n[from].b = to;
+-		return;
+-	}
+-	d->n[from].a = to;
+-}
+-
+-static int parse_bracket(struct pc *pc)
+-{
+-	int node = node_new(pc, N_CHAR);
+-	struct nnode *n;
+-	int negate = 0;
+-	int first = 1;
+-
+-	if (node < 0)
+-		return -1;
+-	n = &pc->d->n[node];
+-	pc->p++;                       /* '[' */
+-	if (pc->p < pc->end && *pc->p == '^') {
+-		negate = 1;
+-		pc->p++;
+-	}
+-	while (pc->p < pc->end && (*pc->p != ']' || first)) {
+-		unsigned char lo;
+-		first = 0;
+-		if (*pc->p == '[' && pc->p + 1 < pc->end && pc->p[1] == ':') {
+-			const char *end = NULL;
+-			const char *q;
+-			char name[16];
+-			size_t l;
+-			for (q = pc->p + 2; q + 1 < pc->end; q++)
+-				if (q[0] == ':' && q[1] == ']') {
+-					end = q;
+-					break;
+-				}
+-			if (!end) {
+-				pc->error = 1;
+-				return -1;
+-			}
+-			l = (size_t)(end - (pc->p + 2));
+-			if (l >= sizeof(name)) {
+-				pc->error = 1;
+-				return -1;
+-			}
+-			memcpy(name, pc->p + 2, l);
+-			name[l] = '\0';
+-			if (!cls_named(pc, n, name)) {
+-				pc->error = 1;
+-				return -1;
+-			}
+-			pc->p = end + 2;
+-			continue;
+-		}
+-		if (*pc->p == '\\' && pc->p + 1 < pc->end) {
+-			lo = (unsigned char)pc->p[1];
+-			pc->p += 2;
+-		} else {
+-			lo = (unsigned char)*pc->p;
+-			pc->p++;
+-		}
+-		if (pc->p + 1 < pc->end && *pc->p == '-' && pc->p[1] != ']') {
+-			unsigned char hi;
+-			pc->p++;
+-			if (*pc->p == '\\' && pc->p + 1 < pc->end) {
+-				hi = (unsigned char)pc->p[1];
+-				pc->p += 2;
+-			} else {
+-				hi = (unsigned char)*pc->p;
+-				pc->p++;
+-			}
+-			if (pc->icase) {
+-				unsigned c;
+-				for (c = lo; c <= hi; c++)
+-					cls_add_fold(pc, n, (unsigned char)c);
+-			} else {
+-				unsigned c;
+-				for (c = lo; c <= hi; c++)
+-					cls_add(n, (unsigned char)c);
+-			}
+-		} else {
+-			cls_add_fold(pc, n, lo);
+-		}
+-	}
+-	if (pc->p >= pc->end || *pc->p != ']') {
+-		pc->error = 1;
+-		return -1;
+-	}
+-	pc->p++;
+-	if (negate) {
+-		unsigned i;
+-		for (i = 0; i < 32; i++)
+-			n->cls[i] = (unsigned char)~n->cls[i];
+-		n->cls['\n' >> 3] &= (unsigned char)~(1u << ('\n' & 7));
+-	}
+-	return node;
+-}
+-
+-static struct frag parse_alt(struct pc *pc);
+-
+-static struct frag parse_atom(struct pc *pc)
+-{
+-	struct frag f;
+-	unsigned char c;
+-
+-	f.in = f.out = -1;
+-	if (pc->p >= pc->end)
+-		return f;
+-	c = (unsigned char)*pc->p;
+-
+-	if ((pc->ere && c == '(')
+-	 || (!pc->ere && c == '\\' && pc->p + 1 < pc->end && pc->p[1] == '(')) {
+-		int esc = (c == '\\');
+-		pc->p += esc ? 2 : 1;
+-		f = parse_alt(pc);
+-		if (pc->error)
+-			return f;
+-		if (esc) {
+-			if (pc->p + 1 >= pc->end || pc->p[0] != '\\' || pc->p[1] != ')') {
+-				pc->error = 1;
+-				return f;
+-			}
+-			pc->p += 2;
+-		} else {
+-			if (pc->p >= pc->end || *pc->p != ')') {
+-				pc->error = 1;
+-				return f;
+-			}
+-			pc->p++;
+-		}
+-		return f;
+-	}
+-	if (c == '.') {
+-		int node = node_new(pc, N_CHAR);
+-		unsigned i;
+-		pc->p++;
+-		if (node < 0)
+-			goto err;
+-		for (i = 0; i < 32; i++)
+-			pc->d->n[node].cls[i] = 0xFF;
+-		pc->d->n[node].cls['\n' >> 3] &= (unsigned char)~(1u << ('\n' & 7));
+-		f.in = f.out = node;
+-		return f;
+-	}
+-	if (c == '[') {
+-		int node = parse_bracket(pc);
+-		if (node < 0)
+-			goto err;
+-		f.in = f.out = node;
+-		return f;
+-	}
+-	if (c == '\\') {
+-		unsigned char e;
+-		int node;
+-		if (pc->p + 1 >= pc->end) {
+-			pc->error = 1;
+-			goto err;
+-		}
+-		e = (unsigned char)pc->p[1];
+-		if (e == 'b' || e == 'B' || e == '<' || e == '>') {
+-			pc->error = 1;   /* word boundaries: an assertion, not a class */
+-			goto err;
+-		}
+-		if (e == 'w' || e == 'W' || e == 's' || e == 'S' || e == 'd' || e == 'D') {
+-			/* GNU class escapes: same membership as the POSIX classes */
+-			int neg = (e == 'W' || e == 'S' || e == 'D');
+-			unsigned ch;
+-			node = node_new(pc, N_CHAR);
+-			if (node < 0)
+-				goto err;
+-			for (ch = 0; ch < 256; ch++) {
+-				int ok;
+-				if (e == 'w' || e == 'W')
+-					ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+-					  || (ch >= '0' && ch <= '9') || ch == '_';
+-				else if (e == 's' || e == 'S')
+-					ok = ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\v';
+-				else
+-					ok = (ch >= '0' && ch <= '9');
+-				if (neg)
+-					ok = !ok;
+-				if (ok)
+-					cls_add(&pc->d->n[node], (unsigned char)ch);
+-			}
+-			if (neg)
+-				pc->d->n[node].cls['\n' >> 3] &= (unsigned char)~(1u << ('\n' & 7));
+-			pc->p += 2;
+-			f.in = f.out = node;
+-			return f;
+-		}
+-		if (e >= '1' && e <= '9') {
+-			pc->error = 1;   /* back reference */
+-			goto err;
+-		}
+-		node = node_new(pc, N_CHAR);
+-		if (node < 0)
+-			goto err;
+-		if (e == 'n') e = '\n';
+-		else if (e == 't') e = '\t';
+-		else if (e == 'r') e = '\r';
+-		cls_add_fold(pc, &pc->d->n[node], e);
+-		pc->p += 2;
+-		f.in = f.out = node;
+-		return f;
+-	}
+-	/* Metacharacters that are *not* literals in this mode, reached here
+-	 * because there is nothing for them to apply to, or they are stray. In
+-	 * BRE the set is much smaller: ( ) { } + ? | are ordinary characters and
+-	 * reach the literal branch below. */
+-	if (c == '*' || c == ']'
+-	 || (pc->ere && (c == '+' || c == '?' || c == '{' || c == '|' || c == ')'))
+-	 || c == '^' || c == '$') {
+-		pc->error = 1;
+-		goto err;
+-	}
+-	{
+-		int node = node_new(pc, N_CHAR);
+-		if (node < 0)
+-			goto err;
+-		cls_add_fold(pc, &pc->d->n[node], c);
+-		pc->p++;
+-		f.in = f.out = node;
+-	}
+-	return f;
+- err:
+-	f.in = f.out = -1;
+-	return f;
+-}
+-
+-/* Repeat `body` min..max times (max < 0 = unbounded). Cloning the subtree is
+- * what makes {n,m} exact without a counter; a join node keeps exactly one
+- * dangling out edge for the caller to patch. */
+-static int clone_node(struct pc *pc, int src, int *map)
+-{
+-	struct bb_ldfa *d = pc->d;
+-	int copy;
+-
+-	if (src < 0)
+-		return -1;
+-	if (map[src] >= 0)
+-		return map[src];
+-	copy = node_new(pc, (unsigned)d->n[src].kind);
+-	if (copy < 0)
+-		return -1;
+-	d->n[copy] = d->n[src];
+-	d->n[copy].a = d->n[copy].b = -1;
+-	map[src] = copy;
+-	if (d->n[src].a >= 0)
+-		d->n[copy].a = clone_node(pc, d->n[src].a, map);
+-	if (d->n[src].kind == N_SPLIT && d->n[src].b >= 0)
+-		d->n[copy].b = clone_node(pc, d->n[src].b, map);
+-	return copy;
+-}
+-
+-static struct frag clone_frag(struct pc *pc, struct frag body)
+-{
+-	int map[LDFA_MAX_NFA];
+-	struct frag out;
+-	int i;
+-
+-	for (i = 0; i < LDFA_MAX_NFA; i++)
+-		map[i] = -1;
+-	out.in = clone_node(pc, body.in, map);
+-	out.out = (body.out >= 0 && body.out < LDFA_MAX_NFA && map[body.out] >= 0)
+-		? map[body.out] : out.in;
+-	return out;
+-}
+-
+-static struct frag repeat_frag(struct pc *pc, struct frag body, int min, int max)
+-{
+-	struct bb_ldfa *d = pc->d;
+-	struct frag result;
+-	struct frag copy;
+-	int i;
+-
+-	result.in = result.out = -1;
+-	for (i = 0; i < min; i++) {
+-		copy = clone_frag(pc, body);
+-		if (pc->error || copy.in < 0)
+-			goto err;
+-		if (result.in < 0) {
+-			result = copy;
+-		} else {
+-			patch(d, result.out, copy.in);
+-			result.out = copy.out;
+-		}
+-	}
+-	if (max < 0) {
+-		/* body* : a split whose skip edge is the loop's exit */
+-		int sp = node_new(pc, N_SPLIT);
+-		if (sp < 0)
+-			goto err;
+-		copy = clone_frag(pc, body);
+-		if (pc->error || copy.in < 0)
+-			goto err;
+-		d->n[sp].a = copy.in;
+-		d->n[sp].b = -1;
+-		patch(d, copy.out, sp);
+-		if (result.in < 0) {
+-			result.in = sp;
+-			result.out = sp;
+-		} else {
+-			patch(d, result.out, sp);
+-			result.out = sp;
+-		}
+-		return result;
+-	}
+-	for (i = min; i < max; i++) {
+-		int sp = node_new(pc, N_SPLIT);
+-		int join = node_new(pc, N_EPS);
+-		if (sp < 0 || join < 0)
+-			goto err;
+-		copy = clone_frag(pc, body);
+-		if (pc->error || copy.in < 0)
+-			goto err;
+-		d->n[sp].a = copy.in;
+-		d->n[sp].b = join;
+-		patch(d, copy.out, join);
+-		if (result.in < 0) {
+-			result.in = sp;
+-			result.out = join;
+-		} else {
+-			patch(d, result.out, sp);
+-			result.out = join;
+-		}
+-	}
+-	if (result.in < 0)
+-		pc->error = 1;
+-	return result;
+- err:
+-	result.in = result.out = -1;
+-	pc->error = 1;
+-	return result;
+-}
+-
+-static struct frag parse_piece(struct pc *pc)
+-{
+-	struct frag f = parse_atom(pc);
+-
+-	if (pc->error || f.in < 0)
+-		return f;
+-	for (;;) {
+-		unsigned char c;
+-		int min = -1, max = -1;
+-
+-		if (pc->p >= pc->end)
+-			break;
+-		c = (unsigned char)*pc->p;
+-		if (c == '*') {
+-			min = 0; max = -1; pc->p++;
+-		} else if (pc->ere && c == '+') {
+-			min = 1; max = -1; pc->p++;
+-		} else if (pc->ere && c == '?') {
+-			min = 0; max = 1; pc->p++;
+-		} else if (!pc->ere && c == '\\' && pc->p + 1 < pc->end
+-			   && (pc->p[1] == '+' || pc->p[1] == '?')) {
+-			min = (pc->p[1] == '+') ? 1 : 0;
+-			max = (pc->p[1] == '+') ? -1 : 1;
+-			pc->p += 2;
+-		} else if ((pc->ere && c == '{')
+-			|| (!pc->ere && c == '\\' && pc->p + 1 < pc->end && pc->p[1] == '{')) {
+-			const char *q = pc->p + (pc->ere ? 1 : 2);
+-			const char *close;
+-			int lo = 0, hi = -1;
+-			if (q >= pc->end || *q < '0' || *q > '9') {
+-				pc->error = 1;
+-				return f;
+-			}
+-			while (q < pc->end && *q >= '0' && *q <= '9')
+-				lo = lo * 10 + (*q++ - '0');
+-			if (q < pc->end && *q == ',') {
+-				q++;
+-				if (q < pc->end && *q >= '0' && *q <= '9') {
+-					hi = 0;
+-					while (q < pc->end && *q >= '0' && *q <= '9')
+-						hi = hi * 10 + (*q++ - '0');
+-				} else {
+-					hi = -1;
+-				}
+-			} else {
+-				hi = lo;
+-			}
+-			close = q;
+-			if (pc->ere) {
+-				if (close >= pc->end || *close != '}') {
+-					pc->error = 1;
+-					return f;
+-				}
+-				pc->p = close + 1;
+-			} else {
+-				if (close + 1 >= pc->end || close[0] != '\\' || close[1] != '}') {
+-					pc->error = 1;
+-					return f;
+-				}
+-				pc->p = close + 2;
+-			}
+-			min = lo;
+-			max = hi;
+-		} else {
+-			break;
+-		}
+-		if (max >= 0 && max < min) {
+-			pc->error = 1;
+-			return f;
+-		}
+-		if (max > 32 || min > 32) {
+-			pc->error = 1;      /* refuse to expand huge intervals */
+-			return f;
+-		}
+-		f = repeat_frag(pc, f, min, max);
+-		if (pc->error)
+-			return f;
+-	}
+-	return f;
+-}
+-
+-static struct frag parse_concat(struct pc *pc)
+-{
+-	struct frag f;
+-	struct frag g;
+-
+-	f.in = f.out = -1;
+-	for (;;) {
+-		unsigned char c;
+-		if (pc->p >= pc->end)
+-			break;
+-		c = (unsigned char)*pc->p;
+-		/* in BRE, | and ) are ordinary characters; only their escaped forms
+-		 * end a concatenation */
+-		if (pc->ere && (c == '|' || c == ')'))
+-			break;
+-		if (!pc->ere && c == '\\' && pc->p + 1 < pc->end
+-		 && (pc->p[1] == '|' || pc->p[1] == ')'))
+-			break;
+-		g = parse_piece(pc);
+-		if (pc->error || g.in < 0) {
+-			f.in = f.out = -1;
+-			return f;
+-		}
+-		if (f.in < 0) {
+-			f = g;
+-		} else {
+-			patch(pc->d, f.out, g.in);
+-			f.out = g.out;
+-		}
+-	}
+-	return f;
+-}
+-
+-static struct frag parse_alt(struct pc *pc)
+-{
+-	struct frag f = parse_concat(pc);
+-
+-	while (!pc->error) {
+-		unsigned char c;
+-		int is_sep;
+-		struct frag g;
+-		int sp, join;
+-
+-		if (pc->p >= pc->end)
+-			break;
+-		c = (unsigned char)*pc->p;
+-		is_sep = (c == '|') || (!pc->ere && c == '\\' && pc->p + 1 < pc->end && pc->p[1] == '|');
+-		if (!is_sep)
+-			break;
+-		pc->p += pc->ere ? 1 : 2;
+-		g = parse_concat(pc);
+-		if (pc->error || g.in < 0) {
+-			f.in = f.out = -1;
+-			return f;
+-		}
+-		sp = node_new(pc, N_SPLIT);
+-		join = node_new(pc, N_EPS);
+-		if (sp < 0 || join < 0) {
+-			f.in = f.out = -1;
+-			return f;
+-		}
+-		pc->d->n[sp].a = f.in;
+-		pc->d->n[sp].b = g.in;
+-		patch(pc->d, f.out, join);
+-		patch(pc->d, g.out, join);
+-		f.in = sp;
+-		f.out = join;
+-	}
+-	return f;
+-}
+-
+-struct bb_ldfa *bb_ldfa_new(const char *pattern, int extended, int icase)
+-{
+-	struct bb_ldfa *d;
+-	struct pc pc;
+-	struct frag f;
+-	const char *end;
+-	int acc;
+-
+-	if (!pattern || !pattern[0])
+-		return NULL;
+-	if (strlen(pattern) > 512)
+-		return NULL;
+-
+-	d = ldfa_zalloc(sizeof(*d));
+-	if (!d)
+-		return NULL;
+-	memset(&pc, 0, sizeof(pc));
+-	pc.p = pattern;
+-	pc.ere = extended;
+-	pc.icase = icase != 0;
+-	pc.d = d;
+-	end = pattern + strlen(pattern);
+-
+-	if (pc.p < end && *pc.p == '^') {
+-		d->anchor_start = 1;
+-		pc.p++;
+-	}
+-	if (end > pc.p && end[-1] == '$') {
+-		/* a trailing $ is an anchor only when it is not escaped */
+-		int escaped = 0;
+-		const char *q;
+-		for (q = pc.p; q < end - 1; q++) {
+-			if (*q == '\\')
+-				escaped = !escaped;
+-			else
+-				escaped = 0;
+-		}
+-		if (!escaped) {
+-			d->anchor_end = 1;
+-			end--;
+-		}
+-	}
+-	pc.end = end;
+-
+-	f = parse_alt(&pc);
+-	if (pc.error || f.in < 0 || pc.p != pc.end) {
+-		bb_ldfa_free(d);
+-		return NULL;
+-	}
+-	acc = node_new(&pc, N_ACCEPT);
+-	if (acc < 0) {
+-		bb_ldfa_free(d);
+-		return NULL;
+-	}
+-	patch(d, f.out, acc);
+-	d->accept = acc;
+-	d->start = f.in;
+-
+-	d->setmask = ldfa_zalloc(LDFA_MAX_STATES * 32);
+-	d->trans = ldfa_zalloc(LDFA_MAX_STATES * sizeof(d->trans[0]));
+-	d->accepting = ldfa_zalloc(LDFA_MAX_STATES);
+-	d->hash = ldfa_zalloc(LDFA_HASH * sizeof(d->hash[0]));
+-	if (!d->setmask || !d->trans || !d->accepting || !d->hash) {
+-		bb_ldfa_free(d);
+-		return NULL;
+-	}
+-	memset(d->hash, 0xFF, LDFA_HASH * sizeof(d->hash[0]));
+-	d->nset = 0;
+-	return d;
+-}
+-
+-void bb_ldfa_free(struct bb_ldfa *d)
+-{
+-	if (!d)
+-		return;
+-	free(d->setmask);
+-	free(d->trans);
+-	free(d->accepting);
+-	free(d->hash);
+-	free(d);
+-}
+-
+-/* ------------------------------------------------------------ the automaton */
+-static void set_add_closure(const struct bb_ldfa *d, unsigned char *mask, int node)
+-{
+-	/* a node is pushed once per incoming epsilon edge (at most two per
+-	 * node), before it is marked: the stack must hold every edge */
+-	int stack[2 * LDFA_MAX_NFA + 1];
+-	int top = 0;
+-
+-	if (node < 0)
+-		return;
+-	stack[top++] = node;
+-	while (top > 0) {
+-		int n = stack[--top];
+-		unsigned byte = (unsigned)n >> 3;
+-		unsigned char bit = (unsigned char)(1u << ((unsigned)n & 7));
+-		if (mask[byte] & bit)
+-			continue;
+-		mask[byte] |= bit;
+-		switch (d->n[n].kind) {
+-		case N_SPLIT:
+-			if (d->n[n].b >= 0)
+-				stack[top++] = d->n[n].b;
+-			/* fall through */
+-		case N_EPS:
+-			if (d->n[n].a >= 0)
+-				stack[top++] = d->n[n].a;
+-			break;
+-		}
+-	}
+-}
+-
+-/* Intern a state set; returns its index or -1 when the cache is exhausted. */
+-static int dfa_intern(struct bb_ldfa *d, const unsigned char *mask)
+-{
+-	unsigned h = 2166136261u;
+-	unsigned i;
+-	int probe;
+-
+-	for (i = 0; i < 32; i++)
+-		h = (h ^ mask[i]) * 16777619u;
+-	probe = (int)(h & (LDFA_HASH - 1));
+-	for (i = 0; i < LDFA_HASH; i++) {
+-		int idx = d->hash[(probe + (int)i) & (LDFA_HASH - 1)];
+-		if (idx < 0)
+-			break;
+-		if (memcmp(d->setmask[idx], mask, 32) == 0)
+-			return idx;
+-	}
+-	if (d->nset >= LDFA_MAX_STATES)
+-		return -1;
+-	{
+-		int idx = (int)d->nset++;
+-		memcpy(d->setmask[idx], mask, 32);
+-		d->accepting[idx] = (unsigned char)((mask[d->accept >> 3] >> (d->accept & 7)) & 1);
+-		for (i = 0; i < 256; i++)
+-			d->trans[idx][i] = -1;
+-		for (i = 0; i < LDFA_HASH; i++) {
+-			int slot = (probe + (int)i) & (LDFA_HASH - 1);
+-			if (d->hash[slot] < 0) {
+-				d->hash[slot] = idx;
+-				break;
+-			}
+-		}
+-		return idx;
+-	}
+-}
+-
+-/* Build the transition row for DFA state `from` (256 byte-class lookups). */
+-static int dfa_row(struct bb_ldfa *d, int from)
+-{
+-	unsigned char nxt[32];
+-	int c;
+-
+-	if (d->trans[from][0] != -1 || d->accepting[from] == 2)
+-		return 1;
+-	for (c = 0; c < 256; c++) {
+-		unsigned i;
+-		int idx;
+-		memset(nxt, 0, sizeof(nxt));
+-		for (i = 0; i < (unsigned)d->nstates; i++) {
+-			if (!((d->setmask[from][i >> 3] >> (i & 7)) & 1))
+-				continue;
+-			if (d->n[i].kind != N_CHAR)
+-				continue;
+-			if (!((d->n[i].cls[c >> 3] >> (c & 7)) & 1))
+-				continue;
+-			set_add_closure(d, nxt, d->n[i].a);
+-		}
+-			if (!d->anchor_start) {
+-			unsigned k;
+-			for (k = 0; k < 32; k++)
+-				nxt[k] = (unsigned char)(nxt[k] | d->startmask[k]);
+-		}
+-		idx = dfa_intern(d, nxt);
+-		if (idx < 0) {
+-			d->exhausted = 1;
+-			return 0;
+-		}
+-		d->trans[from][c] = (short)idx;
+-	}
+-	d->accepting[from] |= 2;      /* row built marker */
+-	return 1;
+-}
+-
+-int bb_ldfa_match(struct bb_ldfa *d, const char *line, size_t len)
+-{
+-	unsigned char start[32];
+-	int cur, i;
+-
+-	if (!d || d->exhausted)
+-		return -1;
+-
+-	memset(start, 0, sizeof(start));
+-	set_add_closure(d, start, d->start);
+-	memcpy(d->startmask, start, 32);
+-	cur = dfa_intern(d, start);
+-	if (cur < 0) {
+-		d->exhausted = 1;
+-		return -1;
+-	}
+-	if (!d->anchor_end && (d->accepting[cur] & 1))
+-		return 1;
+-	if (!dfa_row(d, cur)) {
+-		d->exhausted = 1;
+-		return -1;
+-	}
+-	for (i = 0; i < (int)len; i++) {
+-		int nxt;
+-		/* rows are built lazily, for every state reached, not just the
+-		 * start: otherwise any second step read -1 and gave up */
+-		if (!(d->accepting[cur] & 2) && !dfa_row(d, cur)) {
+-			d->exhausted = 1;
+-			return -1;
+-		}
+-		nxt = d->trans[cur][(unsigned char)line[i]];
+-		if (nxt < 0) {
+-			d->exhausted = 1;
+-			return -1;
+-		}
+-		cur = nxt;
+-		if (!d->anchor_end && (d->accepting[cur] & 1))
+-			return 1;
+-	}
+-	if (d->anchor_end && (d->accepting[cur] & 1))
+-		return 1;
+-	return 0;
+-}
+diff --git a/libbb/xconnect.c b/libbb/xconnect.c
+index 92bec6c..aa1ca79 100644
+--- a/libbb/xconnect.c
++++ b/libbb/xconnect.c
+@@ -112,8 +112,9 @@ len_and_sockaddr* FAST_FUNC get_peer_lsa(int fd)
+ void FAST_FUNC xconnect(int s, const struct sockaddr *saddr, socklen_t addrlen)
+ {
+ 	if (connect(s, saddr, addrlen) < 0) {
+-		if (ENABLE_FEATURE_CLEAN_UP)
+-			close(s);
++#if ENABLE_FEATURE_CLEAN_UP
++		close(s);
++#endif
+ 		if (saddr->sa_family == AF_INET)
+ 			bb_perror_msg_and_die("%s (%s)",
+ 				"can't connect to remote host",
+@@ -475,6 +476,22 @@ void FAST_FUNC tcp_nodelay(int fd)
+ 	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+ }
+ 
++/* Grow a stream socket's send/receive buffers for bulk transfers. Best
++ * effort exactly like tcp_nodelay: failure costs throughput, never
++ * correctness. SSH's bulk path writes 256 KiB frames back-to-back; a
++ * default-sized TCP buffer forces the writer to block until the peer
++ * reads, serializing the two ends (measured on loopback: the ssh client
++ * sat blocked in write() for the majority of its samples while the
++ * server had headroom). The kernel clamps to its own max; ask for more
++ * than needed so autotuning regimes grant what exists. */
++void FAST_FUNC tcp_bufsize(int fd)
++{
++	int bs = 4 * 1024 * 1024;
++
++	setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bs, sizeof(bs));
++	setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bs, sizeof(bs));
++}
++
+ int FAST_FUNC xconnect_stream(const len_and_sockaddr *lsa)
+ {
+ 	int fd = xsocket(lsa->u.sa.sa_family, SOCK_STREAM, 0);
+@@ -668,4 +685,88 @@ int FAST_FUNC bb_unix_peer_name(unsigned long ino, char *out, size_t cap)
+ 	free(found);
+ 	return 1;
+ }
++
++static int resolve_proc_net_v4(const char *path, const char *proto,
++		unsigned long ino, char *out, size_t cap)
++{
++	FILE *fp = fopen(path, "r");
++	char line[512];
++	if (!fp)
++		return 0;
++	while (fgets(line, sizeof(line), fp)) {
++		unsigned lip = 0, lport = 0, rip = 0, rport = 0;
++		unsigned long tino = 0;
++		if (sscanf(line, "%*d: %8x:%4x %8x:%4x %*x %*x:%*x %*x:%*x %*x %*u %*u %lu",
++				&lip, &lport, &rip, &rport, &tino) == 5 && tino == ino) {
++			struct in_addr a;
++			char ip[INET_ADDRSTRLEN];
++			fclose(fp);
++			a.s_addr = rport ? rip : lip;
++			if (inet_ntop(AF_INET, &a, ip, sizeof(ip))) {
++				snprintf(out, cap, "%s:%s:%u", proto, ip, rport ? rport : lport);
++				return 1;
++			}
++			return 0;
++		}
++	}
++	fclose(fp);
++	return 0;
++}
++
++int FAST_FUNC bb_linux_resolve_sock_inode(unsigned long ino, char *out, size_t cap, int include_udp)
++{
++	FILE *fp;
++	char line[512];
++
++	fp = fopen("/proc/net/unix", "r");
++	if (fp) {
++		while (fgets(line, sizeof(line), fp)) {
++			unsigned long uino = 0;
++			char path[256] = "";
++			int n = sscanf(line, "%*x: %*x %*x %*x %*x %*x %lu %255s", &uino, path);
++			if (n >= 1 && uino == ino) {
++				fclose(fp);
++				if (n == 2 && path[0]) {
++					snprintf(out, cap, "unix:%s", path);
++					return 1;
++				}
++				if (bb_unix_peer_name(ino, out, cap))
++					return 1;
++				if (include_udp) {
++					snprintf(out, cap, "unix");
++					return 1;
++				}
++				return 0;
++			}
++		}
++		fclose(fp);
++	}
++	if (resolve_proc_net_v4("/proc/net/tcp", "tcp", ino, out, cap))
++		return 1;
++	fp = fopen("/proc/net/tcp6", "r");
++	if (fp) {
++		while (fgets(line, sizeof(line), fp)) {
++			uint32_t l6[4], r6[4];
++			unsigned lport = 0, rport = 0;
++			unsigned long tino = 0;
++			if (sscanf(line, "%*d: %8x%8x%8x%8x:%4x %8x%8x%8x%8x:%4x %*x %*x:%*x %*x:%*x %*x %*u %*u %lu",
++					&l6[0], &l6[1], &l6[2], &l6[3], &lport,
++					&r6[0], &r6[1], &r6[2], &r6[3], &rport, &tino) == 11 && tino == ino) {
++				char ip[INET6_ADDRSTRLEN];
++				struct in6_addr a6;
++				fclose(fp);
++				memcpy(&a6, rport ? r6 : l6, 16);
++				if (inet_ntop(AF_INET6, &a6, ip, sizeof(ip))) {
++					snprintf(out, cap, "tcp:[%s]:%u", ip, rport ? rport : lport);
++					return 1;
++				}
++				return 0;
++			}
++		}
++		fclose(fp);
++	}
++	if (include_udp && resolve_proc_net_v4("/proc/net/udp", "udp", ino, out, cap))
++		return 1;
++	return 0;
++}
+ #endif
+diff --git a/miscutils/ast.c b/miscutils/ast.c
+index 9dae10e..c05de36 100644
+--- a/miscutils/ast.c
++++ b/miscutils/ast.c
+@@ -32,7 +32,7 @@
+ 
+ #include "libbb.h"
+ #include "json_write.h"
+-#include "gitignore.h"
++#include "fastwalk.h"
+ #include <fnmatch.h>
+ 
+ #ifdef BB_VENDOR_TREESITTER
+@@ -256,7 +256,6 @@ struct qctx {
+ 	unsigned long max_matches, nmatch;
+ 	size_t max_bytes, out_bytes;
+ 	int truncated;
+-	struct bb_gitignore *gi;
+ };
+ 
+ static void query_one_file(struct qctx *qc, const char *path)
+@@ -334,45 +333,17 @@ static void query_one_file(struct qctx *qc, const char *path)
+ 	free(data);
+ }
+ 
+-static void query_walk(struct qctx *qc, const char *path, const char *rel_base)
++static void ast_fw_hit(void *v, const struct fw_entry *e)
+ {
+-	struct stat st;
+-	if (qc->truncated || lstat(path, &st) != 0)
+-		return;
+-	if (S_ISDIR(st.st_mode)) {
+-		DIR *d;
+-		struct dirent *de;
+-		unsigned gmark = 0;
+-		if (qc->gi) {
+-			gmark = bb_gitignore_mark(qc->gi);
+-			bb_gitignore_load_dir(qc->gi, path, rel_base);
+-		}
+-		d = opendir(path);
+-		if (d) {
+-			while (!qc->truncated && (de = readdir(d)) != NULL) {
+-				char *child, *rel;
+-				struct stat cst;
+-				if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0
+-				 || strcmp(de->d_name, ".git") == 0)
+-					continue;
+-				child = (strcmp(path, ".") == 0) ? xstrdup(de->d_name) : concat_path_file(path, de->d_name);
+-				rel = rel_base[0] ? xasprintf("%s/%s", rel_base, de->d_name) : xstrdup(de->d_name);
+-				if (lstat(child, &cst) == 0) {
+-					if (!qc->gi || !bb_gitignore_match(qc->gi, rel, S_ISDIR(cst.st_mode))) {
+-						if (S_ISDIR(cst.st_mode) || !qc->glob || fnmatch(qc->glob, child, 0) == 0)
+-							query_walk(qc, child, rel);
+-					}
+-				}
+-				free(child);
+-				free(rel);
+-			}
+-			closedir(d);
+-		}
+-		if (qc->gi)
+-			bb_gitignore_pop(qc->gi, gmark);
+-	} else if (S_ISREG(st.st_mode)) {
+-		query_one_file(qc, path);
+-	}
++	struct qctx *qc = v;
++	if (!e->is_dir && !qc->truncated
++	 && (!qc->glob || fnmatch(qc->glob, e->path, 0) == 0))
++		query_one_file(qc, e->path);
++}
++
++static int ast_fw_stop(void *v)
++{
++	return ((struct qctx *)v)->truncated;
+ }
+ 
+ int ast_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+@@ -708,15 +679,23 @@ int ast_main(int argc UNUSED_PARAM, char **argv)
+ 			}
+ 		}
+ 		if (!qc.sexp) bb_show_usage();
+-		if (!no_ignore)
+-			qc.gi = bb_gitignore_new();
+-		if (npaths == 0) {
+-			query_walk(&qc, ".", "");
+-		} else {
+-			for (pi = 0; pi < npaths && !qc.truncated; pi++)
+-				query_walk(&qc, paths[pi], "");
++		{
++			static const char *const dots[] = { ".gitignore", NULL };
++			struct fw_opts fo;
++			struct fw_ops fops;
++			memset(&fo, 0, sizeof(fo));
++			fo.hidden = 1;
++			fo.no_ignore = no_ignore;
++			fo.dot_names = dots;
++			memset(&fops, 0, sizeof(fops));
++			fops.hit = ast_fw_hit;
++			fops.stop = ast_fw_stop;
++			if (npaths == 0)
++				bb_fw_walk(".", &fo, &fops, &qc);
++			else
++				for (pi = 0; pi < npaths && !qc.truncated; pi++)
++					bb_fw_walk(paths[pi], &fo, &fops, &qc);
+ 		}
+-		bb_gitignore_free(qc.gi);
+ 		free(paths);
+ 		if (qc.json)
+ 			printf("{\"schema\":1,\"status\":\"ok\",\"matches\":%lu,\"truncated\":%s}\n",
+diff --git a/miscutils/codestat.c b/miscutils/codestat.c
+index 33d826c..74d205b 100644
+--- a/miscutils/codestat.c
++++ b/miscutils/codestat.c
+@@ -24,7 +24,7 @@
+ 
+ #include "libbb.h"
+ #include "json_write.h"
+-#include "gitignore.h"
++#include "fastwalk.h"
+ 
+ struct lang_spec {
+ 	const char *name;
+@@ -69,7 +69,6 @@ struct lang_stat {
+ };
+ 
+ static struct lang_stat stats[ARRAY_SIZE(specs)];
+-static struct bb_gitignore *cs_gi;
+ 
+ static int detect_lang(const char *path)
+ {
+@@ -154,41 +153,11 @@ static void count_file(const char *path, int li)
+ 	free(data);
+ }
+ 
+-static void walk_cs(const char *path, const char *rel_base)
++static void cs_hit(void *ctx UNUSED_PARAM, const struct fw_entry *e)
+ {
+-	struct stat st;
+-	if (lstat(path, &st) != 0) return;
+-	if (S_ISDIR(st.st_mode)) {
+-		DIR *d;
+-		struct dirent *de;
+-		unsigned gmark = 0;
+-		if (cs_gi) {
+-			gmark = bb_gitignore_mark(cs_gi);
+-			bb_gitignore_load_dir(cs_gi, path, rel_base);
+-		}
+-		d = opendir(path);
+-		if (d) {
+-			while ((de = readdir(d)) != NULL) {
+-				char *child, *rel;
+-				struct stat cst;
+-				if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0
+-				 || strcmp(de->d_name, ".git") == 0)
+-					continue;
+-				child = (strcmp(path, ".") == 0) ? xstrdup(de->d_name) : concat_path_file(path, de->d_name);
+-				rel = rel_base[0] ? xasprintf("%s/%s", rel_base, de->d_name) : xstrdup(de->d_name);
+-				if (lstat(child, &cst) == 0) {
+-					if (!cs_gi || !bb_gitignore_match(cs_gi, rel, S_ISDIR(cst.st_mode)))
+-						walk_cs(child, rel);
+-				}
+-				free(child);
+-				free(rel);
+-			}
+-			closedir(d);
+-		}
+-		if (cs_gi) bb_gitignore_pop(cs_gi, gmark);
+-	} else if (S_ISREG(st.st_mode)) {
+-		int li = detect_lang(path);
+-		if (li >= 0) count_file(path, li);
++	if (!e->is_dir) {
++		int li = detect_lang(e->path);
++		if (li >= 0) count_file(e->path, li);
+ 	}
+ }
+ 
+@@ -217,16 +186,22 @@ int codestat_main(int argc UNUSED_PARAM, char **argv)
+ 		}
+ 	}
+ 	xfunc_error_retval = 1;
+-	if (!no_ignore)
+-		cs_gi = bb_gitignore_new();
+-	if (ndirs == 0)
+-		walk_cs(".", "");
+-	else
+-		for (i = 0; i < ndirs; i++)
+-			walk_cs(dirs[i], "");
+-	bb_gitignore_free(cs_gi);
+-	cs_gi = NULL;
+-	/* one free, not two: the double free trapped libmalloc at -O0 */
++	{
++		static const char *const dots[] = { ".gitignore", NULL };
++		struct fw_opts fo;
++		struct fw_ops fops;
++		memset(&fo, 0, sizeof(fo));
++		fo.hidden = 1;
++		fo.no_ignore = no_ignore;
++		fo.dot_names = dots;
++		memset(&fops, 0, sizeof(fops));
++		fops.hit = cs_hit;
++		if (ndirs == 0)
++			bb_fw_walk(".", &fo, &fops, NULL);
++		else
++			for (i = 0; i < ndirs; i++)
++				bb_fw_walk(dirs[i], &fo, &fops, NULL);
++	}
+ 	free(dirs);
+ 
+ 	if (json) {
+diff --git a/miscutils/mlr_applet.c b/miscutils/mlr_applet.c
+index c6e759d..18a1612 100644
+--- a/miscutils/mlr_applet.c
++++ b/miscutils/mlr_applet.c
+@@ -163,9 +163,10 @@ static void load_delim(struct mlr_table *t, const char *buf, size_t len, char se
+ 	free(hdr);
+ }
+ 
+-static void load_dkvp(struct mlr_table *t, const char *buf, size_t len)
++static void load_tok_lines(struct mlr_table *t, const char *buf, size_t len, int is_dkvp)
+ {
+ 	size_t pos = 0;
++	const char *delim = is_dkvp ? "," : " \t";
+ 	while (pos < len) {
+ 		const char *nl = memchr(buf + pos, '\n', len - pos);
+ 		size_t ll = nl ? (size_t)(nl - (buf + pos)) : (len - pos);
+@@ -175,19 +176,22 @@ static void load_dkvp(struct mlr_table *t, const char *buf, size_t len)
+ 		if (line[0]) {
+ 			struct mlr_rec *r = tbl_push(t);
+ 			int idx = 1;
+-			char *tok = strtok(line, ",");
+-			while (tok) {
+-				char *eq = strchr(tok, '=');
++			for (char *tok = strtok(line, delim); tok; tok = strtok(NULL, delim)) {
++				char *eq = is_dkvp ? strchr(tok, '=') : NULL;
+ 				if (eq) { *eq = '\0'; rec_set(r, tok, eq + 1); }
+ 				else { char kb[16]; snprintf(kb, sizeof(kb), "%d", idx); rec_set(r, kb, tok); }
+ 				idx++;
+-				tok = strtok(NULL, ",");
+ 			}
+ 		}
+ 		free(line);
+ 	}
+ }
+ 
++static void load_dkvp(struct mlr_table *t, const char *buf, size_t len)
++{
++	load_tok_lines(t, buf, len, 1);
++}
++
+ static void load_xtab(struct mlr_table *t, const char *buf, size_t len)
+ {
+ 	size_t pos = 0;
+@@ -210,23 +214,7 @@ static void load_xtab(struct mlr_table *t, const char *buf, size_t len)
+ 
+ static void load_nidx(struct mlr_table *t, const char *buf, size_t len)
+ {
+-	size_t pos = 0;
+-	while (pos < len) {
+-		const char *nl = memchr(buf + pos, '\n', len - pos);
+-		size_t ll = nl ? (size_t)(nl - (buf + pos)) : (len - pos);
+-		if (ll > 0 && buf[pos + ll - 1] == '\r') ll--;
+-		char *line = xstrndup(buf + pos, ll);
+-		pos = nl ? (size_t)(nl - buf) + 1 : len;
+-		if (line[0]) {
+-			struct mlr_rec *r = tbl_push(t);
+-			int idx = 1;
+-			for (char *tok = strtok(line, " \t"); tok; tok = strtok(NULL, " \t")) {
+-				char kb[16]; snprintf(kb, sizeof(kb), "%d", idx++);
+-				rec_set(r, kb, tok);
+-			}
+-		}
+-		free(line);
+-	}
++	load_tok_lines(t, buf, len, 0);
+ }
+ 
+ #ifdef BB_VENDOR_JQ
+diff --git a/miscutils/outline.c b/miscutils/outline.c
+index 6cc9ef2..c8c6723 100644
+--- a/miscutils/outline.c
++++ b/miscutils/outline.c
+@@ -176,34 +176,23 @@ static void find_def_span(const char *path, const char *data, size_t len,
+ 
+ static const char *import_of(const char *line, size_t len, const char **name, size_t *name_len)
+ {
++	static const struct { const char *pre; size_t pl; const char *need; } pats[] = {
++		{ "#include ", 9, NULL }, { "import ", 7, NULL },
++		{ "from ", 5, " import " }, { "use ", 4, ";" },
++	};
+ 	const char *p = line, *end = line + len;
++	unsigned i;
+ 	while (p < end && (*p == ' ' || *p == '\t')) p++;
+-	if (p >= end)
+-		return NULL;
+-	if ((size_t)(end - p) > 9 && strncmp(p, "#include ", 9) == 0) {
+-		p += 9;
+-		while (p < end && (*p == ' ' || *p == '\t')) p++;
+-		*name = p;
+-		*name_len = (size_t)(end - p);
+-		return "import";
+-	}
+-	if ((size_t)(end - p) > 7 && strncmp(p, "import ", 7) == 0) {
+-		p += 7;
+-		*name = p;
+-		*name_len = (size_t)(end - p);
+-		return "import";
+-	}
+-	if ((size_t)(end - p) > 5 && strncmp(p, "from ", 5) == 0 && memmem(p, (size_t)(end - p), " import ", 8)) {
+-		p += 5;
+-		*name = p;
+-		*name_len = (size_t)(end - p);
+-		return "import";
+-	}
+-	if ((size_t)(end - p) > 4 && strncmp(p, "use ", 4) == 0 && memchr(p, ';', (size_t)(end - p))) {
+-		p += 4;
+-		*name = p;
+-		*name_len = (size_t)(end - p);
+-		return "import";
++	for (i = 0; i < ARRAY_SIZE(pats); i++) {
++		size_t rem = (size_t)(end - p);
++		if (rem > pats[i].pl && strncmp(p, pats[i].pre, pats[i].pl) == 0
++		 && (!pats[i].need || memmem(p + pats[i].pl, rem - pats[i].pl, pats[i].need, strlen(pats[i].need)))) {
++			p += pats[i].pl;
++			while (p < end && (*p == ' ' || *p == '\t')) p++;
++			*name = p;
++			*name_len = (size_t)(end - p);
++			return "import";
++		}
+ 	}
+ 	return NULL;
+ }
+@@ -410,23 +399,17 @@ static const char *kind_of(const char *path, const char *line, size_t len,
+ 					b--;
+ 				if (b > p && strchr("(,=!&|+-/<>?%", b[-1]))
+ 					return NULL;
+-				if (b > p && b[-2] >= 0 && 0)
+-					return NULL;
+ 				{
+ 					const char *w = b;
+ 					size_t wl;
++					unsigned k;
+ 
+ 					while (w > p && (isalnum((unsigned char)w[-1]) || w[-1] == '_'))
+ 						w--;
+ 					wl = (size_t)(b - w);
+-					if ((wl == 2 && strncmp(w, "if", 2) == 0)
+-					 || (wl == 5 && strncmp(w, "while", 5) == 0)
+-					 || (wl == 3 && strncmp(w, "for", 3) == 0)
+-					 || (wl == 6 && strncmp(w, "switch", 6) == 0)
+-					 || (wl == 6 && strncmp(w, "return", 6) == 0)
+-					 || (wl == 2 && strncmp(w, "do", 2) == 0)
+-					)
+-						return NULL;
++					for (k = 0; k < 6; k++) /* for/if/while/switch/return/do */
++						if (strlen(c_words[k]) == wl && strncmp(w, c_words[k], wl) == 0)
++							return NULL;
+ 				}
+ 			}
+ 			{
+diff --git a/miscutils/sqlite_applet.c b/miscutils/sqlite_applet.c
+index 01de0ab..c1d727c 100644
+--- a/miscutils/sqlite_applet.c
++++ b/miscutils/sqlite_applet.c
+@@ -408,6 +408,18 @@ static int import_file_into_db(sqlite3 *db, const char *spec)
+ 	return 0;
+ }
+ 
++static void emit_sql_err(sqlite3 *db, int fmt)
++{
++	const char *err = sqlite3_errmsg(db);
++	if (fmt == FMT_JSON) {
++		fputs("{\"schema\":1,\"status\":\"error\",\"message\":", stdout);
++		bb_json_write_str(stdout, err);
++		fputs("}\n", stdout);
++	} else {
++		bb_error_msg("SQL error: %s", err);
++	}
++}
++
+ static int sqlite_run_sql(sqlite3 *db, const char *sql, int *fmt_p, int *show_hdr_p,
+ 		const char **sep_p, size_t max_bytes, unsigned long max_rows,
+ 		int *emitted_json_p, unsigned long *total_rows_p, int *total_changes_p)
+@@ -489,14 +501,7 @@ static int sqlite_run_sql(sqlite3 *db, const char *sql, int *fmt_p, int *show_hd
+ 
+ 		pr = sqlite3_prepare_v2(db, p, -1, &st, &tail);
+ 		if (pr != SQLITE_OK) {
+-			const char *err = sqlite3_errmsg(db);
+-			if (fmt == FMT_JSON) {
+-				fputs("{\"schema\":1,\"status\":\"error\",\"message\":", stdout);
+-				bb_json_write_str(stdout, err);
+-				fputs("}\n", stdout);
+-			} else {
+-				bb_error_msg("SQL error: %s", err);
+-			}
++			emit_sql_err(db, fmt);
+ 			rc = 1;
+ 			break;
+ 		}
+@@ -508,14 +513,7 @@ static int sqlite_run_sql(sqlite3 *db, const char *sql, int *fmt_p, int *show_hd
+ 		if (ncols == 0) {
+ 			int sr = sqlite3_step(st);
+ 			if (sr != SQLITE_DONE) {
+-				const char *err = sqlite3_errmsg(db);
+-				if (fmt == FMT_JSON) {
+-					fputs("{\"schema\":1,\"status\":\"error\",\"message\":", stdout);
+-					bb_json_write_str(stdout, err);
+-					fputs("}\n", stdout);
+-				} else {
+-					bb_error_msg("SQL error: %s", err);
+-				}
++				emit_sql_err(db, fmt);
+ 				sqlite3_finalize(st);
+ 				rc = 1;
+ 				break;
+diff --git a/networking/catch.c b/networking/catch.c
+index 28c9c83..c12f890 100644
+--- a/networking/catch.c
++++ b/networking/catch.c
+@@ -250,32 +250,23 @@ static void catch_print_dial_hint(const char *bindaddr, const char *adv_host,
+ 	int allow_has_glob = (allow && strpbrk(allow, "*?[") != NULL);
+ 
+ 	if (via_ep) {
+-		fprintf(stderr, "catch: waiting on relay %s (%s%s%s",
+-			via_ep,
+-			secret ? (ephemeral_key ? "TLS-PSK, ephemeral key" : "TLS-PSK")
+-			       : (client_ca ? "mTLS" : "TLS cert"),
+-			ssh_mode ? ", reverse-ssh" : "",
+-			fetch_mode ? ", reverse-fetch" : "");
+-		if (ssh_mode)
+-			fprintf(stderr, " -> 127.0.0.1:%d", ssh_port);
+-		fputs(")\n", stderr);
++		fprintf(stderr, "catch: waiting on relay %s", via_ep);
+ 	} else {
+ 		catch_detect_host(adv_host, bindaddr, host, sizeof(host));
+ 		if (strchr(host, ':') && host[0] != '[')
+ 			snprintf(endpoint, sizeof(endpoint), "[%s]:%d", host, adv_port);
+ 		else
+ 			snprintf(endpoint, sizeof(endpoint), "%s:%d", host, adv_port);
+-
+-		fprintf(stderr, "catch: listening on %s:%d (%s%s%s",
+-			bindaddr ? bindaddr : "*", listen_port,
+-			secret ? (ephemeral_key ? "TLS-PSK, ephemeral key" : "TLS-PSK")
+-			       : (client_ca ? "mTLS" : "TLS cert"),
+-			ssh_mode ? ", reverse-ssh" : "",
+-			fetch_mode ? ", reverse-fetch" : "");
+-		if (ssh_mode)
+-			fprintf(stderr, " -> 127.0.0.1:%d", ssh_port);
+-		fputs(")\n", stderr);
++		fprintf(stderr, "catch: listening on %s:%d", bindaddr ? bindaddr : "*", listen_port);
+ 	}
++	fprintf(stderr, " (%s%s%s",
++		secret ? (ephemeral_key ? "TLS-PSK, ephemeral key" : "TLS-PSK")
++		       : (client_ca ? "mTLS" : "TLS cert"),
++		ssh_mode ? ", reverse-ssh" : "",
++		fetch_mode ? ", reverse-fetch" : "");
++	if (ssh_mode)
++		fprintf(stderr, " -> 127.0.0.1:%d", ssh_port);
++	fputs(")\n", stderr);
+ 
+ 	if (allow_has_glob && !identity)
+ 		fprintf(stderr, "catch: run on the other host (replace NAME to match '%s'):\n  ", allow);
+@@ -333,201 +324,6 @@ static void catch_print_dial_hint(const char *bindaddr, const char *adv_host,
+ 	fflush(stderr);
+ }
+ 
+-/* Generate a 192-bit (32-char URL-safe base64) CSPRNG ephemeral passphrase. */
+-static char *catch_gen_key(void)
+-{
+-	static const char b64u[64] =
+-		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+-	unsigned char raw[24];
+-	char *out = xmalloc(33);
+-	unsigned i, o = 0;
+-
+-	if (bb_tls_global_init() != 0 || psa_generate_random(raw, sizeof(raw)) != PSA_SUCCESS)
+-		bb_simple_error_msg_and_die("CSPRNG failed generating passphrase");
+-	for (i = 0; i < sizeof(raw); i += 3) {
+-		unsigned v = ((unsigned)raw[i] << 16) | ((unsigned)raw[i + 1] << 8) | raw[i + 2];
+-		out[o++] = b64u[(v >> 18) & 63];
+-		out[o++] = b64u[(v >> 12) & 63];
+-		out[o++] = b64u[(v >> 6) & 63];
+-		out[o++] = b64u[v & 63];
+-	}
+-	out[o] = '\0';
+-	mbedtls_platform_zeroize(raw, sizeof(raw));
+-	return out;
+-}
+-
+-/* Detect the best reachable host/IP to advertise in the printed dial command.
+- * Sends zero packets: uses a UDP route-table connect() probe, then getifaddrs(). */
+-static void catch_detect_host(const char *adv_host, const char *bindaddr,
+-		char *out, size_t outsz)
+-{
+-	if (adv_host && adv_host[0]) {
+-		snprintf(out, outsz, "%s", adv_host);
+-		return;
+-	}
+-	if (bindaddr && bindaddr[0]
+-	 && strcmp(bindaddr, "0.0.0.0") != 0
+-	 && strcmp(bindaddr, "::") != 0
+-	 && strcmp(bindaddr, "*") != 0) {
+-		snprintf(out, outsz, "%s", bindaddr);
+-		return;
+-	}
+-	/* Primary: ask the OS routing table for our default-route IPv4 address */
+-	{
+-		int s = socket(AF_INET, SOCK_DGRAM, 0);
+-		if (s >= 0) {
+-			struct sockaddr_in dst, src;
+-			socklen_t sl = sizeof(src);
+-			memset(&dst, 0, sizeof(dst));
+-			dst.sin_family = AF_INET;
+-			dst.sin_port = htons(53);
+-			inet_pton(AF_INET, "192.0.2.1", &dst.sin_addr);
+-			if (connect(s, (struct sockaddr *)&dst, sizeof(dst)) == 0
+-			 && getsockname(s, (struct sockaddr *)&src, &sl) == 0) {
+-				char ip[INET_ADDRSTRLEN] = "";
+-				if (inet_ntop(AF_INET, &src.sin_addr, ip, sizeof(ip))
+-				 && strcmp(ip, "0.0.0.0") != 0
+-				 && strncmp(ip, "127.", 4) != 0) {
+-					close(s);
+-					snprintf(out, outsz, "%s", ip);
+-					return;
+-				}
+-			}
+-			close(s);
+-		}
+-	}
+-#ifndef _WIN32
+-	/* Fallback: first UP non-loopback non-link-local interface IP */
+-	{
+-		struct ifaddrs *ifa = NULL, *cur;
+-		char v6[INET6_ADDRSTRLEN] = "";
+-		if (getifaddrs(&ifa) == 0 && ifa) {
+-			for (cur = ifa; cur; cur = cur->ifa_next) {
+-				if (!cur->ifa_addr || !(cur->ifa_flags & IFF_UP)
+-				 || (cur->ifa_flags & IFF_LOOPBACK))
+-					continue;
+-				if (cur->ifa_addr->sa_family == AF_INET) {
+-					const struct sockaddr_in *sin = (const struct sockaddr_in *)cur->ifa_addr;
+-					char ip[INET_ADDRSTRLEN] = "";
+-					if (inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip))
+-					 && strncmp(ip, "127.", 4) != 0
+-					 && strncmp(ip, "169.254.", 8) != 0) {
+-						snprintf(out, outsz, "%s", ip);
+-						freeifaddrs(ifa);
+-						return;
+-					}
+-				} else if (cur->ifa_addr->sa_family == AF_INET6 && !v6[0]) {
+-					const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)cur->ifa_addr;
+-					if (!IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)
+-					 && !IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr)) {
+-						inet_ntop(AF_INET6, &sin6->sin6_addr, v6, sizeof(v6));
+-					}
+-				}
+-			}
+-			freeifaddrs(ifa);
+-		}
+-		if (v6[0]) {
+-			snprintf(out, outsz, "%s", v6);
+-			return;
+-		}
+-	}
+-#endif
+-	snprintf(out, outsz, "127.0.0.1");
+-}
+-
+-/* Write a shell-safe token to fp: bare if strictly safe ASCII, else single-quoted. */
+-static void catch_fprint_sh(FILE *fp, const char *s)
+-{
+-	const unsigned char *p;
+-	int safe = (s[0] != '\0');
+-
+-	for (p = (const unsigned char *)s; *p; p++) {
+-		unsigned char c = *p;
+-		if (!(isalnum(c) || c == '_' || c == '-' || c == '.' || c == '/'
+-		      || c == ':' || c == '@' || c == '+' || c == '=' || c == ',')) {
+-			safe = 0;
+-			break;
+-		}
+-	}
+-	if (safe) {
+-		fputs(s, fp);
+-		return;
+-	}
+-	fputc('\'', fp);
+-	for (p = (const unsigned char *)s; *p; p++) {
+-		if (*p == '\'')
+-			fputs("'\\''", fp);
+-		else if (*p >= 0x20 && *p < 0x7f)
+-			fputc(*p, fp);
+-	}
+-	fputc('\'', fp);
+-}
+-
+-static void catch_print_dial_hint(const char *bindaddr, const char *adv_host, int port,
+-		const char *secret, int ephemeral_key, const char *key_file,
+-		const char *pem, const char *cert, const char *client_ca,
+-		const char *identity, const char *allow,
+-		int ssh_mode, int ssh_port)
+-{
+-	char host[128];
+-	char endpoint[160];
+-	int allow_has_glob = (allow && strpbrk(allow, "*?[") != NULL);
+-
+-	catch_detect_host(adv_host, bindaddr, host, sizeof(host));
+-	if (strchr(host, ':') && host[0] != '[')
+-		snprintf(endpoint, sizeof(endpoint), "[%s]:%d", host, port);
+-	else
+-		snprintf(endpoint, sizeof(endpoint), "%s:%d", host, port);
+-
+-	fprintf(stderr, "catch: listening on %s:%d (%s%s",
+-		bindaddr ? bindaddr : "*", port,
+-		secret ? (ephemeral_key ? "TLS-PSK, ephemeral key" : "TLS-PSK")
+-		       : (client_ca ? "mTLS" : "TLS cert"),
+-		ssh_mode ? ", reverse-ssh" : "");
+-	if (ssh_mode)
+-		fprintf(stderr, " -> 127.0.0.1:%d", ssh_port);
+-	fputs(")\n", stderr);
+-
+-	if (allow_has_glob && !identity)
+-		fprintf(stderr, "catch: run on the other host (replace NAME to match '%s'):\n  ", allow);
+-	else if (!secret && pem && !cert)
+-		fputs("catch: run on the other host (copy server cert/CA, not private key):\n  ", stderr);
+-	else
+-		fputs("catch: run on the other host:\n  ", stderr);
+-
+-	if (secret && !key_file) {
+-		fputs("DIAL_KEY=", stderr);
+-		catch_fprint_sh(stderr, secret);
+-		fputc(' ', stderr);
+-	}
+-	fputs("busybox dial", stderr);
+-	if (key_file) {
+-		fputs(" --key-file ", stderr);
+-		catch_fprint_sh(stderr, key_file);
+-	} else if (!secret) {
+-		fputs(" --cacert ", stderr);
+-		catch_fprint_sh(stderr, cert ? cert : "CA.crt");
+-		if (client_ca)
+-			fputs(" --cert CLIENT.crt --tls-key CLIENT.key", stderr);
+-	}
+-	if (identity) {
+-		fputs(" -i ", stderr);
+-		catch_fprint_sh(stderr, identity);
+-	} else if (allow) {
+-		fputs(" -i ", stderr);
+-		if (allow_has_glob)
+-			fputs("NAME", stderr);
+-		else
+-			catch_fprint_sh(stderr, allow);
+-	}
+-	if (ssh_mode)
+-		fputs(" --ssh", stderr);
+-	fputc(' ', stderr);
+-	catch_fprint_sh(stderr, endpoint);
+-	fputc('\n', stderr);
+-	fflush(stderr);
+-}
+-
+ static const char catch_longopts[] ALIGN1 =
+ 	"port\0"       Required_argument "p"
+ 	"key\0"        Required_argument "k"
+diff --git a/networking/sniff.c b/networking/sniff.c
+index b869da4..235568f 100644
+--- a/networking/sniff.c
++++ b/networking/sniff.c
+@@ -28,6 +28,7 @@
+ //usage:#define sniff_trivial_usage
+ //usage:       "[-i IFACE] [-w FILE] [-r FILE] [-c N] [-t SEC] [-s LEN]"
+ //usage:       "\n	[-H HOST] [-p PORT] [-P tcp|udp|icmp|arp] [-x] [-J] [-S] [-L FILE] [-q]"
++//usage:       "\n	[-F SPEC] [-T]"
+ //usage:#define sniff_full_usage "\n\n"
+ //usage:       "Capture packets, log them decoded, write or read pcap"
+ //usage:     "\n	-i IFACE	Interface to capture on (capture mode)"
+@@ -39,6 +40,8 @@
+ //usage:     "\n	-H HOST	Only packets whose source or destination is HOST"
+ //usage:     "\n	-p PORT	Only packets with PORT as source or destination"
+ //usage:     "\n	-P PROTO	Only tcp, udp or icmp"
++//usage:     "\n	-F SPEC	Offline TCP reassembly (needs -r): HOST[:PORT][,HOST[:PORT]]"
++//usage:     "\n	-T	Top talkers by bytes (printed at exit)"
+ //usage:     "\n	-m PATTERN	Only packets whose payload contains PATTERN"
+ //usage:     "\n	-I	Case-insensitive -m"
+ //usage:     "\n	-x	Hex dump the payload"
+@@ -98,6 +101,7 @@ struct pinfo {
+ 	char src[64];
+ 	char dst[64];
+ 	unsigned sport, dport;
++	unsigned seq;		/* TCP sequence number */
+ 	smallint has_ports;
+ 	char flags[24];
+ 	unsigned l3len;		/* IP payload length */
+@@ -119,6 +123,47 @@ static unsigned opt_port;
+ static char opt_proto[8];	/* "tcp" etc; empty means no filter */
+ static int out_fd = -1;			/* pcap writer */
+ static unsigned long long stat_pkts, stat_bytes, stat_written, stat_matched;
++static const char *opt_follow;		/* -F SPEC: offline TCP stream reassembly */
++static smallint opt_top;		/* -T: top-talkers at exit */
++
++static void copy_printable(char *out, const unsigned char *p, unsigned len)
++{
++	unsigned i;
++
++	if (len > 40)
++		len = 40;
++	for (i = 0; i < len; i++) {
++		unsigned char c = p[i];
++
++		out[i] = (c >= 32 && c <= 126) ? c : '.';
++	}
++	out[len] = '\0';
++}
++
++struct fseg {
++	uint32_t seq;
++	unsigned len;
++	unsigned char *data;
++};
++struct follow_flow {
++	smallint used;
++	smallint have_base;
++	uint32_t base;
++	char a[80], b[80];
++	struct fseg *segs;
++	unsigned nsegs;
++	unsigned long long bytes;
++};
++#define FOLLOW_FLOWS 64
++static struct follow_flow follow_flows[FOLLOW_FLOWS];
++
++struct talker {
++	unsigned long long bytes, pkts;
++	smallint printed;
++	char a[48], b[48];
++};
++#define TOP_SLOTS 4096
++static struct talker talkers[TOP_SLOTS];
+ 
+ /* ------------------------------------------------------------- pcap files */
+ static void pcap_put32(unsigned char *p, uint32_t v)
+@@ -177,6 +222,7 @@ static void decode_l4(struct pinfo *pi, const unsigned char *p, unsigned len,
+ 			break;
+ 		pi->sport = (p[0] << 8) | p[1];
+ 		pi->dport = (p[2] << 8) | p[3];
++		pi->seq = ((unsigned)p[4] << 24) | (p[5] << 16) | (p[6] << 8) | p[7];
+ 		pi->has_ports = 1;
+ 		{
+ 			unsigned off = (p[12] >> 4) * 4;
+@@ -293,113 +339,80 @@ static void decode_packet(struct pinfo *pi, const unsigned char *p, unsigned cap
+ 			}
+ 			return;
+ 		}
++		if (type == 0x88cc) {
++			/* LLDP: TLVs, type:7 / length:9, after the DA/SA */
++			unsigned off = 0;
++			char chassis[48] = "";
++			char portid[48] = "";
++			char sysname[48] = "";
++			unsigned caps = 0;
++
++			pi->l3 = "lldp";
++			pi->proto = "lldp";
++			while (off + 2 <= caplen) {
++				unsigned t = p[off] >> 1;
++				unsigned len = ((p[off] & 1) << 8) | p[off + 1];
++				const unsigned char *d;
++
++				off += 2;
++				if (len > caplen - off)
++					break;
++				d = p + off;
++				if (t == 0)
++					break;
++				if (t == 1 && len >= 2 && !chassis[0])
++					copy_printable(chassis, d + 1, len - 1);
++				else if (t == 2 && len >= 2 && !portid[0])
++					copy_printable(portid, d + 1, len - 1);
++				else if (t == 5 && !sysname[0])
++					copy_printable(sysname, d, len);
++				else if (t == 7 && len >= 2)
++					caps = (d[0] << 8) | d[1];
++				off += len;
++			}
++			pi->app_kind = "lldp";
++			snprintf(pi->app, sizeof(pi->app),
++				"%s port=%s name=%s caps=0x%04x",
++				chassis[0] ? chassis : "?",
++				portid[0] ? portid : "?",
++				sysname[0] ? sysname : "?",
++			caps);
++			return;
++		}
+ 		if (type != 0x0800 && type != 0x86dd) {
+ 			pi->l3 = "other";
+ 			pi->proto = "none";
+ 			snprintf(pi->flags, sizeof(pi->flags), "ethertype=0x%04x", type);
+ 			return;
+ 		}
+-		if (type == 0x0800) {
+-			unsigned ihl;
+-
+-			if (caplen < 20)
+-				return;
+-			ihl = (p[0] & 0xf) * 4;
+-			if (ihl < 20 || ihl > caplen)
+-				return;
+-			pi->l3 = "ipv4";
+-			{
+-				char a[INET_ADDRSTRLEN], b[INET_ADDRSTRLEN];
+-				unsigned tot = (p[2] << 8) | p[3];
+-				unsigned char proto = p[9];
+-				unsigned l4_cap;
+-
+-				if (tot < ihl)
+-					return;
+-				inet_ntop(AF_INET, p + 12, a, sizeof(a));
+-				inet_ntop(AF_INET, p + 16, b, sizeof(b));
+-				snprintf(pi->src, sizeof(pi->src), "%s", a);
+-				snprintf(pi->dst, sizeof(pi->dst), "%s", b);
+-				pi->l3len = tot - ihl;
+-				l4_cap = caplen - ihl;
+-				if (l4_cap > pi->l3len)
+-					l4_cap = pi->l3len;
+-				decode_l4(pi, p + ihl, l4_cap, proto);
+-				if (pi->has_ports) {
+-					char s2[80], d2[80];
+-
+-					fmt_addr(s2, sizeof(s2), pi->src, pi->sport, 1);
+-					fmt_addr(d2, sizeof(d2), pi->dst, pi->dport, 1);
+-					snprintf(pi->src, sizeof(pi->src), "%s", s2);
+-					snprintf(pi->dst, sizeof(pi->dst), "%s", d2);
+-				}
+-			}
+-			return;
+-		}
+-		/* IPv6: no extension-header walking, next header is taken at face value */
+-		if (caplen < 40)
+-			return;
+-		pi->l3 = "ipv6";
+-		{
+-			char a[INET6_ADDRSTRLEN], b[INET6_ADDRSTRLEN];
+-			unsigned plen = (p[4] << 8) | p[5];
+-			unsigned char nh = p[6];
+-			unsigned l4_cap;
+-
+-			inet_ntop(AF_INET6, p + 8, a, sizeof(a));
+-			inet_ntop(AF_INET6, p + 24, b, sizeof(b));
+-			snprintf(pi->src, sizeof(pi->src), "%s", a);
+-			snprintf(pi->dst, sizeof(pi->dst), "%s", b);
+-			pi->l3len = plen;
+-			l4_cap = caplen - 40;
+-			if (l4_cap > plen)
+-				l4_cap = plen;
+-			decode_l4(pi, p + 40, l4_cap, nh);
+-			if (pi->has_ports) {
+-				char s2[80], d2[80];
+-
+-				fmt_addr(s2, sizeof(s2), pi->src, pi->sport, 1);
+-				fmt_addr(d2, sizeof(d2), pi->dst, pi->dport, 1);
+-				snprintf(pi->src, sizeof(pi->src), "%s", s2);
+-				snprintf(pi->dst, sizeof(pi->dst), "%s", d2);
+-			}
+-		}
+-		return;
++		/* Fall through to shared IPv4/IPv6 decoder below */
+ 	}
+ 
+-	/* dlt < 0 or DLT_RAW: bare IP without a link header */
++	/* Shared IPv4/IPv6 L3 + L4 decode (Ethernet 0x0800/0x86dd and DLT_RAW) */
+ 	if (caplen < 1)
+ 		return;
+ 	{
+ 		unsigned ver = p[0] >> 4;
+-
+ 		if (ver == 4) {
+-			unsigned ihl = (p[0] & 0xf) * 4;
++			unsigned ihl = (p[0] & 0xf) * 4, tot, l4_cap;
+ 			char a[INET_ADDRSTRLEN], b[INET_ADDRSTRLEN];
+-
+ 			if (caplen < 20 || ihl < 20 || ihl > caplen)
+ 				return;
++			tot = (p[2] << 8) | p[3];
++			if (tot < ihl)
++				return;
+ 			pi->l3 = "ipv4";
+ 			inet_ntop(AF_INET, p + 12, a, sizeof(a));
+ 			inet_ntop(AF_INET, p + 16, b, sizeof(b));
+ 			snprintf(pi->src, sizeof(pi->src), "%s", a);
+ 			snprintf(pi->dst, sizeof(pi->dst), "%s", b);
+-			{
+-				unsigned tot = (p[2] << 8) | p[3];
+-				unsigned l4_cap;
+-
+-				if (tot < ihl)
+-					return;
+-				pi->l3len = tot - ihl;
+-				l4_cap = caplen - ihl;
+-				if (l4_cap > pi->l3len)
+-					l4_cap = pi->l3len;
+-				decode_l4(pi, p + ihl, l4_cap, p[9]);
+-			}
++			pi->l3len = tot - ihl;
++			l4_cap = caplen - ihl;
++			if (l4_cap > pi->l3len) l4_cap = pi->l3len;
++			decode_l4(pi, p + ihl, l4_cap, p[9]);
+ 		} else if (ver == 6) {
+ 			char a[INET6_ADDRSTRLEN], b[INET6_ADDRSTRLEN];
+ 			unsigned l4_cap;
+-
+ 			if (caplen < 40)
+ 				return;
+ 			pi->l3 = "ipv6";
+@@ -409,15 +422,13 @@ static void decode_packet(struct pinfo *pi, const unsigned char *p, unsigned cap
+ 			snprintf(pi->dst, sizeof(pi->dst), "%s", b);
+ 			pi->l3len = (p[4] << 8) | p[5];
+ 			l4_cap = caplen - 40;
+-			if (l4_cap > pi->l3len)
+-				l4_cap = pi->l3len;
++			if (l4_cap > pi->l3len) l4_cap = pi->l3len;
+ 			decode_l4(pi, p + 40, l4_cap, p[6]);
+ 		} else {
+ 			return;
+ 		}
+ 		if (pi->has_ports) {
+ 			char s2[80], d2[80];
+-
+ 			fmt_addr(s2, sizeof(s2), pi->src, pi->sport, 1);
+ 			fmt_addr(d2, sizeof(d2), pi->dst, pi->dport, 1);
+ 			snprintf(pi->src, sizeof(pi->src), "%s", s2);
+@@ -607,6 +618,279 @@ static void hexdump(struct nlog *n, const unsigned char *p, unsigned len)
+ 	nlog_str(n, "hex", hex);
+ }
+ 
++/* --------------------------------------------------- follow / top-talkers */
++static void follow_parse_side(const char *s, char *host, unsigned *port,
++		smallint *given)
++{
++	const char *colon;
++
++	if (!*s)
++		return;			/* empty side: wildcard */
++	*given = 1;
++	if (*s == '[') {		/* [v6] or [v6]:port */
++		const char *cl = strchr(s, ']');
++
++		if (!cl || cl - s - 1 >= 48)
++			bb_error_msg_and_die("bad -F side: %s", s);
++		memcpy(host, s + 1, cl - s - 1);
++		host[cl - s - 1] = '\0';
++		if (cl[1] == ':')
++			*port = bb_strtou(cl + 2, NULL, 10);
++		if (*port > 65535)
++			bb_error_msg_and_die("bad -F port");
++		return;
++	}
++	colon = strrchr(s, ':');
++	if (colon) {			/* host:port or :port */
++		*port = bb_strtou(colon + 1, NULL, 10);
++		if (*port > 65535)
++			bb_error_msg_and_die("bad -F port");
++		snprintf(host, 48, "%.*s", (int)(colon - s), s);
++	} else {
++		snprintf(host, 48, "%s", s);
++	}
++}
++
++static char f_left_host[48], f_right_host[48];
++static unsigned f_left_port, f_right_port;
++static smallint f_left_given, f_right_given;
++
++static void follow_parse(const char *spec)
++{
++	char buf[128];
++	char *comma;
++
++	snprintf(buf, sizeof(buf), "%s", spec);
++	comma = strchr(buf, ',');
++	if (comma) {
++		*comma = '\0';
++		follow_parse_side(comma + 1, f_right_host,
++				&f_right_port, &f_right_given);
++	}
++	follow_parse_side(buf, f_left_host, &f_left_port, &f_left_given);
++	if (!f_left_given && !f_right_given)
++		bb_error_msg_and_die("-F needs a host or a port to follow");
++}
++
++/* piaddr is "ip:port" or "[v6]:port" */
++static smallint side_matches(const char *piaddr, const char *host, unsigned port)
++{
++	char ip[64];
++	const char *colon;
++	unsigned aport = 0;
++
++	if (*piaddr == '[') {
++		colon = strchr(piaddr, ']');
++		if (!colon)
++			return 0;
++		snprintf(ip, sizeof(ip), "%.*s", (int)(colon - piaddr - 1), piaddr + 1);
++		if (colon[1] == ':')
++			aport = bb_strtou(colon + 2, NULL, 10);
++	} else {
++		colon = strrchr(piaddr, ':');
++		if (!colon)
++			return 0;
++		snprintf(ip, sizeof(ip), "%.*s", (int)(colon - piaddr), piaddr);
++		aport = bb_strtou(colon + 1, NULL, 10);
++	}
++	if (port && aport != port)
++		return 0;
++	if (host[0] && strcmp(host, ip) != 0)
++		return 0;
++	return 1;
++}
++
++static smallint follow_matches(const struct pinfo *pi)
++{
++	if (f_right_given) {
++		smallint fwd, rev;
++
++		fwd = (!f_left_given || side_matches(pi->src, f_left_host, f_left_port))
++		   && side_matches(pi->dst, f_right_host, f_right_port);
++		rev = (!f_left_given || side_matches(pi->dst, f_left_host, f_left_port))
++		   && side_matches(pi->src, f_right_host, f_right_port);
++		return fwd || rev;
++	}
++	if (f_left_given)
++		return side_matches(pi->src, f_left_host, f_left_port)
++		    || side_matches(pi->dst, f_left_host, f_left_port);
++	return 0;
++}
++
++static struct follow_flow *follow_flow_get(const char *a, const char *b)
++{
++	unsigned i;
++	int free_slot = -1;
++	const char *x = a, *y = b;
++
++	if (strcmp(a, b) > 0) {
++		x = b;
++		y = a;
++	}
++	for (i = 0; i < FOLLOW_FLOWS; i++) {
++		struct follow_flow *f = &follow_flows[i];
++
++		if (!f->used) {
++			if (free_slot < 0)
++				free_slot = i;
++			continue;
++		}
++		if (strcmp(f->a, x) == 0 && strcmp(f->b, y) == 0)
++			return f;
++	}
++	if (free_slot < 0)
++		return NULL;		/* too many flows: drop the excess */
++	follow_flows[free_slot].used = 1;
++	strcpy(follow_flows[free_slot].a, x);
++	strcpy(follow_flows[free_slot].b, y);
++	return &follow_flows[free_slot];
++}
++
++static void follow_add(struct follow_flow *f, uint32_t seq,
++		const unsigned char *data, unsigned len)
++{
++	unsigned rel, i;
++	struct fseg *segs;
++
++	if (!len)
++		return;
++	if (!f->have_base) {
++		f->base = seq;
++		f->have_base = 1;
++	}
++	rel = (uint32_t)(seq - f->base);
++	if (rel > (1u << 30))
++		return;			/* wrapped or bogus */
++	segs = xrealloc(f->segs, (f->nsegs + 1) * sizeof(*segs));
++	f->segs = segs;
++	for (i = f->nsegs; i > 0; i--) {
++		if ((uint32_t)(f->segs[i-1].seq - f->base) <= rel)
++			break;
++		f->segs[i] = f->segs[i-1];
++	}
++	f->segs[i].seq = seq;
++	f->segs[i].len = len;
++	f->segs[i].data = xmemdup(data, len);
++	f->nsegs++;
++	f->bytes += len;
++}
++
++static void follow_flush(void)
++{
++	unsigned fi, si;
++	unsigned long long tot = 0;
++
++	for (fi = 0; fi < FOLLOW_FLOWS; fi++) {
++		struct follow_flow *f = &follow_flows[fi];
++		uint32_t consumed = 0;
++
++		if (!f->used)
++			continue;
++		printf("==== follow %s -> %s (%llu bytes, %u segments) ====\n",
++			f->a, f->b, f->bytes, f->nsegs);
++		for (si = 0; si < f->nsegs; si++) {
++			struct fseg *s = &f->segs[si];
++			uint32_t rel = (uint32_t)(s->seq - f->base);
++			uint32_t start;
++
++			if (rel + s->len <= consumed)
++				continue;	/* retransmission */
++			if (rel > consumed)
++				printf("---- %u bytes missing ----\n", rel - consumed);
++			start = (consumed > rel) ? consumed - rel : 0;
++			full_write(STDOUT_FILENO, s->data + start, s->len - start);
++			consumed = rel + s->len;
++		}
++		bb_putchar('\n');
++		tot += f->bytes;
++		free(f->segs);
++		f->segs = NULL;
++	}
++	if (!tot)
++		printf("follow: no matching TCP segments captured\n");
++}
++
++/* aggregate by address pair, ports off */
++static void addr_only(const char *piaddr, char *out, unsigned outsz)
++{
++	const char *colon;
++
++	if (!piaddr[0]) {
++		out[0] = '\0';
++		return;
++	}
++	if (*piaddr == '[') {
++		colon = strchr(piaddr, ']');
++		if (!colon) {
++			out[0] = '\0';
++			return;
++		}
++		snprintf(out, outsz, "%.*s", (int)(colon - piaddr - 1), piaddr + 1);
++		return;
++	}
++	colon = strrchr(piaddr, ':');
++	if (!colon)
++		snprintf(out, outsz, "%s", piaddr);
++	else
++		snprintf(out, outsz, "%.*s", (int)(colon - piaddr), piaddr);
++}
++
++static void top_note(const struct pinfo *pi, unsigned bytes)
++{
++	char a[48], b[48];
++	unsigned h, i;
++
++	addr_only(pi->src, a, sizeof(a));
++	addr_only(pi->dst, b, sizeof(b));
++	if (!a[0] || !b[0])
++		return;
++	h = 5381;
++	for (i = 0; a[i]; i++)
++		h = h * 33 + (unsigned char)a[i];
++	for (i = 0; b[i]; i++)
++		h = h * 33 + (unsigned char)b[i];
++	for (i = 0; i < TOP_SLOTS; i++) {
++		struct talker *t = &talkers[(h + i) & (TOP_SLOTS - 1)];
++
++		if (!t->pkts) {
++			strcpy(t->a, a);
++			strcpy(t->b, b);
++			t->pkts = 1;
++			t->bytes = bytes;
++			return;
++		}
++		if (strcmp(t->a, a) == 0 && strcmp(t->b, b) == 0) {
++			t->pkts++;
++			t->bytes += bytes;
++			return;
++		}
++	}
++	/* table full: drop the pair */
++}
++
++static void top_flush(void)
++{
++	unsigned n;
++
++	printf("top-talkers (bytes packets src dst):\n");
++	for (n = 0; n < 10; n++) {
++		struct talker *best = NULL;
++		unsigned i;
++
++		for (i = 0; i < TOP_SLOTS; i++) {
++			struct talker *t = &talkers[i];
++
++			if (t->pkts && !t->printed && (!best || t->bytes > best->bytes))
++				best = t;
++		}
++		if (!best)
++			break;
++		best->printed = 1;
++		printf("%12llu %8llu %s -> %s\n",
++			best->bytes, best->pkts, best->a, best->b);
++	}
++}
++
+ static void emit_packet(const struct timeval *tv, const unsigned char *data,
+ 		unsigned caplen, unsigned origlen, int dlt)
+ {
+@@ -621,11 +905,23 @@ static void emit_packet(const struct timeval *tv, const unsigned char *data,
+ 	matched = packet_matches(&pi);
+ 	if (matched) {
+ 		stat_matched++;
++		if (opt_top)
++			top_note(&pi, origlen);
+ 		if (out_fd >= 0) {
+ 			pcap_record(out_fd, tv, data, caplen, origlen);
+ 			stat_written++;
+ 		}
+ 	}
++	if (opt_follow
++	 && strcmp(pi.proto, "tcp") == 0 && pi.has_ports
++	 && pi.payload_p && pi.payload_cap
++	 && follow_matches(&pi)
++	) {
++		struct follow_flow *f = follow_flow_get(pi.src, pi.dst);
++
++		if (f)
++			follow_add(f, pi.seq, pi.payload_p, pi.payload_cap);
++	}
+ 	if (!matched || opt_quiet)
+ 		return;
+ 
+@@ -987,17 +1283,21 @@ int sniff_main(int argc, char **argv)
+ 	int i_count = 0, i_secs = 0, i_snap = 262144, i_port = 0;
+ 	char *s_iface = NULL, *s_write = NULL, *s_read = NULL;
+ 	char *s_host = NULL, *s_proto = NULL;
++	char *s_follow = NULL;
+ 
+-	opt = getopt32(argv, "i:w:r:c:+t:+s:+H:p:+P:xASJm:IL:q",
++	opt = getopt32(argv, "i:w:r:c:+t:+s:+H:p:+P:xASJm:IL:qF:T",
+ 			&s_iface, &s_write, &s_read, &i_count, &i_secs,
+-			&i_snap, &s_host, &i_port, &s_proto, &opt_match, &opt_logfile);
+-	/* bits, in spec order: i1 w2 r4 c8 t10 s20 H40 p80 P100 x200 A400 S800 J1000 m2000 i4000 L8000 q10000 */
++			&i_snap, &s_host, &i_port, &s_proto, &opt_match, &opt_logfile,
++			&s_follow);
++	/* bits, in spec order: i1 w2 r4 c8 t10 s20 H40 p80 P100 x200 A400 S800 J1000 m2000 i4000 L8000 q10000 F20000 T40000 */
+ 	if (opt & 0x200) opt_hex = 1;
+ 	if (opt & 0x400) opt_ascii = 1;
+ 	if (opt & 0x800) opt_syslog = 1;
+ 	if (opt & 0x1000) opt_json = 1;
+ 	if (opt & 0x4000) opt_ignorecase = 1;
+ 	if (opt & 0x10000) opt_quiet = 1;
++	if (opt & 0x20000) opt_follow = s_follow;
++	if (opt & 0x40000) opt_top = 1;
+ 	opt_iface = s_iface;
+ 	opt_write = s_write;
+ 	opt_read = s_read;
+@@ -1012,6 +1312,12 @@ int sniff_main(int argc, char **argv)
+ 		snprintf(opt_proto, sizeof(opt_proto), "%s", s_proto);
+ 	bufsize = opt_snaplen;
+ 
++	if (opt_follow) {
++		follow_parse(opt_follow);
++		if (!opt_read)
++			bb_error_msg_and_die("-F reassembly reads a capture: pair it with -r FILE");
++	}
++
+ 	nlog_init(&lg, opt_logfile, opt_json, opt_syslog, "sniff", STDOUT_FILENO);
+ 
+ 	if (opt_write) {
+@@ -1038,6 +1344,11 @@ int sniff_main(int argc, char **argv)
+ 	if (out_fd >= 0)
+ 		close(out_fd);
+ 
++	if (opt_follow)
++		follow_flush();
++	if (opt_top)
++		top_flush();
++
+ 	{
+ 		nlog_begin(&lg, "summary");
+ 		nlog_num(&lg, "packets_seen", (long long)stat_pkts);
+diff --git a/networking/ssh.c b/networking/ssh.c
+index 5603ea6..16723e7 100644
+--- a/networking/ssh.c
++++ b/networking/ssh.c
+@@ -1102,6 +1102,39 @@ static void pkt_chan_data(unsigned chan, const unsigned char *body, unsigned bn)
+ 	pkt_seal_send(len);
+ }
+ 
++static void pkt_send_chan1(unsigned char msg, unsigned ch)
++{
++	unsigned char b[5] = { msg, ch >> 24, ch >> 16, ch >> 8, ch };
++	pkt_send(b, 5);
++}
++
++static void pkt_send_chan_win(unsigned ch, unsigned n)
++{
++	unsigned char b[9] = {
++		MSG_CHANNEL_WINDOW, ch >> 24, ch >> 16, ch >> 8, ch,
++		n >> 24, n >> 16, n >> 8, n
++	};
++	pkt_send(b, 9);
++}
++
++static void parse_rekey_limit(const char *v)
++{
++	unsigned long long n = 0;
++
++	while (*v >= '0' && *v <= '9') {
++		n = n * 10 + (unsigned)(*v - '0');
++		v++;
++	}
++	if (*v == 'k' || *v == 'K') n <<= 10;
++	else if (*v == 'm' || *v == 'M') n <<= 20;
++	else if (*v == 'g' || *v == 'G') n <<= 30;
++	if (n == 0)
++		rekey_bytes = 1ULL << 62;	/* effectively never */
++	else
++		rekey_bytes = n < 16 * 1024 ? 16 * 1024 : n;
++	TR("rekey limit %llu bytes", rekey_bytes);
++}
++
+ static smallint eof_ok;		/* channel loop treats a closed socket as an end, not an error */
+ 
+ static void send_disconnect(unsigned reason, const char *msg)
+@@ -3651,12 +3684,7 @@ static void do_exec(const char *cmd, int want_pty)
+ 			 * (this read), the seal encrypts in place */
+ 			got = safe_read(in_fd, tx_pkt_buf + 14, want);
+ 			if (got <= 0) {
+-				struct wb w = { 0 };
+-
+-				wb_u8(&w, MSG_CHANNEL_EOF);
+-				wb_u32(&w, remote_chan);
+-				pkt_send(w.p, w.len);
+-				free(w.p);
++				pkt_send_chan1(MSG_CHANNEL_EOF, remote_chan);
+ 				in_open = 0;
+ 			} else {
+ 				/* body already at tx_pkt_buf+14: header only, no copy */
+@@ -3685,13 +3713,7 @@ static void do_exec(const char *cmd, int want_pty)
+ 						die("write failed: %s", strerror(errno));
+ 					/* hand the window back so large output keeps flowing */
+ 					if (n) {
+-						struct wb w = { 0 };
+-
+-						wb_u8(&w, MSG_CHANNEL_WINDOW);
+-						wb_u32(&w, remote_chan);
+-						wb_u32(&w, n);
+-						pkt_send(w.p, w.len);
+-						free(w.p);
++						pkt_send_chan_win(remote_chan, n);
+ 					}
+ 				}
+ 				break;
+@@ -3786,12 +3808,7 @@ static void do_exec(const char *cmd, int want_pty)
+ 				rb_u8(&r);
+ 				if (rb_u32(&r) != 0) break;
+ 				{
+-					struct wb w = { 0 };
+-
+-					wb_u8(&w, MSG_CHANNEL_CLOSE);
+-					wb_u32(&w, remote_chan);
+-					pkt_send(w.p, w.len);
+-					free(w.p);
++					pkt_send_chan1(MSG_CHANNEL_CLOSE, remote_chan);
+ 				}
+ 				done = 1;
+ 				break;
+@@ -3952,13 +3969,7 @@ static void do_fetch(int is_get, const char *remote, int local_fd,
+ 
+ 					/* hand the window back so a large file keeps flowing */
+ 					if (n) {
+-						struct wb w = { 0 };
+-
+-						wb_u8(&w, MSG_CHANNEL_WINDOW);
+-						wb_u32(&w, remote_chan);
+-						wb_u32(&w, n);
+-						pkt_send(w.p, w.len);
+-						free(w.p);
++						pkt_send_chan_win(remote_chan, n);
+ 					}
+ 					/* feed the byte stream into the line/body state machine */
+ 					while (off < n) {
+@@ -4092,12 +4103,7 @@ static void do_fetch(int is_get, const char *remote, int local_fd,
+ 					if (rn == 11 && memcmp(rq, "exit-status", 11) == 0)
+ 						status = (int)rb_u32(&r);
+ 					if (want_reply) {
+-						struct wb w = { 0 };
+-
+-						wb_u8(&w, MSG_CHANNEL_SUCCESS);
+-						wb_u32(&w, remote_chan);
+-						pkt_send(w.p, w.len);
+-						free(w.p);
++						pkt_send_chan1(MSG_CHANNEL_SUCCESS, remote_chan);
+ 					}
+ 				}
+ 				break;
+@@ -4107,12 +4113,7 @@ static void do_fetch(int is_get, const char *remote, int local_fd,
+ 				rb_u8(&r);
+ 				if (rb_u32(&r) != 0) break;
+ 				{
+-					struct wb w = { 0 };
+-
+-					wb_u8(&w, MSG_CHANNEL_CLOSE);
+-					wb_u32(&w, remote_chan);
+-					pkt_send(w.p, w.len);
+-					free(w.p);
++					pkt_send_chan1(MSG_CHANNEL_CLOSE, remote_chan);
+ 				}
+ 				done = 1;
+ 				break;
+@@ -4174,24 +4175,14 @@ static void do_fetch(int is_get, const char *remote, int local_fd,
+ 			remote_win -= (unsigned)got;
+ 			put_left -= got;
+ 			if (put_left == 0 && !eof_sent) {
+-				struct wb w = { 0 };
+-
+ 				eof_sent = 1;
+-				wb_u8(&w, MSG_CHANNEL_EOF);
+-				wb_u32(&w, remote_chan);
+-				pkt_send(w.p, w.len);
+-				free(w.p);
++				pkt_send_chan1(MSG_CHANNEL_EOF, remote_chan);
+ 			}
+ 		}
+ 		/* GET verified: nothing left to say; close and take the status */
+ 		if (verified && !eof_sent) {
+-			struct wb w = { 0 };
+-
+ 			eof_sent = 1;
+-			wb_u8(&w, MSG_CHANNEL_EOF);
+-			wb_u32(&w, remote_chan);
+-			pkt_send(w.p, w.len);
+-			free(w.p);
++			pkt_send_chan1(MSG_CHANNEL_EOF, remote_chan);
+ 		}
+ 	}
+ 	if (!verified)
+@@ -4297,23 +4288,7 @@ static void apply_option(const char *o)
+ 			die("MACs pin allows none of our MACs: %s", mac_pin);
+ 	}
+ 	else if (o && strstr(o, "RekeyLimit=")) {
+-		/* OpenSSH spelling: a byte count with an optional K/M/G suffix, or
+-		 * "default"/"none". The limit is what triggers a re-exchange. */
+-		const char *v = strstr(o, "RekeyLimit=") + 11;
+-		unsigned long long n = 0;
+-
+-		while (*v >= '0' && *v <= '9') {
+-			n = n * 10 + (unsigned)(*v - '0');
+-			v++;
+-		}
+-		if (*v == 'k' || *v == 'K') n <<= 10;
+-		else if (*v == 'm' || *v == 'M') n <<= 20;
+-		else if (*v == 'g' || *v == 'G') n <<= 30;
+-		if (n == 0)
+-			rekey_bytes = 1ULL << 62;	/* effectively never */
+-		else
+-			rekey_bytes = n < 16 * 1024 ? 16 * 1024 : n;
+-		TR("rekey limit %llu bytes", rekey_bytes);
++		parse_rekey_limit(strstr(o, "RekeyLimit=") + 11);
+ 	}
+ 	else if (o && strstr(o, "StrictHostKeyChecking=yes"))
+ 		strict_hk = 1;
+@@ -4566,12 +4541,7 @@ static void chan_dispatch(struct fwd_chan *c, unsigned char *m, unsigned len)
+ 		break;
+ 	case MSG_CHANNEL_CLOSE:
+ 		if (!c->pending) {
+-			struct wb w = { 0 };
+-
+-			wb_u8(&w, MSG_CHANNEL_CLOSE);
+-			wb_u32(&w, c->rnum);
+-			pkt_send(w.p, w.len);
+-			free(w.p);
++			pkt_send_chan1(MSG_CHANNEL_CLOSE, c->rnum);
+ 		}
+ 		chan_release(c);
+ 		break;
+@@ -4795,13 +4765,8 @@ static void do_forward(void)
+ 			if (c->max_pkt && want > c->max_pkt) want = c->max_pkt;
+ 			n = safe_read(c->lfd, buf, want);
+ 			if (n <= 0) {
+-				struct wb w = { 0 };
+-
+ 				c->l_open = 0;
+-				wb_u8(&w, MSG_CHANNEL_EOF);
+-				wb_u32(&w, c->rnum);
+-				pkt_send(w.p, w.len);
+-				free(w.p);
++				pkt_send_chan1(MSG_CHANNEL_EOF, c->rnum);
+ 				if (!c->r_open)
+ 					chan_release(c);
+ 				continue;
+@@ -5573,6 +5538,22 @@ static int srv_key_authorized(const unsigned char *blob, unsigned blen)
+ 
+ #define MAX_AUTH_TRIES 6		/* OpenSSH's MaxAuthTries default */
+ 
++static void srv_send_auth_fail(int *tries)
++{
++	struct wb b = { 0 };
++
++	wb_u8(&b, MSG_USERAUTH_FAIL);
++	wb_cstr(&b, "publickey");	/* what can continue */
++	wb_u8(&b, 0);
++	pkt_send(b.p, b.len);
++	free(b.p);
++	if (++(*tries) > MAX_AUTH_TRIES) {
++		send_disconnect(DISCONNECT_NO_MORE_AUTH,
++			"too many failed authentication attempts");
++		exit(EXIT_FAILURE);	/* atexit scrubs */
++	}
++}
++
+ static void srv_userauth(void)
+ {
+ 	struct wb b = { 0 };
+@@ -5628,18 +5609,8 @@ static void srv_userauth(void)
+ 		/* publickey is the ONLY method: the failure namelist says so, and
+ 		 * no password field is ever read, hashed or compared. */
+ 		if (mn != 9 || memcmp(meth, "publickey", 9) != 0) {
+-			wb_u8(&b, MSG_USERAUTH_FAIL);
+-			wb_cstr(&b, "publickey");	/* what can continue */
+-			wb_u8(&b, 0);
+-			pkt_send(b.p, b.len);
+-			free(b.p);
+-			b.p = NULL; b.len = 0; b.cap = 0;
+ 			TR("refused method '%.*s' (publickey only)", (int)(mn < 32 ? mn : 32), (const char *)meth);
+-			if (++tries > MAX_AUTH_TRIES) {
+-				send_disconnect(DISCONNECT_NO_MORE_AUTH,
+-					"too many failed authentication attempts");
+-				exit(EXIT_FAILURE);	/* atexit scrubs */
+-			}
++			srv_send_auth_fail(&tries);
+ 			continue;
+ 		}
+ 		pk_ok = rb_bool(&r);
+@@ -5649,17 +5620,7 @@ static void srv_userauth(void)
+ 
+ 		if (!srv_key_authorized(blob, bn)) {
+ 			TR("public key not in authorized_keys (%u bytes)", bn);
+-			wb_u8(&b, MSG_USERAUTH_FAIL);
+-			wb_cstr(&b, "publickey");
+-			wb_u8(&b, 0);
+-			pkt_send(b.p, b.len);
+-			free(b.p);
+-			b.p = NULL; b.len = 0; b.cap = 0;
+-			if (++tries > MAX_AUTH_TRIES) {
+-				send_disconnect(DISCONNECT_NO_MORE_AUTH,
+-					"too many failed authentication attempts");
+-				exit(EXIT_FAILURE);
+-			}
++			srv_send_auth_fail(&tries);
+ 			continue;
+ 		}
+ 		if (!pk_ok) {
+@@ -5700,17 +5661,7 @@ static void srv_userauth(void)
+ 		}
+ 		if (!ok) {
+ 			TR("publickey signature does NOT verify");
+-			wb_u8(&b, MSG_USERAUTH_FAIL);
+-			wb_cstr(&b, "publickey");
+-			wb_u8(&b, 0);
+-			pkt_send(b.p, b.len);
+-			free(b.p);
+-			b.p = NULL; b.len = 0; b.cap = 0;
+-			if (++tries > MAX_AUTH_TRIES) {
+-				send_disconnect(DISCONNECT_NO_MORE_AUTH,
+-					"too many failed authentication attempts");
+-				exit(EXIT_FAILURE);
+-			}
++			srv_send_auth_fail(&tries);
+ 			continue;
+ 		}
+ 		{
+@@ -6186,12 +6137,7 @@ static void srv_pump(void)
+ 					kill(srv_child, SIGKILL);
+ 				}
+ 				{
+-					struct wb w = { 0 };
+-
+-					wb_u8(&w, MSG_CHANNEL_CLOSE);
+-					wb_u32(&w, srv_chan);
+-					pkt_send(w.p, w.len);
+-					free(w.p);
++					pkt_send_chan1(MSG_CHANNEL_CLOSE, srv_chan);
+ 				}
+ 				srv_close_sent = 1;
+ 			}
+@@ -6625,12 +6571,7 @@ static void srv_channel(void)
+ 			/* a client may open a channel and close it without ever sending
+ 			 * a request -- that is legal (a probe, or it changed its mind).
+ 			 * Answer the close and end the channel quietly. */
+-			struct wb w = { 0 };
+-
+-			wb_u8(&w, MSG_CHANNEL_CLOSE);
+-			wb_u32(&w, srv_chan);
+-			pkt_send(w.p, w.len);
+-			free(w.p);
++			pkt_send_chan1(MSG_CHANNEL_CLOSE, srv_chan);
+ 			srv_close_sent = 1;
+ 			TR("client closed the channel before a request; done");
+ 			return;
+@@ -6673,23 +6614,13 @@ static void srv_channel(void)
+ 
+ 			if (sn == 5 && memcmp(sub, "fetch", 5) == 0) {
+ 				if (want_reply) {
+-					struct wb w = { 0 };
+-
+-					wb_u8(&w, MSG_CHANNEL_SUCCESS);
+-					wb_u32(&w, srv_chan);
+-					pkt_send(w.p, w.len);
+-					free(w.p);
++					pkt_send_chan1(MSG_CHANNEL_SUCCESS, srv_chan);
+ 				}
+ 				srv_spawn_fetch();
+ 				break;
+ 			}
+ 			if (want_reply) {
+-				struct wb w = { 0 };
+-
+-				wb_u8(&w, MSG_CHANNEL_FAILURE);
+-				wb_u32(&w, srv_chan);
+-				pkt_send(w.p, w.len);
+-				free(w.p);
++				pkt_send_chan1(MSG_CHANNEL_FAILURE, srv_chan);
+ 				TR("refused subsystem '%.*s'", (int)(sn < 32 ? sn : 32), (const char *)sub);
+ 			}
+ 		} else if (rtn == 5 && memcmp(rt, "shell", 5) == 0) {
+@@ -6699,12 +6630,7 @@ static void srv_channel(void)
+ 			char *argv[2];
+ 
+ 			if (want_reply) {
+-				struct wb w = { 0 };
+-
+-				wb_u8(&w, MSG_CHANNEL_SUCCESS);
+-				wb_u32(&w, srv_chan);
+-				pkt_send(w.p, w.len);
+-				free(w.p);
++				pkt_send_chan1(MSG_CHANNEL_SUCCESS, srv_chan);
+ 			}
+ 			argv[0] = (char *)sh;
+ 			argv[1] = NULL;
+@@ -6714,12 +6640,7 @@ static void srv_channel(void)
+ 			/* pty-req, env, subsystem, x11-req: politely refused. A
+ 			 * pty failure is survivable -- OpenSSH clients fall back
+ 			 * to a no-tty session (that is why there is no pty here). */
+-			struct wb w = { 0 };
+-
+-			wb_u8(&w, MSG_CHANNEL_FAILURE);
+-			wb_u32(&w, srv_chan);
+-			pkt_send(w.p, w.len);
+-			free(w.p);
++			pkt_send_chan1(MSG_CHANNEL_FAILURE, srv_chan);
+ 			TR("refused request '%.*s'", (int)(rtn < 32 ? rtn : 32), (const char *)rt);
+ 		}
+ 		/* requests without want_reply (signal, window-change): ignored */
+@@ -6918,21 +6839,7 @@ int sshd_main(int argc UNUSED_PARAM, char **argv)
+ 		 * worse than a loud refusal at startup (same spelling as the
+ 		 * client's RekeyLimit, same parse, same 16 KB floor). */
+ 		if (strstr(srv_opt_o, "RekeyLimit=")) {
+-			const char *v = strstr(srv_opt_o, "RekeyLimit=") + 11;
+-			unsigned long long n = 0;
+-
+-			while (*v >= '0' && *v <= '9') {
+-				n = n * 10 + (unsigned)(*v - '0');
+-				v++;
+-			}
+-			if (*v == 'k' || *v == 'K') n <<= 10;
+-			else if (*v == 'm' || *v == 'M') n <<= 20;
+-			else if (*v == 'g' || *v == 'G') n <<= 30;
+-			if (n == 0)
+-				rekey_bytes = 1ULL << 62;	/* effectively never */
+-			else
+-				rekey_bytes = n < 16 * 1024 ? 16 * 1024 : n;
+-			TR("rekey limit %llu bytes", rekey_bytes);
++			parse_rekey_limit(strstr(srv_opt_o, "RekeyLimit=") + 11);
+ 		} else
+ 			die("unsupported -o %s (this server honours RekeyLimit= only)", srv_opt_o);
+ 	}
+diff --git a/procps/procinfo.c b/procps/procinfo.c
+index 89230c7..63e409e 100644
+--- a/procps/procinfo.c
++++ b/procps/procinfo.c
+@@ -44,92 +44,7 @@
+ #endif
+ 
+ #ifdef __linux__
+-static int procinfo_resolve_linux_sock(unsigned long ino, char *out, size_t cap)
+-{
+-	FILE *fp;
+-	char line[512];
+-
+-	fp = fopen("/proc/net/unix", "r");
+-	if (fp) {
+-		while (fgets(line, sizeof(line), fp)) {
+-			unsigned long uino = 0;
+-			char path[256] = "";
+-			int n = sscanf(line, "%*x: %*x %*x %*x %*x %*x %lu %255s", &uino, path);
+-			if (n >= 1 && uino == ino) {
+-				fclose(fp);
+-				if (n == 2 && path[0])
+-					snprintf(out, cap, "unix:%s", path);
+-				else if (!bb_unix_peer_name(ino, out, cap))
+-					snprintf(out, cap, "unix");
+-				return 1;
+-			}
+-		}
+-		fclose(fp);
+-	}
+-	fp = fopen("/proc/net/tcp", "r");
+-	if (fp) {
+-		while (fgets(line, sizeof(line), fp)) {
+-			unsigned lip = 0, lport = 0, rip = 0, rport = 0;
+-			unsigned long tino = 0;
+-			if (sscanf(line, "%*d: %8x:%4x %8x:%4x %*x %*x:%*x %*x:%*x %*x %*u %*u %lu",
+-					&lip, &lport, &rip, &rport, &tino) == 5 && tino == ino) {
+-				struct in_addr a;
+-				char ip[INET_ADDRSTRLEN];
+-				fclose(fp);
+-				a.s_addr = rport ? rip : lip;
+-				if (inet_ntop(AF_INET, &a, ip, sizeof(ip))) {
+-					snprintf(out, cap, "tcp:%s:%u", ip, rport ? rport : lport);
+-					return 1;
+-				}
+-				return 0;
+-			}
+-		}
+-		fclose(fp);
+-	}
+-	fp = fopen("/proc/net/tcp6", "r");
+-	if (fp) {
+-		while (fgets(line, sizeof(line), fp)) {
+-			uint32_t l6[4], r6[4];
+-			unsigned lport = 0, rport = 0;
+-			unsigned long tino = 0;
+-			if (sscanf(line, "%*d: %8x%8x%8x%8x:%4x %8x%8x%8x%8x:%4x %*x %*x:%*x %*x:%*x %*x %*u %*u %lu",
+-					&l6[0], &l6[1], &l6[2], &l6[3], &lport,
+-					&r6[0], &r6[1], &r6[2], &r6[3], &rport, &tino) == 11 && tino == ino) {
+-				char ip[INET6_ADDRSTRLEN];
+-				struct in6_addr a6;
+-				fclose(fp);
+-				memcpy(&a6, rport ? r6 : l6, 16);
+-				if (inet_ntop(AF_INET6, &a6, ip, sizeof(ip))) {
+-					snprintf(out, cap, "tcp:[%s]:%u", ip, rport ? rport : lport);
+-					return 1;
+-				}
+-				return 0;
+-			}
+-		}
+-		fclose(fp);
+-	}
+-	fp = fopen("/proc/net/udp", "r");
+-	if (fp) {
+-		while (fgets(line, sizeof(line), fp)) {
+-			unsigned lip = 0, lport = 0, rip = 0, rport = 0;
+-			unsigned long uino = 0;
+-			if (sscanf(line, "%*d: %8x:%4x %8x:%4x %*x %*x:%*x %*x:%*x %*x %*u %*u %lu",
+-					&lip, &lport, &rip, &rport, &uino) == 5 && uino == ino) {
+-				struct in_addr a;
+-				char ip[INET_ADDRSTRLEN];
+-				fclose(fp);
+-				a.s_addr = rport ? rip : lip;
+-				if (inet_ntop(AF_INET, &a, ip, sizeof(ip))) {
+-					snprintf(out, cap, "udp:%s:%u", ip, rport ? rport : lport);
+-					return 1;
+-				}
+-				return 0;
+-			}
+-		}
+-		fclose(fp);
+-	}
+-	return 0;
+-}
++#define procinfo_resolve_linux_sock(ino, out, cap) bb_linux_resolve_sock_inode((ino), (out), (cap), 1)
+ #endif
+ 
+ struct pinfo {

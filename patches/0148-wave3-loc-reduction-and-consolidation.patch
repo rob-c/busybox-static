@@ -1,0 +1,4527 @@
+diff --git a/coreutils/run.c b/coreutils/run.c
+index d3c4ccc..3b668bd 100644
+--- a/coreutils/run.c
++++ b/coreutils/run.c
+@@ -858,43 +858,7 @@ static void run_effects_snapshot(const char *root, struct efflist *l)
+ 		qsort(l->v, l->n, sizeof(l->v[0]), eff_cmp);
+ }
+ 
+-/* The binary's own absolute path: CONFIG_BUSYBOX_EXEC_PATH is /proc/self/exe
+- * even on Darwin, where dyld has to be asked. */
+-static char *run_self_exe(void)
+-{
+-#if defined(__APPLE__)
+-	uint32_t size = 0;
+-	char *buf;
+-
+-	_NSGetExecutablePath(NULL, &size);
+-	buf = xmalloc(size + 1);
+-	if (_NSGetExecutablePath(buf, &size) == 0 && buf[0]) {
+-		char *real = realpath(buf, NULL);
+-
+-		if (real) {
+-			free(buf);
+-			return real;
+-		}
+-		return buf;
+-	}
+-	free(buf);
+-	return NULL;
+-#elif defined(__FreeBSD__)
+-	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1 };
+-	char buf[PATH_MAX];
+-	size_t sz = sizeof(buf);
+-	if (sysctl(mib, 4, buf, &sz, NULL, 0) == 0 && buf[0])
+-		return xstrdup(buf);
+-	return NULL;
+-#elif defined(_WIN32)
+-	char buf[PATH_MAX];
+-	if (bb_win32_self_exe(buf, sizeof(buf)) > 0)
+-		return xstrdup(buf);
+-	return NULL;
+-#else
+-	return realpath("/proc/self/exe", NULL);
+-#endif
+-}
++#define run_self_exe() bb_self_exe()
+ 
+ /* ---------- run: capture ---------- */
+ 
+@@ -1564,149 +1528,7 @@ static void jsonl_flush_parts(void)
+  * and only processes still alive: one that exited takes its time with it, so
+  * the total can go down, which is never read as activity.
+  */
+-static long long group_cpu_ms(pid_t pgid)
+-{
+-#if defined(__APPLE__)
+-	static mach_timebase_info_data_t tb;
+-	pid_t pids[2048];
+-	int bytes, i, count;
+-	unsigned long long total = 0;
+-
+-	if (tb.denom == 0 && mach_timebase_info(&tb) != KERN_SUCCESS)
+-		return -1;
+-	bytes = proc_listpids(PROC_PGRP_ONLY, (uint32_t)pgid, pids, (int)sizeof(pids));
+-	if (bytes <= 0)
+-		return -1;
+-	count = bytes / (int)sizeof(pids[0]);
+-	for (i = 0; i < count; i++) {
+-		struct rusage_info_v2 ri;
+-
+-		if (pids[i] <= 0)
+-			continue;
+-		if (proc_pid_rusage(pids[i], RUSAGE_INFO_V2, (rusage_info_t *)&ri) != 0)
+-			continue;   /* gone since the listing, or not ours */
+-		total += ri.ri_user_time + ri.ri_system_time
+-			+ ri.ri_child_user_time + ri.ri_child_system_time;
+-	}
+-	/* mach time units -> ns -> ms */
+-	return (long long)(total * tb.numer / tb.denom / 1000000ULL);
+-#elif defined(__FreeBSD__)
+-	{
+-		int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PGRP, (int)pgid };
+-		size_t sz = 0;
+-		struct kinfo_proc *kp;
+-		unsigned n, i;
+-		unsigned long long total_us = 0;
+-		if (sysctl(mib, 4, NULL, &sz, NULL, 0) != 0 || sz == 0)
+-			return -1;
+-		kp = xmalloc(sz);
+-		if (sysctl(mib, 4, kp, &sz, NULL, 0) != 0) {
+-			free(kp);
+-			return -1;
+-		}
+-		n = (unsigned)(sz / sizeof(*kp));
+-		/* Own runtime plus reaped children's, as the Darwin (ri_child_*)
+-		 * and Linux (cutime/cstime) paths count: a shell loop of short
+-		 * commands spends its CPU in children that are gone by the next
+-		 * sample, and looked idle without it. */
+-		for (i = 0; i < n; i++) {
+-			const struct rusage *ch = &kp[i].ki_rusage_ch;
+-			total_us += (unsigned long long)kp[i].ki_runtime
+-				+ (unsigned long long)ch->ru_utime.tv_sec * 1000000ULL
+-				+ (unsigned long long)ch->ru_utime.tv_usec
+-				+ (unsigned long long)ch->ru_stime.tv_sec * 1000000ULL
+-				+ (unsigned long long)ch->ru_stime.tv_usec;
+-		}
+-		free(kp);
+-		return (long long)(total_us / 1000ULL);
+-	}
+-#elif defined(__linux__)
+-	DIR *dir = opendir("/proc");
+-	struct dirent *de;
+-	unsigned long long ticks = 0;
+-	long hz = sysconf(_SC_CLK_TCK);
+-	int seen = 0;
+-
+-	if (!dir || hz <= 0) {
+-		if (dir)
+-			closedir(dir);
+-		return -1;
+-	}
+-	while ((de = readdir(dir)) != NULL) {
+-		char path[64], line[1024], *p;
+-		int fd, n, pgrp = 0;
+-		unsigned long long ut = 0, st = 0;
+-		long long cut = 0, cst = 0;
+-
+-		if (!isdigit((unsigned char)de->d_name[0]))
+-			continue;
+-		snprintf(path, sizeof(path), "/proc/%s/stat", de->d_name);
+-		fd = open(path, O_RDONLY);
+-		if (fd < 0)
+-			continue;
+-		n = (int)read(fd, line, sizeof(line) - 1);
+-		close(fd);
+-		if (n <= 0)
+-			continue;
+-		line[n] = '\0';
+-		/* "pid (comm) state ppid pgrp session tty tpgid flags minflt cminflt
+-		 * majflt cmajflt utime stime cutime cstime ...": comm may hold spaces
+-		 * and parens, so count fields from the last ')'. */
+-		p = strrchr(line, ')');
+-		if (!p)
+-			continue;
+-		if (sscanf(p + 1, " %*c %*d %d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu %lld %lld",
+-				&pgrp, &ut, &st, &cut, &cst) < 3)
+-			continue;
+-		if (pgrp != (int)pgid)
+-			continue;
+-		ticks += ut + st + (cut > 0 ? (unsigned long long)cut : 0)
+-				+ (cst > 0 ? (unsigned long long)cst : 0);
+-		seen = 1;
+-	}
+-	closedir(dir);
+-	if (!seen)
+-		return -1;
+-	return (long long)(ticks * 1000ULL / (unsigned long long)hz);
+-#elif defined(_WIN32)
+-	/* No process groups and no per-process record of exited children:
+-	 * put the guest in a Job object on the first sample. Processes it
+-	 * starts afterwards join the job, and the job's accounting keeps the
+-	 * CPU of members that have exited, which is what the other platforms
+-	 * count (reaped children included). Earlier CPU is the baseline. */
+-	static HANDLE job;
+-	static pid_t job_pid;
+-	JOBOBJECT_BASIC_ACCOUNTING_INFORMATION ai;
+-
+-	if (job_pid != pgid) {
+-		HANDLE ph;
+-
+-		if (job)
+-			CloseHandle(job);
+-		job_pid = pgid;
+-		job = CreateJobObjectA(NULL, NULL);
+-		if (!job)
+-			return -1;
+-		ph = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, (DWORD)pgid);
+-		if (!ph || !AssignProcessToJobObject(job, ph)) {
+-			if (ph)
+-				CloseHandle(ph);
+-			CloseHandle(job);
+-			job = NULL;
+-			return -1;
+-		}
+-		CloseHandle(ph);
+-	}
+-	if (!job || !QueryInformationJobObject(job, JobObjectBasicAccountingInformation,
+-			&ai, sizeof(ai), NULL))
+-		return -1;
+-	/* 100 ns units -> ms */
+-	return (long long)((ai.TotalUserTime.QuadPart + ai.TotalKernelTime.QuadPart) / 10000);
+-#else
+-	(void)pgid;
+-	return -1;
+-#endif
+-}
++#define group_cpu_ms(pgid) bb_pgid_cpu_ms((pgid), 1)
+ 
+ static void append_wait_ep(char *buf, size_t cap, const char *ep, int *count)
+ {
+@@ -2478,6 +2300,18 @@ static char *brief_reduce(const char *path, size_t budget, int json)
+ #endif
+ }
+ 
++static size_t emit_bounded_chunk(int fd, char *b, size_t n, int json)
++{
++	ssize_t r = safe_read(fd, b, n);
++	if (r <= 0)
++		return 0;
++	if (json)
++		bb_json_write_str_n(stdout, b, (size_t)r);
++	else
++		fwrite(b, 1, (size_t)r, stdout);
++	return (size_t)r;
++}
++
+ static size_t dump_bounded(const char *path, size_t budget, int json, const char *label)
+ {
+ 	int fd = open(path, O_RDONLY);
+@@ -2492,48 +2326,13 @@ static size_t dump_bounded(const char *path, size_t budget, int json, const char
+ 		return 0;
+ 	}
+ 	b = xmalloc(half + 1);
+-	if ((unsigned long long)st.st_size <= (unsigned long long)budget) {
+-		ssize_t r = safe_read(fd, b, half);
+-
+-		if (r > 0) {
+-			if (json) {
+-				char *tmp = xstrndup(b, (size_t)r);
+-				json_write_str(tmp);
+-				free(tmp);
+-			} else {
+-				fwrite(b, 1, (size_t)r, stdout);
+-			}
+-			shown += (size_t)r;
+-		}
+-	} else {
+-		ssize_t r = safe_read(fd, b, half);
+-
+-		if (r > 0) {
+-			if (json) {
+-				char *tmp = xstrndup(b, (size_t)r);
+-				json_write_str(tmp);
+-				free(tmp);
+-			} else {
+-				fwrite(b, 1, (size_t)r, stdout);
+-				printf("\n... [%llu bytes total]\n",
+-						(unsigned long long)st.st_size);
+-			}
+-			shown += (size_t)r;
+-		}
++	shown += emit_bounded_chunk(fd, b, half, json);
++	if ((unsigned long long)st.st_size > (unsigned long long)budget) {
++		if (!json && shown)
++			printf("\n... [%llu bytes total]\n", (unsigned long long)st.st_size);
+ 		if (lseek(fd, (off_t)(st.st_size > (off_t)half ? st.st_size - (off_t)half : 0),
+-				SEEK_SET) >= 0) {
+-			r = safe_read(fd, b, half);
+-			if (r > 0) {
+-				if (json) {
+-					char *tmp = xstrndup(b, (size_t)r);
+-					json_write_str(tmp);
+-					free(tmp);
+-				} else {
+-					fwrite(b, 1, (size_t)r, stdout);
+-				}
+-				shown += (size_t)r;
+-			}
+-		}
++				SEEK_SET) >= 0)
++			shown += emit_bounded_chunk(fd, b, half, json);
+ 	}
+ 	free(b);
+ 	close(fd);
+@@ -4456,9 +4255,9 @@ static int tl_query(const char *dir, long since_us, long until_us,
+ }
+ 
+ 
+-static int tl_stats(const char *root, const char *run, struct tlstat *st, long *duration_ms)
++static int tl_scan_dir(const char *dir, struct tlstat *st,
++		long *exit_code_out, long *duration_ms_out, int *timed_out_out)
+ {
+-	char *dir = xasprintf("%s/%s", root, run);
+ 	char *path = art_path(dir, "timeline");
+ 	char *meta = art_path(dir, "meta");
+ 	char *data = NULL, *m = NULL;
+@@ -4467,9 +4266,11 @@ static int tl_stats(const char *root, const char *run, struct tlstat *st, long *
+ 
+ 	memset(st, 0, sizeof(*st));
+ 	st->first_out = st->first_err = -1;
+-	*duration_ms = 0;
++	if (exit_code_out) *exit_code_out = 0;
++	if (duration_ms_out) *duration_ms_out = 0;
++	if (timed_out_out) *timed_out_out = 0;
+ 	if (read_all(path, &data, &len) != 0) {
+-		free(dir); free(path); free(meta);
++		free(path); free(meta);
+ 		return 1;
+ 	}
+ 	starts = line_starts(data, len, &nlines);
+@@ -4499,84 +4300,50 @@ static int tl_stats(const char *root, const char *run, struct tlstat *st, long *
+ 				st->gap_from = prev;
+ 			}
+ 		}
++		if (us > st->last)
++			st->last = us;
+ 	}
+ 	if (read_all(meta, &m, &mlen) == 0) {
++		char *p = strstr(m, "exit_code=");
+ 		char *d = strstr(m, "duration_ms=");
++		char *t = strstr(m, "timed_out=");
+ 
+-		if (d)
+-			*duration_ms = strtol(d + 12, NULL, 10);
++		if (exit_code_out && p) *exit_code_out = strtol(p + 10, NULL, 10);
++		if (duration_ms_out && d) *duration_ms_out = strtol(d + 12, NULL, 10);
++		if (timed_out_out && t) *timed_out_out = (t[10] == '1');
+ 	}
+ 	free(starts);
+ 	free(data);
+ 	free(m);
+-	free(dir);
+ 	free(path);
+ 	free(meta);
+ 	return 0;
+ }
+ 
++static int tl_stats(const char *root, const char *run, struct tlstat *st, long *duration_ms)
++{
++	char *dir = xasprintf("%s/%s", root, run);
++	int rc = tl_scan_dir(dir, st, NULL, duration_ms, NULL);
++	free(dir);
++	return rc;
++}
++
+ /* One deterministic digest: what the plugin builds in TypeScript today. */
+ static int tl_summary(const char *dir, const char *run, int json)
+ {
+-	char *path = art_path(dir, "timeline");
+-	char *meta = art_path(dir, "meta");
+-	char *data = NULL;
+-	size_t len = 0, *starts;
+-	unsigned nlines = 0, i;
+ 	struct tlstat st;
+ 	long exit_code = 0, duration_ms = 0;
+-	char *m = NULL;
+-	size_t mlen = 0;
+ 	int timed_out = 0;
+ 
+-	memset(&st, 0, sizeof(st));
+-	st.first_out = st.first_err = -1;
+-	if (read_all(path, &data, &len) != 0) {
++	if (tl_scan_dir(dir, &st, &exit_code, &duration_ms, &timed_out) != 0) {
++		char *path = art_path(dir, "timeline");
+ 		if (json)
+ 			printf("{\"schema\":1,\"status\":\"error\",\"code\":\"NOT_FOUND\"}");
+ 		else
+ 			fprintf(stderr, "%s: NOT_FOUND\n", path);
++		free(path);
+ 		return 1;
+ 	}
+-	starts = line_starts(data, len, &nlines);
+-	for (i = 0; i < nlines; i++) {
+-		size_t l = line_len(data, starts, nlines, len, i);
+-		int is_err;
+-		long us, prev = 0;
+-
+-		if (l == 0)
+-			continue;
+-		us = stamp_us(data + starts[i], l, &is_err);
+-		st.lines++;
+-		if (is_err) {
+-			st.err_lines++;
+-			if (st.first_err < 0)
+-				st.first_err = us;
+-		} else if (st.first_out < 0) {
+-			st.first_out = us;
+-		}
+-		if (i) {
+-			size_t pl = line_len(data, starts, nlines, len, i - 1);
+-			int pe;
+-
+-			prev = pl ? stamp_us(data + starts[i - 1], pl, &pe) : 0;
+-			if (us - prev > st.gap_us) {
+-				st.gap_us = us - prev;
+-				st.gap_from = prev;
+-			}
+-		}
+-		if (us > st.last)
+-			st.last = us;
+-	}
+-	if (read_all(meta, &m, &mlen) == 0) {
+-		char *p = strstr(m, "exit_code=");
+-		char *d = strstr(m, "duration_ms=");
+-		char *t = strstr(m, "timed_out=");
+-
+-		if (p) exit_code = strtol(p + 10, NULL, 10);
+-		if (d) duration_ms = strtol(d + 12, NULL, 10);
+-		if (t) timed_out = (t[10] == '1');
+-	}
+ 	if (json) {
+ 		printf("{\"schema\":1,\"run\":");
+ 		json_write_str(run);
+@@ -4593,9 +4360,6 @@ static int tl_summary(const char *dir, const char *run, int json)
+ 				run, st.lines, st.err_lines, st.first_out, st.first_err,
+ 				st.last, st.gap_us, exit_code, duration_ms, timed_out);
+ 	}
+-	free(starts);
+-	free(data);
+-	free(m);
+ 	fflush(stdout);
+ 	return 0;
+ }
+@@ -4628,7 +4392,7 @@ static int dump_sample(const char *dir, const char *label, long want,
+ 
+ 		if (json) {
+ 			fputs(i ? "," : "", stdout);
+-			json_write_str(xstrndup(data + starts[i], l));
++			bb_json_write_str_n(stdout, data + starts[i], l);
+ 		} else {
+ 			fwrite(data + starts[i], 1, l, stdout);
+ 			putchar('\n');
+@@ -4642,7 +4406,7 @@ static int dump_sample(const char *dir, const char *label, long want,
+ 
+ 		if (json) {
+ 			fputs(i == nlines - tail ? "" : ",", stdout);
+-			json_write_str(xstrndup(data + starts[i], l));
++			bb_json_write_str_n(stdout, data + starts[i], l);
+ 		} else {
+ 			fwrite(data + starts[i], 1, l, stdout);
+ 			putchar('\n');
+diff --git a/findutils/grep.c b/findutils/grep.c
+index 4cd87aa..8615b67 100644
+--- a/findutils/grep.c
++++ b/findutils/grep.c
+@@ -57,7 +57,7 @@
+ #include "common_bufsiz.h"
+ #include "xregex.h"
+ #include "simd_search.h"
+-#include "parwalk.h"
++#include "fastwalk.h"
+ #include <pthread.h>
+ #include <fcntl.h>
+ #include <fnmatch.h>
+@@ -941,7 +941,7 @@ static void grep_fast_init(void)
+ 	}
+ 
+ 	gf.parallel = (mask & (OPT_r | OPT_R)) != 0;
+-	workers = gf.parallel ? bb_walk_worker_count(0) : 1;
++	workers = 1;
+ 	gf.w = xzalloc(workers * sizeof(gf.w[0]));
+ 	gf.nworkers = workers;
+ 	for (i = 0; i < workers; i++) {
+@@ -1255,26 +1255,25 @@ struct grep_walk_ctx {
+ 	int matched;
+ };
+ 
+-static int grep_walk_dir_ok(void *ctx UNUSED_PARAM, const char *path, const char *rel UNUSED_PARAM, unsigned worker UNUSED_PARAM)
++static int grep_walk_dir_ok(void *ctx UNUSED_PARAM, const struct fw_entry *e)
+ {
+ #if ENABLE_FEATURE_GREP_CONTEXT
+-	if (G.exclude_dirs && name_matches(G.exclude_dirs, bb_basename(path)))
++	if (G.exclude_dirs && name_matches(G.exclude_dirs, e->name))
+ 		return 0;
+ #endif
+-	(void)path;
++	(void)e;
+ 	return 1;
+ }
+ 
+-static void grep_walk_file_hit(void *ctx, const char *path, const char *rel UNUSED_PARAM, unsigned worker)
++static void grep_walk_file_hit(void *ctx, const struct fw_entry *e)
+ {
+ 	struct grep_walk_ctx *c = ctx;
+-	struct grep_w *w = &gf.w[worker % gf.nworkers];
+ 
+-	if (grep_stop_all)
++	if (e->is_dir || grep_stop_all)
+ 		return;
+-	if (!file_is_wanted(path))
++	if (!file_is_wanted(e->path))
+ 		return;
+-	grep_fast_one(w, path, &c->matched);
++	grep_fast_one(&gf.w[0], e->path, &c->matched);
+ }
+ 
+ static int grep_walk_stop(void *ctx UNUSED_PARAM)
+@@ -1285,16 +1284,19 @@ static int grep_walk_stop(void *ctx UNUSED_PARAM)
+ static int grep_dir_parallel(const char *dir)
+ {
+ 	struct grep_walk_ctx c;
+-	struct bb_walk_ops ops;
++	struct fw_opts fo;
++	struct fw_ops fops;
+ 
+ 	memset(&c, 0, sizeof(c));
+-	memset(&ops, 0, sizeof(ops));
+-	ops.dir_ok = grep_walk_dir_ok;
+-	ops.file_hit = grep_walk_file_hit;
+-	ops.stop = grep_walk_stop;
+-	ops.nworkers = gf.nworkers;
+-	ops.follow_links = (option_mask32 & OPT_R) != 0;
+-	bb_walk_parallel(dir, &ops, &c);
++	memset(&fo, 0, sizeof(fo));
++	fo.hidden = 1;
++	fo.no_ignore = 1;
++	fo.follow = (option_mask32 & OPT_R) != 0;
++	memset(&fops, 0, sizeof(fops));
++	fops.dir_ok = grep_walk_dir_ok;
++	fops.hit = grep_walk_file_hit;
++	fops.stop = grep_walk_stop;
++	bb_fw_walk(dir, &fo, &fops, &c);
+ 	return c.matched;
+ }
+ 
+diff --git a/include/bb_tls.h b/include/bb_tls.h
+index 2013788..4206847 100644
+--- a/include/bb_tls.h
++++ b/include/bb_tls.h
+@@ -67,6 +67,8 @@ const char *bb_tls_peer_psk_identity(bb_tls_conn *c) FAST_FUNC;
+ const char  *bb_tls_version_str(bb_tls_conn *c) FAST_FUNC;
+ const char  *bb_tls_ciphersuite(bb_tls_conn *c) FAST_FUNC;
+ void         bb_tls_close(bb_tls_conn *c) FAST_FUNC;
++/* Generate a 192-bit (32-char URL-safe base64) CSPRNG ephemeral passphrase (caller frees). */
++char        *bb_tls_gen_b64u_key(void) FAST_FUNC;
+ 
+ #endif /* BB_VENDOR_MBEDTLS */
+ #endif /* BB_TLS_H */
+diff --git a/include/json_write.h b/include/json_write.h
+index cfd2c32..72378ab 100644
+--- a/include/json_write.h
++++ b/include/json_write.h
+@@ -21,6 +21,8 @@ void bb_json_write_str_or_null(FILE *fp, const char *s) FAST_FUNC;
+ 
+ /* Lowercase 64-char hex SHA-256 + NUL terminator. */
+ void bb_sha256_hex(const void *data, size_t len, char out[65]) FAST_FUNC;
++void bb_sha256_fd_hex(int fd, char out[65]) FAST_FUNC;
++int bb_sha256_file_hex(const char *path, int open_flags, char out[65]) FAST_FUNC;
+ 
+ /*
+  * Read all bytes from fd (regular file, pipe, or socket) up to max_bytes.
+@@ -35,4 +37,19 @@ char *bb_read_fd_all(int fd, size_t max_bytes, size_t *out_len) FAST_FUNC;
+  */
+ int bb_parse_fmt(const char *opt_fmt, int allow_ndjson) FAST_FUNC;
+ 
++/* Write an RFC 4180 delimited field (quoting when sep, '"', '\n', or '\r' occurs). */
++void bb_csv_write_field_n(FILE *fp, const char *s, size_t n, char sep) FAST_FUNC;
++void bb_csv_write_field(FILE *fp, const char *s, char sep) FAST_FUNC;
++
++/*
++ * Parse one RFC 4180 CSV/TSV row starting at *pos in s[0..len).
++ * Returns 1 on row parsed, 0 on EOF (*pos >= len), or -1 on unclosed quote.
++ * Caller frees (*cols_out)[0..*ncols_out-1] and *cols_out.
++ */
++int bb_csv_parse_row(const char *s, size_t len, size_t *pos, char sep,
++		int allow_quotes, char ***cols_out, unsigned *ncols_out) FAST_FUNC;
++
++/* Write a shell-safe token to fp: bare if strictly safe ASCII, else single-quoted. */
++void bb_fprint_sh(FILE *fp, const char *s) FAST_FUNC;
++
+ #endif
+diff --git a/include/libbb.h b/include/libbb.h
+index f6871a5..0e04e04 100644
+--- a/include/libbb.h
++++ b/include/libbb.h
+@@ -910,6 +910,12 @@ int bb_unix_peer_name(unsigned long ino, char *out, size_t cap) FAST_FUNC;
+ /* Resolve Linux socket inode INO via /proc/net/{unix,tcp,tcp6[,udp]} */
+ int bb_linux_resolve_sock_inode(unsigned long ino, char *out, size_t cap, int include_udp) FAST_FUNC;
+ #endif
++/* Detect best reachable local IP/host to advertise (route probe + getifaddrs) */
++void bb_detect_advertise_host(const char *adv_host, const char *bindaddr, char *out, size_t outsz) FAST_FUNC;
++/* Cumulative CPU time (ms) across process group PGID (-1 on error) */
++long long bb_pgid_cpu_ms(pid_t pgid, int include_children) FAST_FUNC;
++/* Absolute path of the running busybox binary (caller frees; NULL on error) */
++char *bb_self_exe(void) FAST_FUNC;
+ int xsocket_stream(len_and_sockaddr **lsap) FAST_FUNC;
+ /* Create server socket bound to bindaddr:port. bindaddr can be NULL,
+  * numeric IP ("N.N.N.N") or numeric IPv6 address,
+diff --git a/include/parwalk.h b/include/parwalk.h
+deleted file mode 100644
+index 28d503b..0000000
+--- a/include/parwalk.h
++++ /dev/null
+@@ -1,34 +0,0 @@
+-/* parwalk.h - pthread work-stealing directory walk shared by grep -r and search.
+- *
+- * SPDX-License-Identifier: GPL-2.0
+- */
+-#ifndef BB_PARWALK_H
+-#define BB_PARWALK_H 1
+-
+-#include <stddef.h>
+-
+-struct bb_walk_ops {
+-	/* 1 = descend into this directory. `rel` is the path relative to the walk
+-	 * root, which is what .gitignore patterns are anchored to. */
+-	int (*dir_ok)(void *ctx, const char *path, const char *rel, unsigned worker);
+-	/* called once per regular file; the callee must be thread-safe for the
+-	 * worker index it is given */
+-	void (*file_hit)(void *ctx, const char *path, const char *rel, unsigned worker);
+-	/* optional: return 1 to stop every worker (grep -q) */
+-	int (*stop)(void *ctx);
+-	unsigned nworkers;      /* 0 = min(online cpus, 8) */
+-	int follow_links;       /* grep -R semantics */
+-};
+-
+-/* Walks `root` with `ops->nworkers` threads. Returns the number of files
+- * handed to file_hit. Deterministic per-file blocks are the caller's job: the
+- * pool only guarantees that file_hit(path, w) is never called twice
+- * concurrently for the same worker index -- different workers run in
+- * parallel by design. */
+-unsigned bb_walk_parallel(const char *root, const struct bb_walk_ops *ops, void *ctx);
+-
+-/* Number of workers the pool would use for nworkers (for sizing per-worker
+- * context arrays before the call). */
+-unsigned bb_walk_worker_count(unsigned requested);
+-
+-#endif
+diff --git a/libbb/Kbuild.src b/libbb/Kbuild.src
+index 22163f1..51557d5 100644
+--- a/libbb/Kbuild.src
++++ b/libbb/Kbuild.src
+@@ -107,7 +107,7 @@ lib-y += signals.o
+ # simd_search: SIMD substring / multi-literal / newline engine (patch 0060).
+ # Kbuild parse rules allow '#' comments only; a C comment here is a hard error.
+ lib-y += simd_search.o
+-# fastwalk (also provides parwalk.h adapter for grep -r and search)
++# fastwalk (shared directory walker for fd, rg, grep -r, codestat, ast, etc.)
+ lib-y += simplify_path.o
+ lib-y += single_argv.o
+ lib-y += skip_whitespace.o
+diff --git a/libbb/appletlib.c b/libbb/appletlib.c
+index 3cfa377..b884d9d 100644
+--- a/libbb/appletlib.c
++++ b/libbb/appletlib.c
+@@ -1159,285 +1159,177 @@ int busybox_main(int argc UNUSED_PARAM, char **argv)
+ 				fputs(name, stdout); \
+ 		} \
+ 	} while (0)
+-
+-		if (json) {
+-			printf("{\"schema\":1,\"version\":\"%s\",\"platform\":\"%s\","
+-				"\"libc\":\"%s\",\"arch\":\"%s\",\"count\":%u,\"features\":[",
+-				BB_VER,
++#define CAP_JSON_ONLY(cond, name) do { if (json) CAP_FEATURE(cond, name); } while (0)
++		{
++			const char *plat =
+ #if defined(__APPLE__)
+-				"darwin",
+-				"libSystem",
++				"darwin";
++			const char *libc = "libSystem";
+ #elif defined(__FreeBSD__)
+-				"freebsd",
+-				"freebsd",
++				"freebsd";
++			const char *libc = "freebsd";
+ #elif defined(__OpenBSD__)
+-				"openbsd",
+-				"openbsd",
++				"openbsd";
++			const char *libc = "openbsd";
+ #elif defined(__NetBSD__)
+-				"netbsd",
+-				"netbsd",
++				"netbsd";
++			const char *libc = "netbsd";
+ #elif defined(_WIN32)
+-				"windows",
+-				"mingw",
++				"windows";
++			const char *libc = "mingw";
+ #elif defined(__linux__)
+-				"linux",
++				"linux";
++			const char *libc =
+ # if defined(__GLIBC__)
+-				"glibc",
++				"glibc";
+ # elif defined(__UCLIBC__)
+-				"uclibc",
++				"uclibc";
+ # elif defined(__BIONIC__)
+-				"bionic",
++				"bionic";
+ # else
+-				"musl",
++				"musl";
+ # endif
+ #else
+-				"unknown",
+-				"unknown",
+-#endif
+-				bb_utsname_machine(), n);
+-			CAP_FEATURE(ENABLE_FEATURE_GNU_LONG_OPTS, "gnu-long-opts");
+-			CAP_FEATURE(ENABLE_PEEK, "peek");
+-			CAP_FEATURE(ENABLE_REPLACE, "replace");
+-			CAP_FEATURE(ENABLE_WAITFOR, "waitfor");
+-			CAP_FEATURE(ENABLE_RUN, "run");
+-			CAP_FEATURE(ENABLE_LOG, "log");
+-			CAP_FEATURE(ENABLE_DOCTOR, "doctor");
+-			CAP_FEATURE(ENABLE_AGENT_JSON, "json");
+-			CAP_FEATURE(ENABLE_BRIEF, "brief");
+-			CAP_FEATURE(ENABLE_RUN, "timeline");
+-			CAP_FEATURE(ENABLE_RUN, "pty");
+-			CAP_FEATURE(ENABLE_RUN, "brief-json");
+-			CAP_FEATURE(ENABLE_RUN, "error-ids");
+-			CAP_FEATURE(ENABLE_RUN, "stamp-ns");
+-			CAP_FEATURE(ENABLE_RUN, "idle-timeout");
+-			/* --idle-timeout counts CPU use as activity, not output alone */
+-			CAP_FEATURE(ENABLE_RUN, "idle-cpu");
+-			CAP_FEATURE(ENABLE_LOG, "log-query");
+-			CAP_FEATURE(ENABLE_MARK, "mark");
+-			CAP_FEATURE(ENABLE_OUTLINE, "outline");
+-			CAP_FEATURE(ENABLE_PATCHAPPLY, "patchapply");
+-			CAP_FEATURE(ENABLE_WHY, "why");
+-			CAP_FEATURE(ENABLE_CHECKTBL, "check");
+-			CAP_FEATURE(ENABLE_SNAPSHOT, "snapshot");
+-			CAP_FEATURE(ENABLE_PATCHCHECK, "patchcheck");
+-			CAP_FEATURE(ENABLE_BENCH, "bench");
+-			CAP_FEATURE(ENABLE_COLUMN, "column");
+-			CAP_FEATURE(ENABLE_FILES, "files");
+-			CAP_FEATURE(ENABLE_CHECKPOINT, "checkpoint");
+-			CAP_FEATURE(ENABLE_PLAN, "plan");
+-			CAP_FEATURE(ENABLE_FILE, "file");
+-			CAP_FEATURE(ENABLE_SEARCH, "search");
+-			CAP_FEATURE(ENABLE_CSV, "csv");
+-			CAP_FEATURE(ENABLE_DIFFSTAT, "diffstat");
+-			CAP_FEATURE(ENABLE_WRITEFILE, "writefile");
+-			CAP_FEATURE(ENABLE_ZIP, "zip");
+-			CAP_FEATURE(ENABLE_HTTP, "http");
+-			CAP_FEATURE(ENABLE_PORTS, "ports");
+-			CAP_FEATURE(ENABLE_TOML, "toml");
+-			CAP_FEATURE(ENABLE_DOTENV, "dotenv");
+-			CAP_FEATURE(ENABLE_CODEC, "codec");
+-			CAP_FEATURE(ENABLE_SEMVER, "semver");
+-			CAP_FEATURE(ENABLE_RUN, "run-ready");
+-			CAP_FEATURE(ENABLE_LOG, "log-follow");
+-			CAP_FEATURE(ENABLE_WAITFOR, "waitfor-https");
+-			CAP_FEATURE(ENABLE_TREE, "tree-flags");
++				"unknown";
++			const char *libc = "unknown";
++#endif
++			if (json)
++				printf("{\"schema\":1,\"version\":\"%s\",\"platform\":\"%s\","
++					"\"libc\":\"%s\",\"arch\":\"%s\",\"count\":%u,\"features\":[",
++					BB_VER, plat, libc, bb_utsname_machine(), n);
++			else
++				printf("busybox %s\nplatform=%s libc=%s arch=%s schema=1 applets=%u\nfeatures=",
++					BB_VER, plat, libc, bb_utsname_machine(), n);
++		}
++		CAP_FEATURE(ENABLE_FEATURE_GNU_LONG_OPTS, "gnu-long-opts");
++		CAP_FEATURE(ENABLE_PEEK, "peek");
++		CAP_FEATURE(ENABLE_REPLACE, "replace");
++		CAP_FEATURE(ENABLE_WAITFOR, "waitfor");
++		CAP_FEATURE(ENABLE_RUN, "run");
++		CAP_FEATURE(ENABLE_LOG, "log");
++		CAP_FEATURE(ENABLE_DOCTOR, "doctor");
++		CAP_FEATURE(ENABLE_AGENT_JSON, "json");
++		CAP_JSON_ONLY(ENABLE_BRIEF, "brief");
++		CAP_JSON_ONLY(ENABLE_RUN, "timeline");
++		CAP_JSON_ONLY(ENABLE_RUN, "pty");
++		CAP_JSON_ONLY(ENABLE_RUN, "brief-json");
++		CAP_JSON_ONLY(ENABLE_RUN, "error-ids");
++		CAP_JSON_ONLY(ENABLE_RUN, "stamp-ns");
++		CAP_JSON_ONLY(ENABLE_RUN, "idle-timeout");
++		CAP_JSON_ONLY(ENABLE_RUN, "idle-cpu");
++		CAP_JSON_ONLY(ENABLE_LOG, "log-query");
++		CAP_JSON_ONLY(ENABLE_MARK, "mark");
++		CAP_JSON_ONLY(ENABLE_OUTLINE, "outline");
++		CAP_JSON_ONLY(ENABLE_PATCHAPPLY, "patchapply");
++		CAP_JSON_ONLY(ENABLE_WHY, "why");
++		CAP_JSON_ONLY(ENABLE_CHECKTBL, "check");
++		CAP_JSON_ONLY(ENABLE_SNAPSHOT, "snapshot");
++		CAP_JSON_ONLY(ENABLE_PATCHCHECK, "patchcheck");
++		CAP_JSON_ONLY(ENABLE_BENCH, "bench");
++		CAP_JSON_ONLY(ENABLE_COLUMN, "column");
++		CAP_JSON_ONLY(ENABLE_FILES, "files");
++		CAP_JSON_ONLY(ENABLE_CHECKPOINT, "checkpoint");
++		CAP_JSON_ONLY(ENABLE_PLAN, "plan");
++		CAP_JSON_ONLY(ENABLE_FILE, "file");
++		CAP_JSON_ONLY(ENABLE_SEARCH, "search");
++		CAP_JSON_ONLY(ENABLE_CSV, "csv");
++		CAP_JSON_ONLY(ENABLE_DIFFSTAT, "diffstat");
++		CAP_FEATURE(ENABLE_WRITEFILE, "writefile");
++		CAP_FEATURE(ENABLE_ZIP, "zip");
++		CAP_FEATURE(ENABLE_HTTP, "http");
++		CAP_FEATURE(ENABLE_PORTS, "ports");
++		CAP_FEATURE(ENABLE_TOML, "toml");
++		CAP_FEATURE(ENABLE_DOTENV, "dotenv");
++		CAP_FEATURE(ENABLE_CODEC, "codec");
++		CAP_FEATURE(ENABLE_SEMVER, "semver");
++		CAP_JSON_ONLY(ENABLE_RUN, "run-ready");
++		CAP_JSON_ONLY(ENABLE_LOG, "log-follow");
++		CAP_JSON_ONLY(ENABLE_WAITFOR, "waitfor-https");
++		CAP_JSON_ONLY(ENABLE_TREE, "tree-flags");
+ #ifdef BB_VENDOR_LUA
+-			CAP_FEATURE(ENABLE_LUA, "lua");
++		CAP_FEATURE(ENABLE_LUA, "lua");
+ #endif
+ #ifdef BB_VENDOR_SQLITE
+-			CAP_FEATURE(ENABLE_SQLITE, "sqlite");
++		CAP_FEATURE(ENABLE_SQLITE, "sqlite");
+ #endif
+ #ifdef BB_VENDOR_ZSTD
+-			CAP_FEATURE(ENABLE_ZSTD, "zstd");
++		CAP_FEATURE(ENABLE_ZSTD, "zstd");
+ #endif
+ #ifdef BB_VENDOR_PCRE2
+-			CAP_FEATURE(ENABLE_SEARCH, "pcre2");
++		CAP_FEATURE(ENABLE_SEARCH, "pcre2");
+ #endif
+ #ifdef BB_VENDOR_TREESITTER
+-			CAP_FEATURE(ENABLE_OUTLINE, "treesitter-outline");
+-			CAP_FEATURE(ENABLE_AST, "ast");
++		CAP_FEATURE(ENABLE_OUTLINE, "treesitter-outline");
++		CAP_FEATURE(ENABLE_AST, "ast");
+ #endif
+ #if defined(BB_VENDOR_SQLITE) && defined(BB_VENDOR_TREESITTER)
+-			CAP_FEATURE(ENABLE_INDEX, "index");
++		CAP_FEATURE(ENABLE_INDEX, "index");
+ #endif
+ #ifdef BB_VENDOR_YAML
+-			CAP_FEATURE(ENABLE_YAML, "yaml");
++		CAP_FEATURE(ENABLE_YAML, "yaml");
+ #endif
+ #ifdef BB_VENDOR_MBEDTLS
+-			CAP_FEATURE(ENABLE_CERT, "cert");
+-			CAP_FEATURE(ENABLE_HTTP, "tls-verify");
+-			CAP_FEATURE(1, "tls-1.3");
+-			CAP_FEATURE(1, "tls-unified");
+-			CAP_FEATURE(1, "tls-mtls");
++		CAP_FEATURE(ENABLE_CERT, "cert");
++		CAP_FEATURE(ENABLE_HTTP, "tls-verify");
++		CAP_FEATURE(1, "tls-1.3");
++		CAP_FEATURE(1, "tls-unified");
++		CAP_FEATURE(1, "tls-mtls");
+ #ifdef BB_VENDOR_EMBEDDED_CA
+-			CAP_FEATURE(1, "tls-embedded-ca");
+-#endif
+-#endif
+-			CAP_FEATURE(ENABLE_JOB, "job");
+-			CAP_FEATURE(ENABLE_RUN, "run-ctl");
+-			CAP_FEATURE(ENABLE_RUN, "timeline-brief");
+-			CAP_FEATURE(ENABLE_AGENT_JSON, "json-gron");
+-			CAP_FEATURE(ENABLE_XML, "xml");
+-			CAP_FEATURE(ENABLE_FSWATCH, "fswatch");
+-			CAP_FEATURE(ENABLE_CODESTAT, "codestat");
+-			CAP_FEATURE(ENABLE_PROCINFO, "procinfo");
+-			CAP_FEATURE(ENABLE_BOX, "box");
+-			CAP_FEATURE(ENABLE_RG, "rg");
+-			CAP_FEATURE(ENABLE_FD, "fd");
+-			CAP_FEATURE(ENABLE_GRON, "gron");
+-			CAP_FEATURE(ENABLE_SD, "sd");
+-			CAP_FEATURE(ENABLE_BAT, "bat");
+-			CAP_FEATURE(ENABLE_FZF, "fzf");
+-			CAP_FEATURE(ENABLE_SCC, "scc");
+-			CAP_FEATURE(ENABLE_JQ, "jq");
+-			CAP_FEATURE(ENABLE_YQ, "yq");
+-			CAP_FEATURE(ENABLE_NINJA, "ninja");
+-			CAP_FEATURE(ENABLE_DIFFT, "difft");
+-			CAP_FEATURE(ENABLE_AST_GREP, "ast-grep");
+-			CAP_FEATURE(ENABLE_JUST, "just");
+-			CAP_FEATURE(ENABLE_MLR, "mlr");
+-			CAP_FEATURE(ENABLE_CURL, "curl");
+-			CAP_FEATURE(ENABLE_DUCKDB, "duckdb");
+-			CAP_FEATURE(ENABLE_DIAL, "dial");
+-			CAP_FEATURE(ENABLE_CATCH, "catch");
+-			CAP_FEATURE(ENABLE_SSH, "ssh");
+-			CAP_FEATURE(ENABLE_FETCH, "fetch");
++		CAP_FEATURE(1, "tls-embedded-ca");
++#endif
++#endif
++		CAP_FEATURE(ENABLE_JOB, "job");
++		CAP_JSON_ONLY(ENABLE_RUN, "run-ctl");
++		CAP_JSON_ONLY(ENABLE_RUN, "timeline-brief");
++		CAP_JSON_ONLY(ENABLE_AGENT_JSON, "json-gron");
++		CAP_FEATURE(ENABLE_XML, "xml");
++		CAP_FEATURE(ENABLE_FSWATCH, "fswatch");
++		CAP_FEATURE(ENABLE_CODESTAT, "codestat");
++		CAP_FEATURE(ENABLE_PROCINFO, "procinfo");
++		CAP_FEATURE(ENABLE_BOX, "box");
++		CAP_FEATURE(ENABLE_RG, "rg");
++		CAP_FEATURE(ENABLE_FD, "fd");
++		CAP_FEATURE(ENABLE_GRON, "gron");
++		CAP_FEATURE(ENABLE_SD, "sd");
++		CAP_FEATURE(ENABLE_BAT, "bat");
++		CAP_FEATURE(ENABLE_FZF, "fzf");
++		CAP_FEATURE(ENABLE_SCC, "scc");
++		CAP_FEATURE(ENABLE_JQ, "jq");
++		CAP_FEATURE(ENABLE_YQ, "yq");
++		CAP_FEATURE(ENABLE_NINJA, "ninja");
++		CAP_FEATURE(ENABLE_DIFFT, "difft");
++		CAP_FEATURE(ENABLE_AST_GREP, "ast-grep");
++		CAP_FEATURE(ENABLE_JUST, "just");
++		CAP_FEATURE(ENABLE_MLR, "mlr");
++		CAP_FEATURE(ENABLE_CURL, "curl");
++		CAP_FEATURE(ENABLE_DUCKDB, "duckdb");
++		CAP_FEATURE(ENABLE_DIAL, "dial");
++		CAP_FEATURE(ENABLE_CATCH, "catch");
++		CAP_FEATURE(ENABLE_SSH, "ssh");
++		CAP_FEATURE(ENABLE_FETCH, "fetch");
+ #ifdef BB_VENDOR_LIBGIT2
+-			CAP_FEATURE(ENABLE_GIT, "git");
++		CAP_FEATURE(ENABLE_GIT, "git");
+ #endif
+-			CAP_FEATURE(ENABLE_ZSTD, "tar-zstd");
+-			{
+-				struct stat st;
+-				long sz = 0;
+-				if (argv[0] && stat(argv[0], &st) == 0)
+-					sz = (long)st.st_size;
+-				printf("],\"build\":{\"size\":%ld},", sz);
+-				fputs("\"names\":[", stdout);
+-			}
++		CAP_JSON_ONLY(ENABLE_ZSTD, "tar-zstd");
++		if (json) {
++			struct stat st;
++			long sz = 0;
++			unsigned i;
++			if (argv[0] && stat(argv[0], &st) == 0)
++				sz = (long)st.st_size;
++			printf("],\"build\":{\"size\":%ld},\"names\":[", sz);
+ 			a = applet_names;
+-			{
+-				unsigned i;
+-				for (i = 0; i < n; i++) {
+-					if (i)
+-						putchar(',');
+-					printf("\"%s\"", a);
+-					a += strlen(a) + 1;
+-				}
++			for (i = 0; i < n; i++) {
++				if (i)
++					putchar(',');
++				printf("\"%s\"", a);
++				a += strlen(a) + 1;
+ 			}
+ 			fputs("]}\n", stdout);
+ 		} else {
+-			printf("busybox %s\nplatform=%s libc=%s arch=%s schema=1 applets=%u\nfeatures=",
+-				BB_VER,
+-#if defined(__APPLE__)
+-				"darwin",
+-				"libSystem",
+-#elif defined(__FreeBSD__)
+-				"freebsd",
+-				"freebsd",
+-#elif defined(__OpenBSD__)
+-				"openbsd",
+-				"openbsd",
+-#elif defined(__NetBSD__)
+-				"netbsd",
+-				"netbsd",
+-#elif defined(_WIN32)
+-				"windows",
+-				"mingw",
+-#elif defined(__linux__)
+-				"linux",
+-# if defined(__GLIBC__)
+-				"glibc",
+-# elif defined(__UCLIBC__)
+-				"uclibc",
+-# elif defined(__BIONIC__)
+-				"bionic",
+-# else
+-				"musl",
+-# endif
+-#else
+-				"unknown",
+-				"unknown",
+-#endif
+-				bb_utsname_machine(), n);
+-			CAP_FEATURE(ENABLE_FEATURE_GNU_LONG_OPTS, "gnu-long-opts");
+-			CAP_FEATURE(ENABLE_PEEK, "peek");
+-			CAP_FEATURE(ENABLE_REPLACE, "replace");
+-			CAP_FEATURE(ENABLE_WAITFOR, "waitfor");
+-			CAP_FEATURE(ENABLE_RUN, "run");
+-			CAP_FEATURE(ENABLE_LOG, "log");
+-			CAP_FEATURE(ENABLE_DOCTOR, "doctor");
+-			CAP_FEATURE(ENABLE_AGENT_JSON, "json");
+-			CAP_FEATURE(ENABLE_WRITEFILE, "writefile");
+-			CAP_FEATURE(ENABLE_ZIP, "zip");
+-			CAP_FEATURE(ENABLE_HTTP, "http");
+-			CAP_FEATURE(ENABLE_PORTS, "ports");
+-			CAP_FEATURE(ENABLE_TOML, "toml");
+-			CAP_FEATURE(ENABLE_DOTENV, "dotenv");
+-			CAP_FEATURE(ENABLE_CODEC, "codec");
+-			CAP_FEATURE(ENABLE_SEMVER, "semver");
+-#ifdef BB_VENDOR_LUA
+-			CAP_FEATURE(ENABLE_LUA, "lua");
+-#endif
+-#ifdef BB_VENDOR_SQLITE
+-			CAP_FEATURE(ENABLE_SQLITE, "sqlite");
+-#endif
+-#ifdef BB_VENDOR_ZSTD
+-			CAP_FEATURE(ENABLE_ZSTD, "zstd");
+-#endif
+-#ifdef BB_VENDOR_PCRE2
+-			CAP_FEATURE(ENABLE_SEARCH, "pcre2");
+-#endif
+-#ifdef BB_VENDOR_TREESITTER
+-			CAP_FEATURE(ENABLE_OUTLINE, "treesitter-outline");
+-			CAP_FEATURE(ENABLE_AST, "ast");
+-#endif
+-#if defined(BB_VENDOR_SQLITE) && defined(BB_VENDOR_TREESITTER)
+-			CAP_FEATURE(ENABLE_INDEX, "index");
+-#endif
+-#ifdef BB_VENDOR_YAML
+-			CAP_FEATURE(ENABLE_YAML, "yaml");
+-#endif
+-#ifdef BB_VENDOR_MBEDTLS
+-			CAP_FEATURE(ENABLE_CERT, "cert");
+-			CAP_FEATURE(ENABLE_HTTP, "tls-verify");
+-			CAP_FEATURE(1, "tls-1.3");
+-			CAP_FEATURE(1, "tls-unified");
+-			CAP_FEATURE(1, "tls-mtls");
+-#ifdef BB_VENDOR_EMBEDDED_CA
+-			CAP_FEATURE(1, "tls-embedded-ca");
+-#endif
+-#endif
+-			CAP_FEATURE(ENABLE_JOB, "job");
+-			CAP_FEATURE(ENABLE_XML, "xml");
+-			CAP_FEATURE(ENABLE_FSWATCH, "fswatch");
+-			CAP_FEATURE(ENABLE_CODESTAT, "codestat");
+-			CAP_FEATURE(ENABLE_PROCINFO, "procinfo");
+-			CAP_FEATURE(ENABLE_BOX, "box");
+-			CAP_FEATURE(ENABLE_RG, "rg");
+-			CAP_FEATURE(ENABLE_FD, "fd");
+-			CAP_FEATURE(ENABLE_GRON, "gron");
+-			CAP_FEATURE(ENABLE_SD, "sd");
+-			CAP_FEATURE(ENABLE_BAT, "bat");
+-			CAP_FEATURE(ENABLE_FZF, "fzf");
+-			CAP_FEATURE(ENABLE_SCC, "scc");
+-			CAP_FEATURE(ENABLE_JQ, "jq");
+-			CAP_FEATURE(ENABLE_YQ, "yq");
+-			CAP_FEATURE(ENABLE_NINJA, "ninja");
+-			CAP_FEATURE(ENABLE_DIFFT, "difft");
+-			CAP_FEATURE(ENABLE_AST_GREP, "ast-grep");
+-			CAP_FEATURE(ENABLE_JUST, "just");
+-			CAP_FEATURE(ENABLE_MLR, "mlr");
+-			CAP_FEATURE(ENABLE_CURL, "curl");
+-			CAP_FEATURE(ENABLE_DUCKDB, "duckdb");
+-			CAP_FEATURE(ENABLE_DIAL, "dial");
+-			CAP_FEATURE(ENABLE_CATCH, "catch");
+-			CAP_FEATURE(ENABLE_SSH, "ssh");
+-			CAP_FEATURE(ENABLE_FETCH, "fetch");
+-#ifdef BB_VENDOR_LIBGIT2
+-			CAP_FEATURE(ENABLE_GIT, "git");
+-#endif
+ 			putchar('\n');
+ 		}
++#undef CAP_JSON_ONLY
+ #undef CAP_FEATURE
+ 		fflush(NULL);
+ 		return 0;
+diff --git a/libbb/bb_tls.c b/libbb/bb_tls.c
+index 0a1020b..c164566 100644
+--- a/libbb/bb_tls.c
++++ b/libbb/bb_tls.c
+@@ -383,6 +383,38 @@ static int run_handshake(bb_tls_conn *c, int timeout_ms, char *errbuf, size_t er
+ 	return 0;
+ }
+ 
++static const int psk_pfs_suites[] = {
++	MBEDTLS_TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256,
++	MBEDTLS_TLS_DHE_PSK_WITH_AES_256_GCM_SHA384,
++	MBEDTLS_TLS_DHE_PSK_WITH_AES_128_GCM_SHA256,
++	MBEDTLS_TLS_DHE_PSK_WITH_CHACHA20_POLY1305_SHA256,
++	MBEDTLS_TLS_ECDHE_PSK_WITH_AES_256_CBC_SHA384,
++	MBEDTLS_TLS_ECDHE_PSK_WITH_AES_128_CBC_SHA256,
++	0
++};
++
++char * FAST_FUNC bb_tls_gen_b64u_key(void)
++{
++	static const char b64u[64] =
++		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
++	unsigned char raw[24];
++	char *out = xmalloc(33);
++	unsigned i, o = 0;
++
++	if (bb_tls_global_init() != 0 || psa_generate_random(raw, sizeof(raw)) != PSA_SUCCESS)
++		bb_simple_error_msg_and_die("CSPRNG failed generating passphrase");
++	for (i = 0; i < sizeof(raw); i += 3) {
++		unsigned v = ((unsigned)raw[i] << 16) | ((unsigned)raw[i + 1] << 8) | raw[i + 2];
++		out[o++] = b64u[(v >> 18) & 63];
++		out[o++] = b64u[(v >> 12) & 63];
++		out[o++] = b64u[(v >> 6) & 63];
++		out[o++] = b64u[v & 63];
++	}
++	out[o] = '\0';
++	mbedtls_platform_zeroize(raw, sizeof(raw));
++	return out;
++}
++
+ bb_tls_conn * FAST_FUNC bb_tls_client_handshake(int fd, const bb_tls_opts *opts, char *errbuf, size_t errsz)
+ {
+ 	bb_tls_conn *c;
+@@ -405,18 +437,7 @@ bb_tls_conn * FAST_FUNC bb_tls_client_handshake(int fd, const bb_tls_opts *opts,
+ 	mbedtls_ssl_conf_rng(&c->conf, mbedtls_ctr_drbg_random, &c->drbg);
+ 
+ 	if (opts && opts->psk && opts->psk_len) {
+-		/* Passphrase mode: restrict strictly to forward-secret PSK suites so a
+-		 * rogue server can NEVER downgrade/bypass PSK by offering a certificate
+-		 * suite under MBEDTLS_SSL_VERIFY_NONE. */
+-		static const int psk_pfs_suites[] = {
+-			MBEDTLS_TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256,
+-			MBEDTLS_TLS_DHE_PSK_WITH_AES_256_GCM_SHA384,
+-			MBEDTLS_TLS_DHE_PSK_WITH_AES_128_GCM_SHA256,
+-			MBEDTLS_TLS_DHE_PSK_WITH_CHACHA20_POLY1305_SHA256,
+-			MBEDTLS_TLS_ECDHE_PSK_WITH_AES_256_CBC_SHA384,
+-			MBEDTLS_TLS_ECDHE_PSK_WITH_AES_128_CBC_SHA256,
+-			0
+-		};
++		/* Passphrase mode: restrict strictly to forward-secret PSK suites. */
+ 		const char *pskid = (opts->psk_identity && opts->psk_identity[0]) ? opts->psk_identity : "dial";
+ 		if (!opts->min_version) mbedtls_ssl_conf_min_tls_version(&c->conf, MBEDTLS_SSL_VERSION_TLS1_2);
+ 		if (!opts->max_version) mbedtls_ssl_conf_max_tls_version(&c->conf, MBEDTLS_SSL_VERSION_TLS1_2);
+@@ -512,15 +533,6 @@ bb_tls_conn * FAST_FUNC bb_tls_server_handshake(int fd, const bb_tls_opts *opts,
+ 	mbedtls_ssl_conf_rng(&c->conf, mbedtls_ctr_drbg_random, &c->drbg);
+ 
+ 	if (use_psk) {
+-		static const int psk_pfs_suites[] = {
+-			MBEDTLS_TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256,
+-			MBEDTLS_TLS_DHE_PSK_WITH_AES_256_GCM_SHA384,
+-			MBEDTLS_TLS_DHE_PSK_WITH_AES_128_GCM_SHA256,
+-			MBEDTLS_TLS_DHE_PSK_WITH_CHACHA20_POLY1305_SHA256,
+-			MBEDTLS_TLS_ECDHE_PSK_WITH_AES_256_CBC_SHA384,
+-			MBEDTLS_TLS_ECDHE_PSK_WITH_AES_128_CBC_SHA256,
+-			0
+-		};
+ 		/* Passphrase mode: PSK authenticates both ends, no certificate. */
+ 		/* The server may accept any identity and enforce its own policy after
+ 		 * the handshake (bb_tls_peer_psk_identity), which is what
+diff --git a/libbb/fastwalk.c b/libbb/fastwalk.c
+index b941633..fdd0cd2 100644
+--- a/libbb/fastwalk.c
++++ b/libbb/fastwalk.c
+@@ -13,7 +13,6 @@
+ #include "libbb.h"
+ #include "gitignore.h"
+ #include "fastwalk.h"
+-#include "parwalk.h"
+ #include <dirent.h>
+ 
+ struct wdir {
+@@ -381,58 +380,3 @@ int FAST_FUNC bb_fw_walk(const char *root_path, const struct fw_opts *o,
+ 	free(root_abs);
+ 	return rc;
+ }
+-
+-/* parwalk.h compatibility adapter backed by bb_fw_walk() */
+-struct pw_bridge {
+-	const struct bb_walk_ops *ops;
+-	void *ctx;
+-	unsigned files;
+-};
+-
+-static int pw_dir_ok(void *v, const struct fw_entry *e)
+-{
+-	struct pw_bridge *b = v;
+-	return b->ops->dir_ok ? b->ops->dir_ok(b->ctx, e->path, e->rel, 0) : 1;
+-}
+-
+-static void pw_hit(void *v, const struct fw_entry *e)
+-{
+-	struct pw_bridge *b = v;
+-	if (e->is_dir)
+-		return;
+-	b->files++;
+-	if (b->ops->file_hit)
+-		b->ops->file_hit(b->ctx, e->path, e->rel, 0);
+-}
+-
+-static int pw_stop(void *v)
+-{
+-	struct pw_bridge *b = v;
+-	return b->ops->stop ? b->ops->stop(b->ctx) : 0;
+-}
+-
+-unsigned bb_walk_worker_count(unsigned requested UNUSED_PARAM)
+-{
+-	return 1;
+-}
+-
+-unsigned bb_walk_parallel(const char *root, const struct bb_walk_ops *ops, void *ctx)
+-{
+-	struct fw_opts fo;
+-	struct fw_ops fops;
+-	struct pw_bridge br;
+-
+-	memset(&fo, 0, sizeof(fo));
+-	fo.hidden = 1;
+-	fo.no_ignore = 1;
+-	fo.follow = ops->follow_links;
+-	memset(&fops, 0, sizeof(fops));
+-	fops.dir_ok = pw_dir_ok;
+-	fops.hit = pw_hit;
+-	fops.stop = pw_stop;
+-	br.ops = ops;
+-	br.ctx = ctx;
+-	br.files = 0;
+-	bb_fw_walk(root, &fo, &fops, &br);
+-	return br.files;
+-}
+diff --git a/libbb/gitignore.c b/libbb/gitignore.c
+index 9088ab5..36dd862 100644
+--- a/libbb/gitignore.c
++++ b/libbb/gitignore.c
+@@ -66,27 +66,22 @@ void FAST_FUNC bb_gitignore_pop(struct bb_gitignore *gi, unsigned mark)
+ 	}
+ }
+ 
+-static void add_rule(struct bb_gitignore *gi, const char *base, const char *line, size_t len)
++static int gi_parse_rule_line(struct gi_rule *r, const char **p_io, size_t *end_io)
+ {
+-	struct gi_rule r;
+-	const char *p = line;
+-	size_t end = len;
++	const char *p = *p_io;
++	size_t end = *end_io;
+ 
+-	/* Trim CR */
+ 	while (end > 0 && (p[end - 1] == '\r' || p[end - 1] == '\n'))
+ 		end--;
+-	/* Trim unescaped trailing spaces */
+ 	while (end > 0 && p[end - 1] == ' ') {
+ 		if (end >= 2 && p[end - 2] == '\\')
+ 			break;
+ 		end--;
+ 	}
+ 	if (end == 0 || p[0] == '#')
+-		return;
+-
+-	memset(&r, 0, sizeof(r));
++		return 0;
+ 	if (p[0] == '!') {
+-		r.neg = 1;
++		r->neg = 1;
+ 		p++;
+ 		end--;
+ 	} else if (end >= 2 && p[0] == '\\' && (p[1] == '#' || p[1] == '!')) {
+@@ -94,22 +89,36 @@ static void add_rule(struct bb_gitignore *gi, const char *base, const char *line
+ 		end--;
+ 	}
+ 	if (end == 0)
+-		return;
++		return 0;
+ 	if (p[end - 1] == '/') {
+-		r.dir_only = 1;
++		r->dir_only = 1;
+ 		end--;
+ 	}
+ 	if (end == 0)
+-		return;
++		return 0;
+ 	if (p[0] == '/') {
+-		r.has_slash = 1;
++		r->has_slash = 1;
+ 		p++;
+ 		end--;
+ 	}
+ 	if (end == 0)
++		return 0;
++	if (!r->has_slash && memchr(p, '/', end) != NULL)
++		r->has_slash = 1;
++	*p_io = p;
++	*end_io = end;
++	return 1;
++}
++
++static void add_rule(struct bb_gitignore *gi, const char *base, const char *line, size_t len)
++{
++	struct gi_rule r;
++	const char *p = line;
++	size_t end = len;
++
++	memset(&r, 0, sizeof(r));
++	if (!gi_parse_rule_line(&r, &p, &end))
+ 		return;
+-	if (!r.has_slash && memchr(p, '/', end) != NULL)
+-		r.has_slash = 1;
+ 
+ 	/* Normalize base: strip leading ./ and trailing / */
+ 	if (!base || strcmp(base, ".") == 0)
+@@ -342,41 +351,8 @@ static void gi2_add_rule(struct bb_gi2 *gi, const char *base, const char *line,
+ 
+ 	memset(&r, 0, sizeof(r));
+ 	r.scope = gi->cur_scope;
+-
+-	while (end > 0 && (p[end - 1] == '\r' || p[end - 1] == '\n'))
+-		end--;
+-	while (end > 0 && p[end - 1] == ' ') {
+-		if (end >= 2 && p[end - 2] == '\\')
+-			break;
+-		end--;
+-	}
+-	if (end == 0 || p[0] == '#')
+-		return;
+-	if (p[0] == '!') {
+-		r.neg = 1;
+-		p++;
+-		end--;
+-	} else if (end >= 2 && p[0] == '\\' && (p[1] == '#' || p[1] == '!')) {
+-		p++;
+-		end--;
+-	}
+-	if (end == 0)
+-		return;
+-	if (p[end - 1] == '/') {
+-		r.dir_only = 1;
+-		end--;
+-	}
+-	if (end == 0)
+-		return;
+-	if (p[0] == '/') {
+-		r.has_slash = 1;
+-		p++;
+-		end--;
+-	}
+-	if (end == 0)
++	if (!gi_parse_rule_line(&r, &p, &end))
+ 		return;
+-	if (!r.has_slash && memchr(p, '/', end) != NULL)
+-		r.has_slash = 1;
+ 	/* Normalise the base: absolute, no trailing slash. */
+ 	{
+ 		size_t blen = base ? strlen(base) : 0;
+diff --git a/libbb/json_write.c b/libbb/json_write.c
+index aa65184..97d1775 100644
+--- a/libbb/json_write.c
++++ b/libbb/json_write.c
+@@ -54,18 +54,37 @@ void FAST_FUNC bb_sha256_hex(const void *data, size_t len, char out[65])
+ {
+ 	sha256_ctx_t ctx;
+ 	unsigned char res[32];
+-	static const char hex[] = "0123456789abcdef";
+-	int i;
+ 
+ 	sha256_begin(&ctx);
+ 	if (len > 0 && data)
+ 		sha256_hash(&ctx, data, len);
+ 	sha256_end(&ctx, res);
+-	for (i = 0; i < 32; i++) {
+-		out[i * 2]     = hex[res[i] >> 4];
+-		out[i * 2 + 1] = hex[res[i] & 0x0f];
+-	}
+-	out[64] = '\0';
++	*bin2hex(out, (char *)res, 32) = '\0';
++}
++
++void FAST_FUNC bb_sha256_fd_hex(int fd, char out[65])
++{
++	sha256_ctx_t ctx;
++	unsigned char res[32];
++	char *buf = xmalloc(64 * 1024);
++	ssize_t n;
++
++	sha256_begin(&ctx);
++	while ((n = safe_read(fd, buf, 64 * 1024)) > 0)
++		sha256_hash(&ctx, buf, n);
++	free(buf);
++	sha256_end(&ctx, res);
++	*bin2hex(out, (char *)res, 32) = '\0';
++}
++
++int FAST_FUNC bb_sha256_file_hex(const char *path, int open_flags, char out[65])
++{
++	int fd = open(path, open_flags);
++	if (fd < 0)
++		return -1;
++	bb_sha256_fd_hex(fd, out);
++	close(fd);
++	return 0;
+ }
+ 
+ char * FAST_FUNC bb_read_fd_all(int fd, size_t max_bytes, size_t *out_len)
+@@ -131,3 +150,125 @@ int FAST_FUNC bb_parse_fmt(const char *opt_fmt, int allow_ndjson)
+ 	xfunc_error_retval = 2;
+ 	bb_error_msg_and_die("unknown format '%s'", opt_fmt);
+ }
++
++void FAST_FUNC bb_csv_write_field_n(FILE *fp, const char *s, size_t n, char sep)
++{
++	size_t i;
++	int need_q = 0;
++
++	if (!s)
++		return;
++	for (i = 0; i < n; i++) {
++		if (s[i] == sep || s[i] == '"' || s[i] == '\n' || s[i] == '\r') {
++			need_q = 1;
++			break;
++		}
++	}
++	if (!need_q) {
++		fwrite(s, 1, n, fp);
++		return;
++	}
++	fputc('"', fp);
++	for (i = 0; i < n; i++) {
++		if (s[i] == '"')
++			fputc('"', fp);
++		fputc(s[i], fp);
++	}
++	fputc('"', fp);
++}
++
++void FAST_FUNC bb_csv_write_field(FILE *fp, const char *s, char sep)
++{
++	if (s)
++		bb_csv_write_field_n(fp, s, strlen(s), sep);
++}
++
++int FAST_FUNC bb_csv_parse_row(const char *s, size_t len, size_t *pos, char sep,
++		int allow_quotes, char ***cols_out, unsigned *ncols_out)
++{
++	size_t i = *pos;
++	char **cols = NULL;
++	unsigned nc = 0;
++
++	if (i >= len)
++		return 0;
++	for (;;) {
++		size_t fl = 0, fcap = 32;
++		char *field = xmalloc(fcap);
++		if (allow_quotes && i < len && s[i] == '"') {
++			int closed = 0;
++			i++;
++			while (i < len) {
++				if (s[i] == '"') {
++					if (i + 1 < len && s[i + 1] == '"') {
++						if (fl + 2 >= fcap) { fcap *= 2; field = xrealloc(field, fcap); }
++						field[fl++] = '"';
++						i += 2;
++					} else {
++						i++;
++						closed = 1;
++						break;
++					}
++				} else {
++					if (fl + 2 >= fcap) { fcap *= 2; field = xrealloc(field, fcap); }
++					field[fl++] = s[i++];
++				}
++			}
++			if (!closed) {
++				unsigned k;
++				free(field);
++				for (k = 0; k < nc; k++) free(cols[k]);
++				free(cols);
++				return -1;
++			}
++			while (i < len && s[i] != sep && s[i] != '\n' && s[i] != '\r')
++				i++;
++		} else {
++			while (i < len && s[i] != sep && s[i] != '\n' && s[i] != '\r') {
++				if (fl + 2 >= fcap) { fcap *= 2; field = xrealloc(field, fcap); }
++				field[fl++] = s[i++];
++			}
++		}
++		field[fl] = '\0';
++		cols = xrealloc_vector(cols, 4, nc);
++		cols[nc++] = field;
++		if (i < len && s[i] == sep) {
++			i++;
++			continue;
++		}
++		if (i < len && s[i] == '\r') i++;
++		if (i < len && s[i] == '\n') i++;
++		break;
++	}
++	*pos = i;
++	*cols_out = cols;
++	*ncols_out = nc;
++	return 1;
++}
++
++void FAST_FUNC bb_fprint_sh(FILE *fp, const char *s)
++{
++	const unsigned char *p;
++	int safe = (s[0] != '\0');
++
++	for (p = (const unsigned char *)s; *p; p++) {
++		unsigned char c = *p;
++		if (!(isalnum(c) || c == '_' || c == '-' || c == '.' || c == '/'
++		      || c == ':' || c == '@' || c == '+' || c == '=' || c == ',')) {
++			safe = 0;
++			break;
++		}
++	}
++	if (safe) {
++		fputs(s, fp);
++		return;
++	}
++	fputc('\'', fp);
++	for (p = (const unsigned char *)s; *p; p++) {
++		if (*p == '\'')
++			fputs("'\\''", fp);
++		else if (*p >= 0x20 && *p < 0x7f)
++			fputc(*p, fp);
++	}
++	fputc('\'', fp);
++}
+diff --git a/libbb/time.c b/libbb/time.c
+index b47294c..65b907a 100644
+--- a/libbb/time.c
++++ b/libbb/time.c
+@@ -383,3 +383,190 @@ unsigned FAST_FUNC monotonic_sec(void)
+ }
+ 
+ #endif
++
++#if defined(__APPLE__)
++# include <libproc.h>
++# include <mach/mach_time.h>
++# include <mach-o/dyld.h>
++#elif defined(__FreeBSD__)
++# include <sys/sysctl.h>
++# include <sys/user.h>
++#elif defined(_WIN32)
++# include <windows.h>
++#endif
++
++long long FAST_FUNC bb_pgid_cpu_ms(pid_t pgid, int include_children)
++{
++	if (pgid <= 0)
++		return -1;
++#if defined(__APPLE__)
++	{
++		static mach_timebase_info_data_t tb;
++		pid_t pids[2048];
++		int bytes, i, count;
++		unsigned long long total = 0;
++
++		if (tb.denom == 0 && mach_timebase_info(&tb) != KERN_SUCCESS)
++			return -1;
++		bytes = proc_listpids(PROC_PGRP_ONLY, (uint32_t)pgid, pids, (int)sizeof(pids));
++		if (bytes <= 0)
++			return -1;
++		count = bytes / (int)sizeof(pids[0]);
++		for (i = 0; i < count; i++) {
++			struct rusage_info_v2 ri;
++			if (pids[i] <= 0)
++				continue;
++			if (proc_pid_rusage(pids[i], RUSAGE_INFO_V2, (rusage_info_t *)&ri) != 0)
++				continue;
++			total += ri.ri_user_time + ri.ri_system_time;
++			if (include_children)
++				total += ri.ri_child_user_time + ri.ri_child_system_time;
++		}
++		return (long long)(total * tb.numer / tb.denom / 1000000ULL);
++	}
++#elif defined(__FreeBSD__)
++	{
++		int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PGRP, (int)pgid };
++		size_t sz = 0;
++		struct kinfo_proc *kp;
++		unsigned n, i;
++		unsigned long long total_us = 0;
++		if (sysctl(mib, 4, NULL, &sz, NULL, 0) != 0 || sz == 0)
++			return -1;
++		kp = xmalloc(sz);
++		if (sysctl(mib, 4, kp, &sz, NULL, 0) != 0) {
++			free(kp);
++			return -1;
++		}
++		n = (unsigned)(sz / sizeof(*kp));
++		for (i = 0; i < n; i++) {
++			total_us += (unsigned long long)kp[i].ki_runtime;
++			if (include_children) {
++				const struct rusage *ch = &kp[i].ki_rusage_ch;
++				total_us += (unsigned long long)ch->ru_utime.tv_sec * 1000000ULL
++					+ (unsigned long long)ch->ru_utime.tv_usec
++					+ (unsigned long long)ch->ru_stime.tv_sec * 1000000ULL
++					+ (unsigned long long)ch->ru_stime.tv_usec;
++			}
++		}
++		free(kp);
++		return (long long)(total_us / 1000ULL);
++	}
++#elif defined(__linux__)
++	{
++		DIR *dir = opendir("/proc");
++		struct dirent *de;
++		unsigned long long ticks = 0;
++		long hz = sysconf(_SC_CLK_TCK);
++		int seen = 0;
++
++		if (!dir || hz <= 0) {
++			if (dir) closedir(dir);
++			return -1;
++		}
++		while ((de = readdir(dir)) != NULL) {
++			char path[64], line[1024], *p;
++			int fd, n, pgrp = 0;
++			unsigned long long ut = 0, st = 0;
++			long long cut = 0, cst = 0;
++
++			if (!isdigit((unsigned char)de->d_name[0]))
++				continue;
++			snprintf(path, sizeof(path), "/proc/%s/stat", de->d_name);
++			fd = open(path, O_RDONLY);
++			if (fd < 0)
++				continue;
++			n = (int)read(fd, line, sizeof(line) - 1);
++			close(fd);
++			if (n <= 0)
++				continue;
++			line[n] = '\0';
++			p = strrchr(line, ')');
++			if (!p)
++				continue;
++			if (sscanf(p + 1, " %*c %*d %d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu %lld %lld",
++					&pgrp, &ut, &st, &cut, &cst) < 3)
++				continue;
++			if (pgrp != (int)pgid)
++				continue;
++			ticks += ut + st;
++			if (include_children)
++				ticks += (cut > 0 ? (unsigned long long)cut : 0)
++					+ (cst > 0 ? (unsigned long long)cst : 0);
++			seen = 1;
++		}
++		closedir(dir);
++		if (!seen)
++			return -1;
++		return (long long)(ticks * 1000ULL / (unsigned long long)hz);
++	}
++#elif defined(_WIN32)
++	{
++		static HANDLE job;
++		static pid_t job_pid;
++		JOBOBJECT_BASIC_ACCOUNTING_INFORMATION ai;
++		(void)include_children;
++
++		if (job_pid != pgid) {
++			HANDLE ph;
++			if (job) CloseHandle(job);
++			job_pid = pgid;
++			job = CreateJobObjectA(NULL, NULL);
++			if (!job) return -1;
++			ph = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, (DWORD)pgid);
++			if (!ph || !AssignProcessToJobObject(job, ph)) {
++				if (ph) CloseHandle(ph);
++				CloseHandle(job);
++				job = NULL;
++				return -1;
++			}
++			CloseHandle(ph);
++		}
++		if (!job || !QueryInformationJobObject(job, JobObjectBasicAccountingInformation,
++				&ai, sizeof(ai), NULL))
++			return -1;
++		return (long long)((ai.TotalUserTime.QuadPart + ai.TotalKernelTime.QuadPart) / 10000);
++	}
++#else
++	(void)include_children;
++	return -1;
++#endif
++}
++
++char * FAST_FUNC bb_self_exe(void)
++{
++#if defined(__APPLE__)
++	uint32_t size = 0;
++	char *buf;
++
++	_NSGetExecutablePath(NULL, &size);
++	buf = xmalloc(size + 1);
++	if (_NSGetExecutablePath(buf, &size) == 0 && buf[0]) {
++		char *real = realpath(buf, NULL);
++		if (real) {
++			free(buf);
++			return real;
++		}
++		return buf;
++	}
++	free(buf);
++	return NULL;
++#elif defined(__FreeBSD__)
++	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1 };
++	char buf[PATH_MAX];
++	size_t sz = sizeof(buf);
++	if (sysctl(mib, 4, buf, &sz, NULL, 0) == 0 && buf[0])
++		return xstrdup(buf);
++	return NULL;
++#elif defined(_WIN32)
++	char buf[PATH_MAX];
++	if (bb_win32_self_exe(buf, sizeof(buf)) > 0)
++		return xstrdup(buf);
++	return NULL;
++#else
++	char *p = realpath("/proc/self/exe", NULL);
++	if (!p)
++		p = realpath("/proc/curproc/file", NULL);
++	return p;
++#endif
++}
+diff --git a/libbb/xconnect.c b/libbb/xconnect.c
+index aa1ca79..b0703e4 100644
+--- a/libbb/xconnect.c
++++ b/libbb/xconnect.c
+@@ -12,6 +12,9 @@
+ #include <netinet/tcp.h>
+ #include <net/if.h>
+ #include <sys/un.h>
++#ifndef _WIN32
++# include <ifaddrs.h>
++#endif
+ #if ENABLE_IFPLUGD || ENABLE_FEATURE_MDEV_DAEMON || ENABLE_UEVENT
+ # include <linux/netlink.h>
+ #endif
+@@ -770,3 +773,77 @@ int FAST_FUNC bb_linux_resolve_sock_inode(unsigned long ino, char *out, size_t c
+ 	return 0;
+ }
+ #endif
++
++void FAST_FUNC bb_detect_advertise_host(const char *adv_host, const char *bindaddr,
++		char *out, size_t outsz)
++{
++	if (adv_host && adv_host[0]) {
++		snprintf(out, outsz, "%s", adv_host);
++		return;
++	}
++	if (bindaddr && bindaddr[0]
++	 && strcmp(bindaddr, "0.0.0.0") != 0
++	 && strcmp(bindaddr, "::") != 0
++	 && strcmp(bindaddr, "*") != 0) {
++		snprintf(out, outsz, "%s", bindaddr);
++		return;
++	}
++	{
++		int s = socket(AF_INET, SOCK_DGRAM, 0);
++		if (s >= 0) {
++			struct sockaddr_in dst, src;
++			socklen_t sl = sizeof(src);
++			memset(&dst, 0, sizeof(dst));
++			dst.sin_family = AF_INET;
++			dst.sin_port = htons(53);
++			inet_pton(AF_INET, "192.0.2.1", &dst.sin_addr);
++			if (connect(s, (struct sockaddr *)&dst, sizeof(dst)) == 0
++			 && getsockname(s, (struct sockaddr *)&src, &sl) == 0) {
++				char ip[INET_ADDRSTRLEN] = "";
++				if (inet_ntop(AF_INET, &src.sin_addr, ip, sizeof(ip))
++				 && strcmp(ip, "0.0.0.0") != 0
++				 && strncmp(ip, "127.", 4) != 0) {
++					close(s);
++					snprintf(out, outsz, "%s", ip);
++					return;
++				}
++			}
++			close(s);
++		}
++	}
++#ifndef _WIN32
++	{
++		struct ifaddrs *ifa = NULL, *cur;
++		char v6[INET6_ADDRSTRLEN] = "";
++		if (getifaddrs(&ifa) == 0 && ifa) {
++			for (cur = ifa; cur; cur = cur->ifa_next) {
++				if (!cur->ifa_addr || !(cur->ifa_flags & IFF_UP)
++				 || (cur->ifa_flags & IFF_LOOPBACK))
++					continue;
++				if (cur->ifa_addr->sa_family == AF_INET) {
++					const struct sockaddr_in *sin = (const struct sockaddr_in *)cur->ifa_addr;
++					char ip[INET_ADDRSTRLEN] = "";
++					if (inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip))
++					 && strncmp(ip, "127.", 4) != 0
++					 && strncmp(ip, "169.254.", 8) != 0) {
++						snprintf(out, outsz, "%s", ip);
++						freeifaddrs(ifa);
++						return;
++					}
++				} else if (cur->ifa_addr->sa_family == AF_INET6 && !v6[0]) {
++					const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)cur->ifa_addr;
++					if (!IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)
++					 && !IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr))
++						inet_ntop(AF_INET6, &sin6->sin6_addr, v6, sizeof(v6));
++				}
++			}
++			freeifaddrs(ifa);
++		}
++		if (v6[0]) {
++			snprintf(out, outsz, "%s", v6);
++			return;
++		}
++	}
++#endif
++	snprintf(out, outsz, "127.0.0.1");
++}
+diff --git a/miscutils/checkpoint.c b/miscutils/checkpoint.c
+index 4713ff9..cbc13ba 100644
+--- a/miscutils/checkpoint.c
++++ b/miscutils/checkpoint.c
+@@ -98,22 +98,7 @@ static void json_str(const char *s)
+ 	bb_json_write_str(stdout, s ? s : "");
+ }
+ 
+-static void hash_stream(int fd, char out65[65])
+-{
+-	sha256_ctx_t ctx;
+-	uint8_t raw[32];
+-	char buf[8192];
+-	ssize_t n;
+-	unsigned i;
+-
+-	sha256_begin(&ctx);
+-	while ((n = safe_read(fd, buf, sizeof(buf))) > 0)
+-		sha256_hash(&ctx, buf, n);
+-	sha256_end(&ctx, raw);
+-	for (i = 0; i < 32; i++)
+-		sprintf(out65 + i * 2, "%02x", raw[i]);
+-	out65[64] = '\0';
+-}
++#define hash_stream(fd, out65) bb_sha256_fd_hex((fd), (out65))
+ 
+ /* Copy fd to a fresh object file and return its sha256 (hex). */
+ static void store_object(int sfd, char hex[65])
+diff --git a/miscutils/csv.c b/miscutils/csv.c
+index 7844aac..bc104b7 100644
+--- a/miscutils/csv.c
++++ b/miscutils/csv.c
+@@ -117,78 +117,22 @@ static void emit_row(char **f, unsigned nf, unsigned rowidx)
+ 
+ static int parse(const char *data, size_t len)
+ {
+-	char *field = NULL;
+-	size_t flen = 0, fcap = 0;
+-	char **fields = NULL;
+-	unsigned nf = 0;
+-	int in_quotes = 0;
+-	size_t i;
+-
+-	for (i = 0; i <= len; i++) {
+-		unsigned char c = (i < len) ? (unsigned char)data[i] : 0;
+-		int end_field = 0, end_row = 0;
+-
+-		if (in_quotes) {
+-			if (c == '"') {
+-				if (i + 1 < len && data[i + 1] == '"') {
+-					i++;
+-					c = '"';
+-				} else {
+-					in_quotes = 0;
+-					continue;
+-				}
+-			} else if (c == '\0' && i == len) {
+-				parse_error = 1;
+-				break;
+-			}
+-			goto append;
+-		}
+-		if (c == '"' && flen == 0) {
+-			in_quotes = 1;
+-			continue;
+-		}
+-		if (c == (unsigned char)delim) {
+-			end_field = 1;
+-		} else if (c == '\n') {
+-			end_field = 1;
+-			end_row = 1;
+-			if (flen && field[flen - 1] == '\r')
+-				flen--;
+-		} else if (c == '\0' && i == len) {
+-			if (!flen && nf == 0)
+-				break;
+-			end_field = 1;
+-			end_row = 1;
+-		} else {
+- append:
+-			if (flen + 1 >= fcap) {
+-				fcap = fcap ? fcap * 2 : 32;
+-				field = xrealloc(field, fcap);
+-			}
+-			field[flen++] = (char)c;
+-			continue;
+-		}
+-		if (end_field) {
+-			fields = xrealloc_vector(fields, 4, nf);
+-			fields[nf] = xmalloc(flen + 1);
+-			memcpy(fields[nf], field, flen);
+-			fields[nf][flen] = '\0';
+-			nf++;
+-			flen = 0;
+-		}
+-		if (end_row) {
+-			unsigned k;
+-
+-			emit_row(fields, nf, lineno++);
+-			for (k = 0; k < nf; k++)
+-				free(fields[k]);
+-			nf = 0;
+-			if (i == len)
+-				break;
++	size_t pos = 0;
++	for (;;) {
++		char **fields = NULL;
++		unsigned nf = 0, k;
++		int rc = bb_csv_parse_row(data, len, &pos, delim, 1, &fields, &nf);
++		if (rc < 0) {
++			parse_error = 1;
++			return -1;
+ 		}
++		if (rc == 0)
++			break;
++		emit_row(fields, nf, lineno++);
++		for (k = 0; k < nf; k++)
++			free(fields[k]);
++		free(fields);
+ 	}
+-	free(fields);
+-	free(field);
+ 	return parse_error ? -1 : 0;
+ }
+ 
+diff --git a/miscutils/difft_applet.c b/miscutils/difft_applet.c
+index f30ef75..62392da 100644
+--- a/miscutils/difft_applet.c
++++ b/miscutils/difft_applet.c
+@@ -39,8 +39,8 @@
+ 
+ #include "libbb.h"
+ #include "json_write.h"
++#include "fastwalk.h"
+ #include <fnmatch.h>
+-#include <dirent.h>
+ 
+ #ifdef BB_VENDOR_TREESITTER
+ #include "ts_langs.h"
+@@ -504,38 +504,35 @@ static int cmp_strp(const void *a, const void *b)
+ 	return strcmp(*(const char *const *)a, *(const char *const *)b);
+ }
+ 
+-static void collect_rel_files(const char *root, const char *rel, struct strvec *out)
++static int difft_dir_ok(void *ctx UNUSED_PARAM, const struct fw_entry *e)
+ {
+-	char *dirp = rel[0] ? xasprintf("%s/%s", root, rel) : xstrdup(root);
+-	DIR *d = opendir(dirp);
+-	free(dirp);
+-	if (!d) return;
+-	struct dirent *de;
+-	while ((de = readdir(d)) != NULL) {
+-		if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0 || strcmp(de->d_name, ".git") == 0)
+-			continue;
+-		char *subrel = rel[0] ? xasprintf("%s/%s", rel, de->d_name) : xstrdup(de->d_name);
+-		char *full = xasprintf("%s/%s", root, subrel);
+-		struct stat st;
+-		memset(&st, 0, sizeof(st));
+-		if (lstat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
+-			collect_rel_files(root, subrel, out);
+-			free(subrel);
+-		} else if (S_ISREG(st.st_mode)) {
+-			sv_push(out, subrel);
+-		} else {
+-			free(subrel);
+-		}
+-		free(full);
+-	}
+-	closedir(d);
++	return strcmp(e->name, ".git") != 0;
++}
++
++static void difft_hit(void *ctx, const struct fw_entry *e)
++{
++	if (!e->is_dir && !e->is_link && !e->is_special && e->rel[0])
++		sv_push(ctx, xstrdup(e->rel));
++}
++
++static void collect_rel_files(const char *root, struct strvec *out)
++{
++	struct fw_opts fo;
++	struct fw_ops fops;
++	memset(&fo, 0, sizeof(fo));
++	fo.hidden = 1;
++	fo.no_ignore = 1;
++	memset(&fops, 0, sizeof(fops));
++	fops.dir_ok = difft_dir_ok;
++	fops.hit = difft_hit;
++	bb_fw_walk(root, &fo, &fops, out);
+ }
+ 
+ static int diff_dirs(const char *d1, const char *d2, const struct difft_opts *o)
+ {
+ 	struct strvec f1 = {0}, f2 = {0};
+-	collect_rel_files(d1, "", &f1);
+-	collect_rel_files(d2, "", &f2);
++	collect_rel_files(d1, &f1);
++	collect_rel_files(d2, &f2);
+ 	qsort(f1.items, f1.n, sizeof(char *), cmp_strp);
+ 	qsort(f2.items, f2.n, sizeof(char *), cmp_strp);
+ 
+diff --git a/miscutils/doctor.c b/miscutils/doctor.c
+index 199ae8f..530d536 100644
+--- a/miscutils/doctor.c
++++ b/miscutils/doctor.c
+@@ -33,35 +33,7 @@
+ #include "libbb.h"
+ #include "json_write.h"
+ 
+-/* CONFIG_BUSYBOX_EXEC_PATH is "/proc/self/exe" even on Darwin; ask dyld there. */
+-static char *self_exe(void)
+-{
+-#if defined(__APPLE__)
+-	uint32_t size = 0;
+-	char *buf;
+-
+-	_NSGetExecutablePath(NULL, &size);
+-	buf = xmalloc(size + 1);
+-	if (_NSGetExecutablePath(buf, &size) == 0 && buf[0])
+-		return buf;
+-	free(buf);
+-	return NULL;
+-#elif defined(__FreeBSD__)
+-	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1 };
+-	char buf[PATH_MAX];
+-	size_t sz = sizeof(buf);
+-	if (sysctl(mib, 4, buf, &sz, NULL, 0) == 0 && buf[0])
+-		return xstrdup(buf);
+-	return NULL;
+-#elif defined(_WIN32)
+-	char buf[PATH_MAX];
+-	if (bb_win32_self_exe(buf, sizeof(buf)) > 0)
+-		return xstrdup(buf);
+-	return NULL;
+-#else
+-	return realpath("/proc/self/exe", NULL);
+-#endif
+-}
++#define self_exe() bb_self_exe()
+ 
+ static void json_write_str(const char *s)
+ {
+diff --git a/miscutils/duckdb_applet.c b/miscutils/duckdb_applet.c
+index d0f11a3..ffe113c 100644
+--- a/miscutils/duckdb_applet.c
++++ b/miscutils/duckdb_applet.c
+@@ -268,42 +268,28 @@ static char *read_file_maybe_zst(const char *path, size_t *out_len)
+ 	return raw;
+ }
+ 
+-static int parse_csv_line(const char *s, size_t len, size_t *pos, char sep, char ***out, int *nf)
++static sqlite3_stmt *ddb_prepare_table_insert(sqlite3 *db, const char *tbl,
++		char **cols, int nc, int created)
+ {
+-	if (*pos >= len) return 0;
+-	int cap = 16, n = 0;
+-	char **f = xmalloc(sizeof(char *) * cap);
+-	while (*pos <= len) {
+-		char *buf = xmalloc(64); size_t bl = 0, bc = 64;
+-		if (*pos < len && s[*pos] == '"') {
+-			(*pos)++;
+-			while (*pos < len) {
+-				if (s[*pos] == '"') {
+-					if (*pos + 1 < len && s[*pos + 1] == '"') {
+-						if (bl + 2 > bc) { bc *= 2; buf = xrealloc(buf, bc); }
+-						buf[bl++] = '"'; (*pos) += 2; continue;
+-					}
+-					(*pos)++; break;
+-				}
+-				if (bl + 2 > bc) { bc *= 2; buf = xrealloc(buf, bc); }
+-				buf[bl++] = s[(*pos)++];
+-			}
+-		} else {
+-			while (*pos < len && s[*pos] != sep && s[*pos] != '\n' && s[*pos] != '\r') {
+-				if (bl + 2 > bc) { bc *= 2; buf = xrealloc(buf, bc); }
+-				buf[bl++] = s[(*pos)++];
+-			}
++	if (!created) {
++		char *ddl = xasprintf("CREATE TEMP TABLE \"%s\" (", tbl);
++		for (int c = 0; c < nc; c++) {
++			char *nd = xasprintf("%s%s\"%s\"", ddl, c ? "," : "", cols[c]);
++			free(ddl); ddl = nd;
+ 		}
+-		buf[bl] = '\0';
+-		if (n >= cap) { cap *= 2; f = xrealloc(f, sizeof(char *) * cap); }
+-		f[n++] = buf;
+-		if (*pos < len && s[*pos] == sep) { (*pos)++; continue; }
+-		if (*pos < len && s[*pos] == '\r') (*pos)++;
+-		if (*pos < len && s[*pos] == '\n') (*pos)++;
+-		break;
++		char *nd = xasprintf("%s)", ddl); free(ddl); ddl = nd;
++		sqlite3_exec(db, ddl, NULL, NULL, NULL); free(ddl);
++	}
++	char *sql = xasprintf("INSERT INTO \"%s\" VALUES (", tbl);
++	for (int c = 0; c < nc; c++) {
++		char *ns = xasprintf("%s%s?", sql, c ? "," : "");
++		free(sql); sql = ns;
+ 	}
+-	*out = f; *nf = n;
+-	return 1;
++	char *ns = xasprintf("%s)", sql); free(sql); sql = ns;
++	sqlite3_stmt *ins = NULL;
++	sqlite3_prepare_v2(db, sql, -1, &ins, NULL); free(sql);
++	sqlite3_exec(db, "BEGIN", NULL, NULL, NULL);
++	return ins;
+ }
+ 
+ static void bind_inferred(sqlite3_stmt *st, int idx, const char *v)
+@@ -356,18 +342,7 @@ static int load_json_into_table(sqlite3 *db, const char *tbl, const char *data,
+ 		jv_free(fk); jv_free(fv);
+ 	}
+ 	jv_free(first);
+-	if (!created) {
+-		char *ddl = xasprintf("CREATE TEMP TABLE \"%s\" (", tbl);
+-		for (int c = 0; c < nc; c++) { char *nd = xasprintf("%s%s\"%s\"", ddl, c ? "," : "", cols[c]); free(ddl); ddl = nd; }
+-		char *nd = xasprintf("%s)", ddl); free(ddl); ddl = nd;
+-		sqlite3_exec(db, ddl, NULL, NULL, NULL); free(ddl);
+-	}
+-	char *sql = xasprintf("INSERT INTO \"%s\" VALUES (", tbl);
+-	for (int c = 0; c < nc; c++) { char *ns = xasprintf("%s%s?", sql, c ? "," : ""); free(sql); sql = ns; }
+-	char *ns = xasprintf("%s)", sql); free(sql); sql = ns;
+-	sqlite3_stmt *ins = NULL;
+-	sqlite3_prepare_v2(db, sql, -1, &ins, NULL); free(sql);
+-	sqlite3_exec(db, "BEGIN", NULL, NULL, NULL);
++	sqlite3_stmt *ins = ddb_prepare_table_insert(db, tbl, cols, nc, created);
+ 	for (int r = 0; r < nrows; r++) {
+ 		jv o = jv_array_get(jv_copy(rows), r);
+ 		if (jv_get_kind(o) == JV_KIND_OBJECT) {
+@@ -428,38 +403,23 @@ static int load_file_pattern_as_table(sqlite3 *db, const char *pattern, const ch
+ 		} else {
+ 			char sep = (strstr(fp, ".tsv") || strstr(fp, ".tab")) ? '\t' : ',';
+ 			size_t pos = 0;
+-			char **hdr = NULL; int nh = 0;
+-			if (parse_csv_line(data, dlen, &pos, sep, &hdr, &nh) && nh > 0) {
+-				if (!created) {
+-					char *ddl = xasprintf("CREATE TEMP TABLE \"%s\" (", tbl);
+-					for (int c = 0; c < nh; c++) {
+-						char *nd = xasprintf("%s%s\"%s\"", ddl, c ? "," : "", hdr[c]);
+-						free(ddl); ddl = nd;
+-					}
+-					char *nd = xasprintf("%s)", ddl); free(ddl); ddl = nd;
+-					sqlite3_exec(db, ddl, NULL, NULL, NULL);
+-					free(ddl);
+-					created = 1;
+-				}
+-				char *sql = xasprintf("INSERT INTO \"%s\" VALUES (", tbl);
+-				for (int c = 0; c < nh; c++) { char *ns = xasprintf("%s%s?", sql, c ? "," : ""); free(sql); sql = ns; }
+-				char *ns = xasprintf("%s)", sql); free(sql); sql = ns;
+-				sqlite3_stmt *ins = NULL;
+-				sqlite3_prepare_v2(db, sql, -1, &ins, NULL); free(sql);
+-				sqlite3_exec(db, "BEGIN", NULL, NULL, NULL);
+-				char **row = NULL; int nr = 0;
+-				while (parse_csv_line(data, dlen, &pos, sep, &row, &nr)) {
++			char **hdr = NULL; unsigned nh = 0;
++			if (bb_csv_parse_row(data, dlen, &pos, sep, 1, &hdr, &nh) > 0 && nh > 0) {
++				sqlite3_stmt *ins = ddb_prepare_table_insert(db, tbl, hdr, (int)nh, created);
++				created = 1;
++				char **row = NULL; unsigned nr = 0;
++				while (bb_csv_parse_row(data, dlen, &pos, sep, 1, &row, &nr) > 0) {
+ 					if (nr == 1 && row[0][0] == '\0') { free(row[0]); free(row); continue; }
+ 					sqlite3_reset(ins);
+-					for (int c = 0; c < nh; c++)
+-						bind_inferred(ins, c + 1, c < nr ? row[c] : "");
++					for (unsigned c = 0; c < nh; c++)
++						bind_inferred(ins, (int)c + 1, c < nr ? row[c] : "");
+ 					sqlite3_step(ins);
+-					for (int c = 0; c < nr; c++) free(row[c]);
++					for (unsigned c = 0; c < nr; c++) free(row[c]);
+ 					free(row);
+ 				}
+ 				sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
+ 				sqlite3_finalize(ins);
+-				for (int c = 0; c < nh; c++) free(hdr[c]);
++				for (unsigned c = 0; c < nh; c++) free(hdr[c]);
+ 				free(hdr);
+ 			}
+ 		}
+@@ -752,14 +712,7 @@ static char *rewrite_duckdb_sugar(sqlite3 *db, char *sql)
+ 
+ /* ---------- Result formatting & COPY/DESCRIBE/SUMMARIZE ---------- */
+ 
+-static void write_csv_cell(FILE *fp, const char *s, char sep)
+-{
+-	int q = (strchr(s, sep) || strchr(s, '"') || strchr(s, '\n') || strchr(s, '\r'));
+-	if (!q) { fputs(s, fp); return; }
+-	fputc('"', fp);
+-	for (const char *p = s; *p; p++) { if (*p == '"') fputs("\"\"", fp); else fputc(*p, fp); }
+-	fputc('"', fp);
+-}
++#define write_csv_cell(fp, s, sep) bb_csv_write_field((fp), (s), (sep))
+ 
+ static int run_query_emit(sqlite3 *db, const char *sql, int fmt, int noheader, FILE *fp)
+ {
+diff --git a/miscutils/files.c b/miscutils/files.c
+index 1fce9bd..bd8530e 100644
+--- a/miscutils/files.c
++++ b/miscutils/files.c
+@@ -186,29 +186,7 @@ static time_t parse_since(const char *s)
+ 
+ static int hash_file(const char *path, char out65[65])
+ {
+-	sha256_ctx_t ctx;
+-	uint8_t raw[32];
+-	/* 64 KB: one read() per 64 KB keeps a VirtioFS bind mount at 256 round trips
+-	 * per 16 MB instead of 4096.  Heap-allocated, so it cannot blow the stack. */
+-	char *buf;
+-	ssize_t n;
+-	int fd;
+-	unsigned i;
+-
+-	fd = open(path, O_RDONLY);
+-	if (fd < 0)
+-		return -1;
+-	buf = xmalloc(64 * 1024);
+-	sha256_begin(&ctx);
+-	while ((n = safe_read(fd, buf, 64 * 1024)) > 0)
+-		sha256_hash(&ctx, buf, n);
+-	close(fd);
+-	free(buf);
+-	sha256_end(&ctx, raw);
+-	for (i = 0; i < 32; i++)
+-		sprintf(out65 + i * 2, "%02x", raw[i]);
+-	out65[64] = '\0';
+-	return 0;
++	return bb_sha256_file_hex(path, O_RDONLY, out65);
+ }
+ 
+ /* "lf"/"crlf"/"mixed"/"none"; "binary" when a NUL byte is seen. */
+diff --git a/miscutils/git_internal.h b/miscutils/git_internal.h
+index 68acbf9..8542207 100644
+--- a/miscutils/git_internal.h
++++ b/miscutils/git_internal.h
+@@ -58,6 +58,7 @@ void bb_git_setup_ca(void);
+ void bb_git_free_ctx(bb_git_ctx *ctx);
+ 
+ /* Phase 1: Read subcommands (git_read.c) */
++int bb_git_ver_cmp(const char *a, const char *b);
+ int bb_git_cmd_status(bb_git_ctx *ctx, int argc, char **argv);
+ int bb_git_cmd_diff(bb_git_ctx *ctx, int argc, char **argv);
+ int bb_git_cmd_log(bb_git_ctx *ctx, int argc, char **argv);
+diff --git a/miscutils/git_net.c b/miscutils/git_net.c
+index 00d3268..6a850a5 100644
+--- a/miscutils/git_net.c
++++ b/miscutils/git_net.c
+@@ -504,22 +504,8 @@ int bb_git_cmd_fetch(bb_git_ctx *ctx, int argc, char **argv)
+ 
+ struct lsrem_row { char oid[GIT_OID_SHA1_HEXSIZE + 1]; char *name; };
+ 
+-static int lsrem_ver_cmp(const char *a, const char *b)
+-{
+-	while (*a && *b) {
+-		if (isdigit((unsigned char)*a) && isdigit((unsigned char)*b)) {
+-			unsigned long na = strtoul(a, (char **)&a, 10);
+-			unsigned long nb = strtoul(b, (char **)&b, 10);
+-			if (na != nb) return na < nb ? -1 : 1;
+-		} else {
+-			if (*a != *b) return (unsigned char)*a - (unsigned char)*b;
+-			a++; b++;
+-		}
+-	}
+-	return (unsigned char)*a - (unsigned char)*b;
+-}
+-static int cmp_lsrem_ver_asc(const void *a, const void *b) { return lsrem_ver_cmp(((const struct lsrem_row *)a)->name, ((const struct lsrem_row *)b)->name); }
+-static int cmp_lsrem_ver_desc(const void *a, const void *b) { return lsrem_ver_cmp(((const struct lsrem_row *)b)->name, ((const struct lsrem_row *)a)->name); }
++static int cmp_lsrem_ver_asc(const void *a, const void *b) { return bb_git_ver_cmp(((const struct lsrem_row *)a)->name, ((const struct lsrem_row *)b)->name); }
++static int cmp_lsrem_ver_desc(const void *a, const void *b) { return bb_git_ver_cmp(((const struct lsrem_row *)b)->name, ((const struct lsrem_row *)a)->name); }
+ 
+ int bb_git_cmd_ls_remote(bb_git_ctx *ctx, int argc, char **argv)
+ {
+diff --git a/miscutils/git_read.c b/miscutils/git_read.c
+index 5c4e07c..7b7f217 100644
+--- a/miscutils/git_read.c
++++ b/miscutils/git_read.c
+@@ -1603,7 +1603,7 @@ int bb_git_cmd_branch(bb_git_ctx *ctx, int argc, char **argv)
+ static int cmp_str_asc(const void *a, const void *b) { return strcmp(*(const char *const *)a, *(const char *const *)b); }
+ static int cmp_str_desc(const void *a, const void *b) { return strcmp(*(const char *const *)b, *(const char *const *)a); }
+ 
+-static int cmp_ver(const char *a, const char *b)
++int bb_git_ver_cmp(const char *a, const char *b)
+ {
+ 	while (*a && *b) {
+ 		if (isdigit((unsigned char)*a) && isdigit((unsigned char)*b)) {
+@@ -1617,8 +1617,8 @@ static int cmp_ver(const char *a, const char *b)
+ 	}
+ 	return (unsigned char)*a - (unsigned char)*b;
+ }
+-static int cmp_ver_asc(const void *a, const void *b) { return cmp_ver(*(const char *const *)a, *(const char *const *)b); }
+-static int cmp_ver_desc(const void *a, const void *b) { return cmp_ver(*(const char *const *)b, *(const char *const *)a); }
++static int cmp_ver_asc(const void *a, const void *b) { return bb_git_ver_cmp(*(const char *const *)a, *(const char *const *)b); }
++static int cmp_ver_desc(const void *a, const void *b) { return bb_git_ver_cmp(*(const char *const *)b, *(const char *const *)a); }
+ 
+ int bb_git_cmd_tag(bb_git_ctx *ctx, int argc, char **argv)
+ {
+diff --git a/miscutils/index_applet.c b/miscutils/index_applet.c
+index 9afabe1..8efca8f 100644
+--- a/miscutils/index_applet.c
++++ b/miscutils/index_applet.c
+@@ -28,7 +28,7 @@
+ 
+ #include "libbb.h"
+ #include "json_write.h"
+-#include "gitignore.h"
++#include "fastwalk.h"
+ 
+ #if defined(BB_VENDOR_SQLITE) && defined(BB_VENDOR_TREESITTER)
+ #include "sqlite3.h"
+@@ -48,7 +48,7 @@ struct idx_ctx {
+ 	sqlite3_stmt *del_fts;
+ 	sqlite3_stmt *ins_fts;
+ 	sqlite3_stmt *chk_file;
+-	struct bb_gitignore *gi;
++	const char *root;
+ 	const char *db_path;
+ 	/* One tree-sitter parser for the whole walk.  ts_parser_new()/delete() per
+ 	 * file re-allocates the parser's stacks every time; set_language() is only
+@@ -186,79 +186,19 @@ static void idx_file(struct idx_ctx *ic, const char *path, const struct stat *st
+ 	free(data);
+ }
+ 
+-/* Walk one directory entry.  `st` is the stat the caller already has (from a
+- * readdir d_type known-type shortcut, or from its own parent's lstat) and is
+- * NULL only for a top-level argument; passing it down is what removes the
+- * second lstat() per file that a VirtioFS bind mount turns into an extra VM
+- * exit. */
+-static void idx_walk_dir(struct idx_ctx *ic, const char *path, const char *rel_base,
+-		const struct stat *st)
++static int idx_dir_ok(void *ctx UNUSED_PARAM, const struct fw_entry *e)
+ {
+-	struct stat st_local;
+-
+-	if (!st) {
+-		if (lstat(path, &st_local) != 0)
+-			return;
+-		st = &st_local;
+-	}
+-
+-	if (S_ISDIR(st->st_mode)) {
+-		DIR *d;
+-		struct dirent *de;
+-		unsigned gmark = 0;
+-
+-		if (ic->gi) {
+-			gmark = bb_gitignore_mark(ic->gi);
+-			bb_gitignore_load_dir(ic->gi, path, rel_base);
+-		}
+-		d = opendir(path);
+-		if (d) {
+-			while ((de = readdir(d)) != NULL) {
+-				char *child, *rel;
+-				struct stat cst;
+-#ifdef _WIN32
+-				unsigned char dt = DT_UNKNOWN;
+-#else
+-				unsigned char dt = de->d_type;
+-#endif
++	return strcmp(e->name, ".git") != 0 && strcmp(e->name, ".bb-index.sqlite") != 0;
++}
+ 
+-				if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0
+-				 || strcmp(de->d_name, ".git") == 0 || strcmp(de->d_name, ".bb-index.sqlite") == 0)
+-					continue;
+-				child = (strcmp(path, ".") == 0) ? xstrdup(de->d_name) : concat_path_file(path, de->d_name);
+-				rel = rel_base[0] ? xasprintf("%s/%s", rel_base, de->d_name) : xstrdup(de->d_name);
+-				/* d_type answers "is it a directory" for free on every
+-				 * filesystem that fills it in (ext4, xfs, apfs, overlayfs,
+-				 * virtiofs); the stat is only needed when it does not, or for
+-				 * a symlink whose target decides the answer. */
+-				if (dt == DT_UNKNOWN || dt == DT_LNK) {
+-					if (lstat(child, &cst) != 0) {
+-						free(child);
+-						free(rel);
+-						continue;
+-					}
+-					dt = S_ISDIR(cst.st_mode) ? DT_DIR
+-						: S_ISREG(cst.st_mode) ? DT_REG
+-						: DT_LNK;
+-				} else {
+-					memset(&cst, 0, sizeof(cst));
+-					cst.st_mode = (dt == DT_DIR) ? S_IFDIR
+-						: (dt == DT_REG) ? S_IFREG : 0;
+-				}
+-				/* gitignore and the extension test run on the type we already
+-				 * know, before anything touches the filesystem again */
+-				if (!ic->gi || !bb_gitignore_match(ic->gi, rel, dt == DT_DIR))
+-					idx_walk_dir(ic, child, rel, &cst);
+-				free(child);
+-				free(rel);
+-			}
+-			closedir(d);
+-		}
+-		if (ic->gi)
+-			bb_gitignore_pop(ic->gi, gmark);
+-	} else if (S_ISREG(st->st_mode)) {
+-		idx_file(ic, path, st);
+-	}
++static void idx_hit(void *ctx, const struct fw_entry *e)
++{
++	struct idx_ctx *ic = ctx;
++	if (e->is_dir || e->is_link || e->is_special)
++		return;
++	if (strcmp(e->name, ".bb-index.sqlite") == 0)
++		return;
++	idx_file(ic, (strcmp(ic->root, ".") == 0 && e->rel[0]) ? e->rel : e->path, e->st);
+ }
+ 
+ static sqlite3 *open_index_db(const char *path, int readonly)
+@@ -341,7 +281,7 @@ int index_main(int argc UNUSED_PARAM, char **argv)
+ 		}
+ 		ic.db = open_index_db(db_path, 0);
+ 		ic.db_path = db_path;
+-		if (!no_ignore) ic.gi = bb_gitignore_new();
++		ic.root = dir;
+ 		sqlite3_prepare_v2(ic.db, "SELECT sha256, mtime, bytes FROM files WHERE path=?", -1, &ic.chk_file, NULL);
+ 		sqlite3_prepare_v2(ic.db, "INSERT OR REPLACE INTO files(path,sha256,mtime,bytes) VALUES(?,?,?,?)", -1, &ic.ins_file, NULL);
+ 		sqlite3_prepare_v2(ic.db, "DELETE FROM symbols WHERE path=?", -1, &ic.del_sym, NULL);
+@@ -349,7 +289,21 @@ int index_main(int argc UNUSED_PARAM, char **argv)
+ 		sqlite3_prepare_v2(ic.db, "DELETE FROM fts_files WHERE path=?", -1, &ic.del_fts, NULL);
+ 		sqlite3_prepare_v2(ic.db, "INSERT INTO fts_files(path,body) VALUES(?,?)", -1, &ic.ins_fts, NULL);
+ 		sqlite3_exec(ic.db, "BEGIN;", NULL, NULL, NULL);
+-		idx_walk_dir(&ic, dir, "", NULL);
++		{
++			static const char *const gi_dot[] = { ".gitignore", NULL };
++			struct fw_opts fo;
++			struct fw_ops fops;
++			memset(&fo, 0, sizeof(fo));
++			fo.hidden = 1;
++			fo.no_ignore = no_ignore;
++			fo.no_ignore_global = 1;
++			fo.no_ignore_parent = 1;
++			fo.dot_names = gi_dot;
++			memset(&fops, 0, sizeof(fops));
++			fops.dir_ok = idx_dir_ok;
++			fops.hit = idx_hit;
++			bb_fw_walk(dir, &fo, &fops, &ic);
++		}
+ 		sqlite3_exec(ic.db, "COMMIT;", NULL, NULL, NULL);
+ 		if (ic.parser)
+ 			ts_parser_delete(ic.parser);
+@@ -359,7 +313,6 @@ int index_main(int argc UNUSED_PARAM, char **argv)
+ 		sqlite3_finalize(ic.ins_sym);
+ 		sqlite3_finalize(ic.del_fts);
+ 		sqlite3_finalize(ic.ins_fts);
+-		bb_gitignore_free(ic.gi);
+ 		sqlite3_close(ic.db);
+ 		if (json)
+ 			printf("{\"schema\":1,\"status\":\"ok\",\"indexed\":%u,\"skipped\":%u,\"symbols\":%u}\n",
+diff --git a/miscutils/job.c b/miscutils/job.c
+index 99665db..5641685 100644
+--- a/miscutils/job.c
++++ b/miscutils/job.c
+@@ -100,35 +100,8 @@ static void validate_job_id(const char *id)
+ 
+ static char *job_self_exe(void)
+ {
+-#ifdef _WIN32
+-	{
+-		char buf[PATH_MAX];
+-		if (bb_win32_self_exe(buf, sizeof(buf)) > 0)
+-			return xstrdup(buf);
+-	}
+-#endif
+-	char *p = xmalloc_readlink("/proc/self/exe");
+-	if (p) return p;
+-#ifdef __APPLE__
+-	{
+-		extern int _NSGetExecutablePath(char *buf, uint32_t *bufsize);
+-		char buf[PATH_MAX];
+-		uint32_t sz = sizeof(buf);
+-		if (_NSGetExecutablePath(buf, &sz) == 0) {
+-			char *rp = realpath(buf, NULL);
+-			return rp ? rp : xstrdup(buf);
+-		}
+-	}
+-#elif defined(__FreeBSD__)
+-	{
+-		int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1 };
+-		char buf[PATH_MAX];
+-		size_t sz = sizeof(buf);
+-		if (sysctl(mib, 4, buf, &sz, NULL, 0) == 0 && buf[0])
+-			return xstrdup(buf);
+-	}
+-#endif
+-	return xstrdup("busybox");
++	char *p = bb_self_exe();
++	return p ? p : xstrdup("busybox");
+ }
+ 
+ static int ctl_send_cmd(const char *fifo_path, const char *cmd, char *reply UNUSED_PARAM, size_t rcap UNUSED_PARAM)
+@@ -206,100 +179,7 @@ static int read_meta_field(const char *dir, const char *key, char *out, size_t c
+ 	return found;
+ }
+ 
+-static long long job_group_cpu_ms(pid_t pgid)
+-{
+-	if (pgid <= 0)
+-		return -1;
+-#if defined(__APPLE__)
+-	{
+-		static mach_timebase_info_data_t tb;
+-		pid_t pids[2048];
+-		int bytes, i, count;
+-		unsigned long long total = 0;
+-
+-		if (tb.denom == 0 && mach_timebase_info(&tb) != KERN_SUCCESS)
+-			return -1;
+-		bytes = proc_listpids(PROC_PGRP_ONLY, (uint32_t)pgid, pids, (int)sizeof(pids));
+-		if (bytes <= 0)
+-			return -1;
+-		count = bytes / (int)sizeof(pids[0]);
+-		for (i = 0; i < count; i++) {
+-			struct rusage_info_v2 ri;
+-			if (pids[i] <= 0)
+-				continue;
+-			if (proc_pid_rusage(pids[i], RUSAGE_INFO_V2, (rusage_info_t *)&ri) != 0)
+-				continue;
+-			total += ri.ri_user_time + ri.ri_system_time;
+-		}
+-		return (long long)(total * tb.numer / tb.denom / 1000000ULL);
+-	}
+-#elif defined(__FreeBSD__)
+-	{
+-		int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PGRP, (int)pgid };
+-		size_t sz = 0;
+-		struct kinfo_proc *kp;
+-		unsigned n, i;
+-		unsigned long long total_us = 0;
+-		if (sysctl(mib, 4, NULL, &sz, NULL, 0) != 0 || sz == 0)
+-			return -1;
+-		kp = xmalloc(sz);
+-		if (sysctl(mib, 4, kp, &sz, NULL, 0) != 0) {
+-			free(kp);
+-			return -1;
+-		}
+-		n = (unsigned)(sz / sizeof(*kp));
+-		for (i = 0; i < n; i++) total_us += (unsigned long long)kp[i].ki_runtime;
+-		free(kp);
+-		return (long long)(total_us / 1000ULL);
+-	}
+-#elif defined(__linux__)
+-	{
+-		DIR *dir = opendir("/proc");
+-		struct dirent *de;
+-		unsigned long long ticks = 0;
+-		long hz = sysconf(_SC_CLK_TCK);
+-		int seen = 0;
+-
+-		if (!dir || hz <= 0) {
+-			if (dir) closedir(dir);
+-			return -1;
+-		}
+-		while ((de = readdir(dir)) != NULL) {
+-			char path[64], line[1024], *p;
+-			int fd, n, pgrp = 0;
+-			unsigned long long ut = 0, st = 0;
+-
+-			if (!isdigit((unsigned char)de->d_name[0]))
+-				continue;
+-			snprintf(path, sizeof(path), "/proc/%s/stat", de->d_name);
+-			fd = open(path, O_RDONLY);
+-			if (fd < 0)
+-				continue;
+-			n = (int)read(fd, line, sizeof(line) - 1);
+-			close(fd);
+-			if (n <= 0)
+-				continue;
+-			line[n] = '\0';
+-			p = strrchr(line, ')');
+-			if (!p)
+-				continue;
+-			if (sscanf(p + 1, " %*c %*d %d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu",
+-					&pgrp, &ut, &st) != 3)
+-				continue;
+-			if (pgrp != (int)pgid)
+-				continue;
+-			ticks += ut + st;
+-			seen = 1;
+-		}
+-		closedir(dir);
+-		if (!seen)
+-			return -1;
+-		return (long long)(ticks * 1000ULL / (unsigned long long)hz);
+-	}
+-#else
+-	return -1;
+-#endif
+-}
++#define job_group_cpu_ms(pgid) bb_pgid_cpu_ms((pgid), 0)
+ 
+ static char *read_stream_tail(const char *path, size_t from_byte, size_t budget,
+ 		size_t *total_out, int *trunc_out)
+diff --git a/miscutils/mlr_applet.c b/miscutils/mlr_applet.c
+index 18a1612..381770c 100644
+--- a/miscutils/mlr_applet.c
++++ b/miscutils/mlr_applet.c
+@@ -95,48 +95,10 @@ static void tbl_free(struct mlr_table *t)
+ 	free(t->rows); t->rows = NULL; t->n = t->cap = 0;
+ }
+ 
+-static int parse_delim_line(const char *s, size_t len, char sep, char ***out_fields)
+-{
+-	int cap = 16, n = 0;
+-	char **fs = xmalloc((size_t)cap * sizeof(char *));
+-	size_t i = 0;
+-	for (;;) {
+-		if (n == cap) { cap *= 2; fs = xrealloc(fs, (size_t)cap * sizeof(char *)); }
+-		size_t bcap = 32, blen = 0;
+-		char *b = xmalloc(bcap);
+-		if (i < len && s[i] == '"' && sep == ',') {
+-			i++;
+-			while (i < len) {
+-				if (s[i] == '"') {
+-					if (i + 1 < len && s[i + 1] == '"') {
+-						if (blen + 2 > bcap) { bcap *= 2; b = xrealloc(b, bcap); }
+-						b[blen++] = '"'; i += 2;
+-					} else { i++; break; }
+-				} else {
+-					if (blen + 2 > bcap) { bcap *= 2; b = xrealloc(b, bcap); }
+-					b[blen++] = s[i++];
+-				}
+-			}
+-			while (i < len && s[i] != sep) i++;
+-		} else {
+-			while (i < len && s[i] != sep) {
+-				if (blen + 2 > bcap) { bcap *= 2; b = xrealloc(b, bcap); }
+-				b[blen++] = s[i++];
+-			}
+-		}
+-		b[blen] = '\0';
+-		fs[n++] = b;
+-		if (i < len && s[i] == sep) { i++; continue; }
+-		break;
+-	}
+-	*out_fields = fs;
+-	return n;
+-}
+-
+ static void load_delim(struct mlr_table *t, const char *buf, size_t len, char sep)
+ {
+ 	char **hdr = NULL;
+-	int nhdr = 0;
++	unsigned nhdr = 0;
+ 	size_t pos = 0;
+ 	while (pos < len) {
+ 		const char *nl = memchr(buf + pos, '\n', len - pos);
+@@ -146,20 +108,22 @@ static void load_delim(struct mlr_table *t, const char *buf, size_t len, char se
+ 		pos = nl ? (size_t)(nl - buf) + 1 : len;
+ 		if (ll == 0) continue;
+ 		char **fs = NULL;
+-		int nf = parse_delim_line(line, ll, sep, &fs);
++		unsigned nf = 0;
++		size_t lpos = 0;
++		if (bb_csv_parse_row(line, ll, &lpos, sep, sep == ',', &fs, &nf) <= 0) continue;
+ 		if (!hdr) { hdr = fs; nhdr = nf; }
+ 		else {
+ 			struct mlr_rec *r = tbl_push(t);
+-			for (int k = 0; k < nf; k++) {
++			for (unsigned k = 0; k < nf; k++) {
+ 				char kbuf[32];
+-				const char *kn = (k < nhdr) ? hdr[k] : (snprintf(kbuf, sizeof(kbuf), "%d", k + 1), kbuf);
++				const char *kn = (k < nhdr) ? hdr[k] : (snprintf(kbuf, sizeof(kbuf), "%u", k + 1), kbuf);
+ 				rec_set(r, kn, fs[k]);
+ 				free(fs[k]);
+ 			}
+ 			free(fs);
+ 		}
+ 	}
+-	for (int k = 0; k < nhdr; k++) free(hdr[k]);
++	for (unsigned k = 0; k < nhdr; k++) free(hdr[k]);
+ 	free(hdr);
+ }
+ 
+@@ -1081,11 +1045,8 @@ static void run_verb(struct mlr_table *t, char **vargv, int vargc, enum mlr_fmt
+ 
+ static void write_csv_cell(FILE *fp, const char *s, char sep)
+ {
+-	int quote = (sep == ',' && (strchr(s, ',') || strchr(s, '"') || strchr(s, '\n')));
+-	if (!quote) { fputs(s, fp); return; }
+-	fputc('"', fp);
+-	for (; *s; s++) { if (*s == '"') fputc('"', fp); fputc(*s, fp); }
+-	fputc('"', fp);
++	if (sep == ',') bb_csv_write_field(fp, s, ',');
++	else fputs(s, fp);
+ }
+ 
+ static void emit_table(FILE *fp, const struct mlr_table *t, enum mlr_fmt fmt)
+diff --git a/miscutils/rg_applet.c b/miscutils/rg_applet.c
+index e252c7f..4e3ace9 100644
+--- a/miscutils/rg_applet.c
++++ b/miscutils/rg_applet.c
+@@ -135,31 +135,8 @@ static struct {
+ 
+ static char *b64enc(const unsigned char *data, size_t len)
+ {
+-	static const char tbl[] =
+-		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+ 	char *out = xzalloc(((len + 2) / 3) * 4 + 1);
+-	char *w = out;
+-	size_t i;
+-
+-	for (i = 0; i + 2 < len; i += 3) {
+-		unsigned v = ((unsigned)data[i] << 16) | ((unsigned)data[i + 1] << 8) | data[i + 2];
+-
+-		*w++ = tbl[(v >> 18) & 63];
+-		*w++ = tbl[(v >> 12) & 63];
+-		*w++ = tbl[(v >> 6) & 63];
+-		*w++ = tbl[v & 63];
+-	}
+-	if (i < len) {
+-		unsigned v = (unsigned)data[i] << 16;
+-
+-		if (i + 1 < len)
+-			v |= (unsigned)data[i + 1] << 8;
+-		*w++ = tbl[(v >> 18) & 63];
+-		*w++ = tbl[(v >> 12) & 63];
+-		*w++ = (i + 1 < len) ? tbl[(v >> 6) & 63] : '=';
+-		*w++ = '=';
+-	}
+-	*w = '\0';
++	bb_uuencode(out, data, (int)len, bb_uuenc_tbl_base64);
+ 	return out;
+ }
+ 
+diff --git a/miscutils/search.c b/miscutils/search.c
+index 3273255..28782ce 100644
+--- a/miscutils/search.c
++++ b/miscutils/search.c
+@@ -39,8 +39,6 @@
+ #include "json_write.h"
+ #include "gitignore.h"
+ #include <fnmatch.h>
+-#include "parwalk.h"
+-#include <pthread.h>
+ #include <fcntl.h>
+ #include <regex.h>
+ #ifdef BB_VENDOR_PCRE2
+@@ -65,30 +63,6 @@ static size_t out_bytes;
+ static int truncated;
+ static int had_error;
+ 
+-/* Per-worker scan state (patch 0062): the walk is parallel, so every worker
+- * owns its counters and writes one file's output into its own memstream. */
+-struct search_w {
+-	FILE *out;
+-	char *obuf;
+-	size_t olen;
+-	long nmatch;
+-	size_t out_bytes;
+-	int truncated;
+-};
+-static struct search_w *g_sw;
+-static unsigned g_nw;
+-static pthread_mutex_t g_res_mu = PTHREAD_MUTEX_INITIALIZER;
+-static volatile int g_stop;
+-
+-/* one matched file's finished output, kept for the deterministic sort */
+-struct sres {
+-	char *path;
+-	char *buf;
+-	size_t len;
+-};
+-static struct sres *g_res;
+-static unsigned g_nres, g_capres;
+-
+ static int no_ignore;
+ static struct bb_gitignore *gi_ctx;
+ static regex_t re;
+@@ -286,7 +260,7 @@ static int replace_buf_file(const char *path, const char *data, size_t len)
+ 	return 1;
+ }
+ 
+-static int search_buf(FILE *out, struct search_w *w, const char *path, const char *data, size_t len)
++static int search_buf(const char *path, const char *data, size_t len)
+ {
+ 	size_t *starts;
+ 	unsigned nlines = 0, i;
+@@ -311,15 +285,13 @@ static int search_buf(FILE *out, struct search_w *w, const char *path, const cha
+ 	for (i = 0; i < nlines; i++) {
+ 		size_t s = starts[i];
+ 		size_t e = (i + 1 < nlines) ? starts[i + 1] - 1 : len;
+-		size_t tlen;
+-		char *text;
+ 
+ 		while (e > s && (data[e - 1] == '\n' || data[e - 1] == '\r'))
+ 			e--;
+ 		if (!line_matches2(data + s, e - s))
+ 			continue;
+ 		file_matches++;
+-		w->nmatch++;
++		nmatch++;
+ 		if (only_count || only_files)
+ 			continue;
+ 		{
+@@ -337,54 +309,50 @@ static int search_buf(FILE *out, struct search_w *w, const char *path, const cha
+ 				if ((long)k <= last_printed)
+ 					continue;
+ 				if (!json && printed_any && (long)k > last_printed + 1)
+-					fprintf(out, "--\n");
++					puts("--");
+ 				if (json) {
+-					fputs("{\"schema\":1,\"path\":", out);
++					fputs("{\"schema\":1,\"path\":", stdout);
+ 					json_str(path, strlen(path));
+-					fprintf(out, ",\"line\":%u,\"match\":%s,\"text\":", k + 1, is_match ? "true" : "false");
++					printf(",\"line\":%u,\"match\":%s,\"text\":", k + 1, is_match ? "true" : "false");
+ 					json_str(data + ls, le - ls);
+-					fputs("}\n", out);
++					fputs("}\n", stdout);
+ 				} else {
+-					text = xmalloc(le - ls + 1);
+-					memcpy(text, data + ls, le - ls);
+-					text[le - ls] = '\0';
+-					fprintf(out, "%s%c%u%c%s\n", path,
++					printf("%s%c%u%c%.*s\n", path,
+ 							is_match ? ':' : '-', k + 1,
+-							is_match ? ':' : '-', text);
+-					free(text);
++							is_match ? ':' : '-', (int)(le - ls), data + ls);
+ 				}
+ 				last_printed = k;
+ 				printed_any = 1;
+-				w->out_bytes += (le - ls) + strlen(path) + 32;
+-				if (w->out_bytes > max_bytes) {
+-					w->truncated = 1;
++				out_bytes += (le - ls) + strlen(path) + 32;
++				if (out_bytes > max_bytes) {
++					truncated = 1;
+ 					break;
+ 				}
+ 			}
+ 		}
+-		if (w->truncated || w->nmatch >= max_matches) {
+-			if (w->nmatch >= max_matches)
+-				w->truncated = 1;
++		if (truncated || nmatch >= max_matches) {
++			if (nmatch >= max_matches)
++				truncated = 1;
+ 			break;
+ 		}
+ 	}
+ 	free(starts);
+ 	if (only_files && file_matches) {
+ 		if (json) {
+-			fputs("{\"schema\":1,\"path\":", out);
++			fputs("{\"schema\":1,\"path\":", stdout);
+ 			json_str(path, strlen(path));
+-			fputs(",\"count\":1}\n", out);
++			fputs(",\"count\":1}\n", stdout);
+ 		} else {
+-			fputs(path, out); fputc('\n', out);
++			puts(path);
+ 		}
+ 	}
+ 	if (only_count) {
+ 		if (json) {
+-			fputs("{\"schema\":1,\"path\":", out);
++			fputs("{\"schema\":1,\"path\":", stdout);
+ 			json_str(path, strlen(path));
+-			fprintf(out, ",\"count\":%ld}\n", file_matches);
++			printf(",\"count\":%ld}\n", file_matches);
+ 		} else {
+-			fprintf(out, "%s:%ld\n", path, file_matches);
++			printf("%s:%ld\n", path, file_matches);
+ 		}
+ 	}
+ 	return file_matches > 0;
+@@ -398,11 +366,6 @@ struct sent {
+ 	unsigned char dtype;
+ };
+ 
+-static int cmp_res(const void *a, const void *b)
+-{
+-	return strcmp(((const struct sres *)a)->path, ((const struct sres *)b)->path);
+-}
+-
+ static int cmp_name(const void *a, const void *b)
+ {
+ 	return strcmp(((const struct sent *)a)->name, ((const struct sent *)b)->name);
+@@ -546,243 +509,9 @@ static void search_path(const char *path, const char *rel_base, const struct sta
+ 		if (opt_replace)
+ 			replace_buf_file(path, data, len);
+ 		else
+-			search_buf(stdout, &g_sw[0], path, data, len);
+-		free(data);
+-	}
+-}
+-
+-/* ---------------------------------------------------------------- parallel
+- * The walk is parallel, the output is not: every worker scans one file into a
+- * memstream and records (path, bytes); the caller sorts those few records by
+- * path and writes them, so `search` keeps its deterministic order at parallel
+- * speed. Only worth it for a literal or regex scan of a directory tree, never
+- * for --replace (which mutates) or -c/--only-files (cheap anyway). */
+-static int search_par_wanted(void)
+-{
+-	if (opt_replace)          /* mutating: order and single-threaded truth matter */
+-		return 0;
+-	if (getenv("BB_SEARCH_NOFORK") != NULL)   /* test hook for A/B */
+-		return 0;
+-	return 1;
+-}
+-
+-/* Load every .gitignore below root into one context before the parallel walk
+- * starts. The rules carry their own base path, so afterwards matching is a
+- * read-only lookup that any worker can do; loading lazily during the walk
+- * would mutate the context from several threads. */
+-static void search_preload_ignores(const char *root)
+-{
+-	DIR *d;
+-	struct dirent *de;
+-	char *stack[64];
+-	char *relstack[64];
+-	unsigned depth = 0;
+-	char *paths[4096];
+-	char *rels[4096];
+-	unsigned n = 0, head = 0;
+-
+-	if (!gi_ctx)
+-		return;
+-	paths[n] = xstrdup(root);
+-	rels[n] = xstrdup("");
+-	n++;
+-	while (head < n && n < 4096) {
+-		char *dir = paths[head];
+-		char *rel = rels[head];
+-		head++;
+-		bb_gitignore_load_dir(gi_ctx, dir, rel);
+-		d = opendir(dir);
+-		if (!d) {
+-			free(dir);
+-			free(rel);
+-			continue;
+-		}
+-		while ((de = readdir(d)) != NULL) {
+-			char *child;
+-			if (de->d_name[0] == '.' && (de->d_name[1] == 0
+-					|| (de->d_name[1] == '.' && de->d_name[2] == 0)))
+-				continue;
+-			if (strcmp(de->d_name, ".git") == 0 || strcmp(de->d_name, ".hg") == 0
+-			 || strcmp(de->d_name, ".svn") == 0)
+-				continue;
+-			child = concat_path_file(dir, de->d_name);
+-#ifdef _WIN32
+-			{
+-				struct stat cst;
+-				if (stat(child, &cst) != 0 || !S_ISDIR(cst.st_mode)) {
+-					free(child);
+-					continue;
+-				}
+-			}
+-#else
+-			if (de->d_type != DT_DIR) {
+-				free(child);
+-				continue;
+-			}
+-#endif
+-			if (n < 4096) {
+-				paths[n] = child;
+-				rels[n] = rel[0] ? xasprintf("%s/%s", rel, de->d_name)
+-						 : xstrdup(de->d_name);
+-				n++;
+-			} else {
+-				free(child);
+-			}
+-		}
+-		closedir(d);
+-		free(dir);
+-		free(rel);
+-	}
+-	(void)stack;
+-	(void)relstack;
+-	(void)depth;
+-	while (head < n) {
+-		free(paths[head]);
+-		free(rels[head]);
+-		head++;
+-	}
+-}
+-
+-static int par_dir_ok(void *ctx UNUSED_PARAM, const char *path, const char *rel, unsigned w UNUSED_PARAM)
+-{
+-	const char *base = bb_basename(path);
+-	if (strcmp(base, ".git") == 0 || strcmp(base, ".hg") == 0 || strcmp(base, ".svn") == 0)
+-		return 0;
+-	if (opt_excl && fnmatch(opt_excl, path, 0) == 0)
+-		return 0;
+-	if (gi_ctx && rel && rel[0] && bb_gitignore_match(gi_ctx, rel, 1))
+-		return 0;
+-	return 1;
+-}
+-
+-static void par_file_hit(void *ctx UNUSED_PARAM, const char *path, const char *rel, unsigned worker)
+-{
+-	struct search_w *w = &g_sw[worker % g_nw];
+-	struct stat st;
+-	int fd;
+-	char *data;
+-	size_t len;
+-
+-	if (g_stop)
+-		return;
+-	if (opt_excl && fnmatch(opt_excl, path, 0) == 0)
+-		return;                      /* -X: excluded for every file type */
+-	if (opt_glob && fnmatch(opt_glob, path, 0) != 0)
+-		return;
+-	if (gi_ctx && rel && bb_gitignore_match(gi_ctx, rel, 0))
+-		return;
+-	if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode))
+-		return;
+-	if (st.st_size > (off_t)max_file)
+-		return;
+-
+-	fd = open(path, O_RDONLY | O_CLOEXEC);
+-	if (fd < 0) {
+-		bb_perror_msg("%s", path);
+-		had_error = 1;
+-		return;
+-	}
+-	data = xmalloc(st.st_size + 1);
+-	len = full_read(fd, data, st.st_size);
+-	close(fd);
+-
+-	w->olen = 0;
+-	w->out_bytes = 0;        /* budget accounting restarts per file */
+-	w->truncated = 0;
+-	w->obuf = NULL;
+-	w->out = open_memstream(&w->obuf, &w->olen);
+-	if (!w->out) {
++			search_buf(path, data, len);
+ 		free(data);
+-		return;
+-	}
+-	{
+-		/* w->olen is only filled in by fclose(): test it afterwards, not before */
+-		int matched = search_buf(w->out, w, path, data, len);
+-		fclose(w->out);
+-		w->out = NULL;
+-		/* record whatever the scan produced: under -c a file with no match
+-		 * still prints "path:0", which the sequential walker also emits */
+-		(void)matched;
+-		if (w->olen) {
+-		pthread_mutex_lock(&g_res_mu);
+-		if (g_nres == g_capres) {
+-			g_capres = g_capres ? g_capres * 2 : 64;
+-			g_res = xrealloc(g_res, g_capres * sizeof(g_res[0]));
+-		}
+-		g_res[g_nres].path = xstrdup(path);
+-		g_res[g_nres].buf = w->obuf;
+-		g_res[g_nres].len = w->olen;
+-		g_res[g_nres].buf[w->olen] = '\0';
+-		g_nres++;
+-		pthread_mutex_unlock(&g_res_mu);
+-		w->obuf = NULL;
+-		} else {
+-			free(w->obuf);
+-			w->obuf = NULL;
+-		}
+ 	}
+-	free(data);
+-}
+-
+-static int par_stop(void *ctx UNUSED_PARAM)
+-{
+-	return g_stop;
+-}
+-
+-/* Worker counters become process counters; each worker is reset so a second
+- * argument does not count the first one twice. */
+-static void search_merge_counters(void)
+-{
+-	unsigned i;
+-	for (i = 0; i < g_nw; i++) {
+-		nmatch += g_sw[i].nmatch;
+-		out_bytes += g_sw[i].out_bytes;
+-		truncated |= g_sw[i].truncated;
+-		g_sw[i].nmatch = 0;
+-		g_sw[i].out_bytes = 0;
+-		g_sw[i].truncated = 0;
+-	}
+-}
+-
+-static void search_parallel(const char *root)
+-{
+-	struct bb_walk_ops ops;
+-	unsigned i;
+-
+-	/* g_sw is allocated once in search_main: a plain file argument uses
+-	 * g_sw[0], so it must exist whether or not a walk ever runs */
+-	memset(&ops, 0, sizeof(ops));
+-	ops.dir_ok = par_dir_ok;
+-	ops.file_hit = par_file_hit;
+-	ops.stop = par_stop;
+-	ops.nworkers = g_nw;
+-	ops.follow_links = 0;
+-	bb_walk_parallel(root, &ops, NULL);
+-
+-	qsort(g_res, g_nres, sizeof(g_res[0]), cmp_res);
+-	{
+-		size_t written = 0;
+-		for (i = 0; i < g_nres; i++) {
+-			/* -B is one budget for the whole run: workers each had their own
+-			 * per-file cap, and this is the sum that has to respect it */
+-			if (written > 0 && written + g_res[i].len > max_bytes) {
+-				truncated = 1;
+-				free(g_res[i].buf);
+-				free(g_res[i].path);
+-				continue;
+-			}
+-			fwrite(g_res[i].buf, 1, g_res[i].len, stdout);
+-			written += g_res[i].len;
+-			free(g_res[i].buf);
+-			free(g_res[i].path);
+-		}
+-	}
+-	if (g_nres)
+-		fflush(stdout);
+-	search_merge_counters();
+-	free(g_res);
+-	g_res = NULL;
+-	g_nres = g_capres = 0;
+ }
+ 
+ int search_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+@@ -883,33 +612,10 @@ int search_main(int argc UNUSED_PARAM, char **argv)
+ 	}
+ 	if (!no_ignore)
+ 		gi_ctx = bb_gitignore_new();
+-	if (!g_sw) {
+-		g_nw = bb_walk_worker_count(0);
+-		g_sw = xzalloc(g_nw * sizeof(g_sw[0]));
+-	}
+-	for (; *argv && !truncated; argv++) {
+-		struct stat st;
+-		if (search_par_wanted()
+-		 && stat(*argv, &st) == 0 && S_ISDIR(st.st_mode)) {
+-			search_preload_ignores(*argv);
+-			search_parallel(*argv);
+-		} else {
+-			search_path(*argv, "", NULL);
+-		}
+-	}
++	for (; *argv && !truncated; argv++)
++		search_path(*argv, "", NULL);
+ 	bb_gitignore_free(gi_ctx);
+ 	gi_ctx = NULL;
+-	search_merge_counters();   /* single-file arguments land here */
+-	{
+-		unsigned i;
+-		for (i = 0; i < g_nw; i++) {
+-			free(g_sw[i].obuf);
+-			g_sw[i].obuf = NULL;
+-		}
+-		free(g_sw);
+-		g_sw = NULL;
+-		g_nw = 0;
+-	}
+ 	if (have_re)
+ 		regfree(&re);
+ #ifdef BB_VENDOR_PCRE2
+diff --git a/miscutils/snapshot.c b/miscutils/snapshot.c
+index bdfd9ad..749fd44 100644
+--- a/miscutils/snapshot.c
++++ b/miscutils/snapshot.c
+@@ -28,7 +28,7 @@
+ 
+ #include "libbb.h"
+ #include "json_write.h"
+-#include "gitignore.h"
++#include "fastwalk.h"
+ 
+ static const char snap_longopts[] ALIGN1 =
+ 	"dir\0"    Required_argument "d"
+@@ -68,86 +68,38 @@ static int cmp_ent(const void *a, const void *b)
+ 
+ static void hash_file(const char *full, char *out64)
+ {
+-	sha256_ctx_t ctx;
+-	unsigned char res[32];
+ 	int fd = open_or_warn(full, O_RDONLY | O_NOFOLLOW);
+-	ssize_t r;
+-	char buf[4096];
+-
+ 	if (fd < 0) {
+ 		strcpy(out64, "unreadable");
+ 		return;
+ 	}
+-	sha256_begin(&ctx);
+-	while ((r = safe_read(fd, buf, sizeof(buf))) > 0)
+-		sha256_hash(&ctx, buf, r);
++	bb_sha256_fd_hex(fd, out64);
+ 	close(fd);
+-	sha256_end(&ctx, res);
+-	/* bin2hex() does not terminate: the caller's buffer is uninitialized,
+-	 * and on Linux the stack garbage after the 64 digits made invalid JSON */
+-	*bin2hex(out64, (char *)res, 32) = '\0';
+ }
+ 
+-static void walk(struct entlist *l, struct bb_gitignore *gi, const char *base, const char *rel, int depth)
+-{
+-	DIR *d;
+-	struct dirent *de;
+-	char *dirpath = rel[0] ? xasprintf("%s/%s", base, rel) : xstrdup(base);
+-	unsigned gmark = 0;
++struct snap_wctx {
++	struct entlist *l;
++	int no_ignore;
++};
+ 
+-	if (depth > 32) {
+-		free(dirpath);
+-		return;
+-	}
+-	if (gi) {
+-		gmark = bb_gitignore_mark(gi);
+-		bb_gitignore_load_dir(gi, dirpath, rel);
+-	}
+-	d = opendir(dirpath);
+-	if (!d) {
+-		if (gi)
+-			bb_gitignore_pop(gi, gmark);
+-		free(dirpath);
+-		return;
+-	}
+-	while ((de = readdir(d)) != NULL) {
+-		char *child_rel, *full;
+-		struct stat st;
++static int snap_dir_ok(void *ctx, const struct fw_entry *e)
++{
++	struct snap_wctx *sc = ctx;
++	if (!sc->no_ignore && (strcmp(e->name, ".git") == 0
++	 || strcmp(e->name, ".hg") == 0 || strcmp(e->name, ".svn") == 0))
++		return 0;
++	return 1;
++}
+ 
+-		if (de->d_name[0] == '.'
+-		 && (de->d_name[1] == '\0'
+-		  || (de->d_name[1] == '.' && de->d_name[2] == '\0'))
+-		)
+-			continue;
+-		child_rel = rel[0] ? xasprintf("%s/%s", rel, de->d_name) : xstrdup(de->d_name);
+-		full = xasprintf("%s/%s", base, child_rel);
+-		if (lstat(full, &st) != 0) {
+-			free(full);
+-			free(child_rel);
+-			continue;
+-		}
+-		if (gi && bb_gitignore_match(gi, child_rel, S_ISDIR(st.st_mode))) {
+-			free(full);
+-			free(child_rel);
+-			continue;
+-		}
+-		if (S_ISDIR(st.st_mode)) {
+-			walk(l, gi, base, child_rel, depth + 1);
+-			free(child_rel);
+-		} else if (S_ISREG(st.st_mode)) {
+-			char h[65];
++static void snap_hit(void *ctx, const struct fw_entry *e)
++{
++	struct snap_wctx *sc = ctx;
++	char h[65];
+ 
+-			hash_file(full, h);
+-			add_ent(l, child_rel, h, st.st_size);
+-		} else {
+-			free(child_rel);
+-		}
+-		free(full);
+-	}
+-	closedir(d);
+-	if (gi)
+-		bb_gitignore_pop(gi, gmark);
+-	free(dirpath);
++	if (e->is_dir || e->is_link || e->is_special)
++		return;
++	hash_file(e->path, h);
++	add_ent(sc->l, xstrdup(e->rel), h, e->st ? e->st->st_size : 0);
+ }
+ 
+ /* Read "hash size path" lines produced by a previous run. */
+@@ -289,13 +241,22 @@ int snapshot_main_main(int argc UNUSED_PARAM, char **argv)
+ 		}
+ 	}
+ 	{
+-		struct bb_gitignore *gi = NULL;
+-		if (!no_ignore) {
+-			gi = bb_gitignore_new();
+-			bb_gitignore_add_vcs_defaults(gi);
+-		}
+-		walk(&l, gi, opt_dir ? opt_dir : ".", "", 0);
+-		bb_gitignore_free(gi);
++		static const char *const gi_dot[] = { ".gitignore", NULL };
++		struct snap_wctx sc = { &l, no_ignore };
++		struct fw_opts fo;
++		struct fw_ops fops;
++
++		memset(&fo, 0, sizeof(fo));
++		fo.hidden = 1;
++		fo.max_depth = 33;
++		fo.no_ignore = no_ignore;
++		fo.no_ignore_global = 1;
++		fo.no_ignore_parent = 1;
++		fo.dot_names = gi_dot;
++		memset(&fops, 0, sizeof(fops));
++		fops.dir_ok = snap_dir_ok;
++		fops.hit = snap_hit;
++		bb_fw_walk(opt_dir ? opt_dir : ".", &fo, &fops, &sc);
+ 	}
+ 	qsort(l.v, l.n, sizeof(l.v[0]), cmp_ent);
+ 
+diff --git a/miscutils/sqlite_applet.c b/miscutils/sqlite_applet.c
+index c1d727c..2cce775 100644
+--- a/miscutils/sqlite_applet.c
++++ b/miscutils/sqlite_applet.c
+@@ -40,30 +40,7 @@
+ 
+ enum { FMT_TEXT = 0, FMT_JSON = 1, FMT_NDJSON = 2, FMT_CSV = 3, FMT_LINE = 4 };
+ 
+-static void csv_write_field(const char *s, size_t n)
+-{
+-	size_t i;
+-	int need_q = 0;
+-
+-	for (i = 0; i < n; i++) {
+-		if (s[i] == ',' || s[i] == '"' || s[i] == '\n' || s[i] == '\r') {
+-			need_q = 1;
+-			break;
+-		}
+-	}
+-	if (!need_q) {
+-		fwrite(s, 1, n, stdout);
+-		return;
+-	}
+-	putchar('"');
+-	for (i = 0; i < n; i++) {
+-		if (s[i] == '"')
+-			fputs("\"\"", stdout);
+-		else
+-			putchar(s[i]);
+-	}
+-	putchar('"');
+-}
++#define csv_write_field(s, n) bb_csv_write_field_n(stdout, (s), (n), ',')
+ 
+ static size_t emit_json_cell(sqlite3_stmt *st, int col)
+ {
+@@ -144,57 +121,32 @@ static char *sql_ident(const char *s)
+ 	return out;
+ }
+ 
+-static int parse_csv_row(const char *s, size_t len, size_t *pos, char delim,
+-		char ***cols_out, unsigned *ncols_out)
++static sqlite3_stmt *create_and_prepare_insert(sqlite3 *db, const char *qtbl,
++		char **cols, unsigned ncols)
+ {
+-	size_t i = *pos;
+-	char **cols = NULL;
+-	unsigned nc = 0;
+-
+-	if (i >= len) return 0;
+-	for (;;) {
+-		char *field = NULL;
+-		size_t fl = 0, fcap = 32;
+-		field = xmalloc(fcap);
+-		if (i < len && s[i] == '"') {
+-			i++;
+-			while (i < len) {
+-				if (s[i] == '"') {
+-					if (i + 1 < len && s[i + 1] == '"') {
+-						if (fl + 2 >= fcap) { fcap *= 2; field = xrealloc(field, fcap); }
+-						field[fl++] = '"';
+-						i += 2;
+-					} else {
+-						i++;
+-						break;
+-					}
+-				} else {
+-					if (fl + 2 >= fcap) { fcap *= 2; field = xrealloc(field, fcap); }
+-					field[fl++] = s[i++];
+-				}
+-			}
+-			while (i < len && s[i] != delim && s[i] != '\n' && s[i] != '\r') i++;
+-		} else {
+-			while (i < len && s[i] != delim && s[i] != '\n' && s[i] != '\r') {
+-				if (fl + 2 >= fcap) { fcap *= 2; field = xrealloc(field, fcap); }
+-				field[fl++] = s[i++];
+-			}
+-		}
+-		field[fl] = '\0';
+-		cols = xrealloc_vector(cols, 4, nc);
+-		cols[nc++] = field;
+-		if (i < len && s[i] == delim) {
+-			i++;
+-			continue;
+-		}
+-		if (i < len && s[i] == '\r') i++;
+-		if (i < len && s[i] == '\n') i++;
+-		break;
++	char *ddl = xasprintf("CREATE TABLE %s (", qtbl);
++	char *ins = xasprintf("INSERT INTO %s VALUES (", qtbl);
++	sqlite3_stmt *st = NULL;
++	unsigned i;
++
++	for (i = 0; i < ncols; i++) {
++		char *qk = sql_ident(cols[i][0] ? cols[i] : "col");
++		char *nd = xasprintf("%s%s%s", ddl, i ? "," : "", qk);
++		char *ni = xasprintf("%s%s?", ins, i ? "," : "");
++		free(qk); free(ddl); free(ins);
++		ddl = nd; ins = ni;
+ 	}
+-	*pos = i;
+-	*cols_out = cols;
+-	*ncols_out = nc;
+-	return 1;
++	{
++		char *nd = xasprintf("%s);", ddl);
++		char *ni = xasprintf("%s);", ins);
++		free(ddl); free(ins);
++		ddl = nd; ins = ni;
++	}
++	sqlite3_exec(db, "BEGIN;", NULL, NULL, NULL);
++	sqlite3_exec(db, ddl, NULL, NULL, NULL);
++	sqlite3_prepare_v2(db, ins, -1, &st, NULL);
++	free(ddl); free(ins);
++	return st;
+ }
+ 
+ static int import_file_into_db(sqlite3 *db, const char *spec)
+@@ -295,25 +247,8 @@ static int import_file_into_db(sqlite3 *db, const char *spec)
+ 			}
+ 		}
+ 		if (nkeys > 0) {
+-			char *ddl = xasprintf("CREATE TABLE %s (", qtbl);
+-			char *ins = xasprintf("INSERT INTO %s VALUES (", qtbl);
+-			sqlite3_stmt *st = NULL;
+-			for (ki = 0; ki < nkeys; ki++) {
+-				char *qk = sql_ident(keys[ki]);
+-				char *nd = xasprintf("%s%s%s", ddl, ki ? "," : "", qk);
+-				char *ni = xasprintf("%s%s?", ins, ki ? "," : "");
+-				free(qk); free(ddl); free(ins);
+-				ddl = nd; ins = ni;
+-			}
+-			{
+-				char *nd = xasprintf("%s);", ddl);
+-				char *ni = xasprintf("%s);", ins);
+-				free(ddl); free(ins);
+-				ddl = nd; ins = ni;
+-			}
+-			sqlite3_exec(db, "BEGIN;", NULL, NULL, NULL);
+-			sqlite3_exec(db, ddl, NULL, NULL, NULL);
+-			if (sqlite3_prepare_v2(db, ins, -1, &st, NULL) == SQLITE_OK) {
++			sqlite3_stmt *st = create_and_prepare_insert(db, qtbl, keys, nkeys);
++			if (st) {
+ 				for (oi = 0; oi < nobjs; oi++) {
+ 					sqlite3_reset(st);
+ 					for (ki = 0; ki < nkeys; ki++) {
+@@ -339,7 +274,6 @@ static int import_file_into_db(sqlite3 *db, const char *spec)
+ 				sqlite3_finalize(st);
+ 			}
+ 			sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
+-			free(ddl); free(ins);
+ 		}
+ 		for (ki = 0; ki < nkeys; ki++) free(keys[ki]);
+ 		free(keys);
+@@ -351,29 +285,12 @@ static int import_file_into_db(sqlite3 *db, const char *spec)
+ 		size_t pos = 0;
+ 		char **hdr = NULL;
+ 		unsigned nh = 0, ci;
+-		if (parse_csv_row(data, len, &pos, delim, &hdr, &nh) && nh > 0) {
+-			char *ddl = xasprintf("CREATE TABLE %s (", qtbl);
+-			char *ins = xasprintf("INSERT INTO %s VALUES (", qtbl);
+-			sqlite3_stmt *st = NULL;
+-			for (ci = 0; ci < nh; ci++) {
+-				char *qk = sql_ident(hdr[ci][0] ? hdr[ci] : "col");
+-				char *nd = xasprintf("%s%s%s", ddl, ci ? "," : "", qk);
+-				char *ni = xasprintf("%s%s?", ins, ci ? "," : "");
+-				free(qk); free(ddl); free(ins);
+-				ddl = nd; ins = ni;
+-			}
+-			{
+-				char *nd = xasprintf("%s);", ddl);
+-				char *ni = xasprintf("%s);", ins);
+-				free(ddl); free(ins);
+-				ddl = nd; ins = ni;
+-			}
+-			sqlite3_exec(db, "BEGIN;", NULL, NULL, NULL);
+-			sqlite3_exec(db, ddl, NULL, NULL, NULL);
+-			if (sqlite3_prepare_v2(db, ins, -1, &st, NULL) == SQLITE_OK) {
++		if (bb_csv_parse_row(data, len, &pos, delim, 1, &hdr, &nh) > 0 && nh > 0) {
++			sqlite3_stmt *st = create_and_prepare_insert(db, qtbl, hdr, nh);
++			if (st) {
+ 				char **row = NULL;
+ 				unsigned nr = 0;
+-				while (parse_csv_row(data, len, &pos, delim, &row, &nr)) {
++				while (bb_csv_parse_row(data, len, &pos, delim, 1, &row, &nr) > 0) {
+ 					sqlite3_reset(st);
+ 					for (ci = 0; ci < nh; ci++) {
+ 						const char *val = (ci < nr) ? row[ci] : "";
+@@ -397,7 +314,6 @@ static int import_file_into_db(sqlite3 *db, const char *spec)
+ 				sqlite3_finalize(st);
+ 			}
+ 			sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
+-			free(ddl); free(ins);
+ 			for (ci = 0; ci < nh; ci++) free(hdr[ci]);
+ 			free(hdr);
+ 		}
+diff --git a/miscutils/yq_applet.c b/miscutils/yq_applet.c
+index 0429bb0..d70ce4d 100644
+--- a/miscutils/yq_applet.c
++++ b/miscutils/yq_applet.c
+@@ -254,39 +254,29 @@ static int parse_toml_docs(const char *buf, size_t len, jv *docs_out)
+ static int parse_delim_docs(const char *buf, size_t len, char sep, jv *docs_out)
+ {
+ 	jv rows = jv_array();
+-	char *hdr[64];
+-	int nhdr = 0;
++	char **hdr = NULL;
++	unsigned nhdr = 0;
+ 	size_t pos = 0;
+ 	while (pos < len) {
+-		const char *nl = memchr(buf + pos, '\n', len - pos);
+-		size_t ll = nl ? (size_t)(nl - (buf + pos)) : (len - pos);
+-		if (ll > 0 && buf[pos + ll - 1] == '\r') ll--;
+-		const char *line = buf + pos;
+-		pos = nl ? (size_t)(nl - buf) + 1 : len;
+-		if (ll == 0) continue;
+-		char *fs[64];
+-		int nf = 0;
+-		size_t i = 0;
+-		while (i <= ll && nf < 64) {
+-			const char *c = memchr(line + i, sep, ll - i);
+-			size_t fl = c ? (size_t)(c - (line + i)) : (ll - i);
+-			fs[nf++] = xstrndup(line + i, fl);
+-			if (!c) break;
+-			i += fl + 1;
+-		}
+-		if (nhdr == 0) {
+-			for (int k = 0; k < nf; k++) hdr[k] = fs[k];
+-			nhdr = nf;
++		char **fs = NULL;
++		unsigned nf = 0;
++		if (bb_csv_parse_row(buf, len, &pos, sep, 0, &fs, &nf) <= 0) break;
++		if (nf == 1 && fs[0][0] == '\0') { free(fs[0]); free(fs); continue; }
++		if (!hdr) {
++			hdr = fs; nhdr = nf;
+ 		} else {
+ 			jv obj = jv_object();
+-			for (int k = 0; k < nf && k < nhdr; k++) {
+-				obj = jv_object_set(obj, jv_string(hdr[k]), scalar_str_to_jv(fs[k], strlen(fs[k]), 0));
++			for (unsigned k = 0; k < nf; k++) {
++				if (k < nhdr)
++					obj = jv_object_set(obj, jv_string(hdr[k]), scalar_str_to_jv(fs[k], strlen(fs[k]), 0));
+ 				free(fs[k]);
+ 			}
++			free(fs);
+ 			rows = jv_array_append(rows, obj);
+ 		}
+ 	}
+-	for (int k = 0; k < nhdr; k++) free(hdr[k]);
++	for (unsigned k = 0; k < nhdr; k++) free(hdr[k]);
++	free(hdr);
+ 	*docs_out = jv_array_append(jv_array(), rows);
+ 	return 0;
+ }
+diff --git a/networking/catch.c b/networking/catch.c
+index c12f890..c401ae9 100644
+--- a/networking/catch.c
++++ b/networking/catch.c
+@@ -69,6 +69,7 @@
+ //usage:     "\n	-v		Verbose (connections and handshake details)"
+ 
+ #include "libbb.h"
++#include "json_write.h"
+ #include "bb_tls.h"
+ #include "revterm.h"
+ #include "natmap.h"
+@@ -78,10 +79,6 @@
+ #include <termios.h>
+ #include <fnmatch.h>
+ #include <arpa/inet.h>
+-#ifndef _WIN32
+-# include <ifaddrs.h>
+-# include <net/if.h>
+-#endif
+ 
+ static struct termios catch_oldt;
+ static int catch_raw_active;
+@@ -107,135 +104,9 @@ static void catch_sig_restore(int sig)
+ 	_exit(128 + sig);
+ }
+ 
+-/* Generate a 192-bit (32-char URL-safe base64) CSPRNG ephemeral passphrase. */
+-static char *catch_gen_key(void)
+-{
+-	static const char b64u[64] =
+-		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+-	unsigned char raw[24];
+-	char *out = xmalloc(33);
+-	unsigned i, o = 0;
+-
+-	if (bb_tls_global_init() != 0 || psa_generate_random(raw, sizeof(raw)) != PSA_SUCCESS)
+-		bb_simple_error_msg_and_die("CSPRNG failed generating passphrase");
+-	for (i = 0; i < sizeof(raw); i += 3) {
+-		unsigned v = ((unsigned)raw[i] << 16) | ((unsigned)raw[i + 1] << 8) | raw[i + 2];
+-		out[o++] = b64u[(v >> 18) & 63];
+-		out[o++] = b64u[(v >> 12) & 63];
+-		out[o++] = b64u[(v >> 6) & 63];
+-		out[o++] = b64u[v & 63];
+-	}
+-	out[o] = '\0';
+-	mbedtls_platform_zeroize(raw, sizeof(raw));
+-	return out;
+-}
+-
+-/* Detect the best reachable host/IP to advertise in the printed dial command.
+- * Sends zero packets: uses a UDP route-table connect() probe, then getifaddrs(). */
+-static void catch_detect_host(const char *adv_host, const char *bindaddr,
+-		char *out, size_t outsz)
+-{
+-	if (adv_host && adv_host[0]) {
+-		snprintf(out, outsz, "%s", adv_host);
+-		return;
+-	}
+-	if (bindaddr && bindaddr[0]
+-	 && strcmp(bindaddr, "0.0.0.0") != 0
+-	 && strcmp(bindaddr, "::") != 0
+-	 && strcmp(bindaddr, "*") != 0) {
+-		snprintf(out, outsz, "%s", bindaddr);
+-		return;
+-	}
+-	/* Primary: ask the OS routing table for our default-route IPv4 address */
+-	{
+-		int s = socket(AF_INET, SOCK_DGRAM, 0);
+-		if (s >= 0) {
+-			struct sockaddr_in dst, src;
+-			socklen_t sl = sizeof(src);
+-			memset(&dst, 0, sizeof(dst));
+-			dst.sin_family = AF_INET;
+-			dst.sin_port = htons(53);
+-			inet_pton(AF_INET, "192.0.2.1", &dst.sin_addr);
+-			if (connect(s, (struct sockaddr *)&dst, sizeof(dst)) == 0
+-			 && getsockname(s, (struct sockaddr *)&src, &sl) == 0) {
+-				char ip[INET_ADDRSTRLEN] = "";
+-				if (inet_ntop(AF_INET, &src.sin_addr, ip, sizeof(ip))
+-				 && strcmp(ip, "0.0.0.0") != 0
+-				 && strncmp(ip, "127.", 4) != 0) {
+-					close(s);
+-					snprintf(out, outsz, "%s", ip);
+-					return;
+-				}
+-			}
+-			close(s);
+-		}
+-	}
+-#ifndef _WIN32
+-	/* Fallback: first UP non-loopback non-link-local interface IP */
+-	{
+-		struct ifaddrs *ifa = NULL, *cur;
+-		char v6[INET6_ADDRSTRLEN] = "";
+-		if (getifaddrs(&ifa) == 0 && ifa) {
+-			for (cur = ifa; cur; cur = cur->ifa_next) {
+-				if (!cur->ifa_addr || !(cur->ifa_flags & IFF_UP)
+-				 || (cur->ifa_flags & IFF_LOOPBACK))
+-					continue;
+-				if (cur->ifa_addr->sa_family == AF_INET) {
+-					const struct sockaddr_in *sin = (const struct sockaddr_in *)cur->ifa_addr;
+-					char ip[INET_ADDRSTRLEN] = "";
+-					if (inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip))
+-					 && strncmp(ip, "127.", 4) != 0
+-					 && strncmp(ip, "169.254.", 8) != 0) {
+-						snprintf(out, outsz, "%s", ip);
+-						freeifaddrs(ifa);
+-						return;
+-					}
+-				} else if (cur->ifa_addr->sa_family == AF_INET6 && !v6[0]) {
+-					const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)cur->ifa_addr;
+-					if (!IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)
+-					 && !IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr)) {
+-						inet_ntop(AF_INET6, &sin6->sin6_addr, v6, sizeof(v6));
+-					}
+-				}
+-			}
+-			freeifaddrs(ifa);
+-		}
+-		if (v6[0]) {
+-			snprintf(out, outsz, "%s", v6);
+-			return;
+-		}
+-	}
+-#endif
+-	snprintf(out, outsz, "127.0.0.1");
+-}
+-
+-/* Write a shell-safe token to fp: bare if strictly safe ASCII, else single-quoted. */
+-static void catch_fprint_sh(FILE *fp, const char *s)
+-{
+-	const unsigned char *p;
+-	int safe = (s[0] != '\0');
+-
+-	for (p = (const unsigned char *)s; *p; p++) {
+-		unsigned char c = *p;
+-		if (!(isalnum(c) || c == '_' || c == '-' || c == '.' || c == '/'
+-		      || c == ':' || c == '@' || c == '+' || c == '=' || c == ',')) {
+-			safe = 0;
+-			break;
+-		}
+-	}
+-	if (safe) {
+-		fputs(s, fp);
+-		return;
+-	}
+-	fputc('\'', fp);
+-	for (p = (const unsigned char *)s; *p; p++) {
+-		if (*p == '\'')
+-			fputs("'\\''", fp);
+-		else if (*p >= 0x20 && *p < 0x7f)
+-			fputc(*p, fp);
+-	}
+-	fputc('\'', fp);
+-}
++#define catch_gen_key() bb_tls_gen_b64u_key()
++#define catch_detect_host(a, b, o, sz) bb_detect_advertise_host((a), (b), (o), (sz))
++#define catch_fprint_sh(fp, s) bb_fprint_sh((fp), (s))
+ 
+ static void catch_print_dial_hint(const char *bindaddr, const char *adv_host,
+ 		int listen_port, int adv_port,
+diff --git a/networking/fetch.c b/networking/fetch.c
+index ac45a90..410d6e3 100644
+--- a/networking/fetch.c
++++ b/networking/fetch.c
+@@ -565,81 +565,9 @@ static int fp_ensure_local_parent(const char *path)
+ 	return fp_mkdir_p_local(tmp);
+ }
+ 
+-static char *fp_gen_key(void)
+-{
+-	static const char b64u[64] =
+-		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+-	unsigned char raw[24];
+-	char *out = xmalloc(33);
+-	unsigned i, o = 0;
+-
+-	if (bb_tls_global_init() != 0 || psa_generate_random(raw, sizeof(raw)) != PSA_SUCCESS)
+-		bb_simple_error_msg_and_die("CSPRNG failed generating passphrase");
+-	for (i = 0; i < sizeof(raw); i += 3) {
+-		unsigned v = ((unsigned)raw[i] << 16) | ((unsigned)raw[i + 1] << 8) | raw[i + 2];
+-		out[o++] = b64u[(v >> 18) & 63];
+-		out[o++] = b64u[(v >> 12) & 63];
+-		out[o++] = b64u[(v >> 6) & 63];
+-		out[o++] = b64u[v & 63];
+-	}
+-	out[o] = '\0';
+-	mbedtls_platform_zeroize(raw, sizeof(raw));
+-	return out;
+-}
+-
+-static void fp_detect_host(const char *adv_host, const char *bindaddr, char *out, size_t outsz)
+-{
+-	if (adv_host && adv_host[0]) { snprintf(out, outsz, "%s", adv_host); return; }
+-	if (bindaddr && bindaddr[0] && strcmp(bindaddr, "0.0.0.0") != 0
+-	 && strcmp(bindaddr, "::") != 0 && strcmp(bindaddr, "*") != 0) {
+-		snprintf(out, outsz, "%s", bindaddr);
+-		return;
+-	}
+-	{
+-		int s = socket(AF_INET, SOCK_DGRAM, 0);
+-		if (s >= 0) {
+-			struct sockaddr_in dst, src;
+-			socklen_t sl = sizeof(src);
+-			memset(&dst, 0, sizeof(dst));
+-			dst.sin_family = AF_INET;
+-			dst.sin_port = htons(53);
+-			inet_pton(AF_INET, "192.0.2.1", &dst.sin_addr);
+-			if (connect(s, (struct sockaddr *)&dst, sizeof(dst)) == 0
+-			 && getsockname(s, (struct sockaddr *)&src, &sl) == 0) {
+-				char ip[INET_ADDRSTRLEN] = "";
+-				if (inet_ntop(AF_INET, &src.sin_addr, ip, sizeof(ip))
+-				 && strcmp(ip, "0.0.0.0") != 0 && strncmp(ip, "127.", 4) != 0) {
+-					close(s);
+-					snprintf(out, outsz, "%s", ip);
+-					return;
+-				}
+-			}
+-			close(s);
+-		}
+-	}
+-	snprintf(out, outsz, "127.0.0.1");
+-}
+-
+-static void fp_fprint_sh(FILE *fp, const char *s)
+-{
+-	const unsigned char *p;
+-	int safe = (s[0] != '\0');
+-
+-	for (p = (const unsigned char *)s; *p; p++) {
+-		unsigned char c = *p;
+-		if (!(isalnum(c) || c == '_' || c == '-' || c == '.' || c == '/'
+-		      || c == ':' || c == '@' || c == '+' || c == '=' || c == ',')) {
+-			safe = 0; break;
+-		}
+-	}
+-	if (safe) { fputs(s, fp); return; }
+-	fputc('\'', fp);
+-	for (p = (const unsigned char *)s; *p; p++) {
+-		if (*p == '\'') fputs("'\\''", fp);
+-		else if (*p >= 0x20 && *p < 0x7f) fputc(*p, fp);
+-	}
+-	fputc('\'', fp);
+-}
++#define fp_gen_key() bb_tls_gen_b64u_key()
++#define fp_detect_host(a, b, o, sz) bb_detect_advertise_host((a), (b), (o), (sz))
++#define fp_fprint_sh(fp, s) bb_fprint_sh((fp), (s))
+ 
+ /* ---------------- Token-Bucket Rate Limiter ---------------- */
+ 
+@@ -3854,6 +3782,36 @@ static void fp_batch_add_job(struct fp_cli_ctx *c, size_t file_idx, unsigned bid
+ 	c->batch_jobs[idx].retries = 0;
+ }
+ 
++static void fp_enqueue_missing_blocks(struct fp_cli_ctx *c, size_t fi,
++		struct fp_file_task *ft, unsigned nb)
++{
++	unsigned b;
++	for (b = 0; b < nb; b++) {
++		unsigned long long off = (unsigned long long)b * c->block_size;
++		unsigned blen = (ft->size - off > c->block_size) ? c->block_size : (unsigned)(ft->size - off);
++		if (fp_bit_get(ft->bitmap, b)) {
++			c->skipped_bytes += blen;
++			c->blocks_skipped++;
++		} else {
++			ft->blocks_left++;
++			fp_batch_add_job(c, fi, b, off, blen);
++		}
++	}
++}
++
++static void fp_flush_copyb_run(struct fp_chan *ctrl, struct fp_cli_ctx *c,
++		struct fp_file_task *ft, unsigned run_start, unsigned *run_cnt,
++		unsigned long long run_off, unsigned long long *run_len)
++{
++	if (*run_cnt == 0) return;
++	if (fp_rpc_copyb(ctrl, c, 0, ft->remote_enc, run_off, (unsigned)*run_len) == 0) {
++		unsigned m;
++		for (m = 0; m < *run_cnt; m++) fp_bit_set(ft->bitmap, run_start + m);
++	}
++	*run_cnt = 0;
++	*run_len = 0;
++}
++
+ /* Prepare a single file task for GET (including WAL bitmap, sidecar, or HASHB delta sync). */
+ static void fp_prep_get_task(struct fp_cli_ctx *c, struct fp_chan *ctrl,
+ 		size_t fi, const unsigned char *db_bm, size_t db_bmlen, int delta_hint)
+@@ -4008,17 +3966,7 @@ static void fp_prep_get_task(struct fp_cli_ctx *c, struct fp_chan *ctrl,
+ #endif
+ 	}
+ 
+-	for (b = 0; b < nb; b++) {
+-		unsigned long long off = (unsigned long long)b * c->block_size;
+-		unsigned blen = (ft->size - off > c->block_size) ? c->block_size : (unsigned)(ft->size - off);
+-		if (fp_bit_get(ft->bitmap, b)) {
+-			c->skipped_bytes += blen;
+-			c->blocks_skipped++;
+-		} else {
+-			ft->blocks_left++;
+-			fp_batch_add_job(c, fi, b, off, blen);
+-		}
+-	}
++	fp_enqueue_missing_blocks(c, fi, ft, nb);
+ 	if (ft->blocks_left == 0) {
+ 		if (fp_cli_finish_get_file(c, ft) != 0)
+ 			bb_error_msg_and_die("%s", c->errbuf);
+@@ -4122,48 +4070,24 @@ static void fp_prep_put_task(struct fp_cli_ctx *c, struct fp_chan *ctrl,
+ 						fp_bit_set(ft->bitmap, bi);
+ 					} else {
+ 						/* Coalesce contiguous matching blocks into one ranged COPYB (<= 64 MiB)! */
+-						if (run_cnt > 0 && (run_len + blen > FP_MAX_BLOCK || off != run_off + run_len)) {
+-							if (fp_rpc_copyb(ctrl, c, 0, ft->remote_enc, run_off, (unsigned)run_len) == 0) {
+-								unsigned m;
+-								for (m = 0; m < run_cnt; m++) fp_bit_set(ft->bitmap, run_start + m);
+-							}
+-							run_cnt = 0; run_len = 0;
+-						}
++						if (run_cnt > 0 && (run_len + blen > FP_MAX_BLOCK || off != run_off + run_len))
++							fp_flush_copyb_run(ctrl, c, ft, run_start, &run_cnt, run_off, &run_len);
+ 						if (run_cnt == 0) { run_start = bi; run_off = off; run_len = 0; }
+ 						run_len += blen;
+ 						run_cnt++;
+ 					}
+ 				} else if (run_cnt > 0) {
+-					if (fp_rpc_copyb(ctrl, c, 0, ft->remote_enc, run_off, (unsigned)run_len) == 0) {
+-						unsigned m;
+-						for (m = 0; m < run_cnt; m++) fp_bit_set(ft->bitmap, run_start + m);
+-					}
+-					run_cnt = 0; run_len = 0;
++					fp_flush_copyb_run(ctrl, c, ft, run_start, &run_cnt, run_off, &run_len);
+ 				}
+ 			}
+ 			b += got;
+ 		}
+-		if (run_cnt > 0) {
+-			if (fp_rpc_copyb(ctrl, c, 0, ft->remote_enc, run_off, (unsigned)run_len) == 0) {
+-				unsigned m;
+-				for (m = 0; m < run_cnt; m++) fp_bit_set(ft->bitmap, run_start + m);
+-			}
+-		}
++		fp_flush_copyb_run(ctrl, c, ft, run_start, &run_cnt, run_off, &run_len);
+ 		free(rhashes);
+ 		free(chkbuf);
+ 	}
+ 
+-	for (b = 0; b < nb; b++) {
+-		unsigned long long off = (unsigned long long)b * c->block_size;
+-		unsigned blen = (ft->size - off > c->block_size) ? c->block_size : (unsigned)(ft->size - off);
+-		if (fp_bit_get(ft->bitmap, b)) {
+-			c->skipped_bytes += blen;
+-			c->blocks_skipped++;
+-		} else {
+-			ft->blocks_left++;
+-			fp_batch_add_job(c, fi, b, off, blen);
+-		}
+-	}
++	fp_enqueue_missing_blocks(c, fi, ft, nb);
+ 	if (ft->blocks_left == 0) {
+ 		close(ft->fd); ft->fd = -1;
+ 		if (fp_rpc_commit(ctrl, c, 0, ft->remote_enc, ft->size, ft->mode, ft->mtime) != 0) {
+diff --git a/networking/revterm.h b/networking/revterm.h
+index 6e1620c..6d3fb16 100644
+--- a/networking/revterm.h
++++ b/networking/revterm.h
+@@ -541,34 +541,7 @@ static int rt_connect(const char *host, int port, const char *proxy, int timeout
+  * the FreeBSD port carries its own resolution, and this header must not
+  * grow platform tokens that belong to the port's own patches (the
+  * dial/catch regen script leak-checks for them). */
+-static char *rt_self_exe(void)
+-{
+-#if defined(__APPLE__)
+-	uint32_t size = 0;
+-	char *buf;
+-
+-	_NSGetExecutablePath(NULL, &size);
+-	buf = xmalloc(size + 1);
+-	if (_NSGetExecutablePath(buf, &size) == 0 && buf[0]) {
+-		char *real = realpath(buf, NULL);
+-
+-		if (real) {
+-			free(buf);
+-			return real;
+-		}
+-		return buf;
+-	}
+-	free(buf);
+-	return NULL;
+-#else
+-	/* Linux and procfs-mounted FreeBSD (the fallback the port documents) */
+-	char *p = realpath("/proc/self/exe", NULL);
+-
+-	if (!p)
+-		p = realpath("/proc/curproc/file", NULL);
+-	return p;
+-#endif
+-}
++#define rt_self_exe() bb_self_exe()
+ 
+ /* Read a passphrase from a file (first line, trailing newline stripped). */
+ static char *rt_read_key_file(const char *path)
+diff --git a/networking/ssh.c b/networking/ssh.c
+index 16723e7..ba2c7a2 100644
+--- a/networking/ssh.c
++++ b/networking/ssh.c
+@@ -2073,15 +2073,68 @@ static void note_first_name(char *dst, unsigned dstsz, const unsigned char *s, u
+ 	dst[i] = '\0';
+ }
+ 
+-static void process_server_kexinit(unsigned char *m, unsigned len, int pre_kex_pkts)
++/* Algorithm negotiation helper:
++ * - Server (is_srv=1): RFC 4253 7.1 walks the CLIENT's list and picks the first
++ *   name we support.
++ * - Client (is_srv=0): walks OUR preference list (filtered by optional pin) and
++ *   picks the first name the server also offers. */
++static int kex_pick_alg(int is_srv, const unsigned char *s, unsigned n,
++	const char *const *want, const int *ids, const char *pin, int alias0, int *out)
++{
++	unsigned wi;
++
++	if (is_srv) {
++		unsigned i = 0;
++		while (i < n) {
++			unsigned j = i;
++			while (j < n && s[j] != ',') j++;
++			for (wi = 0; want[wi]; wi++) {
++				size_t wl = strlen(want[wi]);
++				if (j - i == wl && memcmp(s + i, want[wi], wl) == 0) {
++					*out = ids[wi];
++					return 1;
++				}
++				if (alias0 && wi == 0) {
++					const char *al = KEX_ALG "@libssh.org";
++					if (j - i == strlen(al) && memcmp(s + i, al, strlen(al)) == 0) {
++						*out = ids[wi];
++						return 1;
++					}
++				}
++			}
++			i = j + 1;
++		}
++		return 0;
++	}
++	for (wi = 0; want[wi]; wi++) {
++		if (pin && !strstr(pin, want[wi]))
++			continue;
++		if (namelist_has(s, n, want[wi])
++		 || (alias0 && wi == 0 && namelist_has(s, n, KEX_ALG "@libssh.org"))) {
++			*out = ids[wi];
++			return 1;
++		}
++	}
++	return 0;
++}
++
++static void ssh_negotiate_kexinit(int is_srv, int srv_id_type, smallint *srv_ext_out,
++	mbedtls_md_type_t *rsa_md_out, unsigned char *m, unsigned len, int pre_kex_pkts)
+ {
+ 	struct rb b = { m, len, 0 };
+ 	const unsigned char *s;
++	const char *peer = is_srv ? "client" : "server";
+ 	unsigned n, k;
+ 
+-	free(kex_i_s);
+-	kex_i_s = xmemdup(m, len);
+-	kex_i_s_len = len;
++	if (is_srv) {
++		free(kex_i_c);
++		kex_i_c = xmemdup(m, len);
++		kex_i_c_len = len;
++	} else {
++		free(kex_i_s);
++		kex_i_s = xmemdup(m, len);
++		kex_i_s_len = len;
++	}
+ 	rb_u8(&b);
+ 	if (b.len - b.off < 16)
+ 		die("truncated KEXINIT");
+@@ -2091,187 +2144,122 @@ static void process_server_kexinit(unsigned char *m, unsigned len, int pre_kex_p
+ 	for (k = 0; k < 10; k++) {
+ 		s = rb_str(&b, &n);
+ 		if (k == 0) {
+-			/* kex: prefer curve25519 (RFC name or @libssh.org alias),
+-			 * then the NIST curves smallest-first. KexAlgorithms pins: only
+-			 * an algorithm in the pin is acceptable, so a stripping middlebox
+-			 * cannot force a fallback off curve25519. */
+-			if (kex_pin) {
+-				static const char *const kc[] =
+-					{ KEX_ALG, KEX_NISTP, KEX_P384N, KEX_P521N, KEX_DH16N, KEX_DH14N, NULL };
+-				static const int kv[] =
+-					{ KEX_C25519, KEX_P256, KEX_P384, KEX_P521, KEX_DH16, KEX_DH14 };
+-				int ki, hit = 0;
+-
+-				for (ki = 0; kc[ki] && !hit; ki++) {
+-					if (strstr(kex_pin, kc[ki])
+-					 && (namelist_has(s, n, kc[ki])
+-					     || (ki == 0 && namelist_has(s, n, KEX_ALG "@libssh.org")))) {
+-						set_kex(kv[ki]);
+-						hit = 1;
+-					}
+-				}
+-				if (!hit)
+-					die("server offers no key exchange we both support "
+-					"(pin: %s)", kex_pin);
+-			} else if (namelist_has(s, n, KEX_ALG)
+-			 || namelist_has(s, n, KEX_ALG "@libssh.org"))
+-				set_kex(KEX_C25519);
+-			else if (namelist_has(s, n, KEX_NISTP))
+-				set_kex(KEX_P256);
+-			else if (namelist_has(s, n, KEX_P384N))
+-				set_kex(KEX_P384);
+-			else if (namelist_has(s, n, KEX_P521N))
+-				set_kex(KEX_P521);
+-			else if (namelist_has(s, n, KEX_DH16N))
+-				set_kex(KEX_DH16);
+-			else if (namelist_has(s, n, KEX_DH14N))
+-				set_kex(KEX_DH14);
+-			else
+-				die("server offers no kex we support");
++			static const char *const kc[] =
++				{ KEX_ALG, KEX_NISTP, KEX_P384N, KEX_P521N, KEX_DH16N, KEX_DH14N, NULL };
++			static const int kv[] =
++				{ KEX_C25519, KEX_P256, KEX_P384, KEX_P521, KEX_DH16, KEX_DH14 };
++
+ 			note_first_name(first_kex, sizeof(first_kex), s, n);
+-			if (namelist_has(s, n, "kex-strict-s-v00@openssh.com"))
++			if (!kex_pick_alg(is_srv, s, n, kc, kv, is_srv ? NULL : kex_pin, 1, &kex_id))
++				die("%s offers no key exchange we%s support", peer,
++					(!is_srv && kex_pin) ? " both" : "");
++			set_kex(kex_id);
++			if (namelist_has(s, n, is_srv ? "kex-strict-c-v00@openssh.com" : "kex-strict-s-v00@openssh.com"))
+ 				strict_kex = 1;
++			if (is_srv && srv_ext_out)
++				*srv_ext_out = namelist_has(s, n, "ext-info-c");
+ 		} else if (k == 1) {
+ 			note_first_name(first_hk, sizeof(first_hk), s, n);
+-			/* host key: prefer ed25519, fall back to ECDSA P-256 -- unless the
+-			 * user pinned the set with HostKeyAlgorithms, in which case only
+-			 * an algorithm in the pin is acceptable and an unsatisfiable pin
+-			 * is fatal rather than a silent fallback to a weaker key. */
+-			if (hk_pin) {
++			if (is_srv) {
++				if (srv_id_type == 1) {
++					if (!namelist_has(s, n, HK_ED))
++						die("client offers no host key algorithm we can sign with");
++					hk_alg = HK_ED;
++				} else if (srv_id_type == 2) {
++					if (namelist_has(s, n, HK_RSA512)) {
++						hk_alg = HK_RSA512;
++						*rsa_md_out = MBEDTLS_MD_SHA512;
++					} else if (namelist_has(s, n, HK_RSA256)) {
++						hk_alg = HK_RSA256;
++						*rsa_md_out = MBEDTLS_MD_SHA256;
++					} else
++						die("client offers no host key algorithm we can sign with");
++				} else {
++					if (!namelist_has(s, n, HK_ALG))
++						die("client offers no host key algorithm we can sign with");
++					hk_alg = HK_ALG;
++				}
++			} else {
+ 				static const char *const order[] =
+ 					{ HK_ED, HK_ALG, HK_RSA512, HK_RSA256, NULL };
+-				int oi, hit = 0;
++				static const int hv[] = { 0, 1, 2, 3 };
++				int hi = -1;
+ 
+-				for (oi = 0; order[oi] && !hit; oi++) {
+-					if (namelist_has(s, n, order[oi])
+-					 && strstr(hk_pin, order[oi])) {
+-						hk_alg = order[oi];
+-						hit = 1;
+-					}
+-				}
+-				if (!hit)
+-					die("server offers no host key algorithm we both support "
+-					"(pin: %s)", hk_pin);
+-			} else if (namelist_has(s, n, HK_ED))
+-				hk_alg = HK_ED;
+-			else if (namelist_has(s, n, HK_ALG))
+-				hk_alg = HK_ALG;
+-			else if (namelist_has(s, n, HK_RSA512))
+-				hk_alg = HK_RSA512;
+-			else if (namelist_has(s, n, HK_RSA256))
+-				hk_alg = HK_RSA256;
+-			else
+-				die("server offers no host key we support");
+-		} else if (k == 2) {
+-			/* client->server cipher: prefer the hardware-fast AEAD
+-			 * (gcm where AES is accelerated, else chacha), then the
+-			 * other AEAD, then AES-CTR. Ciphers pins: only a cipher in
+-			 * the pin is negotiated -- a user can require AEAD only. */
+-			{
+-				const char *const cc[] =
+-					{ aead_pref1(), aead_pref2(), CIPHER_C256, CIPHER_C128 };
+-				const int cv[] =
+-					{ CIPH_GCM, CIPH_CHACHA, CIPH_C256, CIPH_C128 };
+-				int ci, hit = 0;
+-
+-				for (ci = 0; ci < 4 && !hit; ci++) {
+-					int want = cv[ci];
+-
+-					/* cc[0]/cc[1] are pref-swapped; match the enum to it */
+-					if (ci < 2 && strcmp(cc[0], CIPHER) == 0)
+-						want = cv[1 - ci];
+-					if (cipher_pin && !strstr(cipher_pin, cc[ci]))
+-						continue;
+-					if (namelist_has(s, n, cc[ci])) {
+-						cipher = want;
+-						hit = 1;
+-					}
+-				}
+-				if (!hit)
+-					die("server offers no cipher we%s support",
+-						cipher_pin ? " both" : "");
++				if (!kex_pick_alg(0, s, n, order, hv, hk_pin, 0, &hi))
++					die("server offers no host key algorithm we%s support",
++						hk_pin ? " both" : "");
++				hk_alg = order[hi];
+ 			}
++		} else if (k == 2) {
++			const char *const cc[] = { aead_pref1(), aead_pref2(), CIPHER_C256, CIPHER_C128, NULL };
++			int cv[4];
++
++			cv[0] = aes_hw() ? CIPH_GCM : CIPH_CHACHA;
++			cv[1] = aes_hw() ? CIPH_CHACHA : CIPH_GCM;
++			cv[2] = CIPH_C256;
++			cv[3] = CIPH_C128;
++			if (!kex_pick_alg(is_srv, s, n, cc, cv, is_srv ? NULL : cipher_pin, 0, &cipher))
++				die("%s offers no cipher we%s support", peer,
++					(!is_srv && cipher_pin) ? " both" : "");
+ 		} else if (k == 3) {
+-			/* server->client must offer the cipher we chose at k==2 */
+ 			const char *wc = cipher == CIPH_CHACHA ? CIPHER
+ 				: cipher == CIPH_GCM ? CIPHER_GCM
+ 				: cipher == CIPH_C256 ? CIPHER_C256 : CIPHER_C128;
+ 
+ 			if (!namelist_has(s, n, wc))
+-				die("server does not offer %s for s2c", wc);
++				die("%s does not offer %s for s2c", peer, wc);
+ 		} else if (k == 4 && cipher_is_ctr()) {
+-			/* client->server MAC (only the CTR ciphers need one):
+-			 * prefer ETM, and sha2-256 over sha2-512. MACs pins the same
+-			 * way as Ciphers. */
+-			if (mac_pin) {
+-				static const char *const mc[] =
+-					{ MAC_256E, MAC_512E, MAC_256, MAC_512, NULL };
+-				int mi, hit = 0;
+-
+-				for (mi = 0; mc[mi] && !hit; mi++) {
+-					if (strstr(mac_pin, mc[mi])
+-					 && namelist_has(s, n, mc[mi])) {
+-						mac_etm = mi < 2;
+-						mac_md = (mi & 1) ? MBEDTLS_MD_SHA512 : MBEDTLS_MD_SHA256;
+-						mac_len = (mi & 1) ? 64 : 32;
+-						hit = 1;
+-					}
+-				}
+-				if (!hit)
+-					die("server offers no MAC we both support "
+-					"(pin: %s)", mac_pin);
+-			} else if (namelist_has(s, n, MAC_256E)) {
+-				mac_etm = 1; mac_md = MBEDTLS_MD_SHA256; mac_len = 32;
+-			} else if (namelist_has(s, n, MAC_512E)) {
+-				mac_etm = 1; mac_md = MBEDTLS_MD_SHA512; mac_len = 64;
+-			} else if (namelist_has(s, n, MAC_256)) {
+-				mac_etm = 0; mac_md = MBEDTLS_MD_SHA256; mac_len = 32;
+-			} else if (namelist_has(s, n, MAC_512)) {
+-				mac_etm = 0; mac_md = MBEDTLS_MD_SHA512; mac_len = 64;
+-			} else
+-				die("server offers no MAC we support");
++			static const char *const mc[] = { MAC_256E, MAC_512E, MAC_256, MAC_512, NULL };
++			static const int mv[] = { 0, 1, 2, 3 };
++			int mi = -1;
++
++			if (!kex_pick_alg(is_srv, s, n, mc, mv, is_srv ? NULL : mac_pin, 0, &mi))
++				die("%s offers no MAC we%s support", peer,
++					(!is_srv && mac_pin) ? " both" : "");
++			mac_etm = mi < 2;
++			mac_md = (mi & 1) ? MBEDTLS_MD_SHA512 : MBEDTLS_MD_SHA256;
++			mac_len = (mi & 1) ? 64 : 32;
+ 		} else if (k == 5 && cipher_is_ctr()) {
+-			/* server->client must offer the MAC we chose at k==4 */
+ 			const char *wm = mac_etm
+ 				? (mac_md == MBEDTLS_MD_SHA512 ? MAC_512E : MAC_256E)
+ 				: (mac_md == MBEDTLS_MD_SHA512 ? MAC_512 : MAC_256);
+ 
+ 			if (!namelist_has(s, n, wm))
+-				die("server does not offer %s for s2c", wm);
++				die("%s does not offer %s for %s", peer, wm, is_srv ? "c2s" : "s2c");
+ 		} else if (k == 6 || k == 7) {
+ 			if (!namelist_has(s, n, "none"))
+-				die("server requires compression (unsupported)");
++				die("%s requires compression (unsupported)", peer);
+ 		}
+ 	}
+-	/* CVE-2023-48795 (Terrapin): under strict KEX, KEXINIT must be the very first
+-	 * packet from the server (no pre-KEXINIT IGNORE/DEBUG messages allowed). */
++	/* CVE-2023-48795 (Terrapin): under strict KEX, KEXINIT must be first. */
+ 	if (strict_kex && !enc_in && pre_kex_pkts)
+ 		die("strict kex: unexpected packet before KEXINIT");
+-	/* The namelists are followed by "boolean first_kex_packet_follows"
+-	 * and a reserved word. If the flag is set the server has already sent
+-	 * a packet guessed with its preferred algorithms; when that guess is
+-	 * not what we negotiated, RFC 4253 7.1 says to discard the packet, or
+-	 * everything after it is off by one. */
+ 	if (b.off < b.len) {
+ 		smallint follows = rb_u8(&b);
+ 
++		if (is_srv && b.len - b.off >= 4)
++			(void)rb_u32(&b);
+ 		if (follows) {
+-			/* compare with what this client will use */
+-			skip_kex_guess = 1;
+-			{
+-				const char *kn = kex_name();
++			const char *kn = kex_name();
+ 
+-				if (first_kex[0] && strcmp(first_kex, kn) == 0
+-				 && first_hk[0] && strcmp(first_hk, hk_alg) == 0)
+-					skip_kex_guess = 0;
+-			}
+-			TR("server set first_kex_packet_follows%s",
++			skip_kex_guess = 1;
++			if (first_kex[0] && strcmp(first_kex, kn) == 0
++			 && first_hk[0] && strcmp(first_hk, hk_alg) == 0)
++				skip_kex_guess = 0;
++			if (is_srv && skip_kex_guess && strict_kex)
++				die("strict kex: guessed kex packet with an unmatched guess");
++			TR("%s set first_kex_packet_follows%s", peer,
+ 				skip_kex_guess ? " (guess is wrong: discarding it)"
+ 					: " (guess matches)");
+ 		}
+ 	}
+ }
+ 
++static void process_server_kexinit(unsigned char *m, unsigned len, int pre_kex_pkts)
++{
++	ssh_negotiate_kexinit(0, 0, NULL, NULL, m, len, pre_kex_pkts);
++}
++
+ static void recv_kexinit(void)
+ {
+ 	int pre_kex_pkts = 0;
+@@ -3777,16 +3765,8 @@ static void do_exec(const char *cmd, int want_pty)
+ 						}
+ 						known = 1;
+ 					}
+-					if (want_reply) {
+-						/* RFC 4254 5.4: a request with want_reply set must be
+-						 * answered, understood or not. */
+-						struct wb w = { 0 };
+-
+-						wb_u8(&w, known ? MSG_CHANNEL_SUCCESS : MSG_CHANNEL_FAILURE);
+-						wb_u32(&w, remote_chan);
+-						pkt_send(w.p, w.len);
+-						free(w.p);
+-					}
++					if (want_reply)
++						pkt_send_chan1(known ? MSG_CHANNEL_SUCCESS : MSG_CHANNEL_FAILURE, remote_chan);
+ 				}
+ 				break;
+ 			case MSG_CHANNEL_SUCCESS:
+@@ -5135,174 +5115,9 @@ static void srv_send_kexinit(void)
+ 		: id_type == 2 ? HK_RSA512 "," HK_RSA256 : HK_ALG);
+ }
+ 
+-/* Walk the CLIENT's comma list (RFC 4253 7.1: the negotiated algorithm is
+- * the first name on the client's list that we also support) and pick the
+- * first supported name. `want` lists our names in id order; on the
+- * curve25519 entry the @libssh.org alias is accepted as the same thing. */
+-static int srv_pick(const unsigned char *s, unsigned n, const char *const *want,
+-	const int *ids, int *out, int alias0)
+-{
+-	unsigned i = 0, wi = 0;
+-
+-	while (i < n) {
+-		unsigned j = i;
+-
+-		while (j < n && s[j] != ',') j++;
+-		for (wi = 0; want[wi]; wi++) {
+-			size_t wl = strlen(want[wi]);
+-
+-			if (j - i == wl && memcmp(s + i, want[wi], wl) == 0) {
+-				*out = ids[wi];
+-				return 1;
+-			}
+-			if (alias0 && wi == 0) {
+-				const char *al = "curve25519-sha256@libssh.org";
+-
+-				if (j - i == strlen(al) && memcmp(s + i, al, strlen(al)) == 0) {
+-					*out = ids[wi];
+-					return 1;
+-				}
+-			}
+-		}
+-		i = j + 1;
+-	}
+-	return 0;
+-}
+-
+-static char cli_first_kex[48], cli_first_hk[48];
+-
+ static void srv_negotiate(unsigned char *m, unsigned len, int pre_kex_pkts)
+ {
+-	struct rb b = { m, len, 0 };
+-	const unsigned char *s;
+-	unsigned n, k;
+-
+-	free(kex_i_c);
+-	kex_i_c = xmemdup(m, len);
+-	kex_i_c_len = len;
+-	rb_u8(&b);
+-	if (b.len - b.off < 16)
+-		die("truncated KEXINIT");
+-	b.off += 16;
+-	cli_first_kex[0] = cli_first_hk[0] = '\0';
+-	skip_kex_guess = 0;
+-	for (k = 0; k < 10; k++) {
+-		s = rb_str(&b, &n);
+-		if (k == 0) {
+-			static const char *const kc[] =
+-				{ KEX_ALG, KEX_NISTP, KEX_P384N, KEX_P521N, KEX_DH16N, KEX_DH14N, NULL };
+-			static const int kv[] =
+-				{ KEX_C25519, KEX_P256, KEX_P384, KEX_P521, KEX_DH16, KEX_DH14 };
+-
+-			note_first_name(cli_first_kex, sizeof(cli_first_kex), s, n);
+-			if (!srv_pick(s, n, kc, kv, &kex_id, 1))
+-				die("client offers no key exchange we support");
+-			set_kex(kex_id);
+-			if (namelist_has(s, n, "kex-strict-c-v00@openssh.com"))
+-				strict_kex = 1;
+-			srv_ext_info = namelist_has(s, n, "ext-info-c");
+-		} else if (k == 1) {
+-			/* host key: only what the loaded key can actually sign */
+-			if (id_type == 1) {
+-				static const char *const hh[] = { HK_ED, NULL };
+-				static const int hv[] = { 0 };
+-				int tmp = -1;
+-
+-				note_first_name(cli_first_hk, sizeof(cli_first_hk), s, n);
+-				if (!srv_pick(s, n, hh, hv, &tmp, 0))
+-					die("client offers no host key algorithm we can sign with");
+-				hk_alg = hh[tmp];
+-			} else if (id_type == 2) {
+-				/* rsa-sha2-512 preferred; take -256 if that is what
+-				 * appears first on the client's list. rsa_auth_md drives
+-				 * rsa_sign_blob, so the negotiation and the signature
+-				 * cannot disagree. */
+-				note_first_name(cli_first_hk, sizeof(cli_first_hk), s, n);
+-				if (namelist_has(s, n, HK_RSA512)) {
+-					hk_alg = HK_RSA512;
+-					rsa_auth_md = MBEDTLS_MD_SHA512;
+-				} else if (namelist_has(s, n, HK_RSA256)) {
+-					hk_alg = HK_RSA256;
+-					rsa_auth_md = MBEDTLS_MD_SHA256;
+-				} else
+-					die("client offers no host key algorithm we can sign with");
+-			} else {
+-				static const char *const hh[] = { HK_ALG, NULL };
+-				static const int hv[] = { 0 };
+-				int tmp = -1;
+-
+-				note_first_name(cli_first_hk, sizeof(cli_first_hk), s, n);
+-				if (!srv_pick(s, n, hh, hv, &tmp, 0))
+-					die("client offers no host key algorithm we can sign with");
+-				hk_alg = hh[tmp];
+-			}
+-		} else if (k == 2) {
+-			/* c2s cipher (the client's pick -- first-on-its-list).
+-			 * Our preference mirrors the client's: the hardware-fast
+-			 * AEAD first (see aes_hw), so both ends land on gcm where
+-			 * AES is accelerated. */
+-			const char *const cc[] = { aead_pref1(), aead_pref2(), CIPHER_C256, CIPHER_C128, NULL };
+-			int cv2[4];
+-			int cv_gcm_first[] = { CIPH_GCM, CIPH_CHACHA, CIPH_C256, CIPH_C128 };
+-			int cv_cha_first[] = { CIPH_CHACHA, CIPH_GCM, CIPH_C256, CIPH_C128 };
+-
+-			memcpy(cv2, aes_hw() ? cv_gcm_first : cv_cha_first, sizeof(cv2));
+-			if (!srv_pick(s, n, cc, cv2, &cipher, 0))
+-				die("client offers no cipher we support");
+-		} else if (k == 3) {
+-			/* our transport uses one cipher in both directions, so the s2c
+-			 * list must carry the client's own c2s pick (mirrored lists --
+-			 * what OpenSSH and asyncssh clients send) */
+-			const char *wc = cipher == CIPH_CHACHA ? CIPHER
+-				: cipher == CIPH_GCM ? CIPHER_GCM
+-				: cipher == CIPH_C256 ? CIPHER_C256 : CIPHER_C128;
+-
+-			if (!namelist_has(s, n, wc))
+-				die("client does not offer %s for s2c", wc);
+-		} else if (k == 4 && cipher_is_ctr()) {
+-			static const char *const mc[] = { MAC_256E, MAC_512E, MAC_256, MAC_512, NULL };
+-			static const int mv[] = { 0, 1, 2, 3 };
+-			int mi = -1;
+-
+-			if (!srv_pick(s, n, mc, mv, &mi, 0))
+-				die("client offers no MAC we support");
+-			mac_etm = mi < 2;
+-			mac_md = (mi & 1) ? MBEDTLS_MD_SHA512 : MBEDTLS_MD_SHA256;
+-			mac_len = (mi & 1) ? 64 : 32;
+-		} else if (k == 5 && cipher_is_ctr()) {
+-			const char *wm = mac_etm
+-				? (mac_md == MBEDTLS_MD_SHA512 ? MAC_512E : MAC_256E)
+-				: (mac_md == MBEDTLS_MD_SHA512 ? MAC_512 : MAC_256);
+-
+-			if (!namelist_has(s, n, wm))
+-				die("client does not offer %s for c2s", wm);
+-		} else if (k == 6 || k == 7) {
+-			if (!namelist_has(s, n, "none"))
+-				die("client requires compression (unsupported)");
+-		}
+-	}
+-	/* Terrapin: with strict kex agreed, the client's very first packet
+-	 * must have been the KEXINIT -- nothing may precede it. */
+-	if (strict_kex && !enc_in && pre_kex_pkts)
+-		die("strict kex: unexpected packet before KEXINIT");
+-	{
+-		smallint follows = rb_u8(&b);
+-
+-		(void)rb_u32(&b);			/* reserved */
+-		if (follows) {
+-			const char *kn = kex_name();
+-
+-			skip_kex_guess = 1;
+-			if (cli_first_kex[0] && strcmp(cli_first_kex, kn) == 0
+-			 && cli_first_hk[0] && strcmp(cli_first_hk, hk_alg) == 0)
+-				skip_kex_guess = 0;
+-			if (skip_kex_guess && strict_kex)
+-				die("strict kex: guessed kex packet with an unmatched guess");
+-			TR("client set first_kex_packet_follows%s",
+-				skip_kex_guess ? " (guess is wrong: discarding it)"
+-					: " (guess matches)");
+-		}
+-	}
++	ssh_negotiate_kexinit(1, id_type, &srv_ext_info, &rsa_auth_md, m, len, pre_kex_pkts);
+ }
+ 
+ /* Channel traffic that arrives between the client's KEXINIT and its kex
+@@ -5750,13 +5565,7 @@ static void srv_credit(unsigned w)
+ {
+ 	srv_unacked += w;
+ 	if (!srv_rekey_pending && srv_unacked >= SRV_ADJ) {
+-		struct wb w2 = { 0 };
+-
+-		wb_u8(&w2, MSG_CHANNEL_WINDOW);
+-		wb_u32(&w2, 0);		/* our channel number */
+-		wb_u32(&w2, (unsigned)srv_unacked);
+-		pkt_send(w2.p, w2.len);
+-		free(w2.p);
++		pkt_send_chan_win(0, (unsigned)srv_unacked);
+ 		srv_unacked = 0;
+ 	}
+ }
+@@ -5869,16 +5678,8 @@ static void srv_send_status_and_close(int status)
+ 	wb_u32(&w, (unsigned)status);
+ 	pkt_send(w.p, w.len);
+ 	free(w.p);
+-	w.p = NULL; w.len = 0; w.cap = 0;
+-	wb_u8(&w, MSG_CHANNEL_EOF);
+-	wb_u32(&w, srv_chan);
+-	pkt_send(w.p, w.len);
+-	free(w.p);
+-	w.p = NULL; w.len = 0; w.cap = 0;
+-	wb_u8(&w, MSG_CHANNEL_CLOSE);
+-	wb_u32(&w, srv_chan);
+-	pkt_send(w.p, w.len);
+-	free(w.p);
++	pkt_send_chan1(MSG_CHANNEL_EOF, srv_chan);
++	pkt_send_chan1(MSG_CHANNEL_CLOSE, srv_chan);
+ 	srv_close_sent = 1;
+ 	TR("exit-status %d sent; channel closed", status);
+ }

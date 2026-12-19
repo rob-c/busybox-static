@@ -15,5 +15,5 @@ grep -vE '^\s*(#|$)' "$LIST" | while read -r sym; do
             -e "s|^# ${sym} is not set|# ${sym} is not set|" "$CFG"
 done
 
-make -C "$ROOT/src" O="$BUILD" oldconfig </dev/null >/dev/null 2>&1 || true
+yes "" | make -C "$ROOT/src" O="$BUILD" oldconfig >/dev/null 2>&1 || true
 echo "applied $(grep -cvE '^\s*(#|$)' "$LIST") disable rules to $CFG"

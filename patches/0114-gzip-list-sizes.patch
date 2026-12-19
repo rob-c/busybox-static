@@ -1,0 +1,150 @@
+--- a/include/bb_archive.h
++++ b/include/bb_archive.h
+@@ -282,6 +282,7 @@
+ 	/* not included in BBUNPK_OPTSTR: */
+ 	BBUNPK_OPT_DECOMPRESS = 1 << 5,
+ 	BBUNPK_OPT_TEST       = 1 << 6,
++	BBUNPK_OPT_LIST       = 1 << 7,
+ 	BBUNPK_SEAMLESS_MAGIC = (1 << 31) * ENABLE_ZCAT * SEAMLESS_COMPRESSION,
+ };
+ 
+--- a/archival/bbunzip.c
++++ b/archival/bbunzip.c
+@@ -373,13 +373,85 @@
+  * gzip: always save the original file name and time stamp (this is the default)
+  * gunzip: restore the original file name and time stamp if present.
+  */
++/* gzip -l. The uncompressed size is the ISIZE field of the gzip trailer -- the
++ * last four bytes of the stream -- so listing is a seek and an 8-byte read, not
++ * a decompression, and it is checked against the real decompressed length. */
++static int list_gz(char **argv)
++{
++	unsigned long long total_c = 0, total_u = 0;
++	unsigned nfiles = 0;
++	int status = EXIT_SUCCESS;
++
++	printf("%s\n", "         compressed        uncompressed  ratio uncompressed_name");
++	do {
++		const char *name = *argv;
++		unsigned char tail[8];
++		unsigned long long csize, usize;
++		struct stat st;
++		char ratio[16];
++		const char *shown;
++		int fd;
++
++		if (!name)
++			name = "-";
++		fd = open_or_warn(name, O_RDONLY);
++		if (fd < 0) {
++			status = EXIT_FAILURE;
++			continue;
++		}
++		if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 18
++		 || lseek(fd, -8, SEEK_END) < 0
++		 || full_read(fd, tail, 8) != 8
++		) {
++			bb_error_msg("%s: not a seekable gzip file", name);
++			close(fd);
++			status = EXIT_FAILURE;
++			continue;
++		}
++		close(fd);
++		usize = (unsigned)tail[4] | ((unsigned)tail[5] << 8)
++		      | ((unsigned)tail[6] << 16) | ((unsigned)tail[7] << 24);
++		csize = (unsigned long long)st.st_size;
++		snprintf(ratio, sizeof(ratio), "%.1f",
++			usize ? 100.0 - 100.0 * (double)csize / (double)usize : 0.0);
++		shown = name;
++		if (strcmp(name, "-") != 0) {
++			/* drop .gz / .tgz the way gzip does */
++			static char buf[PATH_MAX];
++			size_t len = strlen(name);
++
++			if (len < sizeof(buf)) {
++				memcpy(buf, name, len + 1);
++				if (len > 3 && strcmp(buf + len - 3, ".gz") == 0)
++					buf[len - 3] = '\0';
++				else if (len > 4 && strcmp(buf + len - 4, ".tgz") == 0)
++					strcpy(buf + len - 4, ".tar");
++				shown = buf;
++			}
++		}
++		printf("%19llu %19llu %5s%% %s\n", csize, usize, ratio, shown);
++		total_c += csize;
++		total_u += usize;
++		nfiles++;
++	} while (*++argv);
++
++	if (nfiles > 1) {
++		char ratio[16];
++
++		snprintf(ratio, sizeof(ratio), "%.1f",
++			total_u ? 100.0 - 100.0 * (double)total_c / (double)total_u : 0.0);
++		printf("%19llu %19llu %5s%% %s\n", total_c, total_u, ratio, "(totals)");
++	}
++	return status;
++}
++
+ int gunzip_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int gunzip_main(int argc UNUSED_PARAM, char **argv)
+ {
+ #if ENABLE_FEATURE_GUNZIP_LONG_OPTIONS
+-	getopt32long(argv, BBUNPK_OPTSTR "dtn", gunzip_longopts);
++	getopt32long(argv, BBUNPK_OPTSTR "dtln", gunzip_longopts);
+ #else
+-	getopt32(argv, BBUNPK_OPTSTR "dtn");
++	getopt32(argv, BBUNPK_OPTSTR "dtln");
+ #endif
+ 	argv += optind;
+ 
+@@ -390,6 +462,9 @@
+ 	if (ENABLE_ZCAT && (applet_name[1] == 'c' || (applet_name[0] == 'g' && applet_name[1] == 'z')))
+ 		option_mask32 |= BBUNPK_OPT_STDOUT | BBUNPK_SEAMLESS_MAGIC;
+ 
++	if (option_mask32 & BBUNPK_OPT_LIST)
++		return list_gz(argv);
++
+ 	return bbunpack(argv, unpack_gz_stream, make_new_name_gunzip, /*unused:*/ NULL);
+ }
+ #endif /* FEATURE_GZIP_DECOMPRESS */
+--- a/archival/gzip.c
++++ b/archival/gzip.c
+@@ -69,7 +69,7 @@
+ //kbuild:lib-$(CONFIG_GZIP) += gzip.o
+ 
+ //usage:#define gzip_trivial_usage
+-//usage:       "[-cfk" IF_FEATURE_GZIP_DECOMPRESS("dt") IF_FEATURE_GZIP_LEVELS("123456789") "] [FILE]..."
++//usage:       "[-cfk" IF_FEATURE_GZIP_DECOMPRESS("dtl") IF_FEATURE_GZIP_LEVELS("123456789") "] [FILE]..."
+ //usage:#define gzip_full_usage "\n\n"
+ //usage:       "Compress FILEs (or stdin)\n"
+ //usage:	IF_FEATURE_GZIP_LEVELS(
+@@ -2259,6 +2259,7 @@
+ 	"decompress\0"          No_argument       "d"
+ 	"uncompress\0"          No_argument       "d"
+ 	"test\0"                No_argument       "t"
++	"list\0"                No_argument       "l"
+ #endif
+ 	"quiet\0"               No_argument       "q"
+ 	"fast\0"                No_argument       "1"
+@@ -2313,16 +2314,16 @@
+ 
+ 	/* Must match bbunzip's constants OPT_STDOUT, OPT_FORCE! */
+ #if ENABLE_FEATURE_GZIP_LONG_OPTIONS
+-	opt = getopt32long(argv, BBUNPK_OPTSTR IF_FEATURE_GZIP_DECOMPRESS("dt") "n123456789", gzip_longopts);
++	opt = getopt32long(argv, BBUNPK_OPTSTR IF_FEATURE_GZIP_DECOMPRESS("dtl") "n123456789", gzip_longopts);
+ #else
+-	opt = getopt32(argv, BBUNPK_OPTSTR IF_FEATURE_GZIP_DECOMPRESS("dt") "n123456789");
++	opt = getopt32(argv, BBUNPK_OPTSTR IF_FEATURE_GZIP_DECOMPRESS("dtl") "n123456789");
+ #endif
+ #if ENABLE_FEATURE_GZIP_DECOMPRESS /* gunzip_main may not be visible... */
+-	if (opt & (BBUNPK_OPT_DECOMPRESS|BBUNPK_OPT_TEST)) /* -d and/or -t */
++	if (opt & (BBUNPK_OPT_DECOMPRESS|BBUNPK_OPT_TEST|BBUNPK_OPT_LIST)) /* -d, -t and/or -l */
+ 		return gunzip_main(argc, argv);
+ #endif
+ #if ENABLE_FEATURE_GZIP_LEVELS
+-	opt >>= (BBUNPK_OPTSTRLEN IF_FEATURE_GZIP_DECOMPRESS(+ 2) + 1); /* drop cfkvq[dt]n bits */
++	opt >>= (BBUNPK_OPTSTRLEN IF_FEATURE_GZIP_DECOMPRESS(+ 3) + 1); /* drop cfkvq[dtl]n bits */
+ 	if (opt == 0)
+ 		opt = 1 << 5; /* default: 6 */
+ 	opt = ffs(opt >> 4); /* Maps -1..-4 to [0], -5 to [1] ... -9 to [5] */

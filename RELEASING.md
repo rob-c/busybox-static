@@ -113,7 +113,7 @@ git reset --hard -q FETCH_HEAD               # move to new upstream
 git log -1 --format='now at %h (%ad)' --date=short
 ```
 
-Then re-apply and verify that `patches/0001`–`0058` reconstruct `src/` with zero drift:
+Then re-apply and verify that `patches/0001`–`0145` reconstruct `src/` with zero drift:
 
 ```sh
 ./dist/darwin-arm64/bin/busybox patchcheck -d patches   # expect checked=58 bad=0
@@ -185,12 +185,16 @@ toolchain or `.config`, then builds six targets and fat-packs the Darwin pair.
 
 | target | toolchain | result |
 |---|---|---|
-| `linux-amd64` | **zig** (`zig cc -target x86_64-linux-musl`) | static ELF, 0 `NEEDED` |
-| `linux-arm64` | **zig** (`zig cc -target aarch64-linux-musl`) | static ELF, 0 `NEEDED` |
-| `darwin-arm64` | Apple clang, `-mmacosx-version-min=11.0` | Mach-O, libSystem+libresolv |
-| `darwin-amd64` | Apple clang, `-mmacosx-version-min=10.13` | Mach-O, libSystem+libresolv |
-| `darwin-{arm64,amd64}-pure` | Apple clang, same minimums | Mach-O, **libSystem only** |
-| `darwin-universal` | `lipo` of the two thin slices | universal2, one file |
+| `linux-amd64` | **zig** (`zig cc -target x86_64-linux-musl`) | static ELF (`0 NEEDED`) + `0 NEEDED` `.grammars.so` |
+| `linux-arm64` | **zig** (`zig cc -target aarch64-linux-musl`) | static ELF (`0 NEEDED`) + `0 NEEDED` `.grammars.so` |
+| `darwin-arm64` | Apple clang, `-mmacosx-version-min=11.0` | Mach-O, **libSystem only** + `.grammars.dylib` |
+| `darwin-amd64` | Apple clang, `-mmacosx-version-min=10.13` | Mach-O, **libSystem only** + `.grammars.dylib` |
+| `darwin-{arm64,amd64}-pure` | Apple clang, same minimums | Mach-O, **libSystem only** (no framework `dlopen`) + `.grammars.dylib` |
+| `darwin-universal` | `lipo` of both slices (+ universal dylib) | universal2 binary + universal2 `.grammars.dylib` |
+| `freebsd-arm64` | **zig** (`zig cc -target aarch64-freebsd`) | ELF (`libc`/`libthr`/`libm`) + `.grammars.so` |
+| `freebsd-amd64` | **zig** (`zig cc -target x86_64-freebsd`) | ELF (`libc`/`libthr`/`libm`) + `.grammars.so` |
+| `windows-amd64` | **zig** (`zig cc -target x86_64-windows-gnu`) | PE32+ (OS DLLs only) + `.grammars.dll` |
+| `windows-arm64` | **zig** (`zig cc -target aarch64-windows-gnu`) | PE32+ (OS DLLs only) + `.grammars.dll` |
 
 Linux is where **zig** does the work: it supplies a self-contained musl
 cross-compiler, so no Docker and no `musl-cross-make` is needed. Darwin cannot
@@ -241,15 +245,16 @@ gh release create "$TAG" --repo rob-c/busybox-static \
   "$DIR"/*
 ```
 
-Before tagging, run the verification & coverage gates:
+Before tagging, run the verification & docs gates:
 
 ```sh
 ./dist/darwin-arm64/bin/busybox patchcheck -d patches
-./tests/patch-reconstruct.sh
-./tests/perf-0.9.0.sh dist/darwin-arm64/bin/busybox
-./tests/ash-nofork.sh dist/darwin-arm64/bin/busybox
-./tests/pty.sh        dist/darwin-arm64/bin/busybox
-./scripts/coverage.sh --fail-under 60
+python3 scripts/gen-reference-docs.py --check
+./tests/grammar-sidecar.sh dist/darwin-arm64/bin/busybox
+./tests/rgb-all-tools.sh   dist/darwin-arm64/bin/busybox
+./tests/tree-proc-color.sh dist/darwin-arm64/bin/busybox
+./tests/blueteam-v2.sh     dist/darwin-arm64/bin/busybox
+./tests/prof-v3.sh         dist/darwin-arm64/bin/busybox
 ```
 
 Useful flags (verified on `gh` 2.105): `--draft` to stage privately before

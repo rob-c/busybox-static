@@ -1,0 +1,2475 @@
+From: Antigravity <dev@busybox-static>
+Subject: [PATCH 0131] win32: sockets/HTTPS TLS, tar compression, hush pipelines, time/fd/ztools/git, fuser/nmeter/setsid/fatattr
+
+Wave 4 Win32 cross-platform user-facing feature completion (raises Windows single-file PE32+ build to 309 applets):
+- libbb/win32_compat.c, win32/include/{win32_compat.h,sys/socket.h}, libbb/ioloop.c:
+  - Thread-safe Winsock socket tracking with transparent socket-aware read(),
+    write(), close(), fdopen(), fcntl(O_NONBLOCK), mixed-fd poll(), and real
+    loopback TCP socketpair().
+  - BusyBox sh-backed system(), popen(), and pclose() (unlocking awk system/popen,
+    watch, vi, man, dpkg with POSIX shell semantics instead of cmd.exe).
+  - Reusable Win32 thread helpers (bb_win32_thread_start/join/detach),
+    bb_win32_dup_crt_sock/sock_to_crt, and linkat()/symlinkat().
+- networking/{http.c,curl_applet.c,wget.c}, miscutils/waitfor.c:
+  - Threaded in-process Mbed TLS 3.6 proxy over loopback socketpair for HTTPS
+    (plain, -k, and full X.509/SAN verified TLS 1.3) in http, curl, wget, and
+    waitfor --http; threaded gzip response decompression in curl --compressed;
+    Win32 spawn for waitfor --exec.
+- archival/{tar.c,libarchive/open_transformer.c}:
+  - Win32 tar compression/decompression (gzip, bzip2, xz, lzma, lzop, zstd) via
+    bb_win32_spawn_argv and Win32 worker threads (no fork/vfork).
+- miscutils/{time.c,fd_applet.c,ztools.c,git_applet.c,git_net.c}:
+  - Win32 native spawn/threads for time, fd -x/-X, zless, git hooks (including
+    #! scripts), commit signing (ssh-keygen/gpg), and credential helpers.
+- shell/hush.c:
+  - In-process Win32 pipeline execution (O_TEMPORARY temp-file backed) for shell
+    builtins (set, export, ...), functions, compound commands (for/while/brace),
+    isolated subshells ( ... ), and inline per-command VAR=val env assignments.
+- procps/{fuser.c,nmeter.c}, util-linux/{setsid.c,fatattr.c}:
+  - Native Win32 backends for fuser (IPHLPAPI TCP/UDP ports + Toolhelp32 exe),
+    nmeter (GetSystemTimes/GlobalMemoryStatusEx/Toolhelp32), setsid, and fatattr
+    (GetFileAttributesA/SetFileAttributesA).
+
+---
+diff --git a/archival/libarchive/open_transformer.c b/archival/libarchive/open_transformer.c
+index ab32657..dc9a05c 100644
+--- a/archival/libarchive/open_transformer.c
++++ b/archival/libarchive/open_transformer.c
+@@ -64,11 +64,48 @@ ssize_t FAST_FUNC xtransformer_write(transformer_state_t *xstate, const void *bu
+ 	return nwrote;
+ }
+ 
++#ifdef _WIN32
++static void *win32_xform_thr;
++
++struct win32_xform_arg {
++	int src_fd;
++	int dst_fd;
++	int signature_skipped;
++	IF_DESKTOP(long long) int FAST_FUNC (*transformer)(transformer_state_t *xstate);
++};
++
++static int win32_xform_fn(void *p)
++{
++	struct win32_xform_arg *a = (struct win32_xform_arg *)p;
++	IF_DESKTOP(long long) int r;
++	transformer_state_t xstate;
++	init_transformer_state(&xstate);
++	xstate.signature_skipped = a->signature_skipped;
++	xstate.src_fd = a->src_fd;
++	xstate.dst_fd = a->dst_fd;
++	r = a->transformer(&xstate);
++	close(a->dst_fd);
++	close(a->src_fd);
++	free(a);
++	return (r < 0) ? 1 : 0;
++}
++#endif
++
+ void check_errors_in_children(int signo)
+ {
+ 	int status;
+ 
+ 	if (!signo) {
++#ifdef _WIN32
++		if (win32_xform_thr) {
++			int rc = 0;
++			void *thr = win32_xform_thr;
++			win32_xform_thr = NULL;
++			if (bb_win32_thread_join(thr, 0, &rc) == 0 && rc != 0)
++				bb_got_signal = 1;
++			return;
++		}
++#endif
+ 		/* block waiting for any child */
+ 		if (wait(&status) < 0)
+ //FIXME: check EINTR?
+@@ -109,6 +146,41 @@ void FAST_FUNC fork_transformer(int fd, const char *transform_prog)
+ 	int pid;
+ 
+ 	xpiped_pair(fd_pipe);
++#if defined(_WIN32)
++# if BB_MMU
++	{
++		struct win32_xform_arg *a = xmalloc(sizeof(*a));
++		int src_dup = dup(fd);
++		if (src_dup < 0)
++			bb_simple_perror_msg_and_die("dup");
++		a->src_fd = src_dup;
++		a->dst_fd = fd_pipe.wr;
++		a->signature_skipped = signature_skipped;
++		a->transformer = transformer;
++		win32_xform_thr = bb_win32_thread_start(win32_xform_fn, a);
++		if (!win32_xform_thr)
++			bb_simple_perror_msg_and_die("thread");
++		xmove_fd(fd_pipe.rd, fd);
++		return;
++	}
++# else
++	{
++		char *argv[5];
++		pid_t cpid = -1;
++		argv[0] = (char *)transform_prog;
++		argv[1] = (char *)"-c";
++		argv[2] = (char *)"-f";
++		argv[3] = (char *)"-";
++		argv[4] = NULL;
++		fflush_all();
++		if (bb_win32_spawn_argv(transform_prog, argv, NULL, fd, fd_pipe.wr, -1, 0, &cpid) != 0)
++			bb_perror_msg_and_die("can't execute '%s'", transform_prog);
++		close(fd_pipe.wr);
++		xmove_fd(fd_pipe.rd, fd);
++		return;
++	}
++# endif
++#endif
+ 	pid = BB_MMU ? xfork() : xvfork();
+ 	if (pid == 0) {
+ 		/* Child */
+diff --git a/archival/tar.c b/archival/tar.c
+index 2a461b1..ed25098 100644
+--- a/archival/tar.c
++++ b/archival/tar.c
+@@ -570,6 +570,25 @@ static int FAST_FUNC writeFileToTarball(struct recursive_state *state,
+ }
+ 
+ # if SEAMLESS_COMPRESSION
++#  ifdef _WIN32
++static void *win32_tar_zstd_thr;
++struct win32_tar_zstd_arg {
++	int src_fd;
++	int dst_fd;
++};
++static int win32_tar_zstd_fn(void *p)
++{
++	struct win32_tar_zstd_arg *a = (struct win32_tar_zstd_arg *)p;
++	int rc = 0;
++#   if ENABLE_ZSTD
++	rc = bb_zstd_compress_fd(a->src_fd, a->dst_fd, 3) ? 1 : 0;
++#   endif
++	close(a->src_fd);
++	close(a->dst_fd);
++	free(a);
++	return rc;
++}
++#  endif
+ /* Don't inline: vfork scares gcc and pessimizes code */
+ static void NOINLINE vfork_compressor(int tar_fd, const char *gzip)
+ {
+@@ -586,6 +605,38 @@ static void NOINLINE vfork_compressor(int tar_fd, const char *gzip)
+ 
+ 	signal(SIGPIPE, SIG_IGN); /* we only want EPIPE on errors */
+ 
++#  ifdef _WIN32
++	{
++		int tfd = dup(tar_fd);
++		if (tfd < 0)
++			bb_simple_perror_msg_and_die("dup");
++		if (ENABLE_ZSTD && strcmp(gzip, "zstd") == 0) {
++			struct win32_tar_zstd_arg *a = xmalloc(sizeof(*a));
++			a->src_fd = data.rd;
++			a->dst_fd = tfd;
++			win32_tar_zstd_thr = bb_win32_thread_start(win32_tar_zstd_fn, a);
++			if (!win32_tar_zstd_thr)
++				bb_simple_perror_msg_and_die("thread");
++			xmove_fd(data.wr, tar_fd);
++			return;
++		}
++		{
++			char *av[3];
++			pid_t pid = -1;
++			av[0] = (char *)gzip;
++			av[1] = (char *)"-f";
++			av[2] = NULL;
++			fflush_all();
++			if (bb_win32_spawn_argv(gzip, av, NULL, data.rd, tfd, -1, 0, &pid) != 0)
++				bb_perror_msg_and_die("can't execute '%s'", gzip);
++			close(data.rd);
++			close(tfd);
++			xmove_fd(data.wr, tar_fd);
++			return;
++		}
++	}
++#  endif
++
+ 	if (ENABLE_ZSTD && strcmp(gzip, "zstd") == 0) {
+ 		pid_t pid = xfork();
+ 		if (pid == 0) {
+@@ -718,12 +769,23 @@ static NOINLINE int writeTarFile(
+ 
+ # if SEAMLESS_COMPRESSION
+ 	if (gzip) {
+-		int status;
+-		if (safe_waitpid(-1, &status, 0) == -1)
+-			bb_simple_perror_msg("waitpid");
+-		else if (!WIFEXITED(status) || WEXITSTATUS(status))
+-			/* gzip was killed or has exited with nonzero! */
+-			errorFlag = TRUE;
++#  ifdef _WIN32
++		if (win32_tar_zstd_thr) {
++			int rc = 0;
++			void *thr = win32_tar_zstd_thr;
++			win32_tar_zstd_thr = NULL;
++			if (bb_win32_thread_join(thr, 0, &rc) != 0 || rc != 0)
++				errorFlag = TRUE;
++		} else
++#  endif
++		{
++			int status;
++			if (safe_waitpid(-1, &status, 0) == -1)
++				bb_simple_perror_msg("waitpid");
++			else if (!WIFEXITED(status) || WEXITSTATUS(status))
++				/* gzip was killed or has exited with nonzero! */
++				errorFlag = TRUE;
++		}
+ 	}
+ # endif
+ 	return errorFlag;
+diff --git a/libbb/ioloop.c b/libbb/ioloop.c
+index b468ca2..9089b6b 100644
+--- a/libbb/ioloop.c
++++ b/libbb/ioloop.c
+@@ -145,11 +145,11 @@ static ALWAYS_INLINE int should_poll_read_fd(connection_t *conn)
+ }
+ static ALWAYS_INLINE int write_from_buf(connection_t *conn)
+ {
+-	return conn->write(conn);
++	return (conn->write)(conn);
+ }
+ static ALWAYS_INLINE int read_to_buf(connection_t *conn)
+ {
+-	return conn->read(conn);
++	return (conn->read)(conn);
+ }
+ 
+ /* Linux select() is not limited to FD_SETSIZE fds, but FD_SET/FD_ISSET are
+diff --git a/libbb/win32_compat.c b/libbb/win32_compat.c
+index e441c90..58b860f 100644
+--- a/libbb/win32_compat.c
++++ b/libbb/win32_compat.c
+@@ -7,6 +7,8 @@
+  */
+ #ifdef _WIN32
+ 
++#define BB_WIN32_COMPAT_IMPL 1
++
+ #ifndef WIN32_LEAN_AND_MEAN
+ # define WIN32_LEAN_AND_MEAN
+ #endif
+@@ -387,6 +389,8 @@ ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset)
+ 	return (ssize_t)wrote;
+ }
+ 
++static int bb_win32_is_sock(int fd);
++
+ int fcntl(int fd, int cmd, ...)
+ {
+ 	va_list ap;
+@@ -442,9 +446,15 @@ int fcntl(int fd, int cmd, ...)
+ 	case F_GETFL:
+ 		va_end(ap);
+ 		return 0;
+-	case F_SETFL:
++	case F_SETFL: {
++		arg = va_arg(ap, int);
+ 		va_end(ap);
++		if (bb_win32_is_sock(fd)) {
++			u_long nb = (arg & O_NONBLOCK) ? 1 : 0;
++			ioctlsocket((SOCKET)(intptr_t)fd, FIONBIO, &nb);
++		}
+ 		return 0;
++	}
+ 	case F_SETLK:
+ 	case F_SETLKW: {
+ 		struct flock *fl = va_arg(ap, struct flock *);
+@@ -584,6 +594,25 @@ int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpat
+ 	return -1;
+ }
+ 
++int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, int flags)
++{
++	char ob[PATH_MAX], nb[PATH_MAX];
++	(void)flags;
++	if (resolve_at_path(olddirfd, oldpath, ob, sizeof(ob)) != 0)
++		return -1;
++	if (resolve_at_path(newdirfd, newpath, nb, sizeof(nb)) != 0)
++		return -1;
++	return link(ob, nb);
++}
++
++int symlinkat(const char *target, int newdirfd, const char *linkpath)
++{
++	char nb[PATH_MAX];
++	if (resolve_at_path(newdirfd, linkpath, nb, sizeof(nb)) != 0)
++		return -1;
++	return symlink(target, nb);
++}
++
+ ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz)
+ {
+ 	char full[PATH_MAX];
+@@ -1448,7 +1477,272 @@ const char *hstrerror(int err)
+ 	return "host lookup error";
+ }
+ 
+-int socketpair(int d, int t, int p, int sv[2]) { (void)d; (void)t; (void)p; (void)sv; errno = ENOSYS; return -1; }
++/* =========================================================================
++ * Socket tracking, loopback socketpair(), and socket-aware POSIX I/O
++ * ========================================================================= */
++#define WIN32_MAX_SOCKS 1024
++static SOCKET win32_socks[WIN32_MAX_SOCKS];
++static volatile LONG win32_sock_count;
++static SRWLOCK win32_sock_lock = SRWLOCK_INIT;
++
++static void bb_win32_track_sock(SOCKET s)
++{
++	int i;
++	if (s == INVALID_SOCKET) return;
++	AcquireSRWLockExclusive(&win32_sock_lock);
++	for (i = 0; i < WIN32_MAX_SOCKS; i++) {
++		if (win32_socks[i] == s) {
++			ReleaseSRWLockExclusive(&win32_sock_lock);
++			return;
++		}
++	}
++	for (i = 0; i < WIN32_MAX_SOCKS; i++) {
++		if (win32_socks[i] == 0) {
++			win32_socks[i] = s;
++			InterlockedIncrement(&win32_sock_count);
++			break;
++		}
++	}
++	ReleaseSRWLockExclusive(&win32_sock_lock);
++}
++
++static int bb_win32_is_sock(int fd)
++{
++	int i, found = 0;
++	SOCKET s;
++	if (fd < 3 || win32_sock_count <= 0)
++		return 0;
++	s = (SOCKET)(intptr_t)fd;
++	AcquireSRWLockShared(&win32_sock_lock);
++	for (i = 0; i < WIN32_MAX_SOCKS; i++) {
++		if (win32_socks[i] == s) {
++			found = 1;
++			break;
++		}
++	}
++	ReleaseSRWLockShared(&win32_sock_lock);
++	return found;
++}
++
++static int bb_win32_untrack_sock(int fd)
++{
++	int i, found = 0;
++	SOCKET s;
++	if (fd < 3 || win32_sock_count <= 0)
++		return 0;
++	s = (SOCKET)(intptr_t)fd;
++	AcquireSRWLockExclusive(&win32_sock_lock);
++	for (i = 0; i < WIN32_MAX_SOCKS; i++) {
++		if (win32_socks[i] == s) {
++			win32_socks[i] = 0;
++			InterlockedDecrement(&win32_sock_count);
++			found = 1;
++			break;
++		}
++	}
++	ReleaseSRWLockExclusive(&win32_sock_lock);
++	return found;
++}
++
++int bb_win32_socket(int domain, int type, int protocol)
++{
++	SOCKET s;
++	int real_type = type & ~(SOCK_CLOEXEC | SOCK_NONBLOCK);
++	s = socket(domain, real_type, protocol);
++	if (s == INVALID_SOCKET) {
++		errno = bb_win32_wsa_errno();
++		return -1;
++	}
++	if (type & SOCK_NONBLOCK) {
++		u_long nb = 1;
++		ioctlsocket(s, FIONBIO, &nb);
++	}
++	bb_win32_track_sock(s);
++	return (int)(intptr_t)s;
++}
++
++int bb_win32_accept(int s, struct sockaddr *addr, socklen_t *len)
++{
++	int ilen = len ? (int)*len : 0;
++	SOCKET c = accept((SOCKET)(intptr_t)s, addr, len ? &ilen : NULL);
++	if (c == INVALID_SOCKET) {
++		errno = bb_win32_wsa_errno();
++		return -1;
++	}
++	if (len) *len = (socklen_t)ilen;
++	bb_win32_track_sock(c);
++	return (int)(intptr_t)c;
++}
++
++ssize_t bb_win32_read(int fd, void *buf, size_t count)
++{
++	if (bb_win32_is_sock(fd)) {
++		int r = recv((SOCKET)(intptr_t)fd, (char *)buf,
++			(int)(count > 0x7fffffffU ? 0x7fffffffU : count), 0);
++		if (r == SOCKET_ERROR) {
++			errno = bb_win32_wsa_errno();
++			return -1;
++		}
++		return (ssize_t)r;
++	}
++	return _read(fd, buf, (unsigned int)(count > 0x7fffffffU ? 0x7fffffffU : count));
++}
++
++ssize_t bb_win32_write(int fd, const void *buf, size_t count)
++{
++	if (bb_win32_is_sock(fd)) {
++		int r = send((SOCKET)(intptr_t)fd, (const char *)buf,
++			(int)(count > 0x7fffffffU ? 0x7fffffffU : count), 0);
++		if (r == SOCKET_ERROR) {
++			errno = bb_win32_wsa_errno();
++			return -1;
++		}
++		return (ssize_t)r;
++	}
++	return _write(fd, buf, (unsigned int)(count > 0x7fffffffU ? 0x7fffffffU : count));
++}
++
++int bb_win32_close(int fd)
++{
++	if (bb_win32_untrack_sock(fd)) {
++		if (closesocket((SOCKET)(intptr_t)fd) == SOCKET_ERROR) {
++			errno = bb_win32_wsa_errno();
++			return -1;
++		}
++		return 0;
++	}
++	return _close(fd);
++}
++
++FILE *bb_win32_fdopen(int fd, const char *mode)
++{
++	if (bb_win32_is_sock(fd)) {
++		int cfd = _open_osfhandle((intptr_t)fd, _O_RDWR | _O_BINARY);
++		if (cfd >= 0) {
++			FILE *fp = _fdopen(cfd, mode);
++			if (fp) {
++				bb_win32_untrack_sock(fd);
++				return fp;
++			}
++		}
++	}
++	return _fdopen(fd, mode);
++}
++
++int bb_win32_dup_crt_sock(int cfd)
++{
++	HANDLE cur = GetCurrentProcess();
++	HANDLE orig = (HANDLE)_get_osfhandle(cfd);
++	HANDLE dup_h = INVALID_HANDLE_VALUE;
++	if (orig == INVALID_HANDLE_VALUE)
++		return -1;
++	if (!DuplicateHandle(cur, orig, cur, &dup_h, 0, 0, DUPLICATE_SAME_ACCESS))
++		return -1;
++	bb_win32_track_sock((SOCKET)dup_h);
++	return (int)(intptr_t)dup_h;
++}
++
++int bb_win32_sock_to_crt(int sfd)
++{
++	int cfd = _open_osfhandle((intptr_t)sfd, _O_RDWR | _O_BINARY);
++	if (cfd >= 0)
++		bb_win32_untrack_sock(sfd);
++	return cfd;
++}
++
++struct bb_win32_thr_arg {
++	int (*fn)(void *);
++	void *arg;
++};
++
++static unsigned __stdcall bb_win32_thr_tramp(void *p)
++{
++	struct bb_win32_thr_arg *a = (struct bb_win32_thr_arg *)p;
++	int (*fn)(void *) = a->fn;
++	void *arg = a->arg;
++	free(a);
++	return (unsigned)fn(arg);
++}
++
++void *bb_win32_thread_start(int (*fn)(void *), void *arg)
++{
++	struct bb_win32_thr_arg *a = (struct bb_win32_thr_arg *)malloc(sizeof(*a));
++	uintptr_t h;
++	if (!a) return NULL;
++	a->fn = fn;
++	a->arg = arg;
++	h = _beginthreadex(NULL, 0, bb_win32_thr_tramp, a, 0, NULL);
++	if (h == 0) {
++		free(a);
++		return NULL;
++	}
++	return (void *)h;
++}
++
++int bb_win32_thread_join(void *thr, unsigned long timeout_ms, int *exit_code)
++{
++	DWORD wr, ec = 0;
++	if (!thr) return -1;
++	wr = WaitForSingleObject((HANDLE)thr, timeout_ms ? (DWORD)timeout_ms : INFINITE);
++	if (wr == WAIT_OBJECT_0) {
++		GetExitCodeThread((HANDLE)thr, &ec);
++		if (exit_code) *exit_code = (int)ec;
++		CloseHandle((HANDLE)thr);
++		return 0;
++	}
++	CloseHandle((HANDLE)thr);
++	return -1;
++}
++
++void bb_win32_thread_detach(void *thr)
++{
++	if (thr)
++		CloseHandle((HANDLE)thr);
++}
++
++int socketpair(int d, int t, int p, int sv[2])
++{
++	SOCKET lst = INVALID_SOCKET, c = INVALID_SOCKET, a = INVALID_SOCKET;
++	struct sockaddr_in addr;
++	int alen = sizeof(addr);
++	int real_type = t & ~(SOCK_CLOEXEC | SOCK_NONBLOCK);
++	(void)d; (void)p;
++	if (!sv || real_type != SOCK_STREAM) {
++		errno = EOPNOTSUPP;
++		return -1;
++	}
++	lst = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
++	if (lst == INVALID_SOCKET) goto fail;
++	memset(&addr, 0, sizeof(addr));
++	addr.sin_family = AF_INET;
++	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++	addr.sin_port = 0;
++	if (bind(lst, (struct sockaddr *)&addr, sizeof(addr)) == SOCKET_ERROR) goto fail;
++	if (listen(lst, 1) == SOCKET_ERROR) goto fail;
++	if (getsockname(lst, (struct sockaddr *)&addr, &alen) == SOCKET_ERROR) goto fail;
++	c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
++	if (c == INVALID_SOCKET) goto fail;
++	if (connect(c, (struct sockaddr *)&addr, sizeof(addr)) == SOCKET_ERROR) goto fail;
++	a = accept(lst, NULL, NULL);
++	if (a == INVALID_SOCKET) goto fail;
++	closesocket(lst);
++	if (t & SOCK_NONBLOCK) {
++		u_long nb = 1;
++		ioctlsocket(c, FIONBIO, &nb);
++		ioctlsocket(a, FIONBIO, &nb);
++	}
++	bb_win32_track_sock(c);
++	bb_win32_track_sock(a);
++	sv[0] = (int)(intptr_t)c;
++	sv[1] = (int)(intptr_t)a;
++	return 0;
++fail:
++	errno = bb_win32_wsa_errno();
++	if (lst != INVALID_SOCKET) closesocket(lst);
++	if (c != INVALID_SOCKET) closesocket(c);
++	if (a != INVALID_SOCKET) closesocket(a);
++	return -1;
++}
+ ssize_t sendmsg(int s, const struct msghdr *m, int f) { (void)s; (void)m; (void)f; errno = ENOSYS; return -1; }
+ ssize_t recvmsg(int s, struct msghdr *m, int f) { (void)s; (void)m; (void)f; errno = ENOSYS; return -1; }
+ 
+@@ -1500,6 +1794,17 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout)
+ 				DWORD avail = 0;
+ 				fds[i].revents = 0;
+ 				if ((int)fds[i].fd < 0) continue;
++				if (bb_win32_is_sock((int)fds[i].fd)) {
++					WSAPOLLFD spfd;
++					spfd.fd = (SOCKET)(intptr_t)fds[i].fd;
++					spfd.events = fds[i].events;
++					spfd.revents = 0;
++					if (WSAPoll(&spfd, 1, 0) > 0) {
++						fds[i].revents = spfd.revents;
++						ready++;
++					}
++					continue;
++				}
+ 				h = (HANDLE)_get_osfhandle((int)fds[i].fd);
+ 				if (h == INVALID_HANDLE_VALUE) {
+ 					fds[i].revents = POLLNVAL;
+@@ -2450,4 +2755,95 @@ void closelog(void)
+ 	win32_syslog_opt = 0;
+ }
+ 
++/* =========================================================================
++ * BusyBox sh-backed system() / popen() / pclose()
++ * ========================================================================= */
++int bb_win32_system(const char *cmd)
++{
++	char *shv[4];
++	int rc;
++	if (!cmd) return 1;
++	shv[0] = (char *)"sh";
++	shv[1] = (char *)"-c";
++	shv[2] = (char *)cmd;
++	shv[3] = NULL;
++	fflush(NULL);
++	rc = bb_win32_spawn_argv("/bin/sh", shv, NULL, -1, -1, -1, 1, NULL);
++	if (rc < 0) return -1;
++	return (rc & 0xff) << 8;
++}
++
++#define WIN32_MAX_POPEN 32
++static struct {
++	FILE  *fp;
++	pid_t  pid;
++} win32_popens[WIN32_MAX_POPEN];
++
++FILE *bb_win32_popen(const char *cmd, const char *mode)
++{
++	int pfd[2];
++	int is_write;
++	char *shv[4];
++	pid_t pid = -1;
++	FILE *fp;
++	int i;
++
++	if (!cmd || !mode || (mode[0] != 'r' && mode[0] != 'w')) {
++		errno = EINVAL;
++		return NULL;
++	}
++	is_write = (mode[0] == 'w');
++	if (_pipe(pfd, 65536, _O_BINARY | _O_NOINHERIT) != 0)
++		return NULL;
++
++	shv[0] = (char *)"sh";
++	shv[1] = (char *)"-c";
++	shv[2] = (char *)cmd;
++	shv[3] = NULL;
++	fflush(NULL);
++
++	if (bb_win32_spawn_argv("/bin/sh", shv, NULL,
++			is_write ? pfd[0] : -1,
++			is_write ? -1 : pfd[1],
++			-1, 0, &pid) != 0) {
++		_close(pfd[0]);
++		_close(pfd[1]);
++		return NULL;
++	}
++	_close(is_write ? pfd[0] : pfd[1]);
++	fp = _fdopen(is_write ? pfd[1] : pfd[0], is_write ? "wb" : "rb");
++	if (!fp) {
++		_close(is_write ? pfd[1] : pfd[0]);
++		waitpid(pid, NULL, 0);
++		return NULL;
++	}
++	for (i = 0; i < WIN32_MAX_POPEN; i++) {
++		if (!win32_popens[i].fp) {
++			win32_popens[i].fp = fp;
++			win32_popens[i].pid = pid;
++			break;
++		}
++	}
++	return fp;
++}
++
++int bb_win32_pclose(FILE *fp)
++{
++	pid_t pid = -1;
++	int i, st = 0;
++	if (!fp) { errno = EINVAL; return -1; }
++	for (i = 0; i < WIN32_MAX_POPEN; i++) {
++		if (win32_popens[i].fp == fp) {
++			pid = win32_popens[i].pid;
++			win32_popens[i].fp = NULL;
++			win32_popens[i].pid = 0;
++			break;
++		}
++	}
++	fclose(fp);
++	if (pid <= 0) return 0;
++	if (waitpid(pid, &st, 0) < 0) return -1;
++	return st;
++}
++
+ #endif /* _WIN32 */
+diff --git a/miscutils/fd_applet.c b/miscutils/fd_applet.c
+index f5a8cb7..e70adb3 100644
+--- a/miscutils/fd_applet.c
++++ b/miscutils/fd_applet.c
+@@ -715,6 +715,12 @@ static int run_argv(char **argv)
+ 	if (!argv[0])
+ 		return 1;
+ 	fflush_all();
++#ifdef _WIN32
++	{
++		int rc = bb_win32_spawn_argv(argv[0], argv, NULL, -1, -1, -1, 1, NULL);
++		return (rc < 0) ? (127 << 8) : ((rc & 0xff) << 8);
++	}
++#endif
+ 	pid = fork();
+ 	if (pid < 0)
+ 		return 1;
+diff --git a/miscutils/git_applet.c b/miscutils/git_applet.c
+index 89a5e75..3d12651 100644
+--- a/miscutils/git_applet.c
++++ b/miscutils/git_applet.c
+@@ -125,9 +125,10 @@ void bb_git_setup_ca(void)
+ 		size_t plen = 0;
+ 		if (bb_tls_embedded_ca_pem(&pem, &plen) == 0) {
+ 			const char *tmp = getenv("TMPDIR");
+-			char *ca_tmp = xasprintf("%s/bb-cacert-%d.pem", (tmp && tmp[0]) ? tmp : "/tmp", (int)getpid());
+-			int fd = open(ca_tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
++			char *ca_tmp = xasprintf("%s/bb-cacert-XXXXXX", (tmp && tmp[0]) ? tmp : "/tmp");
++			int fd = mkstemp(ca_tmp);
+ 			if (fd >= 0) {
++				fchmod(fd, 0600);
+ 				if (full_write(fd, pem, plen) == (ssize_t)plen)
+ 					git_libgit2_opts(GIT_OPT_SET_SSL_CERT_LOCATIONS, ca_tmp, NULL);
+ 				close(fd);
+@@ -305,6 +306,48 @@ int bb_git_run_hook(git_repository *repo, const char *hook_name, int no_verify,
+ 		return 1;
+ 	}
+ 
++#ifdef _WIN32
++	{
++		const char *wd = git_repository_workdir(repo);
++		const char *gd = git_repository_path(repo);
++		char saved_cwd[PATH_MAX];
++		int have_cwd = (getcwd(saved_cwd, sizeof(saved_cwd)) != NULL);
++		char *argv_exec[17];
++		int n = 0;
++		FILE *hf = fopen(hook_path, "rb");
++		int is_script = 0;
++		if (hf) {
++			char sig[2] = { 0, 0 };
++			if (fread(sig, 1, 2, hf) == 2 && sig[0] == '#' && sig[1] == '!')
++				is_script = 1;
++			fclose(hf);
++		}
++		if (wd && wd[0]) (void)chdir(wd);
++		if (gd && gd[0]) {
++			char *idxp = xasprintf("%sindex", gd);
++			setenv("GIT_DIR", gd, 1);
++			setenv("GIT_INDEX_FILE", idxp, 1);
++			free(idxp);
++		}
++		if (is_script)
++			argv_exec[n++] = (char *)"sh";
++		argv_exec[n++] = hook_path;
++		if (args) {
++			while (*args && n < 16) argv_exec[n++] = (char *)*args++;
++		}
++		argv_exec[n] = NULL;
++		fflush_all();
++		if (bb_win32_spawn_argv(is_script ? "/bin/sh" : hook_path, argv_exec, NULL,
++				stdin_data ? pfd[0] : -1, -1, -1, 0, &pid) != 0)
++			pid = -1;
++		if (have_cwd) (void)chdir(saved_cwd);
++		if (pid < 0) {
++			if (pfd[0] >= 0) { close(pfd[0]); close(pfd[1]); }
++			free(hook_path);
++			return 1;
++		}
++	}
++#else
+ 	pid = fork();
+ 	if (pid < 0) {
+ 		if (pfd[0] >= 0) { close(pfd[0]); close(pfd[1]); }
+@@ -336,6 +379,7 @@ int bb_git_run_hook(git_repository *repo, const char *hook_name, int no_verify,
+ 		execv(hook_path, argv_exec);
+ 		_exit(127);
+ 	}
++#endif
+ 
+ 	free(hook_path);
+ 	if (stdin_data) {
+@@ -403,6 +447,16 @@ int bb_git_sign_buffer(git_repository *repo, const char *data, size_t len,
+ 			git_buf_dispose(&fmt); git_buf_dispose(&key); git_buf_dispose(&prog);
+ 			return 1;
+ 		}
++#ifdef _WIN32
++		{
++			const char *bin = (prog.size > 0) ? prog.ptr : "ssh-keygen";
++			char *av[9] = { (char *)bin, (char *)"-Y", (char *)"sign", (char *)"-n",
++				(char *)"git", (char *)"-f", (char *)sign_key, NULL };
++			fflush_all();
++			if (bb_win32_spawn_argv(bin, av, NULL, in_p[0], out_p[1], -1, 0, &pid) != 0)
++				pid = -1;
++		}
++#else
+ 		pid = fork();
+ 		if (pid == 0) {
+ 			const char *bin = (prog.size > 0) ? prog.ptr : "ssh-keygen";
+@@ -412,11 +466,26 @@ int bb_git_sign_buffer(git_repository *repo, const char *data, size_t len,
+ 			execlp(bin, bin, "-Y", "sign", "-n", "git", "-f", sign_key, (char *)NULL);
+ 			_exit(127);
+ 		}
++#endif
+ 	} else {
+ 		if (pipe(in_p) != 0 || pipe(out_p) != 0) {
+ 			git_buf_dispose(&fmt); git_buf_dispose(&key); git_buf_dispose(&prog);
+ 			return 1;
+ 		}
++#ifdef _WIN32
++		{
++			const char *bin = (prog.size > 0) ? prog.ptr : "gpg";
++			char *av[8];
++			int n = 0;
++			av[n++] = (char *)bin;
++			av[n++] = (char *)"-bsa";
++			if (sign_key && sign_key[0]) { av[n++] = (char *)"-u"; av[n++] = (char *)sign_key; }
++			av[n] = NULL;
++			fflush_all();
++			if (bb_win32_spawn_argv(bin, av, NULL, in_p[0], out_p[1], -1, 0, &pid) != 0)
++				pid = -1;
++		}
++#else
+ 		pid = fork();
+ 		if (pid == 0) {
+ 			const char *bin = (prog.size > 0) ? prog.ptr : "gpg";
+@@ -432,6 +501,7 @@ int bb_git_sign_buffer(git_repository *repo, const char *data, size_t len,
+ 			execvp(bin, av);
+ 			_exit(127);
+ 		}
++#endif
+ 	}
+ 
+ 	close(in_p[0]); close(out_p[1]);
+@@ -754,8 +824,16 @@ int git_main(int argc, char **argv)
+ 	psa_crypto_init();
+ #endif
+ 	git_libgit2_init();
+-	/* Allow opening repos owned by different UID in containers/sandboxes */
+-	git_libgit2_opts(GIT_OPT_SET_OWNER_VALIDATION, 0);
++	/* Keep libgit2's repository-owner check (CVE-2022-24765): a .git owned by
++	 * another user in a parent dir (/tmp/.git, a shared mount) must not drive
++	 * hooks, credential helpers or sshCommand. safe.directory is honoured;
++	 * containers with foreign-UID bind mounts can opt out explicitly with
++	 * BB_GIT_OWNER_VALIDATION=0. */
++	{
++		const char *ov = getenv("BB_GIT_OWNER_VALIDATION");
++		if (ov && strcmp(ov, "0") == 0)
++			git_libgit2_opts(GIT_OPT_SET_OWNER_VALIDATION, 0);
++	}
+ 	g_active_ctx = &ctx;
+ 
+ 	sub = argv[i];
+diff --git a/miscutils/git_net.c b/miscutils/git_net.c
+index e7c76e2..00d3268 100644
+--- a/miscutils/git_net.c
++++ b/miscutils/git_net.c
+@@ -40,8 +40,33 @@ static int query_credential_helper(const char *helper, const char *proto, const
+ 	char *line, *savep = NULL;
+ 
+ 	if (!helper || !helper[0]) return -1;
++	/* The credential protocol is line-based: a CR/LF smuggled in through a
++	 * (percent-decoded) URL could inject "host=victim" and make the helper
++	 * hand out another site's credentials. Real git refuses such URLs. */
++	if (strpbrk(proto, "\r\n") || strpbrk(host, "\r\n") || strpbrk(path, "\r\n"))
++		return -1;
+ 	if (pipe(in_p) != 0 || pipe(out_p) != 0) return -1;
+ 
++#ifdef _WIN32
++	fflush_all();
++	if (helper[0] == '!') {
++		char *cmd = xasprintf("%s get", helper + 1);
++		char *av[4] = { (char *)"sh", (char *)"-c", cmd, NULL };
++		if (bb_win32_spawn_argv("/bin/sh", av, NULL, in_p[0], out_p[1], -1, 0, &pid) != 0)
++			pid = -1;
++		free(cmd);
++	} else if (strchr(helper, '/') != NULL || strchr(helper, '\\') != NULL) {
++		char *av[3] = { (char *)helper, (char *)"get", NULL };
++		if (bb_win32_spawn_argv(helper, av, NULL, in_p[0], out_p[1], -1, 0, &pid) != 0)
++			pid = -1;
++	} else {
++		char *bin = xasprintf("git-credential-%s", helper);
++		char *av[3] = { bin, (char *)"get", NULL };
++		if (bb_win32_spawn_argv(bin, av, NULL, in_p[0], out_p[1], -1, 0, &pid) != 0)
++			pid = -1;
++		free(bin);
++	}
++#else
+ 	pid = fork();
+ 	if (pid == 0) {
+ 		close(in_p[1]); close(out_p[0]);
+@@ -58,11 +83,11 @@ static int query_credential_helper(const char *helper, const char *proto, const
+ 		}
+ 		_exit(127);
+ 	}
++#endif
+ 
+ 	close(in_p[0]); close(out_p[1]);
+ 	req = xasprintf("protocol=%s\nhost=%s\n%s%s\n",
+-		proto, host, path[0] ? "path=" : "", path[0] ? path : "");
+-	if (pid > 0) {
++		proto, host, path[0] ? "path=" : "", path[0] ? path : "");	if (pid > 0) {
+ 		(void)full_write(in_p[1], req, strlen(req));
+ 		close(in_p[1]);
+ 		resp = bb_read_fd_all(out_p[0], 64 * 1024, &rlen);
+@@ -160,6 +185,40 @@ struct net_cb_ctx {
+ 	int push_err;
+ };
+ 
++/* host (no port) matches one BB_GIT_TOKEN_HOSTS pattern: exact, or
++ * "*.suffix" for any subdomain of suffix. */
++static int host_pattern_match(const char *host, size_t hl, const char *pat, size_t pl)
++{
++	if (pl > 2 && pat[0] == '*' && pat[1] == '.') {
++		pat += 1; pl -= 1;   /* ".suffix" */
++		return hl > pl && strncasecmp(host + hl - pl, pat, pl) == 0;
++	}
++	return hl == pl && strncasecmp(host, pat, pl) == 0;
++}
++
++static int token_host_allowed(const char *hostport)
++{
++	const char *list = getenv("BB_GIT_TOKEN_HOSTS");
++	const char *colon, *p;
++	size_t hl;
++
++	if (!hostport || !hostport[0])
++		return 0;
++	if (!list || !list[0])
++		list = "github.com *.github.com *.githubusercontent.com";
++	colon = strrchr(hostport, ':');
++	hl = (colon && !strchr(colon, ']')) ? (size_t)(colon - hostport) : strlen(hostport);
++	for (p = list; *p; ) {
++		size_t n;
++		while (*p == ',' || *p == ' ' || *p == '\t') p++;
++		n = strcspn(p, ", \t");
++		if (n && host_pattern_match(hostport, hl, p, n))
++			return 1;
++		p += n;
++	}
++	return 0;
++}
++
+ /* git looks credential helpers up in URL order -- credential.<url>.helper,
+  * then credential.<scheme://host>.helper, then credential.helper -- and treats
+  * each as a multivar whose values are tried in order (an empty value resets
+@@ -242,14 +301,21 @@ static int cred_cb(git_credential **out, const char *url, const char *username_f
+ 	if (!url || strncasecmp(url, "https://", 8) != 0)
+ 		return GIT_PASSTHROUGH;
+ 
+-	/* 1. Explicit env tokens */
++	/* 1. Explicit env tokens -- only for hosts they are meant for. Sending
++	 * GITHUB_TOKEN to whatever https host answers 401 leaks CI/agent
++	 * secrets to any URL a repo or prompt can name. Allowed hosts come from
++	 * BB_GIT_TOKEN_HOSTS (comma/space separated; "*.example.com" matches
++	 * subdomains), defaulting to GitHub. */
+ 	user = getenv("BB_GIT_HTTP_USER");
+ 	if (!user || !user[0]) user = username_from_url;
+ 	tok = getenv("BB_GIT_HTTP_TOKEN");
+ 	if (!tok || !tok[0]) tok = getenv("GIT_TOKEN");
+ 	if (!tok || !tok[0]) tok = getenv("GITHUB_TOKEN");
+ 	if (tok && tok[0]) {
+-		return git_credential_userpass_plaintext_new(out, (user && user[0]) ? user : "x-access-token", tok);
++		char tproto[16], thost[256], tpath[512];
++		parse_http_url(url, tproto, sizeof(tproto), thost, sizeof(thost), tpath, sizeof(tpath));
++		if (token_host_allowed(thost))
++			return git_credential_userpass_plaintext_new(out, (user && user[0]) ? user : "x-access-token", tok);
+ 	}
+ 
+ 	/* 2. Git credential.helper & local ~/.git-credentials / ~/.netrc */
+diff --git a/miscutils/time.c b/miscutils/time.c
+index 77d35a8..cae6135 100644
+--- a/miscutils/time.c
++++ b/miscutils/time.c
+@@ -413,11 +413,17 @@ static void run_command(char *const *cmd, resource_t *resp)
+ 	void (*quit_signal)(int);
+ 
+ 	resp->elapsed_ms = monotonic_ms();
++#ifdef _WIN32
++	fflush_all();
++	if (bb_win32_spawn_argv(cmd[0], (char *const *)cmd, NULL, -1, -1, -1, 0, &pid) != 0)
++		bb_perror_msg_and_die("can't execute '%s'", cmd[0]);
++#else
+ 	pid = xvfork();
+ 	if (pid == 0) {
+ 		/* Child */
+ 		BB_EXECVP_or_die((char**)cmd);
+ 	}
++#endif
+ 
+ 	/* Have signals kill the child but not self (if possible).  */
+ //TODO: just block all sigs? and re-enable them in the very end in main?
+diff --git a/miscutils/waitfor.c b/miscutils/waitfor.c
+index 1e9f393..292da90 100644
+--- a/miscutils/waitfor.c
++++ b/miscutils/waitfor.c
+@@ -171,6 +171,33 @@ static int wait_tcp(const char *host, int port, int timeout_ms)
+ 	return 1;
+ }
+ 
++#if defined(_WIN32) && defined(BB_VENDOR_MBEDTLS)
++struct waitfor_tls_thr {
++	int net_fd;
++	int local_fd;
++	char *host;
++};
++static int waitfor_tls_thr_fn(void *arg)
++{
++	struct waitfor_tls_thr *t = (struct waitfor_tls_thr *)arg;
++	bb_tls_opts topts;
++	bb_tls_conn *conn;
++	memset(&topts, 0, sizeof(topts));
++	topts.host = t->host;
++	topts.insecure = 1;
++	conn = bb_tls_client_handshake(t->net_fd, &topts, NULL, 0);
++	if (conn) {
++		bb_tls_proxy_loop(conn, t->local_fd, t->local_fd, 1);
++		bb_tls_close(conn);
++	}
++	close(t->local_fd);
++	close(t->net_fd);
++	free(t->host);
++	free(t);
++	return 0;
++}
++#endif
++
+ /* Plain HTTP GET: portable, and the status code is observable (unlike --spider). */
+ static int try_http(const struct opts *o, int timeout_ms)
+ {
+@@ -215,6 +242,9 @@ static int try_http(const struct opts *o, int timeout_ms)
+ 
+ 	{
+ 		pid_t tls_pid = -1;
++#ifdef _WIN32
++		void *tls_thr = NULL;
++#endif
+ 		int iofd = fd;
+ 
+ #if ENABLE_TLS || defined(BB_VENDOR_MBEDTLS)
+@@ -227,6 +257,23 @@ static int try_http(const struct opts *o, int timeout_ms)
+ 			/* Clear O_NONBLOCK for TLS helper */
+ 			fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
+ 			fflush_all();
++#if defined(_WIN32) && defined(BB_VENDOR_MBEDTLS)
++			{
++				struct waitfor_tls_thr *t = xmalloc(sizeof(*t));
++				t->net_fd = fd;
++				t->local_fd = sp[1];
++				t->host = xstrdup(o->host);
++				tls_thr = bb_win32_thread_start(waitfor_tls_thr_fn, t);
++				if (!tls_thr) {
++					free(t->host);
++					free(t);
++					close(sp[0]); close(sp[1]);
++					close(fd);
++					return 0;
++				}
++				iofd = sp[0];
++			}
++#else
+ 			tls_pid = fork();
+ 			if (tls_pid < 0) {
+ 				close(sp[0]);
+@@ -271,6 +318,7 @@ static int try_http(const struct opts *o, int timeout_ms)
+ 			close(sp[1]);
+ 			close(fd);
+ 			iofd = sp[0];
++#endif
+ 		}
+ #endif
+ 		snprintf(req, sizeof(req),
+@@ -319,10 +367,15 @@ static int try_http(const struct opts *o, int timeout_ms)
+ 				status = atoi(sp + 1);
+ 		}
+ 		close(iofd);
++#ifdef _WIN32
++		if (tls_thr)
++			bb_win32_thread_join(tls_thr, 2000, NULL);
++#else
+ 		if (tls_pid > 0) {
+ 			kill(tls_pid, SIGKILL);
+ 			waitpid(tls_pid, NULL, 0);
+ 		}
++#endif
+ 		free(buf);
+ 	}
+ 	return status;
+@@ -508,6 +561,15 @@ int waitfor_main(int argc UNUSED_PARAM, char **argv)
+ 		case 2: ready = wait_unix(o.unix_path); break;
+ 		case 6: ready = wait_file_match(o.file_match, o.literal); break;
+ 		case 5: {
++#ifdef _WIN32
++			char *shv[4] = { (char *)"sh", (char *)"-c", (char *)o.target, NULL };
++			int nul = open(bb_dev_null, O_WRONLY);
++			int rc;
++			fflush_all();
++			rc = bb_win32_spawn_argv("/bin/sh", shv, NULL, -1, nul, nul, 1, NULL);
++			if (nul >= 0) close(nul);
++			ready = (rc == 0);
++#else
+ 			pid_t pid;
+ 			int st;
+ 
+@@ -530,6 +592,7 @@ int waitfor_main(int argc UNUSED_PARAM, char **argv)
+ 				_exit(127);
+ 			}
+ 			ready = waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0;
++#endif
+ 			break;
+ 		}
+ 		case 4: {
+diff --git a/miscutils/ztools.c b/miscutils/ztools.c
+index dbafafe..d8d607e 100644
+--- a/miscutils/ztools.c
++++ b/miscutils/ztools.c
+@@ -43,6 +43,23 @@ static void decompress_to_fd(const char *path, int dst_fd)
+ 	close(fd);
+ }
+ 
++#if ENABLE_LESS && defined(_WIN32)
++struct zless_thr_arg {
++	int argc;
++	char **argv;
++	int wr_fd;
++};
++static int zless_thr_fn(void *p)
++{
++	struct zless_thr_arg *a = (struct zless_thr_arg *)p;
++	for (int i = 1; i < a->argc; i++)
++		decompress_to_fd(a->argv[i], a->wr_fd);
++	close(a->wr_fd);
++	free(a);
++	return 0;
++}
++#endif
++
+ int ztools_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int ztools_main(int argc, char **argv)
+ {
+@@ -115,6 +132,25 @@ int ztools_main(int argc, char **argv)
+ 		extern int less_main(int argc, char **argv);
+ 		int p[2];
+ 		xpipe(p);
++#ifdef _WIN32
++		{
++			struct zless_thr_arg *za = xmalloc(sizeof(*za));
++			void *thr;
++			char *largv[2] = { (char *)"less", NULL };
++			int rc;
++			za->argc = argc;
++			za->argv = argv;
++			za->wr_fd = p[1];
++			thr = bb_win32_thread_start(zless_thr_fn, za);
++			if (!thr)
++				bb_simple_perror_msg_and_die("thread");
++			xmove_fd(p[0], STDIN_FILENO);
++			applet_name = "less";
++			rc = less_main(1, largv);
++			bb_win32_thread_join(thr, 0, NULL);
++			return rc;
++		}
++#else
+ 		pid_t pid = xfork();
+ 		if (pid == 0) {
+ 			close(p[0]);
+@@ -132,6 +168,7 @@ int ztools_main(int argc, char **argv)
+ 			waitpid(pid, NULL, 0);
+ 			return rc;
+ 		}
++#endif
+ 	}
+ #else
+ 	return 0;
+diff --git a/networking/curl_applet.c b/networking/curl_applet.c
+index a627795..d90d453 100644
+--- a/networking/curl_applet.c
++++ b/networking/curl_applet.c
+@@ -57,6 +57,26 @@
+ #include "bb_archive.h"
+ #include "json_write.h"
+ 
++#ifdef _WIN32
++struct curl_gz_thr {
++	int src_fd;
++	int dst_fd;
++};
++static int curl_gz_thr_fn(void *arg)
++{
++	struct curl_gz_thr *t = (struct curl_gz_thr *)arg;
++	transformer_state_t xstate;
++	init_transformer_state(&xstate);
++	xstate.src_fd = t->src_fd;
++	xstate.dst_fd = t->dst_fd;
++	unpack_gz_stream(&xstate);
++	close(t->src_fd);
++	close(t->dst_fd);
++	free(t);
++	return 0;
++}
++#endif
++
+ static char *url_encode_str(const char *s, size_t n)
+ {
+ 	static const char hex[] = "0123456789ABCDEF";
+@@ -334,6 +354,10 @@ int curl_main(int argc, char **argv)
+ 			    (resp.status == 301 || resp.status == 302 || resp.status == 303 ||
+ 			     resp.status == 307 || resp.status == 308)) {
+ 				char *nu = bb_http_resolve_redirect(cur_url, resp.location);
++				/* Like curl without --location-trusted: never forward
++				 * Authorization/Cookie to a different origin. */
++				if (!bb_http_same_origin(cur_url, nu))
++					nhdrs = bb_http_drop_credentials(hdrs, nhdrs);
+ 				free(cur_url); cur_url = nu;
+ 				if (resp.status == 303) { eff_method = "GET"; free(body); body = NULL; body_len = 0; }
+ 				hops++;
+@@ -374,6 +398,26 @@ int curl_main(int argc, char **argv)
+ 			if (ce && strcasestr(ce, "gzip")) {
+ 				int p1[2], p2[2];
+ 				if (pipe(p1) == 0 && pipe(p2) == 0) {
++#ifdef _WIN32
++					struct curl_gz_thr *gt = xmalloc(sizeof(*gt));
++					void *thr;
++					gt->src_fd = p1[0];
++					gt->dst_fd = p2[1];
++					thr = bb_win32_thread_start(curl_gz_thr_fn, gt);
++					if (thr) {
++						size_t ulen = 0;
++						char *ub;
++						full_write(p1[1], resp.body, resp.body_len);
++						close(p1[1]);
++						ub = bb_read_fd_all(p2[0], 64 * 1024 * 1024, &ulen);
++						close(p2[0]);
++						bb_win32_thread_join(thr, 0, NULL);
++						if (ub) { free(resp.body); resp.body = ub; resp.body_len = ulen; }
++					} else {
++						free(gt);
++						close(p1[0]); close(p1[1]); close(p2[0]); close(p2[1]);
++					}
++#else
+ 					pid_t zpid = fork();
+ 					if (zpid == 0) {
+ 						close(p1[1]); close(p2[0]);
+@@ -387,16 +431,60 @@ int curl_main(int argc, char **argv)
+ 					}
+ 					close(p1[0]); close(p2[1]);
+ 					if (zpid > 0) {
+-						full_write(p1[1], resp.body, resp.body_len);
+-						close(p1[1]);
+-						size_t ulen = 0;
+-						char *ub = bb_read_fd_all(p2[0], 64 * 1024 * 1024, &ulen);
+-						close(p2[0]);
++						/* Multiplex writing compressed input and reading decompressed
++						 * output so responses > pipe capacity (64 KiB) cannot deadlock. */
++						int fl1 = fcntl(p1[1], F_GETFL, 0);
++						int fl2 = fcntl(p2[0], F_GETFL, 0);
++						size_t woff = 0, ulen = 0, ucap = 8192;
++						char *ub = xmalloc(ucap);
++						int wopen = 1, ropen = 1;
++						if (fl1 >= 0) fcntl(p1[1], F_SETFL, fl1 | O_NONBLOCK);
++						if (fl2 >= 0) fcntl(p2[0], F_SETFL, fl2 | O_NONBLOCK);
++						while (wopen || ropen) {
++							struct pollfd pf[2];
++							pf[0].fd = wopen ? p1[1] : -1;
++							pf[0].events = POLLOUT;
++							pf[0].revents = 0;
++							pf[1].fd = ropen ? p2[0] : -1;
++							pf[1].events = POLLIN;
++							pf[1].revents = 0;
++							if (poll(pf, 2, 10000) <= 0) {
++								if (errno == EINTR) continue;
++								break;
++							}
++							if (wopen && (pf[0].revents & (POLLOUT | POLLERR | POLLHUP))) {
++								ssize_t wn = write(p1[1], resp.body + woff, resp.body_len - woff);
++								if (wn > 0) {
++									woff += (size_t)wn;
++									if (woff >= resp.body_len) { close(p1[1]); wopen = 0; }
++								} else if (wn < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
++									close(p1[1]); wopen = 0;
++								}
++							}
++							if (ropen && (pf[1].revents & (POLLIN | POLLHUP | POLLERR))) {
++								if (ulen + 4096 >= ucap) {
++									if (ucap >= 64 * 1024 * 1024) { close(p2[0]); ropen = 0; continue; }
++									ucap *= 2;
++									ub = xrealloc(ub, ucap);
++								}
++								ssize_t rn = read(p2[0], ub + ulen, ucap - 1 - ulen);
++								if (rn > 0) ulen += (size_t)rn;
++								else if (rn == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
++									close(p2[0]); ropen = 0;
++								}
++							}
++						}
++						if (wopen) close(p1[1]);
++						if (ropen) close(p2[0]);
++						kill(zpid, SIGTERM);
+ 						waitpid(zpid, NULL, 0);
+-						if (ub) { free(resp.body); resp.body = ub; resp.body_len = ulen; }
++						ub[ulen] = '\0';
++						if (ulen > 0) { free(resp.body); resp.body = ub; resp.body_len = ulen; }
++						else free(ub);
+ 					} else {
+ 						close(p1[1]); close(p2[0]);
+ 					}
++#endif
+ 				}
+ 			}
+ 			free(ce);
+@@ -404,6 +492,9 @@ int curl_main(int argc, char **argv)
+ 		if (cookie_jar && resp.headers_raw) {
+ 			char *sc = find_header_ci(resp.headers_raw, resp.headers_len, "Set-Cookie");
+ 			if (sc) {
++				/* Strip any stray CR/LF before writing cookie jar */
++				for (char *cp = sc; *cp; cp++)
++					if (*cp == '\r' || *cp == '\n') *cp = ' ';
+ 				FILE *cf = fopen(cookie_jar, "w");
+ 				if (cf) { fprintf(cf, "%s\n", sc); fclose(cf); }
+ 				free(sc);
+@@ -419,8 +510,26 @@ int curl_main(int argc, char **argv)
+ 			FILE *ofp = stdout;
+ 			char *rname = NULL;
+ 			if (remote_name && !out_file) {
+-				const char *sl = strrchr(cur_url, '/');
+-				rname = xstrdup((sl && sl[1]) ? sl + 1 : "index.html");
++				/* Always derive -O filename from the user-supplied URL (never a
++				 * server-controlled redirect target), stripping query/fragment and
++				 * refusing '.' / '..' / path separators. */
++				const char *q = strpbrk(url, "?#");
++				size_t ulen = q ? (size_t)(q - url) : strlen(url);
++				const char *scheme = strstr(url, "://");
++				const char *path_start = scheme ? memchr(scheme + 3, '/', ulen - (size_t)((scheme + 3) - url)) : NULL;
++				const char *base = NULL;
++				size_t blen = 0;
++				if (path_start) {
++					const char *p = url + ulen;
++					while (p > path_start && p[-1] != '/') p--;
++					base = p;
++					blen = (size_t)((url + ulen) - base);
++				}
++				if (!base || blen == 0 || (blen == 1 && base[0] == '.')
++				 || (blen == 2 && base[0] == '.' && base[1] == '.'))
++					rname = xstrdup("index.html");
++				else
++					rname = xstrndup(base, blen);
+ 				out_file = rname;
+ 			}
+ 			if (out_file) {
+diff --git a/networking/http.c b/networking/http.c
+index d2e565c..874d5be 100644
+--- a/networking/http.c
++++ b/networking/http.c
+@@ -63,6 +63,13 @@ static int parse_url(const char *url, struct url_parts *u)
+ 	const char *p, *slash, *colon, *bracket;
+ 
+ 	memset(u, 0, sizeof(*u));
++	/* Reject control characters, spaces and DEL anywhere in the URL: they
++	 * would otherwise be copied verbatim into the request line/Host header
++	 * (CLI- or Location-driven request/header injection). */
++	for (p = url; *p; p++) {
++		if ((unsigned char)*p <= 0x20 || (unsigned char)*p == 0x7f)
++			return -1;
++	}
+ 	if (strncmp(url, "https://", 8) == 0) {
+ 		u->is_https = 1;
+ 		p = url + 8;
+@@ -113,7 +120,7 @@ static char *decode_chunked(const char *src, size_t len, size_t *out_len)
+ 
+ 	while (i < len) {
+ 		char *endp = NULL;
+-		unsigned long csz;
++		unsigned long long csz;
+ 		const char *nl = memchr(src + i, '\n', len - i);
+ 		char line[64];
+ 		size_t ll;
+@@ -125,15 +132,23 @@ static char *decode_chunked(const char *src, size_t len, size_t *out_len)
+ 			ll = sizeof(line) - 1;
+ 		memcpy(line, src + i, ll);
+ 		line[ll] = '\0';
+-		csz = strtoul(line, &endp, 16);
++		/* Chunk size must be bare hex: no sign, no leading space, no overflow */
++		if (!isxdigit((unsigned char)line[0]))
++			break;
++		errno = 0;
++		csz = strtoull(line, &endp, 16);
++		if (errno == ERANGE || endp == line
++		 || (*endp && *endp != ';' && *endp != '\r' && *endp != ' ' && *endp != '\t'))
++			break;
+ 		i = (size_t)(nl - src) + 1;
+ 		if (csz == 0)
+ 			break;
+-		if (i + csz > len)
++		/* i <= len here; compare by subtraction so a huge csz cannot wrap */
++		if (csz > (unsigned long long)(len - i))
+ 			csz = len - i;
+-		memcpy(out + w, src + i, csz);
+-		w += csz;
+-		i += csz;
++		memcpy(out + w, src + i, (size_t)csz);
++		w += (size_t)csz;
++		i += (size_t)csz;
+ 		if (i < len && src[i] == '\r') i++;
+ 		if (i < len && src[i] == '\n') i++;
+ 	}
+@@ -152,7 +167,7 @@ const char * FAST_FUNC bb_http_last_error(void)
+ }
+ 
+ #ifdef BB_VENDOR_MBEDTLS
+-static void run_mbedtls_proxy(int net_fd, int local_fd, int err_fd, const char *host)
++static int run_mbedtls_proxy_code(int net_fd, int local_fd, int err_fd, const char *host)
+ {
+ 	bb_tls_opts topts;
+ 	bb_tls_conn *conn;
+@@ -177,14 +192,38 @@ static void run_mbedtls_proxy(int net_fd, int local_fd, int err_fd, const char *
+ 			full_write(err_fd, msg, strlen(msg));
+ 			close(err_fd);
+ 		}
+-		_exit(is_cert ? 2 : 3);
++		return is_cert ? 2 : 3;
+ 	}
+ 	if (err_fd >= 0)
+ 		close(err_fd);
+ 	bb_tls_proxy_loop(conn, local_fd, local_fd, 0);
+ 	bb_tls_close(conn);
+-	_exit(0);
++	return 0;
++}
++
++#ifdef _WIN32
++struct http_tls_thr {
++	int net_fd;
++	int local_fd;
++	int err_fd;
++	char *host;
++};
++static int http_tls_thr_fn(void *arg)
++{
++	struct http_tls_thr *t = (struct http_tls_thr *)arg;
++	int rc = run_mbedtls_proxy_code(t->net_fd, t->local_fd, t->err_fd, t->host);
++	close(t->local_fd);
++	close(t->net_fd);
++	free(t->host);
++	free(t);
++	return rc;
+ }
++#else
++static void run_mbedtls_proxy(int net_fd, int local_fd, int err_fd, const char *host)
++{
++	_exit(run_mbedtls_proxy_code(net_fd, local_fd, err_fd, host));
++}
++#endif
+ #endif
+ 
+ static int do_one_request(const char *url, const char *method,
+@@ -198,6 +237,9 @@ static int do_one_request(const char *url, const char *method,
+ 	int fd, flags, iofd;
+ 	int tls_err_fd = -1;
+ 	pid_t tls_pid = -1;
++#ifdef _WIN32
++	void *tls_thr = NULL;
++#endif
+ 	char *raw = NULL;
+ 	size_t raw_len = 0, raw_cap = 0;
+ 	const char *sep;
+@@ -329,6 +371,37 @@ static int do_one_request(const char *url, const char *method,
+ 			ep[0] = ep[1] = -1;
+ 		}
+ 		fflush_all();
++#ifdef _WIN32
++# ifdef BB_VENDOR_MBEDTLS
++		{
++			struct http_tls_thr *t = xmalloc(sizeof(*t));
++			t->net_fd = fd;
++			t->local_fd = sp[1];
++			t->err_fd = ep[1];
++			t->host = xstrdup(u.host);
++			tls_thr = bb_win32_thread_start(http_tls_thr_fn, t);
++			if (!tls_thr) {
++				free(t->host);
++				free(t);
++				close(sp[0]); close(sp[1]);
++				if (ep[0] >= 0) close(ep[0]);
++				if (ep[1] >= 0) close(ep[1]);
++				close(fd);
++				free_url(&u);
++				return -1;
++			}
++			tls_err_fd = ep[0];
++			iofd = sp[0];
++		}
++# else
++		close(sp[0]); close(sp[1]);
++		if (ep[0] >= 0) close(ep[0]);
++		if (ep[1] >= 0) close(ep[1]);
++		close(fd);
++		free_url(&u);
++		return -1;
++# endif
++#else
+ 		tls_pid = fork();
+ 		if (tls_pid < 0) {
+ 			close(sp[0]);
+@@ -369,25 +442,30 @@ static int do_one_request(const char *url, const char *method,
+ 		tls_err_fd = ep[0];
+ 		close(fd);
+ 		iofd = sp[0];
++#endif
+ 	}
+ #endif
+ 
+ 	/* Build and send HTTP/1.1 request */
+ 	{
+-		size_t hcap = 1024, hlen = 0;
+-		char *hbuf = xmalloc(hcap);
++		char *req_head;
++		size_t hcap, hlen;
++		char *hbuf;
+ 		unsigned i;
+ 		int has_ua = 0, has_cl = 0;
+-		int n;
+ 
+ 		const char *req_target = using_http_proxy ? url : u.path;
+ 		if ((u.is_https && u.port != 443) || (!u.is_https && u.port != 80))
+-			n = snprintf(hbuf, hcap, "%s %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n",
++			req_head = xasprintf("%s %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n",
+ 					method, req_target, u.host, u.port);
+ 		else
+-			n = snprintf(hbuf, hcap, "%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n",
++			req_head = xasprintf("%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n",
+ 					method, req_target, u.host);
+-		hlen = (size_t)n;
++		hlen = strlen(req_head);
++		hcap = hlen + 1024;
++		hbuf = xmalloc(hcap);
++		memcpy(hbuf, req_head, hlen);
++		free(req_head);
+ 		for (i = 0; i < n_req_hdrs; i++) {
+ 			size_t l = strlen(req_hdrs[i]);
+ 			if (strncasecmp(req_hdrs[i], "User-Agent:", 11) == 0) has_ua = 1;
+@@ -467,6 +545,15 @@ static int do_one_request(const char *url, const char *method,
+ 			}
+ 			close(tls_err_fd);
+ 		}
++#ifdef _WIN32
++		if (tls_thr) {
++			int code = 0;
++			if (bb_win32_thread_join(tls_thr, 3000, &code) == 0) {
++				tls_exited = 1;
++				tls_status = (code & 0xff) << 8;
++			}
++		}
++#else
+ 		if (tls_pid > 0) {
+ 			if (raw_len == 0 && !*timed_out_out) {
+ 				if (waitpid(tls_pid, &tls_status, 0) == tls_pid)
+@@ -477,6 +564,7 @@ static int do_one_request(const char *url, const char *method,
+ 				waitpid(tls_pid, &tls_status, 0);
+ 			}
+ 		}
++#endif
+ 		free_url(&u);
+ 
+ 		if (*timed_out_out || raw_len == 0) {
+@@ -590,13 +678,54 @@ char * FAST_FUNC bb_http_resolve_redirect(const char *cur_url, const char *locat
+ 	struct url_parts u;
+ 	if (parse_url(cur_url, &u) != 0)
+ 		return xstrdup(location);
+-	char *next = xasprintf("%s://%s:%d%s%s",
+-			u.is_https ? "https" : "http", u.host, u.port,
++	char *next = xasprintf("%s://%s%s%s:%d%s%s",
++			u.is_https ? "https" : "http",
++			strchr(u.host, ':') ? "[" : "", u.host, strchr(u.host, ':') ? "]" : "",
++			u.port,
+ 			location[0] == '/' ? "" : "/", location);
+ 	free_url(&u);
+ 	return next;
+ }
+ 
++/* Same origin = same scheme, host (case-insensitive) and port. Unparseable
++ * URLs are never the same origin. */
++int FAST_FUNC bb_http_same_origin(const char *a, const char *b)
++{
++	struct url_parts ua, ub;
++	int same;
++
++	if (parse_url(a, &ua) != 0)
++		return 0;
++	if (parse_url(b, &ub) != 0) {
++		free_url(&ua);
++		return 0;
++	}
++	same = (ua.is_https == ub.is_https && ua.port == ub.port
++		&& strcasecmp(ua.host, ub.host) == 0);
++	free_url(&ua);
++	free_url(&ub);
++	return same;
++}
++
++/* Remove credential-bearing request headers in place (used when a redirect
++ * leaves the original origin, as curl does without --location-trusted).
++ * Returns the new header count. */
++unsigned FAST_FUNC bb_http_drop_credentials(char **hdrs, unsigned n)
++{
++	unsigned i, j = 0;
++
++	for (i = 0; i < n; i++) {
++		if (strncasecmp(hdrs[i], "Authorization:", 14) == 0
++		 || strncasecmp(hdrs[i], "Proxy-Authorization:", 20) == 0
++		 || strncasecmp(hdrs[i], "Cookie:", 7) == 0)
++			continue;
++		hdrs[j++] = hdrs[i];
++	}
++	if (j < n)
++		hdrs[j] = NULL;
++	return j;
++}
++
+ int http_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int http_main(int argc UNUSED_PARAM, char **argv)
+ {
+@@ -723,17 +852,9 @@ int http_main(int argc UNUSED_PARAM, char **argv)
+ 		if (follow_redir && resp.location && hops < 10
+ 		 && (resp.status == 301 || resp.status == 302 || resp.status == 303
+ 		  || resp.status == 307 || resp.status == 308)) {
+-			char *next_url;
+-			if (strncmp(resp.location, "http://", 7) == 0 || strncmp(resp.location, "https://", 8) == 0) {
+-				next_url = xstrdup(resp.location);
+-			} else {
+-				struct url_parts u;
+-				parse_url(cur_url, &u);
+-				next_url = xasprintf("%s://%s:%d%s%s",
+-						u.is_https ? "https" : "http", u.host, u.port,
+-						resp.location[0] == '/' ? "" : "/", resp.location);
+-				free_url(&u);
+-			}
++			char *next_url = bb_http_resolve_redirect(cur_url, resp.location);
++			if (!bb_http_same_origin(cur_url, next_url))
++				nhdrs = bb_http_drop_credentials(hdrs, nhdrs);
+ 			free(cur_url);
+ 			cur_url = next_url;
+ 			if (resp.status == 303) {
+diff --git a/networking/wget.c b/networking/wget.c
+index d1dcadd..f6b6549 100644
+--- a/networking/wget.c
++++ b/networking/wget.c
+@@ -791,6 +791,68 @@ static int spawn_https_helper_openssl(const char *host, unsigned port)
+ #endif
+ 
+ #if ENABLE_FEATURE_WGET_HTTPS
++#if defined(_WIN32) && defined(BB_VENDOR_MBEDTLS)
++struct wget_tls_thr {
++	int net_fd;
++	int local_fd;
++	int flags;
++	char *host;
++};
++static int wget_tls_thr_fn(void *arg)
++{
++	struct wget_tls_thr *t = (struct wget_tls_thr *)arg;
++	bb_tls_opts topts;
++	bb_tls_conn *conn;
++	char errbuf[256] = "";
++	memset(&topts, 0, sizeof(topts));
++	topts.host = t->host;
++	topts.ca_file = wget_ca_file;
++	topts.cert_file = wget_cert_file;
++	topts.key_file = wget_key_file;
++	topts.insecure = (option_mask32 & WGET_OPT_NO_CHECK_CERT) ? 1 : 0;
++	conn = bb_tls_client_handshake(t->net_fd, &topts, errbuf, sizeof(errbuf));
++	if (conn) {
++		bb_tls_proxy_loop(conn, t->local_fd, t->local_fd,
++			(t->flags & TLSLOOP_EXIT_ON_LOCAL_EOF) ? 1 : 0);
++		bb_tls_close(conn);
++	}
++	close(t->local_fd);
++	close(t->net_fd);
++	free(t->host);
++	free(t);
++	return 0;
++}
++
++static FILE *open_https_socket_win32(len_and_sockaddr *lsa, const char *host)
++{
++	int net_fd = xconnect_stream(lsa);
++	int sp[2];
++	char *servername, *p;
++	struct wget_tls_thr *t;
++	void *thr;
++	FILE *fp;
++
++	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0)
++		bb_simple_perror_msg_and_die("socketpair");
++	servername = xstrdup(host);
++	p = strrchr(servername, ':');
++	if (p) *p = '\0';
++	t = xmalloc(sizeof(*t));
++	t->net_fd = net_fd;
++	t->local_fd = sp[1];
++	t->flags = 0;
++	t->host = servername;
++	thr = bb_win32_thread_start(wget_tls_thr_fn, t);
++	if (!thr)
++		bb_simple_error_msg_and_die("TLS thread spawn failed");
++	bb_win32_thread_detach(thr);
++	fp = fdopen(sp[0], "r+");
++	if (!fp)
++		bb_simple_perror_msg_and_die("fdopen");
++	return fp;
++}
++#endif
++
+ static void spawn_ssl_client(const char *host, int network_fd, int flags)
+ {
+ 	int sp[2];
+@@ -805,6 +867,27 @@ static void spawn_ssl_client(const char *host, int network_fd, int flags)
+ 		bb_simple_perror_msg_and_die("socketpair");
+ 
+ 	fflush_all();
++#if defined(_WIN32) && defined(BB_VENDOR_MBEDTLS)
++	{
++		int net_sock = bb_win32_dup_crt_sock(network_fd);
++		int sp0_cfd = bb_win32_sock_to_crt(sp[0]);
++		struct wget_tls_thr *t;
++		void *thr;
++		if (net_sock < 0 || sp0_cfd < 0)
++			bb_simple_error_msg_and_die("TLS socket setup failed");
++		xmove_fd(sp0_cfd, network_fd);
++		t = xmalloc(sizeof(*t));
++		t->net_fd = net_sock;
++		t->local_fd = sp[1];
++		t->flags = flags;
++		t->host = servername;
++		thr = bb_win32_thread_start(wget_tls_thr_fn, t);
++		if (!thr)
++			bb_simple_error_msg_and_die("TLS thread spawn failed");
++		bb_win32_thread_detach(thr);
++		return;
++	}
++#endif
+ 	pid = BB_MMU ? xfork() : xvfork();
+ 	if (pid == 0) {
+ 		/* Child */
+@@ -1154,8 +1237,17 @@ static void download_one_url(const char *url)
+ 	/* Use the proxy if necessary */
+ 	use_proxy = (strcmp(G.proxy_flag, "off") != 0);
+ 	if (use_proxy) {
+-		char *proxy = getenv(target.protocol[0] == 'f' ? "ftp_proxy" : "http_proxy");
+-//FIXME: what if protocol is https? Ok to use http_proxy?
++		char *proxy;
++		if (target.protocol[0] == 'f')
++			proxy = getenv("ftp_proxy");
++		else if (target.protocol == P_HTTPS) {
++			/* https goes through a CONNECT tunnel (see below), so the
++			 * origin certificate is still verified end-to-end */
++			proxy = getenv("https_proxy");
++			if (!proxy || !proxy[0]) proxy = getenv("HTTPS_PROXY");
++			if (!proxy || !proxy[0]) proxy = getenv("http_proxy");
++		} else
++			proxy = getenv("http_proxy");
+ 		use_proxy = (proxy && proxy[0]);
+ 		if (use_proxy)
+ 			parse_url(proxy, &server);
+@@ -1225,13 +1317,50 @@ static void download_one_url(const char *url)
+ 		 */
+ 		char *str;
+ 		int status;
++		int tunneled = 0;
+ 
+ 		/* Open socket to http(s) server */
+ #if defined(BB_VENDOR_MBEDTLS) && ENABLE_FEATURE_WGET_HTTPS
+ 		/* Unified embedded Mbed TLS 3.6 (hermetic, TLS 1.2+1.3, verified X.509/SAN, mTLS) */
++# ifdef _WIN32
++		if (server.protocol == P_HTTPS)
++			sfp = open_https_socket_win32(lsa, server.host);
++		else
++			sfp = open_socket(lsa);
++# else
+ 		sfp = open_socket(lsa);
+ 		if (server.protocol == P_HTTPS)
+ 			spawn_ssl_client(server.host, fileno(sfp), /*flags*/ 0);
++# endif
++		tunneled = 0;
++		if (use_proxy && target.protocol == P_HTTPS) {
++			/* HTTPS via a proxy: open a CONNECT tunnel and run TLS to
++			 * the ORIGIN inside it. Never send an https request to the
++			 * proxy in cleartext. */
++			char *hp;
++			const char *rb = strrchr(target.host, ']');
++			const char *co = strrchr(target.host, ':');
++			if (co && (!rb || co > rb))
++				hp = xstrdup(target.host);
++			else
++				hp = xasprintf("%s:%d", target.host, target.port);
++			SENDFMT(sfp, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n", hp, hp);
++# if ENABLE_FEATURE_WGET_AUTHENTICATION
++			if (server.user)
++				SENDFMT(sfp, "Proxy-Authorization: Basic %s\r\n", base64enc(server.user));
++# endif
++			SENDFMT(sfp, "\r\n");
++			fflush(sfp);
++			free(hp);
++			fgets_trim_sanitize(sfp, NULL);
++			str = skip_whitespace(skip_non_whitespace(G.wget_buf));
++			if (atoi(str) != 200)
++				bb_error_msg_and_die("proxy CONNECT failed: %s", G.wget_buf);
++			while (get_sanitized_hdr(sfp) != NULL)
++				/* eat proxy response headers */;
++			spawn_ssl_client(target.host, fileno(sfp), /*flags*/ 0);
++			tunneled = 1;
++		}
+ #elif ENABLE_FEATURE_WGET_OPENSSL
+ 		/* openssl (and maybe internal TLS) support is configured */
+ 		if (server.protocol == P_HTTPS) {
+@@ -1265,7 +1394,7 @@ static void download_one_url(const char *url)
+ 		sfp = open_socket(lsa);
+ #endif
+ 		/* Send HTTP request */
+-		if (use_proxy) {
++		if (use_proxy && !tunneled) {
+ 			SENDFMT(sfp, "GET %s://%s/%s HTTP/1.1\r\n",
+ 				target.protocol, target.host,
+ 				target.path);
+@@ -1291,7 +1420,7 @@ static void download_one_url(const char *url)
+ 			SENDFMT(sfp, "Proxy-Authorization: Basic %s\r\n"+6,
+ 				base64enc(target.user));
+ 		}
+-		if (use_proxy && server.user && !USR_HEADER_PROXY_AUTH) {
++		if (use_proxy && !tunneled && server.user && !USR_HEADER_PROXY_AUTH) {
+ 			SENDFMT(sfp, "Proxy-Authorization: Basic %s\r\n",
+ 				base64enc(server.user));
+ 		}
+diff --git a/procps/fuser.c b/procps/fuser.c
+index 6b264cd..b65add6 100644
+--- a/procps/fuser.c
++++ b/procps/fuser.c
+@@ -103,7 +103,7 @@ enum {
+ 	PROC_SUBDIR_LINKS,
+ };
+ 
+-#if !defined(__APPLE__)
++#if !defined(__APPLE__) && !defined(_WIN32)
+ static smallint scan_proc_net_or_maps(const char *path, unsigned port)
+ {
+ 	FILE *f;
+@@ -329,7 +329,123 @@ static int darwin_fuser_scan(void)
+ 	}
+ 	return found;
+ }
+-#endif /* __APPLE__ */
++#elif defined(_WIN32)
++#include <win32_net_prelude.h>
++#ifndef VOID
++# define VOID void
++#endif
++#ifndef FAR
++# define FAR
++#endif
++#include <iphlpapi.h>
++#include <tlhelp32.h>
++#undef VOID
++#undef FAR
++
++typedef struct win32_port_req {
++	unsigned port;
++	int is_udp;
++	struct win32_port_req *next;
++} win32_port_req;
++
++static win32_port_req *win32_ports;
++static char **win32_files;
++static unsigned win32_nfiles;
++
++static int win32_fuser_scan(void)
++{
++	pid_t matched[512];
++	unsigned nmatched = 0, i;
++	pid_t self = getpid();
++	int found = 0;
++
++	/* 1. Port/proto matches via IPHLPAPI */
++	for (win32_port_req *pr = win32_ports; pr; pr = pr->next) {
++		if (!pr->is_udp) {
++			DWORD sz = 0;
++			GetExtendedTcpTable(NULL, &sz, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
++			if (sz > 0) {
++				MIB_TCPTABLE_OWNER_PID *tbl = xmalloc(sz);
++				if (GetExtendedTcpTable(tbl, &sz, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) == ERROR_SUCCESS) {
++					for (DWORD k = 0; k < tbl->dwNumEntries; k++) {
++						unsigned lp = ntohs((uint16_t)tbl->table[k].dwLocalPort);
++						pid_t p = (pid_t)tbl->table[k].dwOwningPid;
++						if (lp == pr->port && p > 0 && p != self && nmatched < 512) {
++							unsigned j, seen = 0;
++							for (j = 0; j < nmatched; j++) if (matched[j] == p) { seen = 1; break; }
++							if (!seen) matched[nmatched++] = p;
++						}
++					}
++				}
++				free(tbl);
++			}
++		} else {
++			DWORD sz = 0;
++			GetExtendedUdpTable(NULL, &sz, FALSE, AF_INET, UDP_TABLE_OWNER_PID, 0);
++			if (sz > 0) {
++				MIB_UDPTABLE_OWNER_PID *tbl = xmalloc(sz);
++				if (GetExtendedUdpTable(tbl, &sz, FALSE, AF_INET, UDP_TABLE_OWNER_PID, 0) == ERROR_SUCCESS) {
++					for (DWORD k = 0; k < tbl->dwNumEntries; k++) {
++						unsigned lp = ntohs((uint16_t)tbl->table[k].dwLocalPort);
++						pid_t p = (pid_t)tbl->table[k].dwOwningPid;
++						if (lp == pr->port && p > 0 && p != self && nmatched < 512) {
++							unsigned j, seen = 0;
++							for (j = 0; j < nmatched; j++) if (matched[j] == p) { seen = 1; break; }
++							if (!seen) matched[nmatched++] = p;
++						}
++					}
++				}
++				free(tbl);
++			}
++		}
++	}
++
++	/* 2. File/executable path matches via Toolhelp32 + QueryFullProcessImageNameA */
++	if (win32_nfiles > 0) {
++		HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
++		if (snap != INVALID_HANDLE_VALUE) {
++			PROCESSENTRY32 pe;
++			pe.dwSize = sizeof(pe);
++			if (Process32First(snap, &pe)) {
++				do {
++					pid_t p = (pid_t)pe.th32ProcessID;
++					HANDLE hp;
++					char img[PATH_MAX];
++					DWORD ilen = sizeof(img);
++					if (p == 0 || p == self) continue;
++					hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)p);
++					if (!hp) continue;
++					if (QueryFullProcessImageNameA(hp, 0, img, &ilen)) {
++						for (i = 0; i < win32_nfiles; i++) {
++							if (_stricmp(img, win32_files[i]) == 0) {
++								unsigned j, seen = 0;
++								for (j = 0; j < nmatched; j++) if (matched[j] == p) { seen = 1; break; }
++								if (!seen && nmatched < 512) matched[nmatched++] = p;
++								break;
++							}
++						}
++					}
++					CloseHandle(hp);
++				} while (Process32Next(snap, &pe));
++			}
++			CloseHandle(snap);
++		}
++	}
++
++	for (i = 0; i < nmatched; i++) {
++		if (option_mask32 & OPT_KILL) {
++			if (kill(matched[i], G.killsig) != 0) {
++				bb_perror_msg("kill pid %u", (unsigned)matched[i]);
++				G.kill_failed = 1;
++			}
++		}
++		if (!(option_mask32 & OPT_SILENT))
++			printf("%u ", (unsigned)matched[i]);
++		found = 1;
++	}
++	return found;
++}
++#endif /* __APPLE__ / _WIN32 */
+ 
+ int fuser_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int fuser_main(int argc UNUSED_PARAM, char **argv)
+@@ -378,6 +494,25 @@ int fuser_main(int argc UNUSED_PARAM, char **argv)
+ 			pp++;
+ 			continue;
+ 		}
++#elif defined(_WIN32)
++		if (sscanf(*pp, "%u/%4s", &port, path + sizeof("/proc/net/")-1) == 2) {
++			win32_port_req *pr = xzalloc(sizeof(*pr));
++			pr->port = port;
++			pr->is_udp = (strncasecmp(path + sizeof("/proc/net/")-1, "udp", 3) == 0);
++			pr->next = win32_ports;
++			win32_ports = pr;
++			pp++;
++			continue;
++		}
++		{
++			char *rp = realpath(*pp, NULL);
++			struct stat statbuf;
++			xstat(*pp, &statbuf);
++			win32_files = xrealloc(win32_files, (win32_nfiles + 1) * sizeof(win32_files[0]));
++			win32_files[win32_nfiles++] = rp ? rp : xstrdup(*pp);
++			pp++;
++			continue;
++		}
+ #else
+ 		if (sscanf(*pp, "%u/%4s", &port, path + sizeof("/proc/net/")-1) == 2
+ 		 && access(path, R_OK) == 0
+@@ -397,6 +532,8 @@ int fuser_main(int argc UNUSED_PARAM, char **argv)
+ 
+ #if defined(__APPLE__)
+ 	if (darwin_fuser_scan()) {
++#elif defined(_WIN32)
++	if (win32_fuser_scan()) {
+ #else
+ 	if (scan_recursive("/proc")) {
+ #endif
+diff --git a/procps/nmeter.c b/procps/nmeter.c
+index ad0020e..0f1ebf9 100644
+--- a/procps/nmeter.c
++++ b/procps/nmeter.c
+@@ -56,6 +56,18 @@
+ 
+ #include "libbb.h"
+ #include "common_bufsiz.h"
++#ifdef _WIN32
++#ifndef WIN32_LEAN_AND_MEAN
++# define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#include <tlhelp32.h>
++#undef ERROR
++#undef DELETE
++#undef IN
++#undef OUT
++#undef OPTIONAL
++#endif
+ 
+ typedef unsigned long long ullong;
+ 
+@@ -170,6 +182,55 @@ static void readfile_z(proc_file *pf, const char* fname)
+ 		buf = xmalloc(PROC_MIN_FILE_SIZE);
+ 		sz = PROC_MIN_FILE_SIZE;
+ 	}
++#ifdef _WIN32
++	if (sz < 512) {
++		buf = xrealloc(buf, 512);
++		sz = 512;
++	}
++	if (strcmp(fname, "stat") == 0) {
++		FILETIME ft_i, ft_k, ft_u;
++		unsigned long long idle = 0, kern = 0, user = 0, sys = 0;
++		if (GetSystemTimes(&ft_i, &ft_k, &ft_u)) {
++			idle = (((unsigned long long)ft_i.dwHighDateTime << 32) | ft_i.dwLowDateTime) / 100000ULL;
++			kern = (((unsigned long long)ft_k.dwHighDateTime << 32) | ft_k.dwLowDateTime) / 100000ULL;
++			user = (((unsigned long long)ft_u.dwHighDateTime << 32) | ft_u.dwLowDateTime) / 100000ULL;
++			sys  = (kern > idle) ? (kern - idle) : 0;
++		}
++		snprintf(buf, (size_t)sz, "cpu  %llu 0 %llu %llu 0 0 0 0\nintr 0\nctxt 0\nprocesses 0\n",
++			user, sys, idle);
++	} else if (strcmp(fname, "meminfo") == 0) {
++		MEMORYSTATUSEX ms;
++		unsigned long long mt = 0, mf = 0, st = 0, sf = 0;
++		ms.dwLength = sizeof(ms);
++		if (GlobalMemoryStatusEx(&ms)) {
++			mt = ms.ullTotalPhys / 1024ULL;
++			mf = ms.ullAvailPhys / 1024ULL;
++			st = (ms.ullTotalPageFile > ms.ullTotalPhys) ? (ms.ullTotalPageFile - ms.ullTotalPhys) / 1024ULL : 0;
++			sf = (ms.ullAvailPageFile > ms.ullAvailPhys) ? (ms.ullAvailPageFile - ms.ullAvailPhys) / 1024ULL : 0;
++		}
++		snprintf(buf, (size_t)sz,
++			"MemTotal: %llu kB\nMemFree: %llu kB\nBuffers: 0 kB\nCached: 0 kB\n"
++			"SwapTotal: %llu kB\nSwapFree: %llu kB\nDirty: 0 kB\nWriteback: 0 kB\n",
++			mt, mf, st, sf);
++	} else if (strcmp(fname, "loadavg") == 0) {
++		unsigned np = 0;
++		HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
++		if (snap != INVALID_HANDLE_VALUE) {
++			PROCESSENTRY32 pe;
++			pe.dwSize = sizeof(pe);
++			if (Process32First(snap, &pe)) {
++				do { np++; } while (Process32Next(snap, &pe));
++			}
++			CloseHandle(snap);
++		}
++		snprintf(buf, (size_t)sz, "0.00 0.00 0.00 1/%u %u\n", np ? np : 1, (unsigned)getpid());
++	} else {
++		buf[0] = '\0';
++	}
++	pf->file = buf;
++	pf->file_sz = sz;
++	return;
++#endif
+  again:
+ 	fd = xopen(fname, O_RDONLY);
+ 	buf[0] = '\0';
+@@ -914,12 +975,17 @@ int nmeter_main(int argc UNUSED_PARAM, char **argv)
+ 	}
+ 	GETOPT_RESET();
+ 
++#ifdef _WIN32
++	is26 = 1;
++	(void)buf;
++#else
+ 	xchdir("/proc");
+ 
+ 	if (open_read_close("version", buf, sizeof(buf)-1) > 0) {
+ 		buf[sizeof(buf)-1] = '\0';
+ 		is26 = (strstr(buf, " 2.4.") == NULL);
+ 	}
++#endif
+ 
+ 	if (getopt32(argv, "d:", &opt_d)) {
+ 		if (opt_d[0] != '-') {
+diff --git a/shell/hush.c b/shell/hush.c
+index a768c78..bd47123 100644
+--- a/shell/hush.c
++++ b/shell/hush.c
+@@ -10014,6 +10014,9 @@ static NOINLINE int run_pipe(struct pipe *pi)
+ 	char **argv;
+ 	struct squirrel *squirrel = NULL;
+ 	int rcode;
++#ifdef _WIN32
++	int win32_last_inproc_rc = -1;
++#endif
+ 
+ 	debug_printf_exec("run_pipe start: members:%d\n", pi->num_cmds);
+ 	debug_enter();
+@@ -10343,32 +10346,150 @@ static NOINLINE int run_pipe(struct pipe *pi)
+ 			int orig1 = fcntl(1, F_DUPFD_CLOEXEC, 3);
+ 			int orig2 = fcntl(2, F_DUPFD_CLOEXEC, 3);
+ 			struct squirrel *sq = NULL;
++			char **cmd_av = NULL;
++			const struct built_in_command *bltin = NULL;
++#if ENABLE_HUSH_FUNCTIONS
++			const struct function *funcp = NULL;
++#endif
++			int is_inproc = 0;
+ 
+ 			if (!av && command->argv) {
+ 				av = expand_strvec_to_strvec(command->argv);
+ 				own_av = 1;
+ 			}
++			if (av)
++				cmd_av = av + command->assignment_cnt;
++			if (command->group) {
++				is_inproc = 1;
++			} else if (cmd_av && cmd_av[0]) {
++#if ENABLE_HUSH_FUNCTIONS
++				funcp = find_function(cmd_av[0]);
++#endif
++				bltin = find_builtin(cmd_av[0]);
++				if (
++#if ENABLE_HUSH_FUNCTIONS
++					funcp ||
++#endif
++					(bltin && find_applet_by_name(cmd_av[0]) < 0)) {
++					is_inproc = 1;
++				}
++			}
++
+ 			command->pid = -1;
+-			if (av) {
+-				char **cmd_av = av + command->assignment_cnt;
+-				if (cmd_av[0]) {
+-					int redir_err;
+-					if (pi->alive_cmds == 0 && pi->followup == PIPE_BG) {
+-						int nfd = open(bb_dev_null, O_RDONLY);
+-						if (nfd >= 0) { dup2(nfd, 0); close(nfd); }
+-					} else if (next_infd != 0) {
+-						dup2(next_infd, 0);
++			if (is_inproc) {
++				int tfd = -1;
++				int redir_err;
++				int inproc_rc = 0;
++				if (cmd_no < pi->num_cmds) {
++					const char *td = getenv("TEMP");
++					char *tf;
++					if (!td || !*td) td = getenv("TMP");
++					if (!td || !*td) td = ".";
++					tf = xasprintf("%s/bbpipe-%u-%u.tmp", td, (unsigned)getpid(), (unsigned)monotonic_us());
++					tfd = open(tf, O_RDWR | O_CREAT | O_TRUNC | O_BINARY | O_TEMPORARY, 0600);
++					free(tf);
++					if (tfd >= 0) {
++						close(pipefds.rd);
++						close(pipefds.wr);
++						pipefds.rd = tfd;
++						pipefds.wr = 1;
++					}
++				}
++				if (pi->alive_cmds == 0 && pi->followup == PIPE_BG) {
++					int nfd = open(bb_dev_null, O_RDONLY);
++					if (nfd >= 0) { dup2(nfd, 0); close(nfd); }
++				} else if (next_infd != 0) {
++					dup2(next_infd, 0);
++				}
++				if (tfd >= 0)
++					dup2(tfd, 1);
++				else if (pipefds.wr != 1)
++					dup2(pipefds.wr, 1);
++				redir_err = setup_redirects(command, &sq);
++				if (!redir_err) {
++					fflush_all();
++					if (command->group) {
++						char saved_cwd[PATH_MAX];
++						int is_sub = (command->cmd_type == CMD_SUBSHELL);
++						int have_cwd = is_sub && (getcwd(saved_cwd, sizeof(saved_cwd)) != NULL);
++						struct variable *old_vars = NULL;
++						struct variable **sv_shadowed = G.shadowed_vars_pp;
++						if (is_sub) {
++							enter_var_nest_level();
++							G.shadowed_vars_pp = &old_vars;
++						}
++						inproc_rc = run_list(command->group) & 0xff;
++						if (is_sub) {
++							G.shadowed_vars_pp = sv_shadowed;
++							leave_var_nest_level();
++							add_vars(old_vars);
++							if (have_cwd) (void)chdir(saved_cwd);
++						}
+ 					}
+-					if (pipefds.wr != 1)
+-						dup2(pipefds.wr, 1);
+-					redir_err = setup_redirects(command, &sq);
+-					if (!redir_err) {
+-						fflush_all();
+-						if (bb_win32_spawn_argv(cmd_av[0], cmd_av, NULL, 0, 1, 2, 0, &command->pid) != 0)
+-							command->pid = -1;
++#if ENABLE_HUSH_FUNCTIONS
++					else if (funcp) {
++						inproc_rc = run_function(funcp, cmd_av) & 0xff;
++					}
++#endif
++					else if (bltin) {
++						inproc_rc = bltin->b_function(cmd_av) & 0xff;
+ 					}
+-					restore_redirects(sq);
++					fflush_all();
++				} else {
++					inproc_rc = 1;
++				}
++				restore_redirects(sq);
++				if (tfd >= 0)
++					lseek(tfd, 0, SEEK_SET);
++				command->pid = 0;
++				win32_last_inproc_rc = inproc_rc;
++			} else if (cmd_av && cmd_av[0]) {
++				int redir_err;
++				char **spawn_env = NULL;
++				if (command->assignment_cnt > 0) {
++					struct variable *cur;
++					size_t n = (size_t)command->assignment_cnt, idx = 0;
++					for (cur = G.top_var; cur; cur = cur->next)
++						if (cur->varstr && strchr(cur->varstr, '='))
++							n++;
++					spawn_env = xzalloc((n + 1) * sizeof(spawn_env[0]));
++					for (idx = 0; idx < (size_t)command->assignment_cnt; idx++)
++						spawn_env[idx] = av[idx];
++					for (cur = G.top_var; cur; cur = cur->next) {
++						if (cur->varstr && strchr(cur->varstr, '=')) {
++							const char *eq = strchr(cur->varstr, '=');
++							size_t klen = (size_t)(eq - cur->varstr);
++							size_t j;
++							int dup = 0;
++							for (j = 0; j < idx; j++) {
++								if (strncmp(spawn_env[j], cur->varstr, klen) == 0 && spawn_env[j][klen] == '=') {
++									dup = 1;
++									break;
++								}
++							}
++							if (!dup)
++								spawn_env[idx++] = cur->varstr;
++						}
++					}
++					spawn_env[idx] = NULL;
++				}
++				if (pi->alive_cmds == 0 && pi->followup == PIPE_BG) {
++					int nfd = open(bb_dev_null, O_RDONLY);
++					if (nfd >= 0) { dup2(nfd, 0); close(nfd); }
++				} else if (next_infd != 0) {
++					dup2(next_infd, 0);
+ 				}
++				if (pipefds.wr != 1)
++					dup2(pipefds.wr, 1);
++				redir_err = setup_redirects(command, &sq);
++				if (!redir_err) {
++					fflush_all();
++					if (bb_win32_spawn_argv(cmd_av[0], cmd_av, spawn_env, 0, 1, 2, 0, &command->pid) != 0)
++						command->pid = -1;
++				}
++				free(spawn_env);
++				restore_redirects(sq);
++				win32_last_inproc_rc = -1;
+ 			}
+ 			if (orig0 >= 0) { dup2(orig0, 0); close(orig0); }
+ 			if (orig1 >= 0) { dup2(orig1, 1); close(orig1); }
+@@ -10379,7 +10500,7 @@ static NOINLINE int run_pipe(struct pipe *pi)
+ 		argv_expanded = NULL;
+ 		if (command->pid < 0) {
+ 			bb_simple_perror_msg("spawn");
+-		} else {
++		} else if (command->pid > 0) {
+ 			pi->alive_cmds++;
+ 		}
+ #else
+@@ -10479,12 +10600,24 @@ static NOINLINE int run_pipe(struct pipe *pi)
+ 
+ 		if (cmd_no > 1)
+ 			close(next_infd);
+-		if (cmd_no < pi->num_cmds)
++		if (cmd_no < pi->num_cmds && pipefds.wr != 1)
+ 			close(pipefds.wr);
+ 		/* Pass read (output) pipe end to next iteration */
+ 		next_infd = pipefds.rd;
+ 	}
+ 
++#ifdef _WIN32
++	if (win32_last_inproc_rc >= 0) {
++		int ci;
++		for (ci = 0; ci < pi->num_cmds; ci++) {
++			if (pi->cmds[ci].pid > 0)
++				waitpid(pi->cmds[ci].pid, NULL, 0);
++		}
++		pi->alive_cmds = 0;
++		debug_leave();
++		return win32_last_inproc_rc;
++	}
++#endif
+ 	if (!pi->alive_cmds) {
+ 		debug_leave();
+ 		debug_printf_exec("run_pipe return 1 (all forks failed, no children)\n");
+diff --git a/util-linux/fatattr.c b/util-linux/fatattr.c
+index d8ea455..de150c8 100644
+--- a/util-linux/fatattr.c
++++ b/util-linux/fatattr.c
+@@ -32,6 +32,17 @@
+ //usage:     "\n	a	Archive"
+ 
+ #include "libbb.h"
++#ifdef _WIN32
++# ifndef WIN32_LEAN_AND_MEAN
++#  define WIN32_LEAN_AND_MEAN
++# endif
++# include <windows.h>
++# undef ERROR
++# undef DELETE
++# undef IN
++# undef OUT
++# undef OPTIONAL
++#endif
+ /* linux/msdos_fs.h says: */
+ #ifndef FAT_IOCTL_GET_ATTRIBUTES
+ # define FAT_IOCTL_GET_ATTRIBUTES        _IOR('r', 0x10, uint32_t)
+@@ -82,8 +93,27 @@ int fatattr_main(int argc UNUSED_PARAM, char **argv)
+ 	}
+ 
+ 	do {
+-		int fd, i;
++		int i;
+ 		uint32_t attr;
++#ifdef _WIN32
++		DWORD wa = GetFileAttributesA(*argv);
++		if (wa == INVALID_FILE_ATTRIBUTES)
++			bb_perror_msg_and_die("can't stat '%s'", *argv);
++		attr = (uint32_t)(wa & 0x37U);
++		attr = (attr | set_mask) & ~clear_mask;
++		if (set_mask | clear_mask) {
++			DWORD nwa = (wa & ~0x27UL) | (attr & 0x27UL);
++			if (!SetFileAttributesA(*argv, nwa ? nwa : FILE_ATTRIBUTE_NORMAL))
++				bb_perror_msg_and_die("can't set attributes on '%s'", *argv);
++		} else {
++			for (i = 0; bit_to_char[i]; i++) {
++				bb_putchar((attr & 1) ? bit_to_char[i] : ' ');
++				attr >>= 1;
++			}
++			puts(*argv);
++		}
++#else
++		int fd;
+ 
+ 		fd = xopen(*argv, O_RDONLY);
+ 		xioctl(fd, FAT_IOCTL_GET_ATTRIBUTES, &attr);
+@@ -98,6 +128,7 @@ int fatattr_main(int argc UNUSED_PARAM, char **argv)
+ 			puts(*argv);
+ 		}
+ 		close(fd);
++#endif
+ 	} while (*++argv);
+ 
+ 	return EXIT_SUCCESS;
+diff --git a/util-linux/setsid.c b/util-linux/setsid.c
+index 24b02a5..260136c 100644
+--- a/util-linux/setsid.c
++++ b/util-linux/setsid.c
+@@ -41,6 +41,16 @@ int setsid_main(int argc UNUSED_PARAM, char **argv)
+ 	opt = getopt32(argv, "^+" "c" "\0" "-1"/* at least one arg */);
+ 	argv += optind;
+ 
++#ifdef _WIN32
++	{
++		pid_t pid = -1;
++		fflush_all();
++		if (bb_win32_spawn_argv(argv[0], argv, NULL, -1, -1, -1, 0, &pid) != 0)
++			bb_perror_msg_and_die("can't execute '%s'", argv[0]);
++		return EXIT_SUCCESS;
++	}
++#endif
++
+ 	/* setsid() is allowed only when we are not a process group leader.
+ 	 * Otherwise our PID serves as PGID of some existing process group
+ 	 * and cannot be used as PGID of a new process group.
+diff --git a/win32/include/sys/socket.h b/win32/include/sys/socket.h
+index 6d666c8..cbb1ace 100644
+--- a/win32/include/sys/socket.h
++++ b/win32/include/sys/socket.h
+@@ -86,8 +86,14 @@ static inline int bb_win32_getsockopt(int s, int lvl, int opt, void *val, sockle
+ }
+ int bb_win32_getsockname(int s, struct sockaddr *addr, socklen_t *len);
+ int bb_win32_getpeername(int s, struct sockaddr *addr, socklen_t *len);
++int bb_win32_socket(int domain, int type, int protocol);
++int bb_win32_accept(int s, struct sockaddr *addr, socklen_t *len);
+ #define setsockopt(s, l, o, v, n) bb_win32_setsockopt((s), (l), (o), (v), (n))
+ #define getsockopt(s, l, o, v, n) bb_win32_getsockopt((s), (l), (o), (v), (n))
++#ifndef BB_WIN32_COMPAT_IMPL
++# define socket(d, t, p) bb_win32_socket((d), (t), (p))
++# define accept(s, a, l) bb_win32_accept((s), (a), (l))
++#endif
+ 
+ /* Map Winsock errors to POSIX errno when using fd-wrapped or raw sockets */
+ int bb_win32_wsa_errno(void);
+diff --git a/win32/include/win32_compat.h b/win32/include/win32_compat.h
+index 7626407..50477dc 100644
+--- a/win32/include/win32_compat.h
++++ b/win32/include/win32_compat.h
+@@ -466,6 +466,8 @@ int fstatat(int dirfd, const char *pathname, struct stat *st, int flags);
+ int unlinkat(int dirfd, const char *pathname, int flags);
+ int mkdirat(int dirfd, const char *pathname, mode_t mode);
+ int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath);
++int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, int flags);
++int symlinkat(const char *target, int newdirfd, const char *linkpath);
+ ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz);
+ int utimensat(int dirfd, const char *pathname, const struct timespec times[2], int flags);
+ int futimens(int fd, const struct timespec times[2]);
+@@ -575,6 +577,36 @@ int bb_win32_spawn_argv(const char *prog, char *const argv[], char *const envp[]
+ 	int stdin_fd, int stdout_fd, int stderr_fd, int wait_exit, pid_t *out_pid);
+ int bb_win32_self_exe(char *buf, size_t cap);
+ 
++/* Win32 socket-aware POSIX I/O & BusyBox sh-backed system/popen */
++ssize_t bb_win32_read(int fd, void *buf, size_t count);
++ssize_t bb_win32_write(int fd, const void *buf, size_t count);
++int bb_win32_close(int fd);
++FILE *bb_win32_fdopen(int fd, const char *mode);
++int bb_win32_dup_crt_sock(int cfd);
++int bb_win32_sock_to_crt(int sfd);
++void *bb_win32_thread_start(int (*fn)(void *), void *arg);
++int bb_win32_thread_join(void *thr, unsigned long timeout_ms, int *exit_code);
++void bb_win32_thread_detach(void *thr);
++int bb_win32_system(const char *cmd);
++FILE *bb_win32_popen(const char *cmd, const char *mode);
++int bb_win32_pclose(FILE *fp);
++#ifndef BB_WIN32_COMPAT_IMPL
++# undef read
++# define read(fd, buf, n)   bb_win32_read((fd), (buf), (n))
++# undef write
++# define write(fd, buf, n)  bb_win32_write((fd), (buf), (n))
++# undef close
++# define close(fd)          bb_win32_close((fd))
++# undef fdopen
++# define fdopen(fd, m)      bb_win32_fdopen((fd), (m))
++# undef system
++# define system(cmd)        bb_win32_system((cmd))
++# undef popen
++# define popen(cmd, m)      bb_win32_popen((cmd), (m))
++# undef pclose
++# define pclose(fp)         bb_win32_pclose((fp))
++#endif
++
+ /* Win32 mntent (enumerates logical drive roots A:\..Z:\ for df/mount) */
+ struct mntent {
+ 	char *mnt_fsname;

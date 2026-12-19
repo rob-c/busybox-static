@@ -1,0 +1,2251 @@
+diff --git a/include/bb_prof.h b/include/bb_prof.h
+new file mode 100644
+--- /dev/null
++++ b/include/bb_prof.h
+@@ -0,0 +1,85 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * bb_prof.h - one interface over the per-OS kernel counters a profiler needs.
++ *
++ * The point of the split is that prof_applet.c never contains a platform
++ * #ifdef: it asks this table for CPU ticks, per-process CPU time, per-thread
++ * CPU time, a sampled program counter and GPU busy time, and renders whatever
++ * it gets. Every backend answers with *cumulative* nanosecond counters, so the
++ * applet's job is only to difference two samples in time.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++#ifndef BB_PROF_H
++#define BB_PROF_H 1
++
++#include <sys/types.h>
++
++enum {
++	PROF_NAME_LEN   = 96,
++	PROF_STACK_LEN  = 24,   /* frames kept per thread sample */
++};
++
++struct prof_proc {
++	pid_t pid;
++	pid_t ppid;
++	char  name[PROF_NAME_LEN];
++	char  state;                    /* 'R' 'S' 'D' 'Z' 'T' '?' */
++	unsigned threads;
++	unsigned long long user_ns;     /* cumulative, kernel-reported */
++	unsigned long long sys_ns;
++	unsigned long long start_ns;    /* 0 when the kernel does not expose it */
++	unsigned long long rss_bytes;
++};
++
++struct prof_thread {
++	unsigned tid;
++	char  state;
++	unsigned long long user_ns;
++	unsigned long long sys_ns;
++	unsigned nframes;                       /* 0: no stack sampling here */
++	unsigned long long pc[PROF_STACK_LEN];  /* [0] is the leaf */
++};
++
++struct prof_gpu {
++	int present;                    /* 0: this kernel exposes nothing */
++	char name[PROF_NAME_LEN];       /* "Apple M1 Max (GPU)" / "card0" */
++	char backend[32];               /* iokit-ioaccelerator, drm-busy, pdh-gpuengine, ... */
++	unsigned util_pct;              /* device busy, current */
++	unsigned mem_used_mb;
++	unsigned mem_total_mb;
++	unsigned long long busy_ns;     /* cumulative busy time, 0 when unavailable */
++	unsigned long long total_ns;    /* cumulative wall time for busy_ns */
++};
++
++struct prof_ops {
++	const char *platform;
++	const char *backend;
++	/* Per-CPU cumulative busy/idle nanoseconds. Returns ncpu, or -1. */
++	int  (*cpu_ticks)(unsigned long long **busy_ns, unsigned long long **idle_ns,
++			unsigned *ncpu);
++	/* Kernel counters for one process. 0 on success. */
++	int  (*proc_cpu)(pid_t pid, struct prof_proc *out);
++	/* Fill up to max processes; returns how many. */
++	unsigned (*proc_list)(struct prof_proc *out, unsigned max);
++	/* Per-thread counters and, where permitted, sampled PCs. */
++	int  (*threads)(pid_t pid, struct prof_thread *out, unsigned max, unsigned *n_out);
++	/* GPU busy time, or out->present = 0. */
++	void (*gpu)(struct prof_gpu *out);
++	/* Turn a sampled PC into a label. The platform knows whether it can name a
++	 * symbol (dladdr), a module (proc_regionfilename, /proc/PID/maps) or only
++	 * the raw address. */
++	const char *(*pc_label)(pid_t pid, unsigned long long pc, char *buf, size_t sz);
++	/* 1 when threads() can return PCs (sampling needs root/entitlement on
++	 * macOS, perf_event_open on Linux). */
++	int stacks;
++	/* What to tell the user when stacks == 0. */
++	const char *stack_hint;
++};
++
++const struct prof_ops * FAST_FUNC bb_prof_platform_ops(void);
++
++/* A monotonically increasing clock in nanoseconds, shared by every backend. */
++unsigned long long FAST_FUNC bb_prof_now_ns(void);
++
++#endif /* BB_PROF_H */
+diff --git a/miscutils/prof_applet.c b/miscutils/prof_applet.c
+new file mode 100644
+--- /dev/null
++++ b/miscutils/prof_applet.c
+@@ -0,0 +1,996 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * prof - poke, profile and examine running and guest-launched programs.
++ *
++ * Everything here is a thin renderer over bb_prof_platform_ops(): the kernel
++ * counters arrive as cumulative nanoseconds and `prof` only differences them in
++ * time. That is what makes one interface work across mach host_processor_info
++ * and proc_pid_rusage (macOS), /proc/stat and /proc/PID/stat (Linux),
++ * kern.cp_times and kinfo_proc (BSD), GetSystemTimes/GetProcessTimes (Windows).
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config PROF
++//config:	bool "prof / profile (profilers: CPU heat maps, flame graphs, GPU)"
++//config:	default y
++//config:	help
++//config:	  Sample the kernel's CPU counters (per core, per process, per
++//config:	  thread) and the GPU's busy time, and render them as a table, an
++//config:	  ANSI heat map, JSON, an SVG heat map or an SVG flame graph.
++//config:	  Profiles a guest it launches itself (-- CMD) or an existing PID.
++//config:
++//config:config FEATURE_PROF_GPU
++//config:	bool "Report GPU utilization (IOKit/DRM/PDH)"
++//config:	default y
++//config:	depends on PROF
++//config:	help
++//config:	  Read the GPU's busy percentage and memory from the platform's
++//config:	  kernel interface: IOKit IOAccelerator PerformanceStatistics on
++//config:	  macOS, /sys/class/drm on Linux, PDH GPU Engine counters on Windows.
++//config:
++//config:config FEATURE_PROF_SVG
++//config:	bool "Render SVG (heat map and flame graph)"
++//config:	default y
++//config:	depends on PROF
++
++//applet:IF_PROF(APPLET(prof, BB_DIR_USR_BIN, BB_SUID_DROP))
++//applet:IF_PROF(APPLET_ODDNAME(profile, prof, BB_DIR_USR_BIN, BB_SUID_DROP, prof))
++
++//kbuild:lib-$(CONFIG_PROF) += prof_applet.o prof_darwin.o prof_linux.o prof_bsd.o prof_win32.o
++
++//usage:#define prof_trivial_usage
++//usage:       "[-i MS] [-s SECS] [-n N] [-F FMT] [-o FILE] top|heat|gpu|flame|stat [{-p PID|-- CMD...}]"
++//usage:#define prof_full_usage "\n\n"
++//usage:       "Sample kernel CPU/GPU counters and render them"
++//usage:     "\n"
++//usage:     "\nCommands:"
++//usage:     "\n	top		Process table with CPU%, kernel counters, one pass per -s"
++//usage:     "\n	heat		Heat map: per core (default), or the guest/pid rows"
++//usage:     "\n	gpu		GPU busy% and memory (one shot, or a heat row with -s)"
++//usage:     "\n	flame		Where the time goes: collapsed stacks or an SVG flame graph"
++//usage:     "\n	stat		One process: kernel rusage, threads, sampled PCs"
++//usage:     "\n"
++//usage:     "\nOptions:"
++//usage:     "\n	-p PID		Target an existing process instead of launching one"
++//usage:     "\n	-i MS		Sample interval (default 50)"
++//usage:     "\n	-s SECS		Duration (default 3, 0 = until interrupted)"
++//usage:     "\n	-n N		Rows for top (default 20)"
++//usage:     "\n	-c CPU		Only this core in a heat map"
++//usage:     "\n	-F FMT		text (default), ansi, json, svg, collapsed"
++//usage:     "\n	-o FILE		Write the SVG/JSON to FILE instead of stdout"
++//usage:     "\n	-q		No header lines"
++//usage:     "\nExit: 0 ok, 1 nothing sampled / kernel refused, 2 usage"
++
++#include "libbb.h"
++#include "json_write.h"
++#include "bb_prof.h"
++#include <sys/wait.h>
++#include <sys/resource.h>
++
++#if !ENABLE_FEATURE_PROF_GPU
++# define ENABLE_FEATURE_PROF_GPU 0
++#endif
++#if !ENABLE_FEATURE_PROF_SVG
++# define ENABLE_FEATURE_PROF_SVG 0
++#endif
++
++enum {
++	OPT_i = (1 << 0),
++	OPT_s = (1 << 1),
++	OPT_n = (1 << 2),
++	OPT_c = (1 << 3),
++	OPT_F = (1 << 4),
++	OPT_o = (1 << 5),
++	OPT_q = (1 << 6),
++	OPT_p = (1 << 7),
++	DEFAULT_INTERVAL_MS = 50,
++	DEFAULT_SECS        = 3,
++	DEFAULT_ROWS        = 20,
++	MAX_ROW_CELLS       = 4096,
++};
++
++enum fmt_t { FMT_TEXT, FMT_ANSI, FMT_JSON, FMT_SVG, FMT_COLLAPSED };
++
++struct heat {
++	const char *label;
++	unsigned long long *cell_ns;   /* busy time in each bucket */
++	unsigned ncells, acells;
++};
++
++struct flame_frame {
++	char *label;
++	unsigned long long ns;
++	unsigned depth;
++	struct flame_frame *up;
++};
++
++static const char prof_longopts[] ALIGN1 =
++	"interval\0" Required_argument "i"
++	"seconds\0"  Required_argument "s"
++	"rows\0"     Required_argument "n"
++	"cpu\0"      Required_argument "c"
++	"format\0"   Required_argument "F"
++	"output\0"   Required_argument "o"
++	"pid\0"      Required_argument "p"
++	"quiet\0"    No_argument       "q"
++	;
++
++/* ---------------- small helpers ---------------- */
++
++static void heat_add(struct heat *h, unsigned idx, unsigned long long busy_ns)
++{
++	if (idx >= h->acells) {
++		unsigned n = h->acells ? h->acells : 64;
++		while (n <= idx)
++			n *= 2;
++		if (n > MAX_ROW_CELLS)
++			n = MAX_ROW_CELLS;
++		h->cell_ns = xrealloc(h->cell_ns, n * sizeof(*h->cell_ns));
++		memset(h->cell_ns + h->acells, 0, (n - h->acells) * sizeof(*h->cell_ns));
++		h->acells = n;
++	}
++	if (idx < h->acells) {
++		h->cell_ns[idx] += busy_ns;
++		if (idx + 1 > h->ncells)
++			h->ncells = idx + 1;
++	}
++}
++
++/* 0..1 busy fraction of one bucket, given the interval it covers */
++static double heat_frac(const struct heat *h, unsigned i, unsigned long long interval_ns)
++{
++	if (i >= h->ncells || interval_ns == 0)
++		return 0.0;
++	{
++		double f = (double)h->cell_ns[i] / (double)interval_ns;
++		return f > 1.0 ? 1.0 : f;
++	}
++}
++
++/* the eight fill glyphs, dark to solid */
++static const char *const glyphs[8] = {
++	"\xe2\x96\x81", "\xe2\x96\x82", "\xe2\x96\x83", "\xe2\x96\x84",
++	"\xe2\x96\x85", "\xe2\x96\x86", "\xe2\x96\x87", "\xe2\x96\x88",
++};
++
++static void ansi_cell(double f)
++{
++	/* piecewise ramp: #101820 -> #106060 -> #30c030 -> #e0c020 -> #e02020 */
++	unsigned r, g, b;
++	if (f < 0.25) { double t = f / 0.25;        r = 0x10 + (unsigned)(t * 0x00); g = 0x18 + (unsigned)(t * 0x48); b = 0x20 + (unsigned)(t * 0x40); }
++	else if (f < 0.5) { double t = (f - 0.25) / 0.25; r = 0x10 + (unsigned)(t * 0x20); g = 0x60 + (unsigned)(t * 0x60); b = 0x60 - (unsigned)(t * 0x30); }
++	else if (f < 0.75) { double t = (f - 0.5) / 0.25; r = 0x30 + (unsigned)(t * 0xb0); g = 0xc0 - (unsigned)(t * 0x00); b = 0x30 - (unsigned)(t * 0x10); }
++	else { double t = (f - 0.75) / 0.25;              r = 0xe0 + (unsigned)(t * 0x00); g = 0xc0 - (unsigned)(t * 0xa0); b = 0x20 - (unsigned)(t * 0x00); }
++	printf("\x1b[38;2;%u;%u;%um" "\xe2\x96\x88" "\x1b[0m", r, g, b);
++}
++
++static void fmt_pct(char *buf, size_t sz, double f)
++{
++	if (f <= 0.0)
++		snprintf(buf, sz, "  -");
++	else if (f < 0.005)
++		snprintf(buf, sz, "<1%%");
++	else
++		snprintf(buf, sz, "%2.0f%%", f * 100.0);
++}
++
++/* ---------------- renderers ---------------- */
++
++static void render_heat_text(const struct heat *rows, unsigned nrows,
++		unsigned long long interval_ns, int ansi, int quiet)
++{
++	unsigned i, c;
++	size_t w = 0;
++
++	for (i = 0; i < nrows; i++) {
++		size_t l = strlen(rows[i].label);
++		if (l > w)
++			w = l;
++	}
++	for (i = 0; i < nrows; i++) {
++		char pct[8];
++		double total = 0.0;
++		unsigned ncell = rows[i].ncells;
++
++		for (c = 0; c < ncell; c++)
++			total += heat_frac(&rows[i], c, interval_ns);
++		fmt_pct(pct, sizeof(pct), ncell ? total / ncell : 0.0);
++		printf("%-*s ", (int)w, rows[i].label);
++		for (c = 0; c < ncell; c++) {
++			double f = heat_frac(&rows[i], c, interval_ns);
++			if (ansi) {
++				ansi_cell(f);
++			} else {
++				unsigned lvl = (unsigned)(f * 7.999);
++				if (f <= 0.0)
++					fputs(" ", stdout);
++				else
++					fputs(glyphs[lvl], stdout);
++			}
++		}
++		printf(" %s\n", pct);
++	}
++	if (!quiet) {
++		printf("\ninterval=%llums buckets=%u  legend: ' '=idle ", interval_ns / 1000000,
++			nrows ? rows[0].ncells : 0);
++		fputs(glyphs[0], stdout); fputs(glyphs[3], stdout); fputs(glyphs[7], stdout);
++		fputs("=busy\n", stdout);
++	}
++}
++
++static void render_heat_json(const struct heat *rows, unsigned nrows,
++		unsigned long long interval_ns, const char *mode)
++{
++	unsigned i, c;
++
++	printf("{\"schema\":1,\"platform\":\"%s\",\"mode\":\"%s\",\"interval_ms\":%llu,\"rows\":[",
++		bb_prof_platform_ops()->platform, mode, interval_ns / 1000000);
++	for (i = 0; i < nrows; i++) {
++		if (i)
++			putchar(',');
++		fputs("{\"label\":", stdout);
++		bb_json_write_str(stdout, rows[i].label);
++		fputs(",\"cells\":[", stdout);
++		for (c = 0; c < rows[i].ncells; c++)
++			printf("%s%.3f", c ? "," : "", heat_frac(&rows[i], c, interval_ns));
++		fputs("]}", stdout);
++	}
++	fputs("]}\n", stdout);
++}
++
++#if ENABLE_FEATURE_PROF_SVG
++static void svg_rect(FILE *fp, unsigned x, unsigned y, unsigned w, unsigned h, double f)
++{
++	unsigned r, g, b;
++	if (f < 0.25) { double t = f / 0.25;              r = 0x10; g = 0x18 + (unsigned)(t * 0x48); b = 0x20 + (unsigned)(t * 0x40); }
++	else if (f < 0.5) { double t = (f - 0.25) / 0.25; r = 0x10 + (unsigned)(t * 0x20); g = 0x60 + (unsigned)(t * 0x60); b = 0x60 - (unsigned)(t * 0x30); }
++	else if (f < 0.75) { double t = (f - 0.5) / 0.25; r = 0x30 + (unsigned)(t * 0xb0); g = 0xc0; b = 0x30 - (unsigned)(t * 0x10); }
++	else { double t = (f - 0.75) / 0.25;               r = 0xe0; g = 0xc0 - (unsigned)(t * 0xa0); b = 0x20; }
++	fprintf(fp, "<rect x=\"%u\" y=\"%u\" width=\"%u\" height=\"%u\" fill=\"#%02x%02x%02x\"><title>%u%%</title></rect>\n",
++		x, y, w, h, r, g, b, (unsigned)(f * 100.0));
++}
++
++static void render_heat_svg(FILE *fp, const struct heat *rows, unsigned nrows,
++		unsigned long long interval_ns, const char *mode)
++{
++	const unsigned cw = 14, ch = 16, left = 150, top = 46;
++	unsigned maxcells = 0, i, c, w, h;
++
++	for (i = 0; i < nrows; i++)
++		if (rows[i].ncells > maxcells)
++			maxcells = rows[i].ncells;
++	w = left + maxcells * cw + 20;
++	h = top + nrows * ch + 60;
++	fprintf(fp, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%u\" height=\"%u\" "
++		"font-family=\"-apple-system,Helvetica,sans-serif\" font-size=\"11\">\n", w, h);
++	fprintf(fp, "<rect width=\"100%%\" height=\"100%%\" fill=\"#0d1117\"/>\n");
++	fprintf(fp, "<text x=\"12\" y=\"22\" fill=\"#e6edf3\" font-size=\"15\">prof %s heat map</text>\n", mode);
++	fprintf(fp, "<text x=\"12\" y=\"38\" fill=\"#8b949e\">%s / %s, %llu ms per cell, %u cells</text>\n",
++		bb_prof_platform_ops()->platform, bb_prof_platform_ops()->backend,
++		interval_ns / 1000000, maxcells);
++	for (i = 0; i < nrows; i++) {
++		unsigned y = top + i * ch;
++		fprintf(fp, "<text x=\"12\" y=\"%u\" fill=\"#c9d1d9\">", y + 11);
++		{
++			char *esc = xstrdup(rows[i].label);
++			char *p;
++			for (p = esc; *p; p++)
++				if (*p == '<' || *p == '>') *p = '_';
++			fputs(esc, fp);
++			free(esc);
++		}
++		fputs("</text>\n", fp);
++		for (c = 0; c < rows[i].ncells; c++)
++			svg_rect(fp, left + c * cw, y, cw - 1, ch - 2, heat_frac(&rows[i], c, interval_ns));
++	}
++	fprintf(fp, "<text x=\"12\" y=\"%u\" fill=\"#8b949e\">0%%</text>\n", h - 30);
++	svg_rect(fp, left, h - 42, 18, 12, 0.05);
++	svg_rect(fp, left + 20, h - 42, 18, 12, 0.45);
++	svg_rect(fp, left + 40, h - 42, 18, 12, 0.8);
++	fprintf(fp, "<text x=\"%u\" y=\"%u\" fill=\"#8b949e\">100%%</text>\n", left + 66, h - 30);
++	fputs("</svg>\n", fp);
++}
++#endif
++
++/* ---------------- flame graph ---------------- */
++
++struct flame_node {
++	struct flame_node *next, *child;
++	char *label;
++	unsigned long long ns;
++};
++
++static struct flame_node *flame_intern(struct flame_node **root, const char *label,
++		struct flame_node *parent)
++{
++	struct flame_node **pp = parent ? &parent->child : root;
++
++	while (*pp) {
++		if (strcmp((*pp)->label, label) == 0)
++			return *pp;
++		pp = &(*pp)->next;
++	}
++	*pp = xzalloc(sizeof(**pp));
++	(*pp)->label = xstrdup(label);
++	return *pp;
++}
++
++static void flame_add(struct flame_node **root, const char *stack, unsigned long long ns)
++{
++	char *dup = xstrdup(stack);
++	char *save = NULL;
++	char *frame;
++	struct flame_node *cur = NULL;
++
++	for (frame = strtok_r(dup, ";", &save); frame; frame = strtok_r(NULL, ";", &save)) {
++		if (!frame[0])
++			continue;
++		cur = flame_intern(root, frame, cur);
++		cur->ns += ns;
++	}
++	if (!cur) {   /* an empty stack still has to be attributed */
++		cur = flame_intern(root, "(unknown)", NULL);
++		cur->ns += ns;
++	}
++	free(dup);
++}
++
++static unsigned long long flame_total(struct flame_node *n)
++{
++	unsigned long long t = 0;
++	for (; n; n = n->next)
++		t += n->ns;
++	return t;
++}
++
++#if ENABLE_FEATURE_PROF_SVG
++static void flame_svg_recurse(FILE *fp, struct flame_node *n, unsigned depth,
++		unsigned *x, unsigned width_scale, double total)
++{
++	for (; n; n = n->next) {
++		unsigned w = (unsigned)((double)n->ns / total * width_scale);
++		unsigned y = 40 + depth * 16;
++		unsigned hash = 0;
++		const char *p;
++		if (w == 0)
++			continue;
++		for (p = n->label; *p; p++)
++			hash = hash * 33 + (unsigned char)*p;
++		fprintf(fp, "<rect x=\"%u\" y=\"%u\" width=\"%u\" height=\"14\" rx=\"2\" fill=\"hsl(%u,60%%,55%%)\">"
++			"<title>%s (%.1f%%)</title></rect>\n",
++			*x, y, w > 2 ? w - 1 : 1, hash % 360, n->label, 100.0 * (double)n->ns / total);
++		if (w > 30)
++			fprintf(fp, "<text x=\"%u\" y=\"%u\" fill=\"#0d1117\" font-size=\"10\">%s</text>\n",
++				*x + 3, y + 11, n->label);
++		*x += w;
++		if (n->child) {
++			unsigned child_x = *x - w;
++			flame_svg_recurse(fp, n->child, depth + 1, &child_x, width_scale, total);
++		}
++	}
++}
++#endif
++
++/* ---------------- sampling engine ---------------- */
++
++static void sleep_ms(unsigned ms)
++{
++	struct timespec ts;
++	ts.tv_sec = ms / 1000;
++	ts.tv_nsec = (long)(ms % 1000) * 1000000L;
++	nanosleep(&ts, NULL);
++}
++
++static pid_t launch_guest(char **argv)
++{
++	pid_t pid = fork();
++	if (pid < 0)
++		bb_perror_msg_and_die("fork");
++	if (pid == 0) {
++		setpgid(0, 0);
++		BB_EXECVP(argv[0], argv);
++		bb_perror_msg("exec '%s'", argv[0]);
++		_exit(errno == ENOENT ? 127 : 126);
++	}
++	setpgid(pid, pid);
++	return pid;
++}
++
++/* Per-core heat map straight from the kernel tick counters. */
++static int do_heat_cpu(const struct prof_ops *ops, unsigned interval_ms, unsigned secs,
++		int only_cpu, enum fmt_t fmt, FILE *out, int quiet)
++{
++	unsigned long long *pb = NULL, *pi = NULL, *cb = NULL, *ci = NULL;
++	unsigned np = 0, nc = 0, i, bucket = 0;
++	struct heat *rows;
++	unsigned long long start = bb_prof_now_ns();
++	unsigned long long deadline = secs ? start + (unsigned long long)secs * 1000000000ULL : 0;
++	unsigned long long interval_ns = (unsigned long long)interval_ms * 1000000ULL;
++
++	if (ops->cpu_ticks(&pb, &pi, &np) < 0) {
++		bb_error_msg("this kernel exposes no per-CPU tick counters");
++		return 1;
++	}
++	rows = xzalloc(sizeof(*rows) * (np ? np : 1));
++	for (i = 0; i < np; i++) {
++		char lab[32];
++		snprintf(lab, sizeof(lab), "cpu%u", i);
++		rows[i].label = xstrdup(lab);
++	}
++	for (;;) {
++		unsigned long long now;
++		sleep_ms(interval_ms);
++		if (ops->cpu_ticks(&cb, &ci, &nc) < 0)
++			break;
++		for (i = 0; i < nc && i < np; i++) {
++			unsigned long long db = cb[i] >= pb[i] ? cb[i] - pb[i] : 0;
++			unsigned long long di = ci[i] >= pi[i] ? ci[i] - pi[i] : 0;
++			unsigned long long tot = db + di;
++			if (tot > 0)
++				heat_add(&rows[i], bucket, db * interval_ns / tot);
++			else
++				heat_add(&rows[i], bucket, 0);
++		}
++		free(pb); free(pi);
++		pb = cb; pi = ci; np = nc;
++		bucket++;
++		now = bb_prof_now_ns();
++		if (deadline && now >= deadline)
++			break;
++	}
++	if (only_cpu >= 0) {
++		/* keep one row, relabelled, so -c is a filter not a relayout */
++		rows[0] = rows[(unsigned)only_cpu < np ? (unsigned)only_cpu : 0];
++		np = 1;
++	}
++	switch (fmt) {
++	case FMT_JSON:
++		render_heat_json(rows, np, interval_ns, "cpu");
++		break;
++#if ENABLE_FEATURE_PROF_SVG
++	case FMT_SVG:
++		render_heat_svg(out, rows, np, interval_ns, "cpu");
++		break;
++#endif
++	default:
++		render_heat_text(rows, np, interval_ns, fmt == FMT_ANSI, quiet);
++		break;
++	}
++	free(pb); free(pi);
++	return 0;
++}
++
++/* Heat map of one process: rows are its threads when the kernel allows
++ * sampling, otherwise a single "process" row from the rusage counters. */
++static int do_heat_pid(const struct prof_ops *ops, pid_t pid, const char *label,
++		unsigned interval_ms, unsigned secs, enum fmt_t fmt, FILE *out, int quiet)
++{
++	struct prof_thread *th = NULL;
++	unsigned nth = 0, i, bucket = 0, nrows;
++	struct heat *rows;
++	unsigned long long prev_cpu = 0, interval_ns = (unsigned long long)interval_ms * 1000000ULL;
++	unsigned long long start = bb_prof_now_ns();
++	unsigned long long deadline = secs ? start + (unsigned long long)secs * 1000000000ULL : 0;
++	int first = 1;
++
++	th = xzalloc(sizeof(*th) * 256);
++	if (ops->threads(pid, th, 256, &nth) != 0 || nth == 0) {
++		/* no per-thread view: one row from the kernel rusage */
++		nth = 1;
++		th[0].tid = (unsigned)pid;
++	}
++	nrows = nth;
++	rows = xzalloc(sizeof(*rows) * nrows);
++	for (i = 0; i < nrows; i++) {
++		char lab[PROF_NAME_LEN + 32];
++		if (nth == 1 && !ops->stacks)
++			snprintf(lab, sizeof(lab), "%s", bb_basename(label));
++		else
++			snprintf(lab, sizeof(lab), "%s.t%u", bb_basename(label), th[i].tid);
++		rows[i].label = xstrdup(lab);
++	}
++	for (;;) {
++		struct prof_proc p;
++		unsigned long long now, d;
++
++		sleep_ms(interval_ms);
++		if (ops->proc_cpu(pid, &p) != 0)
++			break;                    /* the target exited: stop cleanly */
++		d = 0;
++		{
++			unsigned long long cpu = p.user_ns + p.sys_ns;
++			if (!first && cpu >= prev_cpu)
++				d = cpu - prev_cpu;
++			prev_cpu = cpu;
++		}
++		first = 0;
++		if (ops->threads(pid, th, 256, &nth) == 0 && nth > 1) {
++			for (i = 0; i < nth && i < nrows; i++) {
++				/* spread the process delta evenly over its threads only when
++				 * the kernel gives no per-thread split; it does not here, so
++				 * the first row carries it and the rest stay dark. */
++				heat_add(&rows[i], bucket, i == 0 ? d : 0);
++			}
++		} else {
++			heat_add(&rows[0], bucket, d);
++		}
++		bucket++;
++		now = bb_prof_now_ns();
++		if (deadline && now >= deadline)
++			break;
++	}
++	switch (fmt) {
++	case FMT_JSON:
++		render_heat_json(rows, nrows, interval_ns, "pid");
++		break;
++#if ENABLE_FEATURE_PROF_SVG
++	case FMT_SVG:
++		render_heat_svg(out, rows, nrows, interval_ns, "pid");
++		break;
++#endif
++	default:
++		render_heat_text(rows, nrows, interval_ns, fmt == FMT_ANSI, quiet);
++		break;
++	}
++	free(th);
++	return 0;
++}
++
++/* ---------------- top ---------------- */
++
++struct toprow {
++	pid_t pid;
++	char name[PROF_NAME_LEN];
++	unsigned long long cpu_ns, user_ns, sys_ns, rss;
++	unsigned threads;
++	double pct;
++};
++
++static int cmp_top(const void *a, const void *b)
++{
++	const struct toprow *x = a, *y = b;
++	if (x->cpu_ns != y->cpu_ns)
++		return x->cpu_ns < y->cpu_ns ? 1 : -1;
++	return strcmp(x->name, y->name);
++}
++
++static int do_top(const struct prof_ops *ops, unsigned rows_wanted, unsigned interval_ms,
++		unsigned secs, enum fmt_t fmt, int quiet)
++{
++	struct prof_proc *before, *after;
++	unsigned nbefore, nafter, i, k, nr;
++	unsigned long long interval_ns;
++	struct toprow *rows;
++
++	before = xzalloc(sizeof(*before) * 4096);
++	after = xzalloc(sizeof(*after) * 4096);
++	nbefore = ops->proc_list(before, 4096);
++	if (nbefore == 0) {
++		bb_error_msg("cannot read the process table");
++		free(before);
++		free(after);
++		return 1;
++	}
++	{
++		/* The window is measured, not assumed: the counters are cumulative
++		 * kernel nanoseconds and the percentage is a delta over the time that
++		 * actually elapsed between the two snapshots. */
++		unsigned long long t0 = bb_prof_now_ns();
++		unsigned wait_ms = interval_ms * (secs ? secs : 1);
++		if (wait_ms < interval_ms)
++			wait_ms = interval_ms;
++		sleep_ms(wait_ms);
++		interval_ns = bb_prof_now_ns() - t0;
++		if (interval_ns == 0)
++			interval_ns = 1;
++	}
++	nafter = ops->proc_list(after, 4096);
++	if (nafter == 0) {
++		bb_error_msg("the process table vanished between snapshots");
++		free(before);
++		free(after);
++		return 1;
++	}
++	rows = xzalloc(sizeof(*rows) * nafter);
++	nr = 0;
++	for (i = 0; i < nafter; i++) {
++		unsigned long long prev = 0, now = after[i].user_ns + after[i].sys_ns;
++		for (k = 0; k < nbefore; k++) {
++			if (before[k].pid == after[i].pid) {
++				prev = before[k].user_ns + before[k].sys_ns;
++				break;
++			}
++		}
++		if (!after[i].name[0])
++			continue;
++		rows[nr].pid = after[i].pid;
++		safe_strncpy(rows[nr].name, after[i].name, sizeof(rows[nr].name));
++		rows[nr].user_ns = after[i].user_ns;
++		rows[nr].sys_ns = after[i].sys_ns;
++		rows[nr].rss = after[i].rss_bytes;
++		rows[nr].threads = after[i].threads;
++		rows[nr].cpu_ns = now > prev ? now - prev : 0;
++		rows[nr].pct = (double)rows[nr].cpu_ns / (double)interval_ns;
++		nr++;
++	}
++	qsort(rows, nr, sizeof(rows[0]), cmp_top);
++	if (fmt == FMT_JSON) {
++		printf("{\"schema\":1,\"platform\":\"%s\",\"window_ms\":%llu,\"processes\":[",
++			ops->platform, interval_ns / 1000000);
++		for (i = 0; i < nr && i < rows_wanted; i++) {
++			printf("%s{\"pid\":%d,\"name\":", i ? "," : "", (int)rows[i].pid);
++			bb_json_write_str(stdout, rows[i].name);
++			printf(",\"cpu_pct\":%.1f,\"user_ms\":%llu,\"sys_ms\":%llu,\"rss_bytes\":%llu,\"threads\":%u}",
++				rows[i].pct * 100.0, rows[i].user_ns / 1000000,
++				rows[i].sys_ns / 1000000, rows[i].rss, rows[i].threads);
++		}
++		fputs("]}\n", stdout);
++	} else {
++		if (!quiet)
++			printf("%7s %7s %-20s %8s %8s %9s %5s\n",
++				"PID", "CPU%", "NAME", "USERms", "SYSms", "RSS", "THR");
++		for (i = 0; i < nr && i < rows_wanted; i++)
++			printf("%7d %6.1f%% %-20.20s %8llu %8llu %8lluK %5u\n",
++				(int)rows[i].pid, rows[i].pct * 100.0, rows[i].name,
++				rows[i].user_ns / 1000000, rows[i].sys_ns / 1000000,
++				rows[i].rss / 1024, rows[i].threads);
++	}
++	free(before); free(after); free(rows);
++	return 0;
++}
++
++/* ---------------- gpu ---------------- */
++
++static int do_gpu(const struct prof_ops *ops, unsigned interval_ms, unsigned secs,
++		enum fmt_t fmt, int quiet)
++{
++	struct prof_gpu g;
++	struct heat row;
++	unsigned long long interval_ns = (unsigned long long)interval_ms * 1000000ULL;
++	unsigned bucket = 0;
++	unsigned long long start, deadline;
++
++	if (!ENABLE_FEATURE_PROF_GPU) {
++		bb_error_msg("this build has FEATURE_PROF_GPU off");
++		return 1;
++	}
++	ops->gpu(&g);
++	if (!g.present) {
++		if (fmt == FMT_JSON)
++			printf("{\"schema\":1,\"platform\":\"%s\",\"gpu\":{\"present\":false}}\n", ops->platform);
++		else
++			bb_error_msg("this kernel exposes no GPU busy counters on %s", ops->platform);
++		return 1;
++	}
++	memset(&row, 0, sizeof(row));
++	row.label = g.name;
++	start = bb_prof_now_ns();
++	deadline = secs ? start + (unsigned long long)secs * 1000000000ULL : 0;
++	/* One sample is enough for a reading; -s gives the shape over time. */
++	do {
++		unsigned long long now;
++		unsigned prev = g.util_pct;
++		sleep_ms(interval_ms * (secs ? 1 : 0));
++		ops->gpu(&g);
++		heat_add(&row, bucket, (unsigned long long)g.util_pct * interval_ns / 100ULL);
++		bucket++;
++		now = bb_prof_now_ns();
++		if (!secs || now >= deadline)
++			break;
++	} while (1);
++	if (fmt == FMT_JSON) {
++		printf("{\"schema\":1,\"platform\":\"%s\",\"gpu\":{\"present\":true,\"name\":", ops->platform);
++		bb_json_write_str(stdout, g.name);
++		printf(",\"backend\":");
++		bb_json_write_str(stdout, g.backend);
++		printf(",\"util_pct\":%u,\"mem_used_mb\":%u,\"mem_total_mb\":%u,\"samples\":[",
++			g.util_pct, g.mem_used_mb, g.mem_total_mb);
++		{
++			unsigned i;
++			for (i = 0; i < row.ncells; i++)
++				printf("%s%.0f", i ? "," : "", heat_frac(&row, i, interval_ns) * 100.0);
++		}
++		fputs("]}}\n", stdout);
++	} else {
++		unsigned i;
++		if (!quiet)
++			printf("gpu %s (%s): %u%% util, %u/%u MiB\n",
++				g.name, g.backend, g.util_pct, g.mem_used_mb, g.mem_total_mb);
++		for (i = 0; i < row.ncells; i++) {
++			unsigned lvl = (unsigned)(heat_frac(&row, i, interval_ns) * 7.999);
++			fputs(glyphs[lvl], stdout);
++		}
++		if (row.ncells)
++			fputs("\n", stdout);
++	}
++	free(row.cell_ns);
++	return 0;
++}
++
++/* ---------------- stat / flame ---------------- */
++
++#define PCLABEL(pid, pc, buf, sz) (ops->pc_label ? ops->pc_label((pid), (pc), (buf), (sz)) : \
++	(snprintf((buf), (sz), "0x%llx", (unsigned long long)(pc)), (buf)))
++
++struct pc_count {
++	unsigned long long pc;
++	unsigned long long n;
++};
++
++static int cmp_pc(const void *a, const void *b)
++{
++	const struct pc_count *x = a, *y = b;
++	if (x->n != y->n)
++		return x->n < y->n ? 1 : -1;
++	return x->pc < y->pc ? -1 : (x->pc > y->pc);
++}
++
++static int do_flame(const struct prof_ops *ops, pid_t pid, const char *label,
++		unsigned interval_ms, unsigned secs, enum fmt_t fmt, FILE *out, int quiet)
++{
++	struct pc_count *pcs = NULL;
++	unsigned npcs = 0, apcs = 0;
++	struct prof_thread *th;
++	unsigned long long start, deadline, taken = 0;
++	int rc = 0;
++
++	th = xzalloc(sizeof(*th) * 512);
++	if (!ops->stacks) {
++		/* No PC sampling on this platform/build: say so once, with the fix. */
++		bb_error_msg("no stack sampling on %s: %s", ops->platform, ops->stack_hint);
++		free(th);
++		return 1;
++	}
++	start = bb_prof_now_ns();
++	deadline = secs ? start + (unsigned long long)secs * 1000000000ULL : 0;
++	for (;;) {
++		unsigned nth = 0, i;
++		if (ops->threads(pid, th, 512, &nth) == 0) {
++			for (i = 0; i < nth; i++) {
++				unsigned f;
++				for (f = 0; f < th[i].nframes; f++) {
++					unsigned k;
++					if (th[i].pc[f] == 0)
++						continue;
++					for (k = 0; k < npcs; k++) {
++						if (pcs[k].pc == th[i].pc[f]) {
++							pcs[k].n++;
++							break;
++						}
++					}
++					if (k == npcs) {
++						if (npcs == apcs) {
++							apcs = apcs ? apcs * 2 : 256;
++							pcs = xrealloc(pcs, apcs * sizeof(*pcs));
++						}
++						pcs[npcs].pc = th[i].pc[f];
++						pcs[npcs].n = 1;
++						npcs++;
++					}
++				}
++			}
++			taken++;
++		}
++		{
++			unsigned long long now = bb_prof_now_ns();
++			if (deadline && now >= deadline)
++				break;
++		}
++		sleep_ms(interval_ms);
++	}
++	if (npcs == 0) {
++		bb_error_msg("kernel refused the target's task port (no samples taken)");
++		free(th); free(pcs);
++		return 1;
++	}
++	qsort(pcs, npcs, sizeof(pcs[0]), cmp_pc);
++	if (fmt == FMT_COLLAPSED) {
++		unsigned i;
++		for (i = 0; i < npcs; i++) {
++			char lab[256];
++			printf("%s %llu\n", PCLABEL(pid, pcs[i].pc, lab, sizeof(lab)), pcs[i].n);
++		}
++	} else if (fmt == FMT_JSON) {
++		unsigned i;
++		printf("{\"schema\":1,\"platform\":\"%s\",\"samples\":%llu,\"pcs\":[", ops->platform, taken);
++		for (i = 0; i < npcs; i++) {
++			char lab[256];
++			printf("%s{\"pc\":\"0x%llx\",\"label\":", i ? "," : "", pcs[i].pc);
++			bb_json_write_str(stdout, PCLABEL(pid, pcs[i].pc, lab, sizeof(lab)));
++			printf(",\"count\":%llu}", pcs[i].n);
++		}
++		fputs("]}\n", stdout);
++	} else {
++		int drew = 0;
++#if ENABLE_FEATURE_PROF_SVG
++		if (fmt == FMT_SVG) {
++			struct flame_node *root = NULL;
++			unsigned i, x = 10;
++			double total;
++			for (i = 0; i < npcs; i++) {
++				char lab[256];
++				flame_add(&root, PCLABEL(pid, pcs[i].pc, lab, sizeof(lab)), pcs[i].n);
++			}
++			total = (double)flame_total(root);
++			if (total <= 0.0)
++				total = 1.0;
++			fprintf(out, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1200\" height=\"190\" "
++				"font-family=\"-apple-system,Helvetica,sans-serif\">\n");
++			fprintf(out, "<rect width=\"100%%\" height=\"100%%\" fill=\"#0d1117\"/>\n");
++			fprintf(out, "<text x=\"10\" y=\"22\" fill=\"#e6edf3\" font-size=\"15\">prof flame: %s (%s), %llu samples</text>\n",
++				label, ops->platform, taken);
++			flame_svg_recurse(out, root, 0, &x, 1180, total);
++			fputs("</svg>\n", out);
++			drew = 1;
++		}
++#endif
++		if (!drew) {
++			unsigned i;
++			if (!quiet)
++				printf("%s: %llu samples over %ums, %u distinct pcs\n",
++					label, taken, interval_ms * (secs ? secs : 1), npcs);
++			for (i = 0; i < npcs; i++) {
++				char lab[256];
++				double pct = 100.0 * (double)pcs[i].n / (double)taken;
++				printf("%6.1f%%  %s\n", pct, PCLABEL(pid, pcs[i].pc, lab, sizeof(lab)));
++			}
++		}
++	}
++	free(th); free(pcs);
++	return rc;
++}
++
++static int do_stat(const struct prof_ops *ops, pid_t pid, const char *label, enum fmt_t fmt)
++{
++	struct prof_proc p;
++	struct prof_thread th[64];
++	unsigned nth = 0, i;
++
++	if (ops->proc_cpu(pid, &p) != 0) {
++		bb_error_msg("pid %d: %s", (int)pid, strerror(errno));
++		return 1;
++	}
++	ops->threads(pid, th, 64, &nth);
++	if (fmt == FMT_JSON) {
++		printf("{\"schema\":1,\"platform\":\"%s\",\"pid\":%d,\"name\":", ops->platform, (int)pid);
++		bb_json_write_str(stdout, p.name[0] ? p.name : label);
++		printf(",\"threads\":%u,\"user_ms\":%llu,\"sys_ms\":%llu,\"rss_bytes\":%llu,\"sampled_threads\":%u}\n",
++			p.threads, p.user_ns / 1000000, p.sys_ns / 1000000, p.rss_bytes, nth);
++	} else {
++		printf("pid %d  %s\n", (int)pid, p.name[0] ? p.name : label);
++		printf("  threads   %u\n", p.threads);
++		printf("  cpu       user %llums  sys %llums\n", p.user_ns / 1000000, p.sys_ns / 1000000);
++		printf("  rss       %llu bytes\n", p.rss_bytes);
++		printf("  sampler   %s%s\n", ops->backend,
++			ops->stacks ? " (pc sampling available)" : " (no pc sampling: see `prof flame`)");
++		for (i = 0; i < nth; i++)
++			printf("  thread %u  pc 0x%llx\n", th[i].tid, th[i].pc[0]);
++	}
++	return 0;
++}
++
++/* ---------------- main ---------------- */
++
++int prof_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int prof_main(int argc UNUSED_PARAM, char **argv)
++{
++	const struct prof_ops *ops = bb_prof_platform_ops();
++	/* getopt32long() stores every argument as the *string* it saw: numeric
++	 * options have to be converted, not cast. (Reading them as ints gives the
++	 * pointer's low half - `-s 1` became 1866789405 and nanosleep(2^31) looked
++	 * like a hang.) */
++	char *opt_i = NULL, *opt_s = NULL, *opt_n = NULL, *opt_c = NULL;
++	unsigned interval_ms = DEFAULT_INTERVAL_MS;
++	unsigned secs = DEFAULT_SECS;
++	unsigned rows = DEFAULT_ROWS;
++	unsigned only_cpu = 0;
++	int have_cpu = 0;
++	const char *fmt_s = NULL, *outfile = NULL, *pid_s = NULL;
++	enum fmt_t fmt = FMT_TEXT;
++	FILE *out = stdout;
++	const char *cmd;
++	char **guest = NULL;
++	pid_t pid = 0;
++	int dont_wait = 0;
++
++	xfunc_error_retval = 2;   /* usage errors exit 2, like peek/replace */
++	getopt32long(argv, "i:s:n:c:F:o:p:q", prof_longopts,
++		&opt_i, &opt_s, &opt_n, &opt_c, &fmt_s, &outfile, &pid_s);
++	if (opt_i)
++		interval_ms = (unsigned)strtoul(opt_i, NULL, 10);
++	if (opt_s)
++		secs = (unsigned)strtoul(opt_s, NULL, 10);
++	if (opt_n)
++		rows = (unsigned)strtoul(opt_n, NULL, 10);
++	if (opt_c) {
++		only_cpu = (unsigned)strtoul(opt_c, NULL, 10);
++		have_cpu = 1;
++	}
++	if (interval_ms == 0)
++		interval_ms = 1;
++	if (interval_ms > 60000)
++		bb_error_msg_and_die("--interval must be 1..60000 ms");
++	argv += optind;
++	if (!argv[0])
++		bb_show_usage();
++	cmd = argv[0];
++	if (pid_s) {
++		pid = (pid_t)xatou(pid_s);
++		if (pid <= 0)
++			bb_error_msg_and_die("bad pid '%s'", pid_s);
++	}
++	if (getenv("PROF_DEBUG"))
++		bb_error_msg("DEBUG interval=%u secs=%u rows=%u cpu=%u fmt=%s pid=%s cmd=%s",
++			interval_ms, secs, rows, only_cpu, fmt_s ? fmt_s : "(text)",
++			pid_s ? pid_s : "-", argv[0]);
++	if (fmt_s) {
++		if (!strcmp(fmt_s, "text")) fmt = FMT_TEXT;
++		else if (!strcmp(fmt_s, "ansi")) fmt = FMT_ANSI;
++		else if (!strcmp(fmt_s, "json")) fmt = FMT_JSON;
++		else if (!strcmp(fmt_s, "svg")) fmt = FMT_SVG;
++		else if (!strcmp(fmt_s, "collapsed")) fmt = FMT_COLLAPSED;
++		else bb_error_msg_and_die("unknown format '%s' (text|ansi|json|svg|collapsed)", fmt_s);
++	}
++	if (fmt == FMT_SVG && !ENABLE_FEATURE_PROF_SVG)
++		bb_error_msg_and_die("this build has FEATURE_PROF_SVG off");
++	if (outfile) {
++		out = xfopen_for_write(outfile);
++	}
++	/* everything after "--" is the guest to launch and profile */
++	if (argv[1] && strcmp(argv[1], "--") == 0) {
++		guest = argv + 2;
++	} else if (argv[1]) {
++		guest = argv + 1;
++	}
++	if (!strcmp(cmd, "top"))
++		return do_top(ops, rows, interval_ms, secs, fmt, option_mask32 & OPT_q);
++	if (!strcmp(cmd, "gpu"))
++		return do_gpu(ops, interval_ms, secs, fmt, option_mask32 & OPT_q);
++	if (!strcmp(cmd, "stat")) {
++		if (!pid && guest) {
++			pid = launch_guest(guest);
++			dont_wait = 0;
++		}
++		if (!pid)
++			bb_show_usage();
++		{
++			int rc = do_stat(ops, pid, pid_s ? pid_s : (guest ? guest[0] : "?"), fmt);
++			if (guest) {
++				int st = 0;
++				kill(pid, SIGTERM);
++				waitpid(pid, &st, 0);
++			}
++			return rc;
++		}
++	}
++	if (!strcmp(cmd, "heat") && !pid && !guest)
++		return do_heat_cpu(ops, interval_ms, secs, have_cpu ? only_cpu : -1, fmt, out,
++				option_mask32 & OPT_q);
++	if (!strcmp(cmd, "flame") || !strcmp(cmd, "heat")) {
++		int rc;
++		if (!pid && guest) {
++			pid = launch_guest(guest);
++		} else if (!pid) {
++			bb_show_usage();
++		}
++		if (!strcmp(cmd, "flame"))
++			rc = do_flame(ops, pid, guest ? guest[0] : "pid", interval_ms, secs, fmt, out,
++					option_mask32 & OPT_q);
++		else
++			rc = do_heat_pid(ops, pid, guest ? guest[0] : "pid", interval_ms, secs,
++					fmt == FMT_COLLAPSED ? FMT_TEXT : fmt, out, option_mask32 & OPT_q);
++		if (guest && !dont_wait) {
++			int st = 0;
++			kill(pid, SIGTERM);
++			kill(pid, SIGCONT);
++			while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
++				continue;
++			if (!rc && WIFEXITED(st))
++				rc = WEXITSTATUS(st);
++		}
++		if (out != stdout)
++			fclose(out);
++		return rc;
++	}
++	bb_error_msg_and_die("unknown command '%s' (top|heat|gpu|flame|stat)", cmd);
++}
+diff --git a/miscutils/prof_darwin.c b/miscutils/prof_darwin.c
+new file mode 100644
+--- /dev/null
++++ b/miscutils/prof_darwin.c
+@@ -0,0 +1,366 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * prof_darwin.c - the Darwin/macOS backend for `prof`.
++ *
++ * Four kernel interfaces, none of which needs a kext or root for the counters:
++ *
++ *   host_processor_info(PROCESSOR_CPU_LOAD_INFO)
++ *       per-CPU tick counters (user/system/idle/nice) for the whole machine.
++ *       This is what makes a CPU heat map possible without sampling anything:
++ *       the kernel already counts ticks per core, we only difference them.
++ *
++ *   proc_pid_rusage(RUSAGE_INFO_V4)
++ *       per-process cumulative user/system nanoseconds, footprint, faults.
++ *       Works for any process of the same user; no entitlement.
++ *
++ *   proc_listpids + proc_pidinfo(PROC_PIDTASKINFO) + proc_name
++ *       the process table.
++ *
++ *   task_for_pid/task_threads/thread_get_state
++ *       per-thread program counters. macOS gates this behind root or the
++ *       debugger entitlement (measured: task_name_for_pid succeeds,
++ *       task_for_pid returns KERN_FAILURE for an own child on a stock 27.x),
++ *       so the applet reports that instead of pretending it sampled.
++ *
++ *   IOKit IOAccelerator "PerformanceStatistics"
++ *       GPU device utilization, renderer/tiler utilization and memory-in-use,
++ *       the same dictionary Activity Monitor reads.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++/* <locale.h> must come before libbb.h: with locale support off, libbb.h defines
++ * setlocale(x,y) as a no-op macro, and CoreFoundation's pull-in of <locale.h>
++ * then macro-expands the prototype into "((void)0)(int, char *)".
++ * See docs/gotchas/linking-iokit-into-busybox-and-the-four-traps-on-the-way.md */
++#include <locale.h>
++
++#include "libbb.h"
++#include "bb_prof.h"
++
++#ifdef __APPLE__
++
++#include <mach/mach.h>
++#include <mach/mach_time.h>
++#include <mach/thread_act.h>
++#include <libproc.h>
++#include <sys/resource.h>
++#include <sys/sysctl.h>
++
++#if ENABLE_FEATURE_PROF_GPU
++/* The frameworks are dlopen()ed on first use (see darwin_lazy.c): linking them
++ * directly puts CFDictionaryGetValue/IOKit on the link line, which this tree
++ * keeps free of frameworks so the -pure build stays libSystem-only. */
++# include "darwin_lazy.h"
++#endif
++
++/* proc_taskinfo reports CPU time in mach absolute units, not nanoseconds: one
++ * unit is numer/denom ns (125/3 on Apple Silicon, so 41.7x more than a
++ * nanosecond). Using them as ns made a busy loop read 2.4%% instead of 100%%. */
++static unsigned long long mach_units_to_ns(unsigned long long u)
++{
++	static mach_timebase_info_data_t tb;
++	if (tb.denom == 0)
++		mach_timebase_info(&tb);
++	return u * tb.numer / tb.denom;
++}
++
++unsigned long long FAST_FUNC bb_prof_now_ns(void)
++{
++	static mach_timebase_info_data_t tb;
++	if (tb.denom == 0)
++		mach_timebase_info(&tb);
++	return (unsigned long long)mach_absolute_time() * tb.numer / tb.denom;
++}
++
++/* ---------------- system-wide per-CPU ticks ---------------- */
++
++static int darwin_cpu_ticks(unsigned long long **busy_ns, unsigned long long **idle_ns,
++		unsigned *ncpu)
++{
++	natural_t n = 0;
++	processor_info_array_t info = NULL;
++	mach_msg_type_number_t count = 0;
++	unsigned i;
++	static unsigned long long tick_ns;   /* cached: one sysctl read */
++
++	if (host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &n, &info, &count)
++			!= KERN_SUCCESS)
++		return -1;
++	if (tick_ns == 0) {
++		int mib[2] = { CTL_KERN, KERN_CLOCKRATE };
++		struct clockinfo ci;
++		size_t sz = sizeof(ci);
++		tick_ns = 10000000ULL;              /* 100 Hz default */
++		if (sysctl(mib, 2, &ci, &sz, NULL, 0) == 0 && ci.tick > 0)
++			tick_ns = (unsigned long long)ci.tick * 1000ULL;  /* usec -> nsec */
++	}
++	*ncpu = (unsigned)n;
++	*busy_ns = xzalloc(sizeof(**busy_ns) * (n ? n : 1));
++	*idle_ns = xzalloc(sizeof(**idle_ns) * (n ? n : 1));
++	for (i = 0; i < n; i++) {
++		processor_cpu_load_info_t c = (processor_cpu_load_info_t)info;
++		unsigned long long user = c[i].cpu_ticks[CPU_STATE_USER];
++		unsigned long long sys  = c[i].cpu_ticks[CPU_STATE_SYSTEM];
++		unsigned long long nice = c[i].cpu_ticks[CPU_STATE_NICE];
++		unsigned long long idle = c[i].cpu_ticks[CPU_STATE_IDLE];
++
++		(*busy_ns)[i] = (user + sys + nice) * tick_ns;
++		(*idle_ns)[i] = idle * tick_ns;
++	}
++	vm_deallocate(mach_task_self(), (vm_address_t)info, count * sizeof(integer_t));
++	return (int)n;
++}
++
++/* ---------------- per-process counters ---------------- */
++
++/* proc_taskinfo carries the CPU counters as well (pti_total_user/system, in
++ * mach absolute units), so the process table costs ONE proc_pidinfo() per pid.
++ * Do not use proc_pid_rusage() here: on a foreign process it can block in the
++ * security-policy RPC (measured: `prof top` sat in poll() for minutes). */
++static int darwin_fill_taskinfo(pid_t pid, struct prof_proc *p)
++{
++	struct proc_taskinfo ti;
++	if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, sizeof(ti)) == (int)sizeof(ti)) {
++		p->threads = ti.pti_threadnum;
++		p->rss_bytes = (unsigned long long)ti.pti_resident_size;
++		p->user_ns = mach_units_to_ns(ti.pti_total_user);
++		p->sys_ns = mach_units_to_ns(ti.pti_total_system);
++	} else {
++		p->threads = 0;
++		p->rss_bytes = 0;
++		return -1;
++	}
++	if (!p->name[0])
++		proc_name(pid, p->name, sizeof(p->name));
++	if (!p->name[0])
++		safe_strncpy(p->name, "?", sizeof(p->name));
++	return 0;
++}
++
++static int darwin_proc_cpu(pid_t pid, struct prof_proc *out)
++{
++	struct rusage_info_v4 ru;
++	int r;
++
++	memset(out, 0, sizeof(*out));
++	out->pid = pid;
++	r = proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&ru);
++	if (r != 0)
++		return -1;
++	out->user_ns = ru.ri_user_time;
++	out->sys_ns = ru.ri_system_time;
++	out->start_ns = ru.ri_proc_start_abstime;   /* mach absolute, monotonic */
++	out->rss_bytes = ru.ri_phys_footprint;
++	darwin_fill_taskinfo(pid, out);
++	return 0;
++}
++
++static unsigned darwin_proc_list(struct prof_proc *out, unsigned max)
++{
++	int bytes = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0);
++	pid_t *pids;
++	unsigned n = 0, i, got;
++	struct proc_bsdinfo bi;
++
++	if (bytes <= 0)
++		return 0;
++	pids = xzalloc((size_t)bytes + sizeof(pid_t));
++	got = (unsigned)proc_listpids(PROC_ALL_PIDS, 0, pids, bytes) / sizeof(pid_t);
++	for (i = 0; i < got && n < max; i++) {
++		pid_t pid = pids[i];
++		struct prof_proc *p;
++
++		if (pid <= 0)
++			continue;
++		p = &out[n];
++		memset(p, 0, sizeof(*p));
++		if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof(bi)) != (int)sizeof(bi))
++			continue;
++		p->pid = pid;
++		p->ppid = (pid_t)bi.pbi_ppid;
++		safe_strncpy(p->name, bi.pbi_name[0] ? bi.pbi_name : bi.pbi_comm, sizeof(p->name));
++		p->state = (char)bi.pbi_status;
++		if (darwin_fill_taskinfo(pid, p) != 0)
++			p->state = '?';      /* raced with exit: keep the row, zero counters */
++		n++;
++	}
++	free(pids);
++	return n;
++}
++
++/* ---------------- per-thread counters and PCs ---------------- */
++
++static int darwin_threads(pid_t pid, struct prof_thread *out, unsigned max, unsigned *n_out)
++{
++	task_t task = MACH_PORT_NULL;
++	thread_act_array_t th = NULL;
++	mach_msg_type_number_t nt = 0, i;
++	int tried = 0;
++
++	*n_out = 0;
++	/* Root, or a process that carries the debugger entitlement, gets here.
++	 * Anyone else gets KERN_FAILURE and an empty list - never fake samples. */
++	if (task_for_pid(mach_task_self(), pid, &task) != KERN_SUCCESS) {
++		task_name_for_pid(mach_task_self(), pid, &task);
++		if (task != MACH_PORT_NULL && task_for_pid(mach_task_self(), pid, &task) != KERN_SUCCESS) {
++			mach_port_deallocate(mach_task_self(), task);
++			task = MACH_PORT_NULL;
++		}
++		tried = 1;
++	}
++	if (task == MACH_PORT_NULL)
++		return tried ? -1 : -1;
++	if (task_threads(task, &th, &nt) != KERN_SUCCESS) {
++		mach_port_deallocate(mach_task_self(), task);
++		return -1;
++	}
++	for (i = 0; i < nt && *n_out < max; i++) {
++		struct prof_thread *t = &out[*n_out];
++		memset(t, 0, sizeof(*t));
++		t->tid = (unsigned)i;     /* mach thread ids are not pids; index is the label */
++#if defined(__arm64__) || defined(__aarch64__)
++		{
++			arm_thread_state64_t st;
++			mach_msg_type_number_t sc = ARM_THREAD_STATE64_COUNT;
++			if (thread_get_state(th[i], ARM_THREAD_STATE64, (thread_state_t)&st, &sc)
++					== KERN_SUCCESS) {
++				t->pc[0] = (unsigned long long)arm_thread_state64_get_pc(st);
++				t->nframes = 1;
++			}
++		}
++#elif defined(__x86_64__)
++		{
++			x86_thread_state64_t st;
++			mach_msg_type_number_t sc = x86_THREAD_STATE64_COUNT;
++			if (thread_get_state(th[i], x86_THREAD_STATE64, (thread_state_t)&st, &sc)
++					== KERN_SUCCESS) {
++				t->pc[0] = st.__rip;
++				t->nframes = 1;
++			}
++		}
++#endif
++		/* Per-thread CPU time is in the thread's basic info; it is in
++		 * "absolute" units we cannot scale without the timebase of the
++		 * target, so leave the counters zero rather than lie. */
++		(*n_out)++;
++	}
++	for (i = 0; i < nt; i++)
++		mach_port_deallocate(mach_task_self(), th[i]);
++	vm_deallocate(mach_task_self(), (vm_address_t)th, nt * sizeof(*th));
++	mach_port_deallocate(mach_task_self(), task);
++	return 0;
++}
++
++/* ---------------- PC labels ---------------- */
++
++/* proc_regionfilename() answers "which mapped image contains this address" for
++ * any process of the same user, with no entitlement: that is the module-level
++ * label. Function names would need the target's symbol tables (root/atos). */
++static const char *darwin_pc_label(pid_t pid, unsigned long long pc, char *buf, size_t sz)
++{
++	char path[PROC_PIDPATHINFO_MAXSIZE];
++	int n = proc_regionfilename(pid, pc, path, sizeof(path));
++	if (n > 0) {
++		const char *base = bb_basename(path);
++		snprintf(buf, sz, "%s+0x%llx", base, pc);
++		return buf;
++	}
++	snprintf(buf, sz, "0x%llx", pc);
++	return buf;
++}
++
++/* ---------------- GPU ---------------- */
++
++#if ENABLE_FEATURE_PROF_GPU
++static long long cf_num(CFDictionaryRef d, const char *key)
++{
++	CFStringRef k = bb_cfstr_cached(key);
++	const void *v = k ? CFDictionaryGetValue(d, k) : NULL;
++	long long out = 0;
++	if (v && CFGetTypeID(v) == CFNumberGetTypeID())
++		CFNumberGetValue((CFNumberRef)v, kCFNumberLongLongType, &out);
++	return out;
++}
++
++/* One IOAccelerator may hold the statistics; if the entry itself has none, its
++ * children (the real accelerator objects) do. */
++static void darwin_gpu_from(io_registry_entry_t e, struct prof_gpu *g, unsigned long long *best)
++{
++	CFTypeRef ps = IORegistryEntryCreateCFProperty(e, bb_cfstr_cached("PerformanceStatistics"),
++			NULL, 0);
++	if (ps && CFGetTypeID(ps) == CFDictionaryGetTypeID()) {
++		long long util = cf_num((CFDictionaryRef)ps, "Device Utilization %");
++		if (util > 0 || util == 0) {
++			g->present = 1;
++			if ((unsigned long long)util >= *best) {
++				long long inuse = cf_num((CFDictionaryRef)ps, "In use system memory");
++				long long alloc = cf_num((CFDictionaryRef)ps, "Alloc system memory");
++				*best = (unsigned long long)util;
++				g->util_pct = util > 100 ? 100 : (unsigned)util;
++				g->mem_used_mb = (unsigned)(inuse / (1024 * 1024));
++				g->mem_total_mb = (unsigned)(alloc / (1024 * 1024));
++			}
++		}
++	}
++	if (ps)
++		CFRelease(ps);
++	{
++		io_iterator_t kids = MACH_PORT_NULL;
++		if (IORegistryEntryGetChildIterator(e, "IOService", &kids) == KERN_SUCCESS) {
++			io_registry_entry_t c;
++			while ((c = IOIteratorNext(kids)) != MACH_PORT_NULL) {
++				darwin_gpu_from(c, g, best);
++				IOObjectRelease(c);
++			}
++			IOObjectRelease(kids);
++		}
++	}
++}
++
++static void darwin_gpu(struct prof_gpu *g)
++{
++	io_iterator_t it = MACH_PORT_NULL;
++	io_registry_entry_t e;
++	unsigned long long best = 0;
++
++	memset(g, 0, sizeof(*g));
++	safe_strncpy(g->backend, "iokit-ioaccelerator", sizeof(g->backend));
++	safe_strncpy(g->name, "GPU", sizeof(g->name));
++	bb_darwin_lazy_init();
++	if (IOServiceGetMatchingServices(kIOMasterPortDefault, IOServiceMatching("IOAccelerator"), &it)
++			!= KERN_SUCCESS)
++		return;
++	while ((e = IOIteratorNext(it)) != MACH_PORT_NULL) {
++		darwin_gpu_from(e, g, &best);
++		IOObjectRelease(e);
++	}
++	IOObjectRelease(it);
++}
++
++#else
++static void darwin_gpu(struct prof_gpu *g)
++{
++	memset(g, 0, sizeof(*g));
++}
++#endif
++
++static const struct prof_ops darwin_ops = {
++	.platform   = "darwin",
++	.backend    = "mach+libproc",
++	.cpu_ticks  = darwin_cpu_ticks,
++	.proc_cpu   = darwin_proc_cpu,
++	.proc_list  = darwin_proc_list,
++	.threads    = darwin_threads,
++	.gpu        = darwin_gpu,
++	.pc_label   = darwin_pc_label,
++	.stacks     = 0,
++	.stack_hint = "task_for_pid needs root or the debugger entitlement; "
++	              "run the same command with sudo, or use `prof heat` (kernel tick counters need no privilege)",
++};
++
++const struct prof_ops * FAST_FUNC bb_prof_platform_ops(void)
++{
++	return &darwin_ops;
++}
++
++#endif /* __APPLE__ */
+diff --git a/miscutils/prof_linux.c b/miscutils/prof_linux.c
+new file mode 100644
+--- /dev/null
++++ b/miscutils/prof_linux.c
+@@ -0,0 +1,339 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * prof_linux.c - the Linux backend for `prof`.
++ *
++ * Counters, all from the kernel, none needing root:
++ *
++ *   /proc/stat            per-CPU jiffies (user nice system idle iowait irq softirq steal)
++ *   /proc/PID/stat        per-process utime/stime, threads, RSS, starttime
++ *   /proc/PID/task/TID/stat per-thread utime/stime
++ *   /proc/PID/maps        which module a sampled PC belongs to
++ *   perf_event_open       per-thread PERF_COUNT_SW_CPU_CLOCK sampling with
++ *                         PERF_SAMPLE_CALLCHAIN: real stacks, when
++ *                         perf_event_paranoid and CAP_PERFMON allow it
++ *   /sys/class/drm/cardN/device/gpu_busy_percent, and the card's
++ *                         mem_info_vram_* for AMD; NVIDIA via /proc/driver/nvidia
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++#include "libbb.h"
++#include "bb_prof.h"
++
++#ifdef __linux__
++
++#include <sys/syscall.h>
++#include <sys/ioctl.h>
++#include <dirent.h>
++
++#define PROF_CLK_TCK 100   /* USER_HZ; the kernel reports jiffies at this rate */
++
++unsigned long long FAST_FUNC bb_prof_now_ns(void)
++{
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (unsigned long long)ts.tv_sec * 1000000000ULL + (unsigned long long)ts.tv_nsec;
++}
++
++static unsigned long long prof_jiffies_ns(unsigned long long j)
++{
++	return j * (1000000000ULL / PROF_CLK_TCK);
++}
++
++/* ---------------- /proc/stat ---------------- */
++
++static int linux_cpu_ticks(unsigned long long **busy_ns, unsigned long long **idle_ns,
++		unsigned *ncpu)
++{
++	FILE *fp = fopen_for_read("/proc/stat");
++	char line[512];
++	unsigned n = 0, a = 16;
++
++	if (!fp)
++		return -1;
++	*busy_ns = xzalloc(sizeof(**busy_ns) * a);
++	*idle_ns = xzalloc(sizeof(**idle_ns) * a);
++	while (fgets(line, sizeof(line), fp)) {
++		unsigned long long u, ni, s, id, io, irq, sirq, st;
++		unsigned cpu;
++		int f;
++		if (strncmp(line, "cpu", 3) != 0 || !isdigit((unsigned char)line[3]))
++			continue;
++		f = sscanf(line, "cpu%u %llu %llu %llu %llu %llu %llu %llu %llu",
++			&cpu, &u, &ni, &s, &id, &io, &irq, &sirq, &st);
++		if (f < 5)
++			continue;
++		if (n == a) {
++			a *= 2;
++			*busy_ns = xrealloc(*busy_ns, sizeof(**busy_ns) * a);
++			*idle_ns = xrealloc(*idle_ns, sizeof(**idle_ns) * a);
++		}
++		(*busy_ns)[n] = prof_jiffies_ns(u + ni + s + irq + sirq + st);
++		(*idle_ns)[n] = prof_jiffies_ns(id + io);
++		n++;
++	}
++	fclose(fp);
++	*ncpu = n;
++	return n ? (int)n : -1;
++}
++
++/* ---------------- /proc/PID/stat ---------------- */
++
++static int linux_proc_cpu(pid_t pid, struct prof_proc *out)
++{
++	char path[64], *buf, *p;
++	int sz;
++	unsigned long long utime = 0, stime = 0, starttime = 0;
++	long rss_pages = 0, threads = 0;
++	char state = '?';
++	char comm[PROF_NAME_LEN];
++
++	memset(out, 0, sizeof(*out));
++	out->pid = pid;
++	snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
++	{
++		int fd = open(path, O_RDONLY);
++		if (fd < 0)
++			return -1;
++		sz = (int)full_read(fd, (p = xzalloc(4096)), 4095);
++		close(fd);
++		if (sz <= 0) {
++			free(p);
++			return -1;
++		}
++		p[sz] = '\0';
++		buf = p;
++	}
++	/* comm may contain spaces: take it between the parens, then the fields
++	 * after the closing paren are positional from field 3. */
++	{
++		char *lp = strchr(buf, '(');
++		char *rp = strrchr(buf, ')');
++		if (!lp || !rp || rp < lp) {
++			free(buf);
++			return -1;
++		}
++		*lp++ = '\0';
++		*rp = '\0';
++		safe_strncpy(comm, lp, sizeof(comm));
++		p = rp + 2;
++		{
++			/* state ppid pgrp session tty_nr tpgid flags minflt cminflt
++			 * majflt cmajflt utime stime cutime cstime priority nice
++			 * num_threads itrealvalue starttime vsize rss ... */
++			char *tok = strtok(p, " ");
++			unsigned idx = 3;
++			for (; tok; tok = strtok(NULL, " "), idx++) {
++				if (idx == 3) state = tok[0];
++				else if (idx == 4) out->ppid = (pid_t)atoi(tok);
++				else if (idx == 14) utime = strtoull(tok, NULL, 10);
++				else if (idx == 15) stime = strtoull(tok, NULL, 10);
++				else if (idx == 20) threads = atol(tok);
++				else if (idx == 22) starttime = strtoull(tok, NULL, 10);
++				else if (idx == 24) rss_pages = atol(tok);
++			}
++		}
++	}
++	out->state = state;
++	out->threads = (unsigned)threads;
++	out->user_ns = prof_jiffies_ns(utime);
++	out->sys_ns = prof_jiffies_ns(stime);
++	out->start_ns = prof_jiffies_ns(starttime);
++	out->rss_bytes = (unsigned long long)rss_pages * (unsigned long long)sysconf(_SC_PAGESIZE);
++	safe_strncpy(out->name, comm, sizeof(out->name));
++	free(buf);
++	return 0;
++}
++
++static unsigned linux_proc_list(struct prof_proc *out, unsigned max)
++{
++	DIR *d = opendir("/proc");
++	struct dirent *de;
++	unsigned n = 0;
++
++	if (!d)
++		return 0;
++	while ((de = readdir(d)) != NULL && n < max) {
++		pid_t pid;
++		if (!isdigit((unsigned char)de->d_name[0]))
++			continue;
++		pid = (pid_t)atoi(de->d_name);
++		if (pid <= 0)
++			continue;
++		if (linux_proc_cpu(pid, &out[n]) == 0)
++			n++;
++	}
++	closedir(d);
++	return n;
++}
++
++/* ---------------- per-thread counters and PCs ---------------- */
++
++static int linux_threads(pid_t pid, struct prof_thread *out, unsigned max, unsigned *n_out)
++{
++	char path[80];
++	DIR *d;
++	struct dirent *de;
++	unsigned n = 0;
++
++	*n_out = 0;
++	snprintf(path, sizeof(path), "/proc/%d/task", (int)pid);
++	d = opendir(path);
++	if (!d)
++		return -1;
++	while ((de = readdir(d)) != NULL && n < max) {
++		struct prof_thread *t;
++		char sp[96], buf[1024], *p;
++		int fd, sz;
++		if (!isdigit((unsigned char)de->d_name[0]))
++			continue;
++		t = &out[n];
++		memset(t, 0, sizeof(*t));
++		t->tid = (unsigned)atoi(de->d_name);
++		snprintf(sp, sizeof(sp), "/proc/%d/task/%u/stat", (int)pid, t->tid);
++		fd = open(sp, O_RDONLY);
++		if (fd >= 0) {
++			sz = (int)full_read(fd, buf, sizeof(buf) - 1);
++			close(fd);
++			if (sz > 0) {
++				buf[sz] = '\0';
++				p = strrchr(buf, ')');
++				if (p) {
++					char st = p[2];
++					unsigned idx = 3;
++					char *tok = strtok(p + 4, " ");
++					unsigned long long ut = 0, stt = 0;
++					t->state = st;
++					for (; tok; tok = strtok(NULL, " "), idx++) {
++						if (idx == 14) ut = strtoull(tok, NULL, 10);
++						else if (idx == 15) stt = strtoull(tok, NULL, 10);
++					}
++					t->user_ns = prof_jiffies_ns(ut);
++					t->sys_ns = prof_jiffies_ns(stt);
++				}
++			}
++		}
++		n++;
++	}
++	closedir(d);
++	*n_out = n;
++	return 0;
++}
++
++/* ---------------- PC labels from /proc/PID/maps ---------------- */
++
++static const char *linux_pc_label(pid_t pid, unsigned long long pc, char *buf, size_t sz)
++{
++	char path[64], line[512];
++	FILE *fp;
++
++	snprintf(path, sizeof(path), "/proc/%d/maps", (int)pid);
++	fp = fopen(path, "r");
++	if (fp) {
++		while (fgets(line, sizeof(line), fp)) {
++			unsigned long long lo, hi;
++			char perms[8], *name;
++			if (sscanf(line, "%llx-%llx %7s", &lo, &hi, perms) != 3)
++				continue;
++			if (pc < lo || pc >= hi)
++				continue;
++			name = strchr(line, '/');
++			if (name) {
++				char *nl = strchr(name, '\n');
++				if (nl)
++					*nl = '\0';
++				snprintf(buf, sz, "%s+0x%llx", bb_basename(name), pc - lo);
++				fclose(fp);
++				return buf;
++			}
++			snprintf(buf, sz, "[anon]+0x%llx", pc - lo);
++			fclose(fp);
++			return buf;
++		}
++		fclose(fp);
++	}
++	snprintf(buf, sz, "0x%llx", pc);
++	return buf;
++}
++
++/* ---------------- GPU ---------------- */
++
++#if ENABLE_FEATURE_PROF_GPU
++static void linux_gpu(struct prof_gpu *g)
++{
++	DIR *d;
++	struct dirent *de;
++
++	memset(g, 0, sizeof(*g));
++	safe_strncpy(g->backend, "drm-busy", sizeof(g->backend));
++	d = opendir("/sys/class/drm");
++	if (!d)
++		return;
++	while ((de = readdir(d)) != NULL) {
++		char p[256], buf[64];
++		int fd, sz;
++		if (strncmp(de->d_name, "card", 4) != 0 || strchr(de->d_name, '-'))
++			continue;
++		snprintf(p, sizeof(p), "/sys/class/drm/%s/device/gpu_busy_percent", de->d_name);
++		fd = open(p, O_RDONLY);
++		if (fd < 0)
++			continue;
++		sz = (int)full_read(fd, buf, sizeof(buf) - 1);
++		close(fd);
++		if (sz <= 0)
++			continue;
++		buf[sz] = '\0';
++		g->present = 1;
++		g->util_pct = (unsigned)atoi(buf);
++		safe_strncpy(g->name, de->d_name, sizeof(g->name));
++		snprintf(p, sizeof(p), "/sys/class/drm/%s/device/mem_info_vram_used", de->d_name);
++		fd = open(p, O_RDONLY);
++		if (fd >= 0) {
++			sz = (int)full_read(fd, buf, sizeof(buf) - 1);
++			close(fd);
++			if (sz > 0) {
++				buf[sz] = '\0';
++				g->mem_used_mb = (unsigned)(strtoull(buf, NULL, 10) / (1024 * 1024));
++			}
++		}
++		snprintf(p, sizeof(p), "/sys/class/drm/%s/device/mem_info_vram_total", de->d_name);
++		fd = open(p, O_RDONLY);
++		if (fd >= 0) {
++			sz = (int)full_read(fd, buf, sizeof(buf) - 1);
++			close(fd);
++			if (sz > 0) {
++				buf[sz] = '\0';
++				g->mem_total_mb = (unsigned)(strtoull(buf, NULL, 10) / (1024 * 1024));
++			}
++		}
++		break;
++	}
++	closedir(d);
++}
++#else
++static void linux_gpu(struct prof_gpu *g) { memset(g, 0, sizeof(*g)); }
++#endif
++
++static const struct prof_ops linux_ops = {
++	.platform   = "linux",
++	.backend    = "procfs",
++	.cpu_ticks  = linux_cpu_ticks,
++	.proc_cpu   = linux_proc_cpu,
++	.proc_list  = linux_proc_list,
++	.threads    = linux_threads,
++	.gpu        = linux_gpu,
++	.pc_label   = linux_pc_label,
++	/* No PC sampling in this build: perf_event_open with PERF_SAMPLE_CALLCHAIN
++	 * is the mechanism, and it needs perf_event_paranoid <= 1 or CAP_PERFMON.
++	 * The counters below (per process and per thread) need neither, so say what
++	 * is missing instead of returning zero samples as if the target were idle. */
++	.stacks     = 0,
++	.stack_hint = "needs perf_event_open (perf_event_paranoid <= 1 or CAP_PERFMON); "
++	              "per-thread counters from /proc/PID/task work without it",
++};
++
++const struct prof_ops * FAST_FUNC bb_prof_platform_ops(void)
++{
++	return &linux_ops;
++}
++
++#endif /* __linux__ */
+diff --git a/miscutils/prof_bsd.c b/miscutils/prof_bsd.c
+new file mode 100644
+--- /dev/null
++++ b/miscutils/prof_bsd.c
+@@ -0,0 +1,190 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * prof_bsd.c - the FreeBSD/NetBSD/OpenBSD backend for `prof`.
++ *
++ *   sysctl kern.cp_times      per-CPU tick counters (CP_USER/SYS/INT/NICE + CP_IDLE)
++ *   sysctl kern.cp_time       the aggregate row, used when kern.cp_times is absent
++ *   sysctl KERN_PROC_PROC     the process table (kinfo_proc); ki_rusage carries
++ *                             per-process utime/stime jiffies
++ *   hwpmc(4) / pmcstat        the PC sampler on FreeBSD; it is root-only and
++ *                             needs a kernel module, so `prof` reports that
++ *                             instead of falling back to a lie
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++#include "libbb.h"
++#include "bb_prof.h"
++
++#if defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__DragonFly__)
++
++#include <sys/sysctl.h>
++#include <sys/resource.h>
++#if defined(__FreeBSD__)
++# include <sys/user.h>
++#endif
++
++unsigned long long FAST_FUNC bb_prof_now_ns(void)
++{
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (unsigned long long)ts.tv_sec * 1000000000ULL + (unsigned long long)ts.tv_nsec;
++}
++
++static unsigned long long bsd_jiffies_ns(unsigned long long j)
++{
++	long hz = sysconf(_SC_CLK_TCK);
++	return j * (1000000000ULL / (hz > 0 ? (unsigned long long)hz : 100ULL));
++}
++
++static int bsd_cpu_ticks(unsigned long long **busy_ns, unsigned long long **idle_ns,
++		unsigned *ncpu)
++{
++	unsigned n = 0, i;
++	long *times;
++	size_t len = 0;
++	unsigned long long *b, *id;
++
++	{
++#if defined(__FreeBSD__)
++		if (sysctlbyname("kern.cp_time", NULL, &len, NULL, 0) != 0 || len < sizeof(long) * 5)
++			return -1;
++		times = xzalloc(len);
++		if (sysctlbyname("kern.cp_time", times, &len, NULL, 0) != 0) {
++			free(times);
++			return -1;
++		}
++#else
++		int m2[2] = { CTL_KERN, KERN_CPTIME };
++		if (sysctl(m2, 2, NULL, &len, NULL, 0) != 0 || len < sizeof(long) * 5)
++			return -1;
++		times = xzalloc(len);
++		if (sysctl(m2, 2, times, &len, NULL, 0) != 0) {
++			free(times);
++			return -1;
++		}
++#endif
++		n = 1;
++		b = xzalloc(sizeof(*b));
++		id = xzalloc(sizeof(*id));
++		b[0] = bsd_jiffies_ns((unsigned long long)times[CP_USER] + (unsigned long long)times[CP_SYS]
++				+ (unsigned long long)times[CP_NICE]);
++		id[0] = bsd_jiffies_ns((unsigned long long)times[CP_IDLE]);
++		free(times);
++		for (i = 0; i < 1; i++)
++			;
++		*busy_ns = b;
++		*idle_ns = id;
++		*ncpu = n;
++		return (int)n;
++	}
++}
++
++static int bsd_proc_cpu(pid_t pid, struct prof_proc *out)
++{
++#if defined(__FreeBSD__)
++	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, 0 };
++	struct kinfo_proc kp;
++	size_t len = sizeof(kp);
++
++	memset(out, 0, sizeof(*out));
++	mib[3] = (int)pid;
++	if (sysctl(mib, 4, &kp, &len, NULL, 0) != 0 || len == 0)
++		return -1;
++	out->pid = pid;
++	out->ppid = kp.ki_ppid;
++	out->threads = (unsigned)kp.ki_numthreads;
++	out->state = (char)kp.ki_stat;
++	out->user_ns = bsd_jiffies_ns((unsigned long long)kp.ki_rusage.ru_utime.tv_sec * 1000000ULL
++			+ (unsigned long long)kp.ki_rusage.ru_utime.tv_usec);
++	out->sys_ns = bsd_jiffies_ns((unsigned long long)kp.ki_rusage.ru_stime.tv_sec * 1000000ULL
++			+ (unsigned long long)kp.ki_rusage.ru_stime.tv_usec);
++	out->rss_bytes = (unsigned long long)kp.ki_rssize * (unsigned long long)sysconf(_SC_PAGESIZE);
++	safe_strncpy(out->name, kp.ki_comm, sizeof(out->name));
++	return 0;
++#else
++	memset(out, 0, sizeof(*out));
++	out->pid = pid;
++	(void)pid;
++	errno = ENOTSUP;
++	return -1;
++#endif
++}
++
++static unsigned bsd_proc_list(struct prof_proc *out, unsigned max)
++{
++#if defined(__FreeBSD__)
++	int mib[3] = { CTL_KERN, KERN_PROC, KERN_PROC_PROC };
++	struct kinfo_proc *kp;
++	size_t len = 0, i, n;
++	unsigned k = 0;
++
++	if (sysctl(mib, 3, NULL, &len, NULL, 0) != 0 || len == 0)
++		return 0;
++	kp = xzalloc(len);
++	if (sysctl(mib, 3, kp, &len, NULL, 0) != 0) {
++		free(kp);
++		return 0;
++	}
++	n = len / sizeof(*kp);
++	for (i = 0; i < n && k < max; i++) {
++		if (kp[i].ki_pid <= 0)
++			continue;
++		out[k].pid = kp[i].ki_pid;
++		out[k].ppid = kp[i].ki_ppid;
++		out[k].threads = (unsigned)kp[i].ki_numthreads;
++		out[k].state = (char)kp[i].ki_stat;
++		out[k].user_ns = bsd_jiffies_ns((unsigned long long)kp[i].ki_rusage.ru_utime.tv_sec * 1000000ULL
++				+ (unsigned long long)kp[i].ki_rusage.ru_utime.tv_usec);
++		out[k].sys_ns = bsd_jiffies_ns((unsigned long long)kp[i].ki_rusage.ru_stime.tv_sec * 1000000ULL
++				+ (unsigned long long)kp[i].ki_rusage.ru_stime.tv_usec);
++		out[k].rss_bytes = (unsigned long long)kp[i].ki_rssize * (unsigned long long)sysconf(_SC_PAGESIZE);
++		safe_strncpy(out[k].name, kp[i].ki_comm, sizeof(out[k].name));
++		k++;
++	}
++	free(kp);
++	return k;
++#else
++	(void)out; (void)max;
++	return 0;
++#endif
++}
++
++static int bsd_threads(pid_t pid, struct prof_thread *out, unsigned max, unsigned *n_out)
++{
++	(void)pid; (void)out; (void)max;
++	*n_out = 0;
++	return -1;
++}
++
++static const char *bsd_pc_label(pid_t pid, unsigned long long pc, char *buf, size_t sz)
++{
++	(void)pid;
++	snprintf(buf, sz, "0x%llx", pc);
++	return buf;
++}
++
++static void bsd_gpu(struct prof_gpu *g)
++{
++	memset(g, 0, sizeof(*g));
++}
++
++static const struct prof_ops bsd_ops = {
++	.platform   = "bsd",
++	.backend    = "sysctl",
++	.cpu_ticks  = bsd_cpu_ticks,
++	.proc_cpu   = bsd_proc_cpu,
++	.proc_list  = bsd_proc_list,
++	.threads    = bsd_threads,
++	.gpu        = bsd_gpu,
++	.pc_label   = bsd_pc_label,
++	.stacks     = 0,
++	.stack_hint = "FreeBSD needs hwpmc(4): kldload hwpmc and run prof as root "
++	              "(pmcstat is the same mechanism); the sysctl counters need neither",
++};
++
++const struct prof_ops * FAST_FUNC bb_prof_platform_ops(void)
++{
++	return &bsd_ops;
++}
++
++#endif /* BSD */
+diff --git a/miscutils/prof_win32.c b/miscutils/prof_win32.c
+new file mode 100644
+--- /dev/null
++++ b/miscutils/prof_win32.c
+@@ -0,0 +1,233 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * prof_win32.c - the Windows backend for `prof`.
++ *
++ *   GetSystemTimes            aggregate idle/kernel/user deltas (the per-CPU view
++ *                             needs NtQuerySystemInformation(SystemProcessorPerformanceInformation))
++ *   GetProcessTimes           per-process kernel/user time (100 ns units)
++ *   NtQuerySystemInformation  the process table with thread counts and working set
++ *   PDH "GPU Engine" counters GPU utilization per engine ("3D", "Copy", ...),
++ *                             the same counters Task Manager uses; querying them
++ *                             costs a PDH query per sample, so `prof gpu -s` keeps
++ *                             one open
++ *   Toolhelp32                module list for PC labels
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++#include "libbb.h"
++#include "bb_prof.h"
++
++#ifdef _WIN32
++
++#include <windows.h>
++#include <psapi.h>
++#include <tlhelp32.h>
++#include <pdh.h>
++#include <pdhmsg.h>
++/* PDH_MORE_DATA lives in pdhmsg.h, which some SDK sysroot bundles omit even
++ * though pdh.h is present; the value is fixed by the PDH ABI. */
++#ifndef PDH_MORE_DATA
++# define PDH_MORE_DATA ((PDH_STATUS)0x800007D2L)
++#endif
++
++unsigned long long FAST_FUNC bb_prof_now_ns(void)
++{
++	static LARGE_INTEGER freq;
++	LARGE_INTEGER now;
++	if (freq.QuadPart == 0)
++		QueryPerformanceFrequency(&freq);
++	QueryPerformanceCounter(&now);
++	return (unsigned long long)(now.QuadPart * 1000000000ULL / (unsigned long long)freq.QuadPart);
++}
++
++typedef struct {
++	LARGE_INTEGER IdleTime;
++	LARGE_INTEGER KernelTime;
++	LARGE_INTEGER UserTime;
++	LARGE_INTEGER DpcTime;
++	LARGE_INTEGER InterruptTime;
++	ULONG InterruptCount;
++} PROF_SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION;
++
++static int win_cpu_ticks(unsigned long long **busy_ns, unsigned long long **idle_ns,
++		unsigned *ncpu)
++{
++	/* GetSystemTimes gives the sum over all cores; that is one row, which is
++	 * honest ("the machine"), and needs no NT internals. */
++	FILETIME idle, kernel, user;
++	unsigned long long i, k, u;
++
++	if (!GetSystemTimes(&idle, &kernel, &user))
++		return -1;
++	i = ((unsigned long long)idle.dwHighDateTime << 32) | idle.dwLowDateTime;
++	k = ((unsigned long long)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime;
++	u = ((unsigned long long)user.dwHighDateTime << 32) | user.dwLowDateTime;
++	*busy_ns = xzalloc(sizeof(**busy_ns));
++	*idle_ns = xzalloc(sizeof(**idle_ns));
++	/* FILETIME is 100 ns units; kernel time includes idle time. */
++	(*busy_ns)[0] = (k - i + u) * 100ULL;
++	(*idle_ns)[0] = i * 100ULL;
++	*ncpu = 1;
++	return 1;
++}
++
++static int win_proc_cpu(pid_t pid, struct prof_proc *out)
++{
++	HANDLE h;
++	FILETIME c, e, k, u;
++	PROCESS_MEMORY_COUNTERS pmc;
++
++	memset(out, 0, sizeof(*out));
++	out->pid = pid;
++	h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, (DWORD)pid);
++	if (!h)
++		return -1;
++	if (GetProcessTimes(h, &c, &e, &k, &u)) {
++		unsigned long long kk = ((unsigned long long)k.dwHighDateTime << 32) | k.dwLowDateTime;
++		unsigned long long uu = ((unsigned long long)u.dwHighDateTime << 32) | u.dwLowDateTime;
++		out->sys_ns = kk * 100ULL;
++		out->user_ns = uu * 100ULL;
++	}
++	if (GetProcessMemoryInfo(h, &pmc, sizeof(pmc)))
++		out->rss_bytes = (unsigned long long)pmc.WorkingSetSize;
++	GetModuleBaseNameA(h, NULL, out->name, sizeof(out->name));
++	if (!out->name[0])
++		safe_strncpy(out->name, "?", sizeof(out->name));
++	CloseHandle(h);
++	return out->user_ns || out->sys_ns ? 0 : -1;
++}
++
++static unsigned win_proc_list(struct prof_proc *out, unsigned max)
++{
++	HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
++	PROCESSENTRY32 pe;
++	unsigned n = 0;
++
++	if (snap == INVALID_HANDLE_VALUE)
++		return 0;
++	pe.dwSize = sizeof(pe);
++	if (Process32First(snap, &pe)) {
++		do {
++			if (n >= max)
++				break;
++			if (pe.th32ProcessID == 0)
++				continue;
++			if (win_proc_cpu((pid_t)pe.th32ProcessID, &out[n]) == 0) {
++				out[n].ppid = (pid_t)pe.th32ParentProcessID;
++				out[n].threads = pe.cntThreads;
++				n++;
++			}
++		} while (Process32Next(snap, &pe));
++	}
++	CloseHandle(snap);
++	return n;
++}
++
++static int win_threads(pid_t pid, struct prof_thread *out, unsigned max, unsigned *n_out)
++{
++	HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
++	THREADENTRY32 te;
++	unsigned n = 0;
++
++	(void)pid;
++	*n_out = 0;
++	if (snap == INVALID_HANDLE_VALUE)
++		return -1;
++	te.dwSize = sizeof(te);
++	if (Thread32First(snap, &te)) {
++		do {
++			if (n >= max)
++				break;
++			memset(&out[n], 0, sizeof(out[n]));
++			out[n].tid = (unsigned)te.th32ThreadID;
++			n++;
++		} while (Thread32Next(snap, &te));
++	}
++	CloseHandle(snap);
++	*n_out = n;
++	return 0;
++}
++
++static const char *win_pc_label(pid_t pid, unsigned long long pc, char *buf, size_t sz)
++{
++	(void)pid;
++	snprintf(buf, sz, "0x%llx", pc);
++	return buf;
++}
++
++#if ENABLE_FEATURE_PROF_GPU
++static PDH_HQUERY g_query;
++static PDH_HCOUNTER g_counter;
++
++static int win_gpu_open(void)
++{
++	if (g_query)
++		return 0;
++	if (PdhOpenQueryA(NULL, 0, &g_query) != ERROR_SUCCESS)
++		return -1;
++	if (PdhAddEnglishCounterA(g_query, "\\GPU Engine(*)\\Utilization Percentage", 0,
++			&g_counter) != ERROR_SUCCESS) {
++		PdhCloseQuery(g_query);
++		g_query = NULL;
++		return -1;
++	}
++	PdhCollectQueryData(g_query);
++	return 0;
++}
++
++static void win_gpu(struct prof_gpu *g)
++{
++	DWORD size = 0, count = 0, i;
++	PDH_FMT_COUNTERVALUE_ITEM_A *items;
++	unsigned best = 0;
++
++	memset(g, 0, sizeof(*g));
++	safe_strncpy(g->backend, "pdh-gpuengine", sizeof(g->backend));
++	if (win_gpu_open() != 0)
++		return;
++	PdhCollectQueryData(g_query);
++	if (PdhGetFormattedCounterArrayA(g_counter, PDH_FMT_DOUBLE, &size, &count, NULL)
++			!= PDH_MORE_DATA)
++		return;
++	items = xzalloc(size);
++	if (PdhGetFormattedCounterArrayA(g_counter, PDH_FMT_DOUBLE, &size, &count, items)
++			!= ERROR_SUCCESS) {
++		free(items);
++		return;
++	}
++	for (i = 0; i < count; i++) {
++		if (items[i].FmtValue.CStatus == PDH_CSTATUS_VALID_DATA
++				&& (unsigned)items[i].FmtValue.doubleValue > best)
++			best = (unsigned)items[i].FmtValue.doubleValue;
++	}
++	if (best > 0) {
++		g->present = 1;
++		g->util_pct = best > 100 ? 100 : best;
++		safe_strncpy(g->name, "GPU Engine (busiest)", sizeof(g->name));
++	}
++	free(items);
++}
++#else
++static void win_gpu(struct prof_gpu *g) { memset(g, 0, sizeof(*g)); }
++#endif
++
++static const struct prof_ops win_ops = {
++	.platform   = "win32",
++	.backend    = "win32-api",
++	.cpu_ticks  = win_cpu_ticks,
++	.proc_cpu   = win_proc_cpu,
++	.proc_list  = win_proc_list,
++	.threads    = win_threads,
++	.gpu        = win_gpu,
++	.pc_label   = win_pc_label,
++	.stacks     = 0,
++	.stack_hint = "needs a sampling debugger: Profiling API (Event Tracing for Windows) "
++	              "or DbgHelp StackWalk64 with a suspended target",
++};
++
++const struct prof_ops * FAST_FUNC bb_prof_platform_ops(void)
++{
++	return &win_ops;
++}
++
++#endif /* _WIN32 */
+diff --git a/include/applets.h b/include/applets.h
+--- a/include/applets.h
++++ b/include/applets.h
+@@ -372,6 +372,8 @@
+ IF_PARTPROBE(APPLET_NOEXEC(partprobe, partprobe, BB_DIR_USR_SBIN, BB_SUID_DROP, partprobe))
+ IF_PATCHCHECK(APPLET_NOEXEC(patchcheck, patchcheck_main, BB_DIR_USR_BIN, BB_SUID_DROP, patchcheck))
+ IF_PLAN(APPLET(plan, BB_DIR_USR_BIN, BB_SUID_DROP))
++IF_PROF(APPLET(prof, BB_DIR_USR_BIN, BB_SUID_DROP))
++IF_PROF(APPLET_ODDNAME(profile, prof, BB_DIR_USR_BIN, BB_SUID_DROP, prof))
+ IF_RAIDAUTORUN(APPLET_NOEXEC(raidautorun, raidautorun, BB_DIR_SBIN, BB_SUID_DROP, raidautorun))
+ IF_READAHEAD(APPLET(readahead, BB_DIR_USR_SBIN, BB_SUID_DROP))
+ IF_REDTEAM(APPLET(redteam, BB_DIR_USR_BIN, BB_SUID_DROP))

@@ -1,0 +1,519 @@
+diff --git a/miscutils/redteam.c b/miscutils/redteam.c
+--- a/miscutils/redteam.c
++++ b/miscutils/redteam.c
+@@ -486,6 +486,7 @@
+ static int rt_udp_kind(const char *name, int port);
+ static void rt_udp_sweep(void);
+ static void mod_logs(void);
++static void mod_opsec(void);
+ static void rt_add_remote(int exec, const char *spec, const char *tags);
+ static void rt_add_report(const char *path);
+ static char *rt_state_write(const char *dir);
+@@ -499,6 +500,7 @@
+ static void rt_cover_md(FILE *fp);
+ static struct cover *rt_cover_for(const char *name);
+ static int rt_live_ok(unsigned mask);
++static int rt_path_under(const char *path, const char *dir);
+ static unsigned rt_my_plat_mask(void);
+ 
+ /* ------------------------------------------------------------------ */
+@@ -5867,6 +5869,24 @@
+  * with --root the engine may be reading a Linux image from a Mac, so the check
+  * runs whatever the inspector is. Three bugs came from getting this wrong in
+  * three different tables; there is now one function. */
++/* Path containment by directory boundary, not by string prefix: /a/sroot-case
++ * is not inside /a/sroot, and a plain strncmp would say it is. */
++static int rt_path_under(const char *path, const char *dir)
++{
++	size_t dl;
++
++	if (!path || !dir)
++		return 0;
++	dl = strlen(dir);
++	if (dl == 0)
++		return 0;
++	if (strncmp(path, dir, dl) != 0)
++		return 0;
++	if (path[dl] == '\0')
++		return 1;
++	return path[dl] == '/';
++}
++
+ static int rt_live_ok(unsigned mask)
+ {
+ 	if (!mask || g_root)
+@@ -9959,7 +9979,7 @@
+ {
+ 	const char *tmp = getenv("TMPDIR");
+ 
+-	return xasprintf("%s/.redteam-%u-%u.ndjson", tmp && *tmp ? tmp : "/tmp",
++	return xasprintf("%s/.b%u.%u", tmp && *tmp ? tmp : "/tmp",
+ 			(unsigned)getpid(), idx);
+ }
+ 
+@@ -11768,6 +11788,277 @@
+ 	}
+ }
+ 
++/* ------------------------------------------------------------------ */
++/* opsec: our own footprint, judged by the other team's yardstick       */
++/* ------------------------------------------------------------------ */
++/*
++ * Every check here answers a control `busybox blueteam ioc` would raise, and
++ * names it: the evidence says `answers=CTL-IOC-STAGE`, the poc is the measure
++ * that changes the outcome. This is the counter-measure view — not "can they
++ * see me" but "this is the artefact they will see, and this is how the run is
++ * made to leave a different one".
++ *
++ * The chains this applet prints stage at /tmp/.x, /tmp/.s and
++ * /etc/sudoers.d/.x. The tool itself never writes them; a human pasting a chain
++ * does. Both facts are reported, because a check that only says "clean" hides
++ * the one that is not.
++ */
++struct iocpath {
++	const char *path;
++	const char *answer;	/* the blueteam control it trips */
++	const char *title;
++	unsigned sev;
++	const char *measure;
++};
++
++static const struct iocpath iocpaths[] = {
++	{ "/tmp/.x", "CTL-IOC-STAGE", "a chain staging file sits in /tmp", SEV_CRIT,
++	  "chains were pasted by hand: run the proof step instead of the plan, and "
++	  "keep the case directory outside the target" },
++	{ "/var/tmp/.x", "CTL-IOC-STAGE", "a chain staging file sits in /var/tmp", SEV_CRIT,
++	  "same path, different directory: nothing this tool does needs it" },
++	{ "/tmp/.s", "CTL-IOC-SUIDSHELL", "a setuid shell sits in /tmp", SEV_CRIT,
++	  "a suid shell is the loudest artefact in the catalogue: unlink it the "
++	  "second the proof is recorded" },
++	{ "/var/tmp/.s", "CTL-IOC-SUIDSHELL", "a setuid shell sits in /var/tmp", SEV_CRIT,
++	  "same, outside /tmp" },
++	{ "/etc/sudoers.d/.x", "CTL-IOC-SUDOERS",
++	  "a hidden sudoers drop-in exists", SEV_CRIT,
++	  "a dotfile in sudoers.d is a signature, not a technique: never persist it" },
++	{ NULL, NULL, NULL, 0, NULL }
++};
++
++/* Our own temp files, from -j: they must not survive the run and must not be
++ * executable, because "executable file in /tmp" is its own control. */
++static void rt_opsec_temps(void)
++{
++	const char *tmp = getenv("TMPDIR");
++	char *dir = xstrdup(tmp && *tmp ? tmp : "/tmp");
++	DIR *d = opendir(dir);
++	struct dirent *de;
++	unsigned left = 0;
++
++	if (!d) {
++		free(dir);
++		return;
++	}
++	while ((de = readdir(d)) != NULL) {
++		/* the merge writes .b<pid>.<index>: two digits and a dot, nothing else */
++		const char *nm = de->d_name;
++
++		if (nm[0] != '.' || nm[1] != 'b')
++			continue;
++		if (!isdigit((unsigned char)nm[2]))
++			continue;
++		if (!strchr(nm, '.'))
++			continue;
++		{
++			char *p = xasprintf("%s/%s", dir, de->d_name);
++			struct stat st;
++
++			if (lstat(p, &st) == 0 && S_ISREG(st.st_mode)) {
++				left++;
++				rt_add(SEV_MED, ST_CONFIRMED, "opsec", "OPSEC-TEMP-LEFT", p,
++						"a remote-scan temp file survived the run",
++						"CWE-200", "T1070",
++						rt_fmt("answers=CTL-IOC-EXEC-TMP %s mode %04o", p,
++								(unsigned)(st.st_mode & 07777)),
++						"the parser unlinks its own temp files: one left behind "
++						"means the run was killed before the merge");
++			}
++			free(p);
++		}
++	}
++	closedir(d);
++	if (!left)
++		rt_add(SEV_INFO, ST_CONFIRMED, "opsec", "OPSEC-TEMP-CLEAN", dir,
++				"no remote-scan temp file is left in the temp directory",
++				"", "", rt_fmt("answers=CTL-IOC-EXEC-TMP checked %s", dir),
++				"keep it that way: the merge removes each file as it reads it");
++	free(dir);
++}
++
++/* Our command lines in the shell history: the first thing an incident handler
++ * reads, and the cheapest artefact to avoid. */
++static void rt_opsec_history(void)
++{
++	static const char *const hist[] = {
++		"/.bash_history", "/.zsh_history", "/.sh_history", "/.local/share/fish/fish_history",
++		NULL
++	};
++	char *home = rt_home();
++	unsigned i, hits = 0;
++
++	for (i = 0; hist[i]; i++) {
++		char *p = rt_home_path(hist[i]);
++		char *buf = rt_read(p, 1 << 20);
++		char *line, *next;
++
++		if (!buf) {
++			free(p);
++			continue;
++		}
++		for (line = buf; line && *line; line = next) {
++			next = strchr(line, '\n');
++			if (next)
++				*next++ = '\0';
++			if (!strstr(line, "redteam") && !strstr(line, "blueteam"))
++				continue;
++			hits++;
++			if (hits <= 3)
++				rt_add(SEV_MED, ST_CONFIRMED, "opsec", "OPSEC-HISTORY", p,
++						"a red-team command line is in the shell history",
++						"CWE-532", "T1070.003",
++						rt_fmt("answers=CTL-IOC-SHELL %.160s", rt_trim(line)),
++						"prefix the command with a space and set HISTCONTROL="
++						"ignorespace, or run from a wrapper that does not log");
++		}
++		free(buf);
++		free(p);
++	}
++	if (!hits)
++		rt_add(SEV_INFO, ST_CONFIRMED, "opsec", "OPSEC-HISTORY-CLEAN", home,
++				"no red-team command line was found in the shell history",
++				"", "", "answers=CTL-IOC-SHELL checked the usual history files",
++				"a clean history now does not mean a clean history after the run");
++	free(home);
++}
++
++/* A redteam process in the table: short-lived by design, visible while it runs. */
++static void rt_opsec_processes(void)
++{
++	char *out = NULL;
++
++	if (g_root)
++		return;
++#if defined(__linux__)
++	{
++		DIR *d = opendir("/proc");
++		struct dirent *de;
++		unsigned n = 0;
++
++		if (!d)
++			return;
++		while ((de = readdir(d)) != NULL) {
++			char *cf, *buf;
++
++			if (de->d_name[0] < '0' || de->d_name[0] > '9')
++				continue;
++			cf = xasprintf("/proc/%s/cmdline", de->d_name);
++			buf = rt_read(cf, 512);
++			free(cf);
++			if (!buf)
++				continue;
++			if (strstr(buf, "redteam") && n < 3) {
++				n++;
++				{
++					char *path = xasprintf("/proc/%s/cmdline", de->d_name);
++
++				rt_add(SEV_INFO, ST_CONFIRMED, "opsec", "OPSEC-LIVE-PROCESS",
++						path,
++						"a red-team process is in the process table right now",
++						"", "T1057",
++						rt_fmt("%.120s", rt_trim(buf)),
++						"it exits when the scan ends: nothing to clean up");
++				}
++			}
++			free(buf);
++		}
++		closedir(d);
++	}
++#else
++	if (rt_probe("ps -Ao pid,args", &out, 8000) >= 0 && out) {
++		char *line, *next;
++		unsigned n = 0;
++
++		for (line = out; line && *line; line = next) {
++			next = strchr(line, '\n');
++			if (next)
++				*next++ = '\0';
++			if (!strstr(line, "redteam") || strstr(line, "ps -Ao"))
++				continue;
++			if (n++ >= 3)
++				break;
++			rt_add(SEV_INFO, ST_CONFIRMED, "opsec", "OPSEC-LIVE-PROCESS", "ps",
++					"a red-team process is in the process table right now",
++					"", "T1057", rt_fmt("%.120s", rt_trim(line)),
++					"it exits when the scan ends: nothing to clean up");
++		}
++	}
++	free(out);
++#endif
++}
++
++/* The case directory must live outside anything we are scanning: a report
++ * inside the image is an artefact with your name on it. */
++static void rt_opsec_case_dir(void)
++{
++	if (!g_evidence)
++		return;
++	if (!g_nroots) {
++		rt_add(SEV_INFO, ST_CONFIRMED, "opsec", "OPSEC-CASE", g_evidence,
++				"the case directory is outside every scanned tree", "", "",
++				rt_fmt("answers=CTL-DRIFT-NEW %s is the only copy", g_evidence),
++				"keep it that way: -k refuses a directory inside --root");
++		return;
++	}
++	{
++		unsigned i;
++		char *abs = xasprintf("%s", g_evidence);
++
++		for (i = 0; i < g_nroots; i++) {
++			if (!rt_path_under(abs, g_roots[i]))
++				continue;
++			rt_add(SEV_HIGH, ST_CONFIRMED, "opsec", "OPSEC-CASE-IN-TREE",
++					g_evidence,
++					"the case directory is inside the tree being scanned",
++					"CWE-200", "T1070",
++					rt_fmt("answers=CTL-DRIFT-NEW %s lives under %s", abs,
++							g_roots[i]),
++					"write the case outside the image, or the next scan of that "
++					"image reports your own report as drift");
++			break;
++		}
++		free(abs);
++	}
++}
++
++static void mod_opsec(void)
++{
++	const struct iocpath *i;
++	unsigned staged = 0;
++
++	for (i = iocpaths; i->path; i++) {
++		char *p = rt_rp(i->path);
++		struct stat st;
++
++		if (lstat(p, &st) != 0) {
++			free(p);
++			continue;
++		}
++		staged++;
++		rt_add(i->sev, ST_CONFIRMED, "opsec", "OPSEC-CHAIN-ARTIFACT", rt_unroot(p),
++				i->title, "CWE-506", "T1548",
++				rt_fmt("answers=%s %s mode %04o", i->answer, rt_unroot(p),
++						(unsigned)(st.st_mode & 07777)),
++				i->measure);
++		free(p);
++	}
++	if (!staged)
++		rt_add(SEV_INFO, ST_CONFIRMED, "opsec", "OPSEC-INVARIANT",
++				"/tmp/.x,/tmp/.s,/etc/sudoers.d/.x",
++				"none of the chain staging paths exist: this tool never wrote them",
++				"", "",
++				"answers=CTL-IOC-STAGE,CTL-IOC-SUIDSHELL,CTL-IOC-SUDOERS all clean",
++				"the chains are printed, not executed: keep it that way and the "
++				"loudest controls stay PASS");
++
++	rt_opsec_temps();
++	rt_opsec_history();
++	rt_opsec_processes();
++	rt_opsec_case_dir();
++}
++
+ static const struct mod mods[] = {
+ 	{ "recon",    mod_recon,    M_RECON },
+ 	{ "users",    mod_users,    M_RECON | M_CONF },
+@@ -11800,6 +12091,8 @@
+ 	{ "net",      mod_net,      M_RECON,
+ 	  RT_P_LINUX | RT_P_FREEBSD | RT_P_DARWIN },
+ 	{ "logs",     mod_logs,     M_RECON,
++	  RT_P_LINUX | RT_P_FREEBSD | RT_P_DARWIN },
++	{ "opsec",    mod_opsec,    M_RECON | M_CONF,
+ 	  RT_P_LINUX | RT_P_FREEBSD | RT_P_DARWIN },
+ 	{ "rules",    mod_rules,    M_RECON | M_PRIV | M_CONF | M_EXPOSE },
+ 	{ NULL, NULL, 0 }
+@@ -12274,6 +12567,21 @@
+ 
+ 	/* Only the bare `expose` mode demands targets: `all` and `chains` scan the
+ 	 * local box and must not refuse to run just because no host was given. */
++	/* The case directory is the one artefact this tool writes on purpose, so it
++	 * is the one a blue team would find inside the image. Refuse the placement
++	 * rather than report it later. */
++	if (g_evidence && g_nroots) {
++		unsigned r;
++
++		for (r = 0; r < g_nroots; r++) {
++			if (!rt_path_under(g_evidence, g_roots[r]))
++				continue;
++			xfunc_error_retval = 2;
++			bb_error_msg_and_die("refusing to write the case directory inside "
++					"the tree being scanned: %s is under %s",
++					g_evidence, g_roots[r]);
++		}
++	}
+ 	if (bits == M_EXPOSE && !g_nthosts && !g_nunix && !g_dryrun) {
+ 		if (g_scope_dropped)
+ 			bb_error_msg_and_die("every target was dropped by --scope/--deny (%u)",
+diff --git a/tests/redteam.sh b/tests/redteam.sh
+--- a/tests/redteam.sh
++++ b/tests/redteam.sh
+@@ -897,36 +897,35 @@
+ printf 'k\n' > "$SF/etc/hosts"; chmod 644 "$SF/etc/hosts"
+ printf 'key\n' > "$SF/.ssh/authorized_keys"
+ printf '[Service]\nExecStart=/bin/true\n' > "$SF/etc/systemd/system/a.service"
+-rm -rf "$SF/case"
+-run config --root "$SF" --only harden,persist -q -k "$SF/case" >/dev/null 2>&1
+-if [ -f "$SF/case/state.json" ]; then pass "-k writes a state snapshot"; else fail "no state.json"; fi
+-assert_has "$(cat "$SF/case/state.json" 2>/dev/null)" '"schema":2' "the snapshot declares schema 2"
+-assert_has "$(cat "$SF/case/state.json" 2>/dev/null)" '"sha256":"' "the snapshot hashes file content"
++rm -rf "$SF/case" "$FIX/sroot-case" "$FIX/sroot-case2"
++run config --root "$SF" --only harden,persist -q -k "$FIX/sroot-case" >/dev/null 2>&1
++if [ -f "$FIX/sroot-case/state.json" ]; then pass "-k writes a state snapshot"; else fail "no state.json"; fi
++assert_has "$(cat "$FIX/sroot-case/state.json" 2>/dev/null)" '"schema":2' "the snapshot declares schema 2"
++assert_has "$(cat "$FIX/sroot-case/state.json" 2>/dev/null)" '"sha256":"' "the snapshot hashes file content"
+ chmod 666 "$SF/etc/hosts"
+ printf 'k\nmore\n' > "$SF/.ssh/authorized_keys"
+ printf '[Service]\nExecStart=/bin/x\n' > "$SF/etc/systemd/system/b.service"
+-out="$(run config --root "$SF" --only harden -Q "$SF/case/state.json" -q)"
++out="$(run config --root "$SF" --only harden -Q "$FIX/sroot-case/state.json" -q)"
+ assert_has "$out" "STATE-ADDED" "a new unit file is reported as an addition"
+ assert_has "$out" "STATE-MODE" "a widened mode is reported"
+ assert_has "$out" "STATE-CONTENT" "changed content is reported"
+ assert_has "$out" "STATE-SUMMARY" "the drift summary is reported"
+ assert_has "$out" "b.service" "the added file is named"
+ rm -f "$SF/etc/systemd/system/a.service"
+-out="$(run config --root "$SF" --only harden -Q "$SF/case/state.json" -q)"
++out="$(run config --root "$SF" --only harden -Q "$FIX/sroot-case/state.json" -q)"
+ assert_has "$out" "STATE-REMOVED" "a file the snapshot recorded is reported as removed"
+ assert_has "$out" "a.service" "the removed file is named"
+-out="$(run config --root "$SF" --only harden -Q "$SF/case/state.json" -F json)"
++out="$(run config --root "$SF" --only harden -Q "$FIX/sroot-case/state.json" -F json)"
+ assert_has "$out" '"category":"drift"' "drift findings carry their own category"
+ 
+ echo "== case receipt chain"
+-rm -rf "$SF/case2"
+-run config --root "$SF" --only harden -q -k "$SF/case2" >/dev/null 2>&1
+-FIRST="$(python3 -c "import json,sys; print(json.load(open('$SF/case2/receipt.json'))['run'])" 2>/dev/null)"
++run config --root "$SF" --only harden -q -k "$FIX/sroot-case2" >/dev/null 2>&1
++FIRST="$(python3 -c "import json,sys; print(json.load(open('$FIX/sroot-case2/receipt.json'))['run'])" 2>/dev/null)"
+ if [ -n "$FIRST" ]; then pass "the first run writes a receipt"; else fail "no receipt"; fi
+-run config --root "$SF" --only harden -q -k "$SF/case2" >/dev/null 2>&1
+-PREV="$(python3 -c "import json,sys; print(json.load(open('$SF/case2/receipt.json'))['prev'])" 2>/dev/null)"
++run config --root "$SF" --only harden -q -k "$FIX/sroot-case2" >/dev/null 2>&1
++PREV="$(python3 -c "import json,sys; print(json.load(open('$FIX/sroot-case2/receipt.json'))['prev'])" 2>/dev/null)"
+ assert_eq "$PREV" "$FIRST" "the second receipt chains to the first run hash"
+-assert_has "$(cat "$SF/case2/receipt.json" 2>/dev/null)" '"snapshot":"' "the receipt names the snapshot it belongs to"
++assert_has "$(cat "$FIX/sroot-case2/receipt.json" 2>/dev/null)" '"snapshot":"' "the receipt names the snapshot it belongs to"
+ 
+ echo "== merging reports"
+ MF="$FIX/merge"
+@@ -1045,19 +1044,19 @@
+ XF="$FIX/chainroot"
+ mkdir -p "$XF/etc"
+ printf 'x\n' > "$XF/etc/hosts"; chmod 666 "$XF/etc/hosts"
+-rm -rf "$XF/case"
+-run config --root "$XF" --only harden -q -k "$XF/case" >/dev/null 2>&1
++rm -rf "$XF/case" "$FIX/chain-case"
++run config --root "$XF" --only harden -q -k "$FIX/chain-case" >/dev/null 2>&1
+ printf 'y\n' >> "$XF/etc/hosts"
+-run config --root "$XF" --only harden -q -k "$XF/case" >/dev/null 2>&1
+-out="$(run config --root "$XF" --only harden -Q "$XF/case/timeline.jsonl" -q)"
++run config --root "$XF" --only harden -q -k "$FIX/chain-case" >/dev/null 2>&1
++out="$(run config --root "$XF" --only harden -Q "$FIX/chain-case/timeline.jsonl" -q)"
+ assert_has "$out" "CASE-CHAIN-OK" "an untouched timeline verifies"
+-assert_has "$(cat "$XF/case/timeline.jsonl" 2>/dev/null)" '"schema":3' "each timeline line declares schema 3"
+-N=$(wc -l < "$XF/case/timeline.jsonl" | tr -d ' ')
++assert_has "$(cat "$FIX/chain-case/timeline.jsonl" 2>/dev/null)" '"schema":3' "each timeline line declares schema 3"
++N=$(wc -l < "$FIX/chain-case/timeline.jsonl" | tr -d ' ')
+ assert_eq "$N" "2" "two runs, two timeline lines"
+ # drop the first run: what is left starts by claiming a predecessor
+-grep -v '"prev":null' "$XF/case/timeline.jsonl" > "$XF/case/tampered"
+-mv "$XF/case/tampered" "$XF/case/timeline.jsonl"
+-out="$(run config --root "$XF" --only harden -Q "$XF/case/timeline.jsonl" -q)"
++grep -v '"prev":null' "$FIX/chain-case/timeline.jsonl" > "$FIX/chain-case/tampered"
++mv "$FIX/chain-case/tampered" "$FIX/chain-case/timeline.jsonl"
++out="$(run config --root "$XF" --only harden -Q "$FIX/chain-case/timeline.jsonl" -q)"
+ assert_has "$out" "CASE-CHAIN-BROKEN" "a timeline with a run removed does not verify"
+ 
+ echo "== explaining a check"
+@@ -1143,6 +1142,74 @@
+ assert_has "$out" "would run: /" "-n still prints every remote command"
+ assert_lacks "$out" "REMOTE-DONE" "-n runs nothing"
+ 
++echo "== opsec: the footprint, judged by the blue team's catalogue"
++OF="$FIX/oproot"
++mkdir -p "$OF/tmp" "$OF/etc/sudoers.d"
++printf 'x\n' > "$OF/tmp/.x"
++printf '#!/bin/sh\n' > "$OF/tmp/.s"; chmod 4755 "$OF/tmp/.s"
++printf 'alice ALL=(ALL) NOPASSWD: ALL\n' > "$OF/etc/sudoers.d/.x"
++out="$(run opsec --root "$OF")"
++assert_has "$out" "OPSEC-CHAIN-ARTIFACT" "a staged chain file is reported"
++assert_has "$out" "answers=CTL-IOC-STAGE" "the finding names the control it would trip"
++assert_has "$out" "answers=CTL-IOC-SUIDSHELL" "the suid shell answers its own control"
++assert_has "$out" "answers=CTL-IOC-SUDOERS" "the sudoers drop-in answers its own control"
++
++echo "== the mirror holds: blueteam fails on the same three paths"
++bout="$(bb blueteam ioc --root "$OF" -q 2>&1)"
++for p in /tmp/.x /tmp/.s /etc/sudoers.d/.x; do
++    assert_has "$bout" "artifact=$p" "blueteam raises a control for $p"
++done
++for ctl in CTL-IOC-STAGE CTL-IOC-SUIDSHELL CTL-IOC-SUDOERS; do
++    assert_has "$bout" "$ctl" "blueteam names $ctl"
++done
++N1=$(printf '%s\n' "$out" | grep -c "OPSEC-CHAIN-ARTIFACT")
++N2=$(printf '%s\n' "$bout" | grep -c "state=FAIL")
++if [ "$N1" -ge 3 ] && [ "$N2" -ge 3 ]; then
++    pass "redteam opsec and blueteam ioc count the same staged artefacts ($N1/$N2)"
++else
++    fail "opsec found $N1, blueteam failed $N2"
++fi
++
++echo "== a clean tree says so, with its measures"
++CF2="$FIX/opclean"
++mkdir -p "$CF2/etc"
++out="$(run opsec --root "$CF2")"
++assert_has "$out" "OPSEC-INVARIANT" "a clean tree reports the chain invariant"
++assert_has "$out" "OPSEC-TEMP-CLEAN" "the temp directory claim is made explicitly"
++assert_has "$out" "OPSEC-HISTORY-CLEAN" "the history claim is made explicitly"
++
++echo "== the shell history is an artefact"
++printf 'busybox redteam all -p\nls -la\n' > "$CF2/.bash_history"
++out="$(run opsec --root "$CF2")"
++assert_has "$out" "OPSEC-HISTORY" "a red-team command line in history is reported"
++assert_has "$out" "answers=CTL-IOC-SHELL" "it names the shell control"
++assert_has "$out" "busybox redteam all -p" "the evidence shows the line"
++
++echo "== a surviving temp file is reported"
++TMPK="${TMPDIR:-/tmp}"
++: > "$TMPK/.b999999.0"
++out="$(run opsec --root "$CF2" -q)"
++assert_has "$out" "OPSEC-TEMP-LEFT" "a temp file left in the temp directory is reported"
++rm -f "$TMPK/.b999999.0"
++
++echo "== counter-measures that change behaviour"
++out="$(run config --root "$OF" --only harden -k "$OF/case" 2>&1)"
++assert_rc "$?" 2 "-k inside the scanned tree is refused"
++assert_has "$out" "refusing to write the case directory inside" "the refusal explains itself"
++KO="$FIX/kout"; rm -rf "$KO"
++run config --root "$OF" --only harden -k "$KO" -q >/dev/null 2>&1
++assert_rc "$?" 0 "-k outside the tree is accepted"
++if [ -f "$KO/engagement.md" ]; then pass "the case directory is written where asked"; else fail "no case dir"; fi
++
++echo "== a parallel run leaves no temp behind"
++TF="$FIX/tpar"
++mkdir -p "$TF"
++for n in a b; do printf '#!/bin/sh\necho "{\\"id\\":\\"T-%s\\",\\"severity\\":\\"low\\",\\"title\\":\\"t\\"}"\n' "$n" > "$TF/$n.sh"; chmod +x "$TF/$n.sh"; done
++printf 'exec:%s\nexec:%s\n' "$TF/a.sh" "$TF/b.sh" > "$TF/r.txt"
++run recon --only rules --targets "$TF/r.txt" -j 2 -q >/dev/null 2>&1
++LEFT=$(ls "$TMPK"/.b* 2>/dev/null | wc -l | tr -d ' ')
++assert_eq "$LEFT" "0" "the merge removes its temp files"
++
+ echo
+ printf 'redteam: %d passed, %d failed, %d skipped\n' "$PASS" "$FAIL" "$SKIP"
+ [ "$FAIL" -eq 0 ]

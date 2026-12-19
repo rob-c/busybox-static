@@ -1,0 +1,312 @@
+diff --git a/libbb/read_printf.c b/libbb/read_printf.c
+--- a/libbb/read_printf.c
++++ b/libbb/read_printf.c
+@@ -148,6 +148,50 @@
+ void* FAST_FUNC xmalloc_read(int fd, size_t *maxsz_p)
+ {
+ 	return xmalloc_read_with_initial_buf(fd, maxsz_p, NULL, 0);
++}
++
++/* Open a path the *working tree* named for reading, refusing anything that is
++ * not a regular file.
++ *
++ * open() on a FIFO blocks until a writer appears, and open() on a character
++ * device can stream forever: a repository that ships `pipe.fifo`, or a symlink
++ * to /dev/zero, then wedged every tool whose contract is a bounded read -
++ * `peek pipe.fifo`, `json -f pipe.fifo`, `writefile pipe.fifo --content x` and
++ * eighteen others hung until the caller's timeout killed them (measured: 21 of
++ * 39 applets probed). O_NONBLOCK makes the refusal immediate; it is a no-op for
++ * regular files, so nothing else changes. No O_NOFOLLOW: reading through a
++ * symlink is normal, and the writers that care expose -L.
++ *
++ * errno is left as open() set it for the missing-file case (ENOENT stays
++ * ENOENT - the caller reports that) and set to EINVAL for a refused type, with
++ * one message saying why, so the failure is diagnosable rather than "Invalid
++ * argument".
++ */
++int FAST_FUNC bb_open_read_regular(const char *path)
++{
++	struct stat st;
++	int fd;
++
++	if (!path || !path[0]) {
++		errno = ENOENT;
++		return -1;
++	}
++	fd = open(path, O_RDONLY | O_NONBLOCK);
++	if (fd < 0)
++		return -1;
++	if (fstat(fd, &st) != 0) {
++		int e = errno;
++		close(fd);
++		errno = e;
++		return -1;
++	}
++	if (!S_ISREG(st.st_mode)) {
++		close(fd);
++		bb_error_msg("refusing to read non-regular file '%s'", path);
++		errno = EINVAL;
++		return -1;
++	}
++	return fd;
+ }
+ 
+ #ifdef USING_LSEEK_TO_GET_SIZE
+@@ -165,7 +209,7 @@
+ 	int fd;
+ 	off_t len;
+ 
+-	fd = open(filename, O_RDONLY);
++	fd = bb_open_read_regular(filename);
+ 	if (fd < 0)
+ 		return NULL;
+ 
+@@ -202,7 +246,7 @@
+ 	char *buf;
+ 	int fd;
+ 
+-	fd = open(filename, O_RDONLY);
++	fd = bb_open_read_regular(filename);
+ 	if (fd < 0)
+ 		return NULL;
+ 
+diff --git a/include/libbb.h b/include/libbb.h
+--- a/include/libbb.h
++++ b/include/libbb.h
+@@ -1149,6 +1149,7 @@
+ extern void *xmalloc_read_with_initial_buf(int fd, size_t *maxsz_p, char *buf, size_t total) FAST_FUNC;
+ /* Returns NULL if file can't be opened (default max size: INT_MAX - 4095) */
+ extern void *xmalloc_open_read_close(const char *filename, size_t *maxsz_p) FAST_FUNC RETURNS_MALLOC;
++int FAST_FUNC bb_open_read_regular(const char *path);
+ /* Never returns NULL */
+ extern void *xmalloc_xopen_read_close(const char *filename, size_t *maxsz_p) FAST_FUNC RETURNS_MALLOC;
+ 
+diff --git a/coreutils/peek.c b/coreutils/peek.c
+--- a/coreutils/peek.c
++++ b/coreutils/peek.c
+@@ -126,7 +126,7 @@
+ 	char *data;
+ 	size_t len = 0, cap;
+ 
+-	fd = open(path, O_RDONLY);
++	fd = bb_open_read_regular(path);
+ 	if (fd < 0)
+ 		return -1;
+ 	if (fstat(fd, &st) != 0) {
+@@ -687,7 +687,7 @@
+ 	char hex[65];
+ 	int same, fd;
+ 
+-	fd = open(path, O_RDONLY);
++	fd = bb_open_read_regular(path);
+ 	if (fd < 0) {
+ 		if (json) {
+ 			fputs("{\"schema\":1,\"status\":\"error\",\"code\":\"NOT_FOUND\",", stdout);
+@@ -735,7 +735,7 @@
+ 	long left = seconds * 1000;
+ 	int fd;
+ 
+-	fd = open(path, O_RDONLY);
++	fd = bb_open_read_regular(path);
+ 	if (fd < 0) {
+ 		if (json) {
+ 			fputs("{\"schema\":1,\"status\":\"error\",\"code\":\"NOT_FOUND\",", stdout);
+diff --git a/editors/writefile.c b/editors/writefile.c
+--- a/editors/writefile.c
++++ b/editors/writefile.c
+@@ -157,7 +157,7 @@
+ 	} else {
+ 		int infd = STDIN_FILENO;
+ 		if (opt_from && strcmp(opt_from, "-") != 0) {
+-			infd = open(opt_from, O_RDONLY);
++			infd = bb_open_read_regular(opt_from);
+ 			if (infd < 0)
+ 				return emit_err(path, "NOT_FOUND", strerror(errno), json);
+ 		}
+@@ -193,7 +193,15 @@
+ 			free(data);
+ 			return emit_err(path, "INVALID_ARGUMENT", "target is a directory", json);
+ 		}
+-		lockfd = open(target, O_RDONLY | (follow ? 0 : O_NOFOLLOW));
++		/* A FIFO, socket or device is not a file to replace: renaming over it
++		 * destroys an object another process may be using, and reading it to
++		 * hash blocks forever. Refuse instead of doing either. */
++		if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) {
++			free(resolved);
++			free(data);
++			return emit_err(path, "INVALID_ARGUMENT", "target is not a regular file", json);
++		}
++		lockfd = bb_open_read_regular(target);
+ 		if (lockfd >= 0) {
+ 			struct stat lst;
+ 			flock(lockfd, LOCK_EX);
+diff --git a/editors/replace.c b/editors/replace.c
+--- a/editors/replace.c
++++ b/editors/replace.c
+@@ -605,7 +605,7 @@
+ 	char *data;
+ 	size_t len = 0, cap;
+ 
+-	fd = open(path, O_RDONLY | (follow ? 0 : O_NOFOLLOW));
++	fd = bb_open_read_regular(path);
+ 	if (fd < 0)
+ 		return -1;
+ 	if (flock(fd, LOCK_EX) != 0) {
+@@ -1269,7 +1269,9 @@
+ 
+ static char *read_whole(const char *path, size_t *lenp)
+ {
+-	int fd = xopen(path, O_RDONLY);
++	int fd = bb_open_read_regular(path);
++	if (fd < 0)
++		bb_perror_msg_and_die("%s", path);
+ 	char *buf = bb_read_fd_all(fd, MAX_FILE, lenp);
+ 	close(fd);
+ 	if (!buf)
+diff --git a/miscutils/sd_applet.c b/miscutils/sd_applet.c
+--- a/miscutils/sd_applet.c
++++ b/miscutils/sd_applet.c
+@@ -295,7 +295,7 @@
+ 	} else {
+ 		for (; i < argc; i++) {
+ 			const char *path = argv[i];
+-			int fd = open(path, O_RDONLY);
++			int fd = bb_open_read_regular(path);
+ 			if (fd < 0) {
+ 				bb_perror_msg("sd: %s", path);
+ 				rc = 1;
+diff --git a/coreutils/yaml_applet.c b/coreutils/yaml_applet.c
+--- a/coreutils/yaml_applet.c
++++ b/coreutils/yaml_applet.c
+@@ -275,7 +275,7 @@
+ 	if (!opt_file || strcmp(opt_file, "-") == 0) {
+ 		data = bb_read_fd_all(STDIN_FILENO, 32 * 1024 * 1024, &len);
+ 	} else {
+-		int fd = open(opt_file, O_RDONLY);
++		int fd = bb_open_read_regular(opt_file);
+ 		if (fd < 0) {
+ 			bb_perror_msg("%s", opt_file);
+ 			return 1;
+diff --git a/coreutils/toml.c b/coreutils/toml.c
+--- a/coreutils/toml.c
++++ b/coreutils/toml.c
+@@ -709,7 +709,7 @@
+ 	if (!opt_file && argv[optind])
+ 		opt_file = argv[optind];
+ 
+-	fd = (!opt_file || strcmp(opt_file, "-") == 0) ? STDIN_FILENO : open(opt_file, O_RDONLY);
++	fd = (!opt_file || strcmp(opt_file, "-") == 0) ? STDIN_FILENO : bb_open_read_regular(opt_file);
+ 	if (fd < 0) {
+ 		if (json) {
+ 			fputs("{\"schema\":1,\"status\":\"error\",\"code\":\"NOT_FOUND\",\"message\":", stdout);
+diff --git a/miscutils/gron_applet.c b/miscutils/gron_applet.c
+--- a/miscutils/gron_applet.c
++++ b/miscutils/gron_applet.c
+@@ -309,7 +309,7 @@
+ 	{
+ 		int fd = STDIN_FILENO;
+ 		if (file && strcmp(file, "-") != 0) {
+-			fd = open(file, O_RDONLY);
++			fd = bb_open_read_regular(file);
+ 			if (fd < 0) bb_perror_msg_and_die("gron: %s", file);
+ 		}
+ 		buf = bb_read_fd_all(fd, 64 * 1024 * 1024, &len);
+diff --git a/miscutils/xml_applet.c b/miscutils/xml_applet.c
+--- a/miscutils/xml_applet.c
++++ b/miscutils/xml_applet.c
+@@ -479,7 +479,7 @@
+ 	if (!opt_file || strcmp(opt_file, "-") == 0) {
+ 		data = bb_read_fd_all(STDIN_FILENO, 32 * 1024 * 1024, &len);
+ 	} else {
+-		int fd = open(opt_file, O_RDONLY);
++		int fd = bb_open_read_regular(opt_file);
+ 		if (fd < 0) { bb_perror_msg("%s", opt_file); return 1; }
+ 		data = bb_read_fd_all(fd, 32 * 1024 * 1024, &len);
+ 		close(fd);
+diff --git a/miscutils/outline.c b/miscutils/outline.c
+--- a/miscutils/outline.c
++++ b/miscutils/outline.c
+@@ -628,7 +628,7 @@
+ 		char *data = NULL;
+ 		size_t len = 0, i = 0, line_no = 0, defs = 0;
+ 		char hex[65];
+-		int fd = open(*argv, O_RDONLY);
++		int fd = bb_open_read_regular(*argv);
+ 		int used_ast = 0;
+ 
+ 		if (fd < 0) {
+diff --git a/miscutils/sqlite_applet.c b/miscutils/sqlite_applet.c
+--- a/miscutils/sqlite_applet.c
++++ b/miscutils/sqlite_applet.c
+@@ -164,7 +164,7 @@
+ 	}
+ 	tbl = xstrndup(spec, (size_t)(eq - spec));
+ 	fpath = eq + 1;
+-	fd = (strcmp(fpath, "-") == 0) ? STDIN_FILENO : open(fpath, O_RDONLY);
++	fd = (strcmp(fpath, "-") == 0) ? STDIN_FILENO : bb_open_read_regular(fpath);
+ 	if (fd < 0) {
+ 		bb_perror_msg("%s", fpath);
+ 		free(tbl);
+@@ -643,7 +643,7 @@
+ 		sql = "SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type, name;";
+ 	} else if (sql_file) {
+ 		size_t slen = 0;
+-		int fd = (strcmp(sql_file, "-") == 0) ? STDIN_FILENO : open(sql_file, O_RDONLY);
++		int fd = (strcmp(sql_file, "-") == 0) ? STDIN_FILENO : bb_open_read_regular(sql_file);
+ 		if (fd < 0) {
+ 			bb_perror_msg("%s", sql_file);
+ 			return 1;
+diff --git a/miscutils/bat_applet.c b/miscutils/bat_applet.c
+--- a/miscutils/bat_applet.c
++++ b/miscutils/bat_applet.c
+@@ -255,7 +255,7 @@
+ 	int fd = STDIN_FILENO;
+ 	const char *label = o->file_name ? o->file_name : (path ? path : "STDIN");
+ 	if (path && strcmp(path, "-") != 0) {
+-		fd = open(path, O_RDONLY);
++		fd = bb_open_read_regular(path);
+ 		if (fd < 0) { bb_perror_msg("bat: %s", path); return 1; }
+ 	}
+ 	size_t len = 0;
+diff --git a/miscutils/yq_applet.c b/miscutils/yq_applet.c
+--- a/miscutils/yq_applet.c
++++ b/miscutils/yq_applet.c
+@@ -848,7 +848,7 @@
+ 
+ 	/* Fast comment-preserving in-place edit for simple YAML leaf assignments */
+ 	if (inplace && strcmp(in_fmt, "yaml") == 0 && strcmp(out_fmt, "yaml") == 0 && i < argc && strcmp(argv[i], "-") != 0) {
+-		int fd = open(argv[i], O_RDONLY);
++		int fd = bb_open_read_regular(argv[i]);
+ 		if (fd >= 0) {
+ 			size_t flen = 0;
+ 			char *fbuf = bb_read_fd_all(fd, 16 * 1024 * 1024, &flen);
+@@ -906,7 +906,7 @@
+ 		all_docs = docs;
+ 	} else {
+ 		for (; i < argc; i++) {
+-			int fd = strcmp(argv[i], "-") == 0 ? STDIN_FILENO : open(argv[i], O_RDONLY);
++			int fd = strcmp(argv[i], "-") == 0 ? STDIN_FILENO : bb_open_read_regular(argv[i]);
+ 			if (fd < 0) { bb_perror_msg("yq: %s", argv[i]); jq_teardown(&jq); jv_free(all_docs); return 1; }
+ 			size_t len = 0;
+ 			char *buf = bb_read_fd_all(fd, 64 * 1024 * 1024, &len);
+diff --git a/miscutils/mlr_applet.c b/miscutils/mlr_applet.c
+--- a/miscutils/mlr_applet.c
++++ b/miscutils/mlr_applet.c
+@@ -623,7 +623,7 @@
+ 			else if (strcmp(vargv[i], "--ul") == 0) left_outer = 1;
+ 		}
+ 		if (!jkey || !rfile) return;
+-		int rfd = open(rfile, O_RDONLY);
++		int rfd = bb_open_read_regular(rfile);
+ 		if (rfd < 0) bb_perror_msg_and_die("mlr: join %s", rfile);
+ 		size_t rlen = 0;
+ 		char *rbuf = bb_read_fd_all(rfd, 64 * 1024 * 1024, &rlen);
+@@ -1251,7 +1251,7 @@
+ 		if (buf) { load_by_fmt(&tbl, ifmt, buf, len); free(buf); }
+ 	} else {
+ 		for (int fi = file_start; fi < argc; fi++) {
+-			int fd = strcmp(argv[fi], "-") == 0 ? STDIN_FILENO : open(argv[fi], O_RDONLY);
++			int fd = strcmp(argv[fi], "-") == 0 ? STDIN_FILENO : bb_open_read_regular(argv[fi]);
+ 			if (fd < 0) bb_perror_msg_and_die("mlr: %s", argv[fi]);
+ 			size_t len = 0;
+ 			char *buf = bb_read_fd_all(fd, 64 * 1024 * 1024, &len);

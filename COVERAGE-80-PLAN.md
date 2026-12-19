@@ -10,6 +10,12 @@
 > but failed inside the measured run (a `$d` in a test name expanded under
 > `set -u`), so its ~30 lines are not in the 72.38%.
 
+**Since that measurement (2026-12-15):** the tree grew again — SSH client/server, the
+Windows and FreeBSD ports, `fetch`, `sniff`/`proxy`, `box`, and the incident-response kit
+(`iperf`, `ndp`, `mdns`, `conntrack`, `dig +trace`), all in-tree. The 72.38% figure is a
+point-in-time snapshot of a smaller binary; re-run `./scripts/coverage.sh --all` before
+quoting a current number, and expect the denominator to have moved.
+
 ## 1. Where the lines are
 
 Per-directory missed lines from the same report (117,042 total, 32,348 missed):

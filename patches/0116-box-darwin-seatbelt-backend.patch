@@ -1,0 +1,473 @@
+--- /dev/null
++++ b/miscutils/box_darwin.c
+@@ -0,0 +1,470 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * box_darwin.c - Darwin/macOS backend for `box` / `jail` / `ns`.
++ *
++ * Uses Seatbelt MAC APIs exported directly by /usr/lib/libSystem.B.dylib:
++ *   - sandbox_init_with_parameters()  (in-process, zero extra dylibs, no sandbox-exec spawn)
++ *   - sandbox_check()                 (live kernel sandbox introspection for any PID)
++ *   - sandbox_free_error()
++ * plus libproc (proc_pidinfo / proc_listallpids) and setrlimit(2) / setpgid(2).
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++#include "bb_box.h"
++
++#if defined(__APPLE__)
++#include "json_write.h"
++#include <libproc.h>
++#include <sys/proc_info.h>
++#include <sys/resource.h>
++#include <mach-o/dyld.h>
++
++/* Direct libSystem.B.dylib Seatbelt symbols (no extra dylib linkage) */
++extern int sandbox_init_with_parameters(const char *profile, uint64_t flags,
++		const char *const parameters[], char **errorbuf);
++extern void sandbox_free_error(char *errorbuf);
++extern int sandbox_check(pid_t pid, const char *operation, int type, ...);
++
++#define BB_SB_FILTER_NONE      0
++#define BB_SB_CHECK_NO_REPORT  0x40000000
++
++/* ---------------- Injection-safe SBPL profile generator ---------------- */
++
++static void sb_append(char **buf, size_t *len, size_t *cap, const char *s)
++{
++	size_t n = strlen(s);
++	while (*len + n + 1 >= *cap) {
++		*cap = (*cap < 1024) ? 2048 : (*cap * 2);
++		*buf = xrealloc(*buf, *cap);
++	}
++	memcpy(*buf + *len, s, n);
++	*len += n;
++	(*buf)[*len] = '\0';
++}
++
++static void sb_append_escaped_str(char **buf, size_t *len, size_t *cap, const char *raw)
++{
++	const unsigned char *p = (const unsigned char *)raw;
++	sb_append(buf, len, cap, "\"");
++	for (; *p; p++) {
++		if (*p < 0x20 || *p == 0x7f)
++			continue; /* reject control chars */
++		if (*p == '\\' || *p == '"') {
++			char esc[3] = { '\\', (char)*p, '\0' };
++			sb_append(buf, len, cap, esc);
++		} else {
++			char ch[2] = { (char)*p, '\0' };
++			sb_append(buf, len, cap, ch);
++		}
++	}
++	sb_append(buf, len, cap, "\"");
++}
++
++static void sb_emit_path_rule(char **buf, size_t *len, size_t *cap,
++		const char *verb, const char *op, const char *path)
++{
++	char resolved[PATH_MAX];
++	const char *real = realpath(path, resolved);
++
++	sb_append(buf, len, cap, "(");
++	sb_append(buf, len, cap, verb);
++	sb_append(buf, len, cap, " ");
++	sb_append(buf, len, cap, op);
++	sb_append(buf, len, cap, " (subpath ");
++	sb_append_escaped_str(buf, len, cap, path);
++	sb_append(buf, len, cap, ")");
++	if (real && strcmp(real, path) != 0) {
++		sb_append(buf, len, cap, " (subpath ");
++		sb_append_escaped_str(buf, len, cap, real);
++		sb_append(buf, len, cap, ")");
++	}
++	sb_append(buf, len, cap, ")\n");
++}
++
++static char *darwin_build_sbpl(const bb_box_spec *spec)
++{
++	char *buf = xzalloc(2048);
++	size_t len = 0, cap = 2048;
++	unsigned i;
++
++	sb_append(&buf, &len, &cap, "(version 1)\n");
++	if (spec->strict_fs) {
++		char exe[PATH_MAX];
++		uint32_t exesz = sizeof(exe);
++		sb_append(&buf, &len, &cap,
++			"(deny default)\n"
++			"(allow process-exec* process-fork signal (target self) sysctl-read)\n"
++			"(allow mach-lookup file-ioctl)\n"
++			"(allow file-read-metadata)\n"
++			"(allow file-read*\n"
++			"  (subpath \"/usr\") (subpath \"/bin\") (subpath \"/sbin\")\n"
++			"  (subpath \"/System\") (subpath \"/Library\") (subpath \"/dev\")\n"
++			"  (subpath \"/private/var/db\") (subpath \"/private/etc\")\n"
++			"  (subpath \"/opt/homebrew\") (subpath \"/usr/local\"))\n");
++		if (_NSGetExecutablePath(exe, &exesz) == 0) {
++			sb_emit_path_rule(&buf, &len, &cap, "allow", "file-read*", exe);
++		}
++	} else {
++		sb_append(&buf, &len, &cap, "(allow default)\n");
++	}
++
++	/* Confine all filesystem writes unless explicitly allowed */
++	sb_append(&buf, &len, &cap,
++		"(deny file-write*)\n"
++		"(allow file-write*\n"
++		"  (literal \"/dev/null\") (literal \"/dev/zero\")\n"
++		"  (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))\n");
++
++	/* Network policy */
++	if (spec->net_mode == BOX_NET_NONE) {
++		sb_append(&buf, &len, &cap, "(deny network*)\n");
++	} else if (spec->net_mode == BOX_NET_LOOPBACK) {
++		sb_append(&buf, &len, &cap,
++			"(deny network*)\n"
++			"(allow network* (local ip \"localhost:*\"))\n"
++			"(allow network* (remote ip \"localhost:*\"))\n"
++			"(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))\n");
++	} else {
++		sb_append(&buf, &len, &cap, "(allow network*)\n");
++	}
++
++	/* Rule precedence in SBPL: last matching rule wins!
++	 * Order: --root -> --rw -> --ro (overrides write inside rw) -> --deny (always wins) */
++	if (spec->root && spec->root[0]) {
++		sb_emit_path_rule(&buf, &len, &cap, "allow", "file-read*", spec->root);
++		sb_emit_path_rule(&buf, &len, &cap, "allow", "file-write*", spec->root);
++	}
++	for (i = 0; i < spec->n_paths; i++) {
++		if (spec->paths[i].kind == BOX_PATH_RW) {
++			sb_emit_path_rule(&buf, &len, &cap, "allow", "file-read*", spec->paths[i].src);
++			sb_emit_path_rule(&buf, &len, &cap, "allow", "file-write*", spec->paths[i].src);
++		}
++	}
++	for (i = 0; i < spec->n_paths; i++) {
++		if (spec->paths[i].kind == BOX_PATH_RO) {
++			sb_emit_path_rule(&buf, &len, &cap, "allow", "file-read*", spec->paths[i].src);
++			sb_emit_path_rule(&buf, &len, &cap, "deny", "file-write*", spec->paths[i].src);
++		}
++	}
++	for (i = 0; i < spec->n_paths; i++) {
++		if (spec->paths[i].kind == BOX_PATH_DENY) {
++			sb_emit_path_rule(&buf, &len, &cap, "deny", "file-read*", spec->paths[i].src);
++			sb_emit_path_rule(&buf, &len, &cap, "deny", "file-write*", spec->paths[i].src);
++		}
++	}
++	return buf;
++}
++
++static int darwin_write_policy(const char *box_dir, const bb_box_spec *spec)
++{
++	char *sbpl = darwin_build_sbpl(spec);
++	char *path = xasprintf("%s/policy.sb", box_dir);
++	int rc = bb_box_write_atomic(path, sbpl, strlen(sbpl), 0600);
++	free(path);
++	free(sbpl);
++	return rc;
++}
++
++/* ---------------- Introspection (describe / list / ps) ---------------- */
++
++static int darwin_describe_host(int json)
++{
++	int self_sb = sandbox_check(getpid(), NULL, BB_SB_FILTER_NONE);
++	int is_root = (geteuid() == 0);
++	struct rlimit rl_nofile;
++	getrlimit(RLIMIT_NOFILE, &rl_nofile);
++
++	if (json) {
++		printf("{\"schema\":1,\"platform\":\"darwin\",\"backend\":\"seatbelt\","
++			"\"rootless_supported\":true,\"already_sandboxed\":%s,\"euid\":%u,"
++			"\"chroot_available\":%s,\"nofile_soft\":%llu,\"nofile_hard\":%llu,"
++			"\"enforcement\":{\"fs\":\"seatbelt-mac\",\"net\":\"seatbelt-mac\","
++			"\"pid\":\"pgid-only\",\"uts\":\"unsupported\",\"limits\":\"rlimit\"}}\n",
++			self_sb == 1 ? "true" : "false", (unsigned)geteuid(),
++			is_root ? "true" : "false",
++			(unsigned long long)rl_nofile.rlim_cur,
++			(unsigned long long)rl_nofile.rlim_max);
++	} else {
++		printf("platform:          darwin\n");
++		printf("backend:           seatbelt (in-process libSystem.B.dylib)\n");
++		printf("rootless:          yes (Seatbelt MAC)\n");
++		printf("caller_sandboxed:  %s\n", self_sb == 1 ? "yes (nested sandbox_init blocked by kernel)" : "no");
++		printf("chroot_available:  %s (euid=%u)\n", is_root ? "yes" : "no", (unsigned)geteuid());
++		printf("enforcement:       fs=seatbelt-mac net=seatbelt-mac pid=pgid-only uts=unsupported limits=rlimit\n");
++	}
++	return 0;
++}
++
++static int darwin_describe_pid(pid_t pid, int json)
++{
++	struct proc_bsdinfo bi;
++	struct proc_vnodepathinfo vpi;
++	int sb, net_out, net_in;
++	int has_vpi;
++
++	memset(&bi, 0, sizeof(bi));
++	if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof(bi)) <= 0)
++		bb_perror_msg_and_die("pid %ld", (long)pid);
++	memset(&vpi, 0, sizeof(vpi));
++	has_vpi = (proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &vpi, sizeof(vpi)) > 0);
++	sb      = sandbox_check(pid, NULL, BB_SB_FILTER_NONE);
++	net_out = sandbox_check(pid, "network-outbound", BB_SB_CHECK_NO_REPORT);
++	net_in  = sandbox_check(pid, "network-inbound", BB_SB_CHECK_NO_REPORT);
++
++	if (json) {
++		fputs("{\"schema\":1,\"platform\":\"darwin\",\"pid\":", stdout);
++		printf("%ld,\"ppid\":%ld,\"pgid\":%ld,\"uid\":%u,\"gid\":%u,\"comm\":",
++			(long)pid, (long)bi.pbi_ppid, (long)bi.pbi_pgid,
++			(unsigned)bi.pbi_uid, (unsigned)bi.pbi_gid);
++		bb_json_write_str(stdout, bi.pbi_comm);
++		printf(",\"sandboxed\":%s,\"network_outbound\":", sb == 1 ? "true" : "false");
++		bb_json_write_str(stdout, net_out == 0 ? "allow" : (net_out == 1 ? "deny" : "unknown"));
++		fputs(",\"network_inbound\":", stdout);
++		bb_json_write_str(stdout, net_in == 0 ? "allow" : (net_in == 1 ? "deny" : "unknown"));
++		fputs(",\"cwd\":", stdout);
++		bb_json_write_str_or_null(stdout, has_vpi ? vpi.pvi_cdir.vip_path : NULL);
++		fputs(",\"root\":", stdout);
++		bb_json_write_str_or_null(stdout, has_vpi ? vpi.pvi_rdir.vip_path : NULL);
++		fputs("}\n", stdout);
++	} else {
++		printf("pid:               %ld (%s)\n", (long)pid, bi.pbi_comm);
++		printf("ppid/pgid:         %ld / %ld  uid=%u gid=%u\n",
++			(long)bi.pbi_ppid, (long)bi.pbi_pgid, (unsigned)bi.pbi_uid, (unsigned)bi.pbi_gid);
++		printf("sandboxed:         %s\n", sb == 1 ? "yes (Seatbelt)" : "no");
++		printf("network_outbound:  %s\n", net_out == 0 ? "allow" : (net_out == 1 ? "deny" : "unknown"));
++		printf("network_inbound:   %s\n", net_in == 0 ? "allow" : (net_in == 1 ? "deny" : "unknown"));
++		if (has_vpi) {
++			printf("cwd:               %s\n", vpi.pvi_cdir.vip_path);
++			printf("root:              %s\n", vpi.pvi_rdir.vip_path);
++		}
++	}
++	return 0;
++}
++
++static int darwin_describe_box(const char *box_dir, const bb_box_spec *spec, int json)
++{
++	char *pfile = xasprintf("%s/policy.sb", box_dir);
++	pid_t *pids = NULL;
++	unsigned nlive = bb_box_list_live_pids(box_dir, &pids, NULL);
++	unsigned i;
++
++	if (json) {
++		fputs("{\"schema\":1,\"platform\":\"darwin\",\"backend\":\"seatbelt\","
++			"\"enforcement\":{\"fs\":\"seatbelt-mac\",\"net\":\"seatbelt-mac\","
++			"\"pid\":\"pgid-only\",\"uts\":\"unsupported\",\"limits\":\"rlimit\"},\"policy_file\":", stdout);
++		bb_json_write_str(stdout, pfile);
++		fputs(",\"live_pids\":[", stdout);
++		for (i = 0; i < nlive; i++) printf("%s%ld", i ? "," : "", (long)pids[i]);
++		fputs("],\"spec\":", stdout);
++		bb_box_emit_spec_json(stdout, spec);
++		fputs("}\n", stdout);
++	} else {
++		printf("box:          %s  (darwin/seatbelt)\n", spec->name);
++		printf("net:          %s\n", bb_box_net_mode_str(spec->net_mode));
++		if (spec->root) printf("root:         %s\n", spec->root);
++		if (spec->cwd)  printf("cwd:          %s\n", spec->cwd);
++		printf("policy_file:  %s\n", pfile);
++		printf("enforcement:  fs=seatbelt-mac net=seatbelt-mac pid=pgid-only uts=unsupported limits=rlimit\n");
++		printf("live_pids:    %u\n", nlive);
++		for (i = 0; i < spec->n_paths; i++)
++			printf("  path[%u]:    %-5s %s\n", i, bb_box_path_kind_str(spec->paths[i].kind), spec->paths[i].src);
++		if (spec->mem_bytes || spec->pids_max || spec->nofile_max || spec->cpu_sec)
++			printf("limits:       mem=%llu pids=%u nofile=%u cpu_sec=%u\n",
++				spec->mem_bytes, spec->pids_max, spec->nofile_max, spec->cpu_sec);
++	}
++	free(pids);
++	free(pfile);
++	return 0;
++}
++
++static int darwin_list_host_extra(int json, int *first_item)
++{
++	int bytes = proc_listallpids(NULL, 0);
++	int npids, i, sb_count = 0;
++	pid_t *pids;
++	if (bytes <= 0) return 0;
++	pids = xmalloc((size_t)bytes);
++	bytes = proc_listallpids(pids, bytes);
++	npids = bytes / (int)sizeof(pid_t);
++	for (i = 0; i < npids; i++) {
++		if (pids[i] > 1 && sandbox_check(pids[i], NULL, BB_SB_FILTER_NONE) == 1)
++			sb_count++;
++	}
++	free(pids);
++	if (json) {
++		if (!*first_item) putchar(',');
++		*first_item = 0;
++		printf("{\"type\":\"seatbelt-summary\",\"total_pids\":%d,\"sandboxed_pids\":%d}", npids, sb_count);
++	} else {
++		printf("# host seatbelt: %d/%d processes currently sandboxed\n", sb_count, npids);
++	}
++	return 0;
++}
++
++/* ---------------- Lifecycle (create / update / exec / run / stop / destroy) ---------------- */
++
++static int darwin_spawn_holder(const char *box_dir, bb_box_spec *spec)
++{
++	pid_t pid = fork();
++	if (pid < 0) return -1;
++	if (pid == 0) {
++		char *sbpl = darwin_build_sbpl(spec);
++		char *err = NULL;
++		int nul = open("/dev/null", O_RDWR);
++		setsid();
++		if (nul >= 0) {
++			dup2(nul, 0); dup2(nul, 1); dup2(nul, 2);
++			if (nul > 2) close(nul);
++		}
++		if (sandbox_init_with_parameters(sbpl, 0, NULL, &err) != 0)
++			sandbox_free_error(err);
++		free(sbpl);
++		for (;;) pause();
++	}
++	spec->holder_pid = pid;
++	bb_box_record_pid(box_dir, pid, pid);
++	return 0;
++}
++
++static int darwin_create_box(const char *box_dir, bb_box_spec *spec, const char **applied_out)
++{
++	if (darwin_write_policy(box_dir, spec) != 0)
++		bb_perror_msg_and_die("write Seatbelt policy");
++	if (spec->persist) {
++		darwin_spawn_holder(box_dir, spec);
++		*applied_out = "live_holder";
++	} else {
++		*applied_out = "ready";
++	}
++	return 0;
++}
++
++static int darwin_update_box(const char *box_dir, bb_box_spec *spec, const char **applied_out)
++{
++	if (darwin_write_policy(box_dir, spec) != 0)
++		bb_perror_msg_and_die("update Seatbelt policy");
++	if (spec->persist && spec->holder_pid > 1) {
++		bb_box_kill_tracked(box_dir, spec->holder_pid, SIGTERM, 1);
++		spec->holder_pid = 0;
++		darwin_spawn_holder(box_dir, spec);
++	}
++	*applied_out = "next_exec";
++	return 0;
++}
++
++static int darwin_exec_box(const char *box_dir, const bb_box_spec *spec,
++		const char *cwd_ov, char **extra_env, unsigned n_extra_env,
++		char **cmd_argv)
++{
++	char *sbpl = darwin_build_sbpl(spec);
++	pid_t pid;
++	int status = 0;
++
++	fflush_all();
++	pid = fork();
++	if (pid < 0) {
++		free(sbpl);
++		bb_simple_perror_msg_and_die("fork");
++	}
++	if (pid == 0) {
++		char *sberr = NULL;
++		setpgid(0, 0);
++		bb_box_apply_rlimits(spec);
++		if (spec->root && spec->root[0] && geteuid() == 0 && !spec->rootless) {
++			if (chroot(spec->root) != 0 || chdir("/") != 0)
++				bb_perror_msg_and_die("chroot '%s'", spec->root);
++		}
++		if (sandbox_init_with_parameters(sbpl, 0, NULL, &sberr) != 0) {
++			int already = (sandbox_check(getpid(), NULL, BB_SB_FILTER_NONE) == 1);
++			fprintf(stderr, "box: Seatbelt sandbox_init failed%s: %s\n",
++				already ? " (cannot nest inside already-sandboxed process)" : "",
++				sberr ? sberr : strerror(errno));
++			if (sberr) sandbox_free_error(sberr);
++			_exit(126);
++		}
++		free(sbpl);
++		bb_box_apply_env_and_cwd(spec, cwd_ov, extra_env, n_extra_env);
++		BB_EXECVP(cmd_argv[0], cmd_argv);
++		bb_perror_msg("exec '%s'", cmd_argv[0]);
++		_exit(errno == ENOENT ? 127 : 126);
++	}
++	free(sbpl);
++	setpgid(pid, pid);
++	bb_box_record_pid(box_dir, pid, pid);
++	while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
++		continue;
++	bb_box_unrecord_pid(box_dir, pid);
++	if (WIFEXITED(status)) return WEXITSTATUS(status);
++	if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
++	return 1;
++}
++
++static int darwin_run_ephemeral(const char *box_dir, bb_box_spec *spec, char **cmd_argv)
++{
++	if (darwin_write_policy(box_dir, spec) != 0)
++		return 1;
++	return darwin_exec_box(box_dir, spec, NULL, NULL, 0, cmd_argv);
++}
++
++static int darwin_stop_box(const char *box_dir, const bb_box_spec *spec, int sig)
++{
++	return bb_box_kill_tracked(box_dir, spec->holder_pid, sig, 1);
++}
++
++static int darwin_destroy_box(const char *box_dir, const bb_box_spec *spec, int force UNUSED_PARAM)
++{
++	return bb_box_kill_tracked(box_dir, spec->holder_pid, SIGTERM, 1);
++}
++
++static int darwin_ps_box(const char *box_dir, const bb_box_spec *spec UNUSED_PARAM, int json)
++{
++	pid_t *pids = NULL, *pgids = NULL;
++	unsigned n = bb_box_list_live_pids(box_dir, &pids, &pgids);
++	unsigned i;
++	if (json) {
++		fputs("{\"schema\":1,\"pids\":[", stdout);
++		for (i = 0; i < n; i++) {
++			struct proc_bsdinfo bi;
++			memset(&bi, 0, sizeof(bi));
++			proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &bi, sizeof(bi));
++			if (i) putchar(',');
++			printf("{\"pid\":%ld,\"pgid\":%ld,\"comm\":", (long)pids[i], (long)pgids[i]);
++			bb_json_write_str(stdout, bi.pbi_comm);
++			putchar('}');
++		}
++		fputs("]}\n", stdout);
++	} else {
++		for (i = 0; i < n; i++) {
++			struct proc_bsdinfo bi;
++			memset(&bi, 0, sizeof(bi));
++			proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &bi, sizeof(bi));
++			printf("%ld\tpgid=%ld\t%s\n", (long)pids[i], (long)pgids[i], bi.pbi_comm);
++		}
++	}
++	free(pids);
++	free(pgids);
++	return 0;
++}
++
++static const bb_box_ops darwin_ops = {
++	.platform_name  = "darwin",
++	.backend_name   = "seatbelt",
++	.describe_host  = darwin_describe_host,
++	.describe_pid   = darwin_describe_pid,
++	.describe_box   = darwin_describe_box,
++	.list_host_extra = darwin_list_host_extra,
++	.create_box     = darwin_create_box,
++	.update_box     = darwin_update_box,
++	.exec_box       = darwin_exec_box,
++	.run_ephemeral  = darwin_run_ephemeral,
++	.stop_box       = darwin_stop_box,
++	.destroy_box    = darwin_destroy_box,
++	.ps_box         = darwin_ps_box,
++};
++
++const bb_box_ops * FAST_FUNC bb_box_platform_ops(void)
++{
++	return &darwin_ops;
++}
++
++#endif /* __APPLE__ */

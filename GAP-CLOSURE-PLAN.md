@@ -28,6 +28,9 @@
 ## Track A (Wave 1): Unified 53-Language Symbol Extraction
 
 ### Problem
+
+> **Update (2026-12-15):** this problem is closed for `outline` — the hardcoded 14-language list is gone (zero `strcmp(lang…)` branches remain in `src/miscutils/outline.c`) and `outline` returns definitions on the previously-failing languages (verified: Haskell → 3 definitions, SQL → 2). Re-verify `index` / `ast def` / `ast diff` the same way before quoting the paragraph below.
+
 All 53 tree-sitter grammars are linked into `libbb_vendor.a` via `src/libbb/ts_langs.c`, so `ast dump`, `ast query`, `difft`, `bat`, `ast-grep`, and `bb.treesitter_sexp` work across all 53 languages. However, `outline.c`, `index_applet.c`, and `ast.c` (`ast def` / `ast diff`) each maintain a separate hardcoded ~10-node list tuned only for the original 14 languages. As a result, `outline`/`index`/`ast def`/`ast diff` return **0 definitions** on SQL, Protobuf, GraphQL, Haskell, Scala, Solidity, Makefile, Markdown, Nix, Clojure, Elisp, Scheme, Groovy, Prisma, PowerShell, Vim, etc.
 
 ### Design

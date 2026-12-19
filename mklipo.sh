@@ -24,9 +24,33 @@ cp -R "$A" "$OUT"              # keep the symlink farm (relative links still res
 rm -f "$OUT/bin/busybox"
 lipo -create -output "$OUT/bin/busybox" "$A/bin/busybox" "$B/bin/busybox"
 # lipo output is unsigned for arm64; re-apply the ad-hoc signature it requires.
-codesign -s - --force "$OUT/bin/busybox" 2>/dev/null || true
+codesign -s - --force "$OUT/bin/busybox" || { echo "codesign failed: the arm64 slice will be killed with SIGKILL" >&2; exit 1; }
+codesign --verify "$OUT/bin/busybox" || { echo "signature does not verify" >&2; exit 1; }
+
+# TS_LAZY=1 builds move the 53 tree-sitter grammars into lib/libbb_grammars.dylib,
+# which the binary dlopens from beside itself or from ../lib/. A universal binary
+# needs a universal dylib, or grammars silently vanish on the other architecture —
+# which is why a lazy build could not be released as a single pair before.
+DA="$A/lib/libbb_grammars.dylib"; DB="$B/lib/libbb_grammars.dylib"
+DLIB=0
+if [[ -f "$DA" && -f "$DB" ]]; then
+	mkdir -p "$OUT/lib"
+	lipo -create -output "$OUT/lib/libbb_grammars.dylib" "$DA" "$DB"
+	codesign -s - --force "$OUT/lib/libbb_grammars.dylib" || { echo "codesign failed on the grammars dylib" >&2; exit 1; }
+	DLIB=1
+elif [[ -f "$DA" || -f "$DB" ]]; then
+	echo "warning: only one slice has libbb_grammars.dylib ($([[ -f $DA ]] && echo arm64 || echo x86_64));" >&2
+	echo "         rebuild both with the same TS_LAZY setting or grammars break on one arch" >&2
+	rm -f "$OUT/lib/libbb_grammars.dylib"
+else
+	rm -f "$OUT/lib/libbb_grammars.dylib"
+fi
 
 echo "universal2: $OUT/bin/busybox"
 echo "  archs:  $(lipo -archs "$OUT/bin/busybox")"
 echo "  minos:  arm64 $ma / x86_64 $mb"
 echo "  size:   $(stat -f%z "$OUT/bin/busybox") bytes"
+if [[ $DLIB -eq 1 ]]; then
+	echo "  grammars: $OUT/lib/libbb_grammars.dylib ($(stat -f%z "$OUT/lib/libbb_grammars.dylib") bytes, $(lipo -archs "$OUT/lib/libbb_grammars.dylib"))"
+	echo "  install both: bin/busybox and lib/libbb_grammars.dylib must stay siblings-or-../lib"
+fi

@@ -1,0 +1,76 @@
+Networking latency: disable Nagle on every stream the busybox toolbelt opens.
+
+TCP_NODELAY was set nowhere in this tree. Loopback benches cannot show the
+difference - the classic Nagle stall is a small write followed by a wait
+for the reply, which on a real network pairs with delayed ACK into a
+40 ms pause PER EXCHANGE; an interactive ssh/dial/catch session over a real
+link would have paid it on every keystroke batch and every request-response
+round trip. Every best-in-class transport sets it; now so does every
+stream here, in one place:
+
+- `tcp_nodelay(fd)` (libbb/xconnect.c): best-effort setsockopt, failure
+  costs latency never correctness;
+- `xconnect_stream()` calls it, so every outgoing TCP client (ssh, fetch,
+  wget, curl, nc, nslookup, dial...) gets it for free;
+- the sshd accept path, the ssh -L forward accepts, catch's payload and
+  loopback-relay accepts, and dial's outbound callback (in the patches that
+  own those files) call it on the sockets nothing else would have covered.
+
+The same latency wave measured the ssh session path end to end for the
+first time (scripts/bench-net-latency.sh): a full connect+kex+auth+exec
+session is ~20 ms against system OpenSSH's ~60 ms on the same machine, a
+keystroke echo is 0.09 ms against 0.07 ms, and the two sshd-side stalls
+that made it 234 ms (the fd-hygiene close loop over RLIMIT_NOFILE and the
+100 ms reap-poll timeout) are fixed in src/networking/ssh.c - carried by
+patches/0128 (regen-ssh-patch.sh).
+
+diff --git a/include/libbb.h b/include/libbb.h
+index 1bbc04e..737db4b 100644
+--- a/include/libbb.h
++++ b/include/libbb.h
+@@ -924,6 +924,7 @@ int create_and_bind_to_netlink(int proto, int grp, unsigned rcvbuf) FAST_FUNC;
+ int create_and_connect_stream_or_die(const char *peer, int port) FAST_FUNC;
+ /* Connect to peer identified by lsa */
+ int xconnect_stream(const len_and_sockaddr *lsa) FAST_FUNC;
++void tcp_nodelay(int fd) FAST_FUNC;
+ /* Get local address of bound or accepted socket */
+ len_and_sockaddr *get_sock_lsa(int fd) FAST_FUNC RETURNS_MALLOC;
+ /* Get remote address of connected or accepted socket */
+diff --git a/libbb/xconnect.c b/libbb/xconnect.c
+index ceedfe7..92bec6c 100644
+--- a/libbb/xconnect.c
++++ b/libbb/xconnect.c
+@@ -9,6 +9,7 @@
+ #include <sys/types.h>
+ #include <sys/socket.h> /* netinet/in.h needs it */
+ #include <netinet/in.h>
++#include <netinet/tcp.h>
+ #include <net/if.h>
+ #include <sys/un.h>
+ #if ENABLE_IFPLUGD || ENABLE_FEATURE_MDEV_DAEMON || ENABLE_UEVENT
+@@ -460,10 +461,25 @@ int FAST_FUNC create_and_connect_stream_or_die(const char *peer, int port)
+ 	return fd;
+ }
+ 
++/* Disable Nagle on one stream socket. Best effort: failure costs latency,
++ * never correctness. Request-response protocols (ssh, TLS, HTTP, line
++ * protocols) must not sit in Nagle: a small write followed by a wait for
++ * the reply is the classic delayed-ACK stall, up to ~40 ms per exchange on
++ * real networks (loopback hides it, so benches never show it - every
++ * interactive tool sets this). Bulk throughput keeps its window either way:
++ * NODELAY only changes when small segments are pushed, never how many. */
++void FAST_FUNC tcp_nodelay(int fd)
++{
++	int one = 1;
++
++	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
++}
++
+ int FAST_FUNC xconnect_stream(const len_and_sockaddr *lsa)
+ {
+ 	int fd = xsocket(lsa->u.sa.sa_family, SOCK_STREAM, 0);
+ 	xconnect(fd, &lsa->u.sa, lsa->len);
++	tcp_nodelay(fd);
+ 	return fd;
+ }
+ 

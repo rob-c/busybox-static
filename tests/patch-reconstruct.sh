@@ -16,11 +16,26 @@ SRC="${1:-$ROOT/src}"
 PATCHES="${2:-$ROOT/patches}"
 BB="${BB:-busybox}"
 
+# Use the real system git, never busybox's `git` applet: it can shadow git on
+# PATH and its libgit2 backend does not support `git archive`.
+_sysgit() {
+	local d g oldifs=$IFS; IFS=:
+	for d in $PATH; do
+		g="$d/git"; [ -x "$g" ] || continue
+		case "$("$g" --version 2>/dev/null)" in
+			*[Bb]usy[Bb]ox*) continue ;;
+			"git version "*) IFS=$oldifs; printf '%s\n' "$g"; return 0 ;;
+		esac
+	done
+	IFS=$oldifs; return 1
+}
+GIT="$(_sysgit)" || { echo "no system git on PATH (only busybox's git applet)" >&2; exit 1; }
+
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/tree"
 
-git -C "$SRC" archive HEAD | tar -x -C "$T/tree" || {
+"$GIT" -C "$SRC" archive HEAD | tar -x -C "$T/tree" || {
 	echo "cannot export $SRC HEAD" >&2
 	exit 1
 }

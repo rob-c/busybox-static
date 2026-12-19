@@ -7,6 +7,15 @@ BB="${1:-dist/darwin-arm64/bin/busybox}"
 [[ -x "$BB" ]] || { echo "missing busybox binary: $BB" >&2; exit 1; }
 BB="$(cd "$(dirname "$BB")" && pwd)/$(basename "$BB")"
 
+# The fixture repo and the parity oracle below must be the REAL system git, never
+# busybox's own `git` applet. If that applet shadowed `git` on PATH this suite
+# would build its fixture with, and compare the applet against, itself — and pass
+# while testing nothing. Resolve a non-busybox git and route every bare `git`
+# through it; calls to "$BB" git (the applet under test) are unaffected.
+_sysgit() { local d g o=$IFS; IFS=:; for d in $PATH; do g="$d/git"; [ -x "$g" ] || continue; case "$("$g" --version 2>/dev/null)" in *[Bb]usy[Bb]ox*) continue;; "git version "*) IFS=$o; printf '%s\n' "$g"; return 0;; esac; done; IFS=$o; return 1; }
+_SYSGIT="$(_sysgit)" || { echo "git-parity: need a real system git on PATH (only busybox's applet found)" >&2; exit 1; }
+git() { "$_SYSGIT" "$@"; }
+
 PASS=0
 FAIL=0
 

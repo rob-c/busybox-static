@@ -113,11 +113,12 @@ PY
 fi
 
 # ---------------------------------------------------------------- stty (needs a tty)
+# BSD layout on Darwin ("lflags:"), the POSIX/GNU one elsewhere ("icanon")
 ck "stty -a under a pty" "1" \
-	"$("$BB" run -Y -q -- sh -c 'stty -a' 2>/dev/null | "$BB" grep -c 'lflags')"
-# -g prints the gfmt1:/<flag>=<hex> machine-readable form
+	"$("$BB" run -Y -q -- sh -c 'stty -a' 2>/dev/null | "$BB" grep -m1 -cE 'lflags|icanon')"
+# -g: Darwin's gfmt1:<flag>=<hex> form, or upstream's colon-separated hex
 ck "stty -g under a pty" "1" \
-	"$("$BB" run -Y -q -- sh -c 'stty -g' 2>/dev/null | "$BB" grep -c '^gfmt1:')"
+	"$("$BB" run -Y -q -- sh -c 'stty -g' 2>/dev/null | "$BB" grep -cE '^gfmt1:|^[0-9a-f]+(:[0-9a-f]+){10,}')"
 ck "stty size" "1" \
 	"$("$BB" run -Y -q --pty-size 100x40 -- sh -c 'stty size' 2>/dev/null | "$BB" grep -c '40 100')"
 for opt in 'sane' 'raw' 'cooked' 'echo' '-echo' 'icanon' '-icanon' 'cs8' 'clocal' 'brkint' 'opost' 'onlcr' 'inlcr' '-inlcr'; do

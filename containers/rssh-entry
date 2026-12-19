@@ -1,0 +1,57 @@
+#!/usr/local/bin/busybox sh
+# Container entrypoint for the busybox-static images.
+#
+# With arguments it just runs them, so `docker run IMAGE busybox --list` works.
+# With none it becomes a reverse-access payload: it calls back to an operator's
+# `catch` over TLS, so the operator reaches a container that accepts no inbound
+# connections.
+#
+#   CATCH_ADDR             operator HOST[:PORT] (required; port default 8443)
+#   DIAL_KEY               shared passphrase (or DIAL_KEY_FILE: read from file)
+#   RSSH_MODE              ssh (default): serve busybox sshd -i over the channel,
+#                          for `catch --ssh` + an ssh client
+#                          pty: a PTY shell straight to `catch` (no ssh layer)
+#   RSSH_AUTHORIZED_KEYS   public key line(s) allowed to log in (ssh mode);
+#                          or mount them at ~/.ssh/authorized_keys
+#   RSSH_ONCE=1            exit after one session instead of calling back again
+#
+# The sshd host key is generated per container on the first session; it is
+# never baked into the image, so containers never share a host key.
+set -u
+BB=/usr/local/bin/busybox
+
+[ "$#" -gt 0 ] && exec "$@"
+
+die() { echo "rssh-entry: $*" >&2; exit 2; }
+[ -n "${CATCH_ADDR:-}" ] || die "set CATCH_ADDR=HOST[:PORT] (or pass a command)"
+if [ -z "${DIAL_KEY:-}" ]; then
+	[ -n "${DIAL_KEY_FILE:-}" ] || die "set DIAL_KEY or DIAL_KEY_FILE"
+	DIAL_KEY=$("$BB" head -n1 "$DIAL_KEY_FILE") || die "cannot read $DIAL_KEY_FILE"
+	export DIAL_KEY
+fi
+
+HOME=${HOME:-/root}
+export HOME
+case "${RSSH_MODE:-ssh}" in
+ssh)
+	"$BB" mkdir -p "$HOME/.ssh"
+	"$BB" chmod 700 "$HOME/.ssh"
+	if [ -n "${RSSH_AUTHORIZED_KEYS:-}" ]; then
+		printf '%s\n' "$RSSH_AUTHORIZED_KEYS" > "$HOME/.ssh/authorized_keys"
+		"$BB" chmod 600 "$HOME/.ssh/authorized_keys"
+	fi
+	[ -s "$HOME/.ssh/authorized_keys" ] \
+		|| die "ssh mode needs RSSH_AUTHORIZED_KEYS or $HOME/.ssh/authorized_keys"
+	set -- --ssh
+	;;
+pty)	set -- ;;
+*)	die "RSSH_MODE must be ssh or pty" ;;
+esac
+
+# dial reads the passphrase from $DIAL_KEY, so it never appears in ps.
+while :; do
+	"$BB" dial "$@" -r --retry-delay "${RSSH_RETRY_DELAY:-2}" "$CATCH_ADDR"
+	rc=$?
+	[ "${RSSH_ONCE:-0}" = 1 ] && exit "$rc"
+	"$BB" sleep 1
+done

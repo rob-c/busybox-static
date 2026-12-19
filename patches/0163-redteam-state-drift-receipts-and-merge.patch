@@ -1,0 +1,750 @@
+diff --git a/miscutils/redteam.c b/miscutils/redteam.c
+--- a/miscutils/redteam.c
++++ b/miscutils/redteam.c
+@@ -66,14 +66,15 @@
+ //usage:     "\n	-M,--template FILE	Render FILE ({{field}}, {{#findings}}...{{/findings}})"
+ //usage:     "\n	-o,--out FILE	Write the report to FILE instead of stdout"
+ //usage:     "\n	-q,--quiet	One line per finding"
+-//usage:     "\n	-k,--collect DIR	Case directory: per-finding notes, artifacts, hashes"
++//usage:     "\n	-k,--collect DIR	Case directory: notes, artifacts, state snapshot, receipt"
+ //usage:     "\n	-B,--chains-out FILE[#sh|json|md]	Export the chains as a plan"
+-//usage:     "\n	-Q,--baseline FILE	Compare with an earlier JSON run (new/known/fixed)"
++//usage:     "\n	-Q,--baseline FILE	A findings report (new/known/fixed) or a state snapshot"
++//usage:     "\n			(schema 2: added, removed, mode and content drift)"
+ //usage:     "\n	-s,--severity SEV	info, low, med, high, crit (default info)"
+ //usage:     "\n	-f,--fail-on SEV|score:N	Exit 3 at or above SEV, or at or above score N"
+ //usage:     "\n"
+ //usage:     "\nWHAT RUNS"
+-//usage:     "\n	-m,--only LIST	Comma separated module subset, see -L"
++//usage:     "\n	-m,--only LIST	Module subset; an entry prefixed ! is excluded, see -L"
+ //usage:     "\n	-L,--list	List modules (and the rule count)"
+ //usage:     "\n	-l,--list-rules	List every rule pack entry runnable here"
+ //usage:     "\n	-w,--rules PATH	Rule pack file or directory (comma separated)"
+@@ -91,7 +92,7 @@
+ //usage:     "\n	-r,--root DIR	Read local state from DIR (fixture / offline image)"
+ //usage:     "\n	-H,--hosts LIST	expose targets: host, a.b.c.d/nn, a.b.c.5-20"
+ //usage:     "\n	-G,--targets FILE	Target list, '-' for stdin; host, a.b.c.0/24, a.b.c.5-20,"
+-//usage:     "\n			unix:PATH, ssh:user@host, exec:CMD, file:DIR, #tags"
++//usage:     "\n			unix:PATH, ssh:user@host, exec:CMD, report:FILE, file:DIR, #tags"
+ //usage:     "\n	-P,--ports LIST	22,2375,8000-8100, or a set: web, db, k8s, infra, ci, all"
+ //usage:     "\n	-E,--scope LIST	Only touch these hosts; an entry prefixed ! is a deny"
+ //usage:     "\n	-T,--timeout MS	Connect and probe timeout (default 700)"
+@@ -234,6 +235,10 @@
+ static void rt_baseline_apply(void);
+ static void rt_vars_add(const char *spec);
+ static unsigned g_fail_score;		/* --fail-on score:N, in tenths (0 = unset) */
++static const char *g_state_snap;	/* -Q with a state snapshot */
++static char g_snap_sha[65];		/* sha256 of state.json, for the receipt */
++static void rt_sha_file(const char *path, char out[65]);
++static void rt_receipt_write(void);
+ static int g_fail_new;			/* --fail-on new: only findings absent from the baseline */
+ 
+ /* defined further down; declared here because earlier code calls them */
+@@ -272,6 +277,31 @@
+ static void rt_parse_hosts(const char *spec);
+ static void rt_parse_ports(const char *spec);
+ static unsigned rt_sev_by_name(const char *name);
++/* "!name" in a selection is an exclusion, the same shape -t and -E use. */
++static int rt_list_has_neg(const char *list, const char *name)
++{
++	char *s, *p;
++
++	if (!list || !*list)
++		return 0;
++	s = xstrdup(list);
++	for (p = strtok(s, ","); p; p = strtok(NULL, ",")) {
++		char *q = p;
++
++		while (*q == ' ' || *q == '\t')
++			q++;
++		if (*q != '!')
++			continue;
++		q++;
++		if (strcmp(q, name) == 0) {
++			free(s);
++			return 1;
++		}
++	}
++	free(s);
++	return 0;
++}
++
+ static int rt_list_has(const char *list, const char *name);
+ static void rt_build_chains(void);
+ static unsigned rt_mode_bits(const char *mode);
+@@ -396,6 +426,9 @@
+ static void mod_container(void);
+ static void mod_packages(void);
+ static void rt_add_remote(int exec, const char *spec, const char *tags);
++static void rt_add_report(const char *path);
++static char *rt_state_write(const char *dir);
++static void rt_state_diff(const char *snap);
+ static void rt_scan_remotes(unsigned bits);
+ static unsigned rt_ingest_json(char *out, const char *source);
+ static void rt_cover_json(FILE *fp);
+@@ -6587,6 +6620,10 @@
+  * prefix is kept as a single CIDR entry and expanded by the scanner. */
+ static void rt_target_one(char *t, const char *tags)
+ {
++	if (is_prefixed_with(t, "report:")) {
++		rt_add_report(t + 7);
++		return;
++	}
+ 	if (is_prefixed_with(t, "ssh:")) {
+ 		rt_add_remote(0, t + 4, tags);
+ 		return;
+@@ -7057,6 +7094,16 @@
+ 		fclose(fp);
+ 		free(path);
+ 	}
++	/* a state snapshot next to the findings: -Q reads it back next run */
++	{
++		char *snap = rt_state_write(g_evidence);
++
++		if (snap) {
++			rt_sha_file(snap, g_snap_sha);
++			free(snap);
++		}
++	}
++	rt_receipt_write();
+ 	manifest = xasprintf("%s/manifest.json", g_evidence);
+ 	mf = fopen(manifest, "w");
+ 	if (!mf) {
+@@ -9771,6 +9818,526 @@
+ 		(void)bits;
+ }
+ 
++/* ------------------------------------------------------------------ */
++/* state: a snapshot of the files that matter, and the drift since      */
++/* ------------------------------------------------------------------ */
++/*
++ * A findings baseline answers "is this still exploitable". A state snapshot
++ * answers a different question: "what changed on this host" — a new unit, a
++ * changed sudoers, a mode that moved, an authorized_keys that grew. The case
++ * directory writes one on every run, and -Q reads it back.
++ *
++ * Schema 2 marks a snapshot; schema 1 is a findings report, so one flag reads
++ * both and the file itself says which it is.
++ */
++static const char *const state_paths[] = {
++	"/etc/passwd", "/etc/shadow", "/etc/group", "/etc/sudoers",
++	"/etc/crontab", "/etc/ssh/sshd_config", "/etc/ld.so.preload",
++	"/etc/pam.d/sudo", "/etc/pam.d/common-auth", "/etc/pam.d/sshd",
++	"/etc/hosts", "/etc/environment", "/etc/rc.local", "/etc/profile",
++	"/etc/apt/apt.conf.d", "/etc/systemd/system", "/var/spool/cron",
++	"/var/spool/cron/crontabs", "/etc/cron.d", "/etc/cron.hourly",
++	"/etc/cron.daily", "/etc/logrotate.d", "/etc/polkit-1/rules.d",
++	"/Library/LaunchDaemons", "/Library/LaunchAgents",
++	"/etc/periodic/daily",
++	NULL
++};
++
++static const char *const state_home_paths[] = {
++	"/.ssh/authorized_keys", "/.ssh/config", "/.bashrc", "/.zshrc",
++	"/.profile", "/.aws/credentials", "/.kube/config",
++	"/.docker/config.json", "/.gitconfig", "/.npmrc",
++	NULL
++};
++
++/* Files whose content change is an escalation, not housekeeping. */
++static int rt_state_sensitive(const char *path)
++{
++	static const char *const hot[] = {
++		"authorized_keys", "sudoers", "ld.so.preload", "pam.d/",
++		"cron", "sshd_config", "passwd", "shadow", "systemd", "Launch",
++		".bashrc", ".zshrc", ".profile", "environment", "rc.local",
++		"credentials", "config.json", NULL
++	};
++	unsigned i;
++
++	for (i = 0; hot[i]; i++)
++		if (strstr(path, hot[i]))
++			return 1;
++	return 0;
++}
++
++static void rt_sha_file(const char *path, char out[65])
++{
++	sha256_ctx_t ctx;
++	uint8_t dg[32];
++	char buf[65536];
++	unsigned k;
++	int fd;
++	ssize_t r;
++
++	out[0] = '\0';
++	fd = open(path, O_RDONLY | O_NONBLOCK);
++	if (fd < 0)
++		return;
++	sha256_begin(&ctx);
++	while ((r = read(fd, buf, sizeof(buf))) > 0)
++		sha256_hash(&ctx, buf, (size_t)r);
++	close(fd);
++	sha256_end(&ctx, dg);
++	for (k = 0; k < 32; k++)
++		sprintf(out + k * 2, "%02x", dg[k]);
++	out[64] = '\0';
++}
++
++/* FPRED is the path as the filesystem sees it, LOGICAL what the report shows. */
++static void rt_state_one_fp(FILE *fp, const char *fpred, const char *logical,
++		int *first)
++{
++	struct stat st;
++
++	if (lstat(fpred, &st) != 0)
++		return;
++	{
++		char sha[65] = "";
++		char mode[8];
++
++		if (S_ISREG(st.st_mode) && st.st_size <= (1 << 20))
++			rt_sha_file(fpred, sha);
++		snprintf(mode, sizeof(mode), "%04o", (unsigned)(st.st_mode & 07777));
++		if (!*first)
++			putc(',', fp);
++		*first = 0;
++		fputs("{\"path\":", fp);
++		{
++			char *shown = xasprintf("%s%s", g_root_label ? g_root_label : "",
++					logical);
++
++			bb_json_write_str(fp, shown);
++			free(shown);
++		}
++		fprintf(fp, ",\"mode\":\"%s\",\"uid\":%u,\"gid\":%u,\"size\":%llu",
++				mode, (unsigned)st.st_uid, (unsigned)st.st_gid,
++				(unsigned long long)st.st_size);
++		if (sha[0]) {
++			fputs(",\"sha256\":\"", fp);
++			fputs(sha, fp);
++			putc('"', fp);
++		}
++		putc('}', fp);
++	}
++}
++
++static void rt_state_one(FILE *fp, const char *path, int *first)
++{
++	char *rp = rt_rp(path);
++
++	rt_state_one_fp(fp, rp, rt_unroot(rp), first);
++	free(rp);
++}
++
++/* A directory contributes its own entries: a new unit file is exactly the
++ * change a snapshot exists to catch. */
++static void rt_state_dir(FILE *fp, const char *path, int *first, unsigned *budget)
++{
++	DIR *d;
++	struct dirent *de;
++	char *rp = rt_rp(path);
++
++	d = opendir(rp);
++	if (!d) {
++		free(rp);
++		return;
++	}
++	while ((de = readdir(d)) != NULL && *budget) {
++		char *child;
++
++		if (de->d_name[0] == '.')
++			continue;
++		(*budget)--;
++		child = xasprintf("%s/%s", path, de->d_name);
++		{
++			char *crp = rt_rp(child);
++			struct stat st;
++
++			if (lstat(crp, &st) == 0 && S_ISREG(st.st_mode))
++				rt_state_one(fp, child, first);
++			free(crp);
++		}
++		free(child);
++	}
++	closedir(d);
++	free(rp);
++}
++
++static char *rt_state_write(const char *dir)
++{
++	char *path = xasprintf("%s/state.json", dir);
++	FILE *fp = fopen(path, "w");
++	unsigned i, budget = 200;
++	int first = 1;
++	char *home = rt_home();
++
++	if (!fp) {
++		bb_perror_msg("can't write '%s'", path);
++		free(path);
++		free(home);
++		return NULL;
++	}
++	fprintf(fp, "{\"schema\":2,\"tool\":\"redteam\",\"version\":\"" BB_VER "\","
++			"\"host\":");
++	bb_json_write_str(fp, rt_host());
++	fprintf(fp, ",\"platform\":\"%s\",\"paths\":[", rt_platform());
++	for (i = 0; state_paths[i]; i++) {
++		char *rp = rt_rp(state_paths[i]);
++		struct stat st;
++
++		if (lstat(rp, &st) == 0 && S_ISDIR(st.st_mode))
++			rt_state_dir(fp, state_paths[i], &first, &budget);
++		else
++			rt_state_one(fp, state_paths[i], &first);
++		free(rp);
++	}
++	for (i = 0; state_home_paths[i]; i++) {
++		/* recorded as ~/..., so the same snapshot compares under any home */
++		char *rel = xasprintf("%s%s", home, state_home_paths[i]);
++		char *logic = xasprintf("~%s", state_home_paths[i]);
++
++		rt_state_one_fp(fp, rel, logic, &first);
++		free(rel);
++		free(logic);
++	}
++	fputs("]}\n", fp);
++	fclose(fp);
++	free(home);
++	return path;
++}
++
++struct srec {
++	char *path;
++	char mode[8];
++	char sha[65];
++};
++
++static void rt_state_diff(const char *snap)
++{
++	char *buf = rt_read(snap, 16u << 20);
++	char *p;
++	struct srec *recs = NULL;
++	unsigned n = 0, cap = 0, i;
++	unsigned added = 0, removed = 0, changed = 0, moded = 0;
++
++	if (!buf) {
++		bb_error_msg("can't read snapshot '%s'", snap);
++		return;
++	}
++	if (!strstr(buf, "\"schema\":2")) {
++		bb_error_msg("'%s' is not a state snapshot (schema 2)", snap);
++		free(buf);
++		return;
++	}
++	p = strstr(buf, "\"paths\"");
++	while (p && (p = strstr(p, "\"path\":")) != NULL) {
++		const char *nextobj = strstr(p + 7, "\"path\":");
++		char *slice = xstrndup(p, nextobj ? (size_t)(nextobj - p) : strlen(p));
++		char path[512], mode[8] = "", sha[65] = "";
++
++		if (rt_json_field(slice, "path", path, sizeof(path)) && path[0]) {
++			if (n >= cap) {
++				cap = cap ? cap * 2 : 64;
++				recs = xrealloc(recs, cap * sizeof(recs[0]));
++			}
++			rt_json_field(slice, "mode", mode, sizeof(mode));
++			rt_json_field(slice, "sha256", sha, sizeof(sha));
++			recs[n].path = xstrdup(path);
++			safe_strncpy(recs[n].mode, mode, sizeof(recs[n].mode));
++			safe_strncpy(recs[n].sha, sha, sizeof(recs[n].sha));
++			n++;
++		}
++		free(slice);
++		p += 7;
++	}
++	free(buf);
++	/* every recorded path is compared against the world as it is now */
++	for (i = 0; i < n; i++) {
++		char *rp;
++		struct stat st;
++
++		if (recs[i].path[0] == '~') {
++			char *h = rt_home();
++
++			rp = xasprintf("%s%s", h, recs[i].path + 1);
++			free(h);
++		} else
++			rp = rt_rp(recs[i].path);
++
++		if (lstat(rp, &st) != 0) {
++			removed++;
++			rt_add(rt_state_sensitive(recs[i].path) ? SEV_MED : SEV_LOW,
++					ST_CONFIRMED, "drift", "STATE-REMOVED", recs[i].path,
++					"a path the snapshot recorded is gone", "CWE-693", "T1070",
++					rt_fmt("%s existed at snapshot time", recs[i].path),
++					"an attacker removing a hook leaves this behind");
++		} else {
++			char mode[8];
++			char sha[65] = "";
++
++			snprintf(mode, sizeof(mode), "%04o", (unsigned)(st.st_mode & 07777));
++			if (strcmp(mode, recs[i].mode) != 0) {
++				moded++;
++				rt_add(rt_state_sensitive(recs[i].path) ? SEV_HIGH : SEV_MED,
++						ST_CONFIRMED, "drift", "STATE-MODE", recs[i].path,
++						"the mode of a recorded path changed", "CWE-732", "T1222",
++						rt_fmt("%s: %s -> %s", recs[i].path, recs[i].mode, mode),
++						"a widened mode on a config file is how persistence starts");
++			}
++			if (S_ISREG(st.st_mode) && st.st_size <= (1 << 20))
++				rt_sha_file(rp, sha);
++			if (recs[i].sha[0] && sha[0] && strcmp(sha, recs[i].sha) != 0) {
++				changed++;
++				rt_add(rt_state_sensitive(recs[i].path) ? SEV_HIGH : SEV_MED,
++						ST_CONFIRMED, "drift", "STATE-CONTENT", recs[i].path,
++						"the content of a recorded path changed", "CWE-506",
++						"T1546",
++						rt_fmt("%s: sha256 %.16s -> %.16s", recs[i].path,
++								recs[i].sha, sha),
++						"diff it against the package version before trusting it");
++			}
++		}
++		free(rp);
++	}
++	/* and anything that appeared since */
++	{
++		struct stat st;
++		unsigned k;
++
++		for (k = 0; state_paths[k]; k++) {
++			char *rp = rt_rp(state_paths[k]);
++
++			if (lstat(rp, &st) == 0 && S_ISDIR(st.st_mode)) {
++				DIR *d = opendir(rp);
++				struct dirent *de;
++				unsigned budget = 200;
++
++				if (d) {
++					while ((de = readdir(d)) != NULL && budget) {
++						char *child;
++						unsigned j;
++						int known = 0;
++
++						if (de->d_name[0] == '.')
++							continue;
++						budget--;
++						child = xasprintf("%s/%s", state_paths[k], de->d_name);
++						for (j = 0; j < n; j++)
++							if (strcmp(recs[j].path, child) == 0) {
++								known = 1;
++								break;
++							}
++						if (!known) {
++							added++;
++							rt_add(rt_state_sensitive(child) ? SEV_HIGH : SEV_MED,
++									ST_CONFIRMED, "drift", "STATE-ADDED", child,
++									"a file appeared in a directory the snapshot watched",
++									"CWE-506", "T1546.004",
++									rt_fmt("%s was not present at snapshot time", child),
++									"a new unit, cron entry or key is persistence");
++						}
++						free(child);
++					}
++					closedir(d);
++				}
++			}
++			free(rp);
++		}
++	}
++	for (i = 0; i < n; i++)
++		free(recs[i].path);
++	free(recs);
++	{
++		char *ev = xasprintf("%u recorded, %u added, %u removed, %u mode, %u content",
++				n, added, removed, moded, changed);
++
++		rt_add(SEV_INFO, ST_CONFIRMED, "drift", "STATE-SUMMARY", snap,
++				"the state comparison against the snapshot", "", "", ev,
++				"re-snapshot after triage: the case directory does it on every run");
++		free(ev);
++	}
++}
++
++/* ------------------------------------------------------------------ */
++/* receipt: a hash-chained record of the runs in a case directory       */
++/* ------------------------------------------------------------------ */
++/*
++ * Each run appends receipt.json carrying the hash of its own findings and the
++ * hash the previous receipt recorded. Editing a past report, or dropping one,
++ * breaks the chain: that is the whole point of chain of custody on an
++ * engagement, and it costs one file.
++ */
++static void rt_receipt_write(void)
++{
++	char *path = xasprintf("%s/receipt.json", g_evidence);
++	char *prev = NULL;
++	char *body;
++	char run[65];
++	sha256_ctx_t ctx;
++	uint8_t dg[32];
++	unsigned i, k;
++	FILE *fp;
++
++	body = xstrdup("");
++	for (i = 0; i < g_nfindings; i++) {
++		const struct finding *f = &g_findings[i];
++		char *one = xasprintf("%s\x1f%s\x1f%u\x1f%u\x1f%s\n", f->id,
++				f->artifact, f->sev, f->state, f->evidence);
++
++		body = xasprintf_and_free(body, "%s%s", body, one);
++		free(one);
++	}
++	sha256_begin(&ctx);
++	sha256_hash(&ctx, body, strlen(body));
++	sha256_end(&ctx, dg);
++	for (k = 0; k < 32; k++)
++		sprintf(run + k * 2, "%02x", dg[k]);
++	run[64] = '\0';
++	free(body);
++
++	{
++		char *old = rt_read(path, 1 << 16);
++
++		if (old) {
++			{
++				char tmp[65];
++
++				if (rt_json_field(old, "run", tmp, sizeof(tmp)))
++					prev = xstrdup(tmp);
++			}
++			free(old);
++		}
++	}
++	fp = fopen(path, "w");
++	if (!fp) {
++		bb_perror_msg("can't write '%s'", path);
++	} else {
++		fprintf(fp, "{\"schema\":1,\"tool\":\"redteam\",\"version\":\"" BB_VER "\","
++				"\"host\":");
++		bb_json_write_str(fp, rt_host());
++		fprintf(fp, ",\"mode\":\"%s\",\"findings\":%u,\"run\":\"%s\","
++				"\"snapshot\":\"%s\",\"prev\":",
++				g_mode, g_nfindings, run, g_snap_sha);
++		if (prev) {
++			fprintf(fp, "\"%s\"", prev);
++		} else {
++			fputs("null", fp);
++		}
++		fputs("}\n", fp);
++		fclose(fp);
++	}
++	free(prev);
++	free(path);
++}
++
++/* ------------------------------------------------------------------ */
++/* report:FILE merges a run that already happened                       */
++/* ------------------------------------------------------------------ */
++/*
++ * A fleet produces one report per host; a client wants one document. A targets
++ * line "report:web-1.json" reads that report's findings array and re-adds the
++ * objects, labelled with the file's own name, so ten runs become one report
++ * without a second tool.
++ */
++static void rt_ingest_object(const char *obj, const char *label);
++
++static void rt_add_report(const char *path)
++{
++	static unsigned nreports;
++	char *buf;
++	char *p;
++	char *label;
++	unsigned n = 0;
++
++	if (nreports >= 32) {
++		bb_error_msg("too many report: lines (max 32)");
++		return;
++	}
++	nreports++;
++	buf = rt_read(path, 16u << 20);
++	if (!buf) {
++		bb_error_msg("can't read report '%s'", path);
++		return;
++	}
++	label = xstrdup(rt_base(path));
++	{
++		char *dot = strrchr(label, '.');
++
++		if (dot)
++			*dot = '\0';
++	}
++	if (!strstr(buf, "\"findings\"")) {
++		bb_error_msg("'%s' is not a redteam JSON report", path);
++		free(label);
++		free(buf);
++		return;
++	}
++	p = strstr(buf, "\"findings\"");
++	/* each merged finding keeps the report it came from, like a remote does */
++	g_root_label = label;
++	while (p && (p = strstr(p, "{\"id\":")) != NULL) {
++		const char *nextobj = strstr(p + 1, "{\"id\":");
++		char *slice = xstrndup(p, nextobj ? (size_t)(nextobj - p) : strlen(p));
++
++		rt_ingest_object(slice, label);
++		free(slice);
++		n++;
++		p += 8;
++	}
++	g_root_label = NULL;
++	rt_add(SEV_INFO, ST_CONFIRMED, "merge", "MERGE-SUMMARY", path,
++			"a previous report was merged into this one", "", "",
++			rt_fmt("%s contributed %u finding(s) as %s", path, n, label),
++			"dedupe by id and artifact is automatic");
++	free(label);
++	free(buf);
++}
++
++/* One JSON object, the shape a report and a remote both use. */
++static void rt_ingest_object(const char *obj, const char *label)
++{
++	char id[128], sev[16], state[16], cat[96], art[512], title[256];
++	char ev[512], poc[512], cwe[32], atk[32];
++	unsigned sv = SEV_MED, st = ST_CONFIRMED;
++
++	if (!rt_json_field(obj, "id", id, sizeof(id)) || !id[0])
++		return;
++	if (rt_json_field(obj, "severity", sev, sizeof(sev)))
++		sv = rt_sev_by_name(sev);
++	if (rt_json_field(obj, "state", state, sizeof(state))) {
++		if (rt_ieq(state, "proven"))
++			st = ST_PROVEN;
++		else if (rt_ieq(state, "open"))
++			st = ST_OPEN;
++		else if (rt_ieq(state, "refuted"))
++			st = ST_REFUTED;
++	}
++	if (!rt_json_field(obj, "category", cat, sizeof(cat)))
++		safe_strncpy(cat, "merged", sizeof(cat));
++	if (!rt_json_field(obj, "artifact", art, sizeof(art))
++	 || strcmp(art, "null") == 0)
++		art[0] = '\0';
++	if (!rt_json_field(obj, "title", title, sizeof(title)))
++		snprintf(title, sizeof(title), "%s", id);
++	if (!rt_json_field(obj, "evidence", ev, sizeof(ev)))
++		ev[0] = '\0';
++	if (!rt_json_field(obj, "poc", poc, sizeof(poc)))
++		poc[0] = '\0';
++	if (!rt_json_field(obj, "cwe", cwe, sizeof(cwe)))
++		cwe[0] = '\0';
++	if (!rt_json_field(obj, "attack", atk, sizeof(atk)))
++		atk[0] = '\0';
++	rt_add(sv, st, cat, id, art, title, cwe, atk,
++			ev[0] ? ev : rt_fmt("merged from %s", label), poc);
++}
++
+ static const struct mod mods[] = {
+ 	{ "recon",    mod_recon,    M_RECON },
+ 	{ "users",    mod_users,    M_RECON | M_CONF },
+@@ -9816,7 +10383,10 @@
+ 		if (strcmp(mods[i].name, "expose") == 0)
+ 			continue;
+ 		if (g_only) {
+-			if (!rt_list_has(g_only, mods[i].name))
++			if (rt_list_has_neg(g_only, mods[i].name))
++				continue;
++			if (!rt_list_has(g_only, mods[i].name)
++			 && !rt_list_has_neg(g_only, "*"))
+ 				continue;
+ 		} else if (!(mods[i].modes & bits))
+ 			continue;
+@@ -10170,8 +10740,15 @@
+ 		}
+ 	}
+ 	if (opt_baseline) {
+-		if (rt_baseline_load(opt_baseline) != 0)
++		/* the file says what it is: schema 2 is a state snapshot, schema 1 a
++		 * findings report, so one flag compares either */
++		char *head = rt_read(opt_baseline, 512);
++
++		if (head && strstr(head, "\"schema\":2"))
++			g_state_snap = opt_baseline;
++		else if (rt_baseline_load(opt_baseline) != 0)
+ 			bb_error_msg_and_die("baseline '%s' is unusable", opt_baseline);
++		free(head);
+ 		g_baseline_path = opt_baseline;
+ 	}
+ 	if (opt_chainsout) {
+@@ -10306,7 +10883,9 @@
+ 		rt_scan_remotes(bits);
+ 	if (g_nunix && (bits & M_EXPOSE) && !g_dryrun)
+ 		rt_scan_unix_targets();
+-	if (g_baseline_path)
++	if (g_state_snap)
++		rt_state_diff(g_state_snap);
++	if (g_baseline_path && !g_state_snap)
+ 		rt_baseline_apply();
+ 	if (strcmp(g_mode, "chains") == 0 || g_chain_fmt)
+ 		rt_build_chains();
+diff --git a/tests/redteam.sh b/tests/redteam.sh
+--- a/tests/redteam.sh
++++ b/tests/redteam.sh
+@@ -891,6 +891,67 @@
+ out="$(run config --root "$CF" -F nosuch)"
+ assert_rc "$?" 2 "an unknown format still exits 2"
+ 
++echo "== state snapshot and drift"
++SF="$FIX/sroot"
++mkdir -p "$SF/etc/systemd/system" "$SF/.ssh"
++printf 'k\n' > "$SF/etc/hosts"; chmod 644 "$SF/etc/hosts"
++printf 'key\n' > "$SF/.ssh/authorized_keys"
++printf '[Service]\nExecStart=/bin/true\n' > "$SF/etc/systemd/system/a.service"
++rm -rf "$SF/case"
++run config --root "$SF" --only harden,persist -q -k "$SF/case" >/dev/null 2>&1
++if [ -f "$SF/case/state.json" ]; then pass "-k writes a state snapshot"; else fail "no state.json"; fi
++assert_has "$(cat "$SF/case/state.json" 2>/dev/null)" '"schema":2' "the snapshot declares schema 2"
++assert_has "$(cat "$SF/case/state.json" 2>/dev/null)" '"sha256":"' "the snapshot hashes file content"
++chmod 666 "$SF/etc/hosts"
++printf 'k\nmore\n' > "$SF/.ssh/authorized_keys"
++printf '[Service]\nExecStart=/bin/x\n' > "$SF/etc/systemd/system/b.service"
++out="$(run config --root "$SF" --only harden -Q "$SF/case/state.json" -q)"
++assert_has "$out" "STATE-ADDED" "a new unit file is reported as an addition"
++assert_has "$out" "STATE-MODE" "a widened mode is reported"
++assert_has "$out" "STATE-CONTENT" "changed content is reported"
++assert_has "$out" "STATE-SUMMARY" "the drift summary is reported"
++assert_has "$out" "b.service" "the added file is named"
++rm -f "$SF/etc/systemd/system/a.service"
++out="$(run config --root "$SF" --only harden -Q "$SF/case/state.json" -q)"
++assert_has "$out" "STATE-REMOVED" "a file the snapshot recorded is reported as removed"
++assert_has "$out" "a.service" "the removed file is named"
++out="$(run config --root "$SF" --only harden -Q "$SF/case/state.json" -F json)"
++assert_has "$out" '"category":"drift"' "drift findings carry their own category"
++
++echo "== case receipt chain"
++rm -rf "$SF/case2"
++run config --root "$SF" --only harden -q -k "$SF/case2" >/dev/null 2>&1
++FIRST="$(python3 -c "import json,sys; print(json.load(open('$SF/case2/receipt.json'))['run'])" 2>/dev/null)"
++if [ -n "$FIRST" ]; then pass "the first run writes a receipt"; else fail "no receipt"; fi
++run config --root "$SF" --only harden -q -k "$SF/case2" >/dev/null 2>&1
++PREV="$(python3 -c "import json,sys; print(json.load(open('$SF/case2/receipt.json'))['prev'])" 2>/dev/null)"
++assert_eq "$PREV" "$FIRST" "the second receipt chains to the first run hash"
++assert_has "$(cat "$SF/case2/receipt.json" 2>/dev/null)" '"snapshot":"' "the receipt names the snapshot it belongs to"
++
++echo "== merging reports"
++MF="$FIX/merge"
++mkdir -p "$MF/a/etc" "$MF/b/etc"
++printf 'x\n' > "$MF/a/etc/hosts"; chmod 666 "$MF/a/etc/hosts"
++printf 'y\n' > "$MF/b/etc/hosts"; chmod 666 "$MF/b/etc/hosts"
++run config --root "$MF/a" --only harden -q -J -o "$MF/web-1.json" >/dev/null 2>&1
++run config --root "$MF/b" --only harden -q -J -o "$MF/db-1.json" >/dev/null 2>&1
++printf 'report:%s\nreport:%s\n' "$MF/web-1.json" "$MF/db-1.json" > "$MF/merge.txt"
++out="$(run config --root "$MF" --only harden --targets "$MF/merge.txt" -q)"
++assert_has "$out" "artifact=web-1:/etc/hosts" "a merged report keeps its own label"
++assert_has "$out" "artifact=db-1:/etc/hosts" "the second report is labelled too"
++assert_has "$out" "MERGE-SUMMARY" "the merge is recorded"
++out="$(run config --root "$MF" --only harden --targets "$MF/merge.txt" -F json)"
++assert_has "$out" '"id":"HARDEN-HOSTS"' "merged findings survive into the json report"
++printf 'report:%s\n' "$MF/nosuch.json" > "$MF/bad.txt"
++out="$(run config --root "$MF" --only harden --targets "$MF/bad.txt" 2>&1)"
++assert_has "$out" "can't read report" "a missing report is named"
++
++echo "== excluding a module from --only"
++out="$(run config --root "$SF" --only '!persist' -q 2>/dev/null)"
++assert_lacks "$out" "cat=persist" "--only !module removes a module"
++out="$(run config --root "$SF" --only harden,!harvest -q 2>/dev/null)"
++assert_has "$out" "cat=config" "a mixed --only list still selects"
++
+ echo
+ printf 'redteam: %d passed, %d failed, %d skipped\n' "$PASS" "$FAIL" "$SKIP"
+ [ "$FAIL" -eq 0 ]

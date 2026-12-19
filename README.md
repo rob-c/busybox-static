@@ -1,41 +1,66 @@
 # busybox-static
 
 Statically linked [busybox](https://busybox.net) built from **upstream git master
-(1.39.0.git)** for Linux and macOS — tuned for **ultra-low latency**, **macOS ↔ Linux
-flag parity**, and **agent/automation workflows** in one self-contained binary.
+(1.39.0.git)** for **Linux, macOS, FreeBSD, and Windows** — tuned for **ultra-low
+latency**, **cross-platform flag parity**, **24-bit RGB terminal output**, and
+**agent/container/security workflows** in one lean binary plus an optional on-demand
+tree-sitter grammar sidecar.
 
-**Project release: `0.10.0`** (see [VERSION](VERSION) and [CHANGELOG.md](CHANGELOG.md)) —
-84 incremental patches (`patches/0001`–`0084`) plus 10 statically linked GPLv2-compatible
+**Project release: `0.11.0`** (see [VERSION](VERSION) and [CHANGELOG.md](CHANGELOG.md)) —
+178 incremental patches (`patches/0001`–`0178`) plus 10 statically linked GPLv2-compatible
 C libraries (Lua 5.4.7, SQLite 3.49.1, zstd 1.5.7, PCRE2 10.45, tree-sitter 0.25.3 with
-53 language grammars, libyaml 0.2.5, Mbed TLS 3.6.3 LTS, jq 1.7.1, samurai 1.2, and
-libgit2 1.9.7).
+14 core / 53 full language grammars, libyaml 0.2.5, Mbed TLS 3.6.3 LTS, jq 1.7.1, samurai
+1.2, and libgit2 1.9.7).
 
-> **New here?** Read **[What `busybox-static` Does Better Than Stock BusyBox & System Tools](docs/CAPABILITIES-VS-STOCK.md)**
-> for measured head-to-head benchmarks and feature comparisons, and **[Applets & Recipes](docs/APPLETS-AND-RECIPES.md)**
-> for concrete command examples.
+> **New here?** Read **[What `busybox-static` Does Better Than Stock BusyBox & System Tools](docs/CAPABILITIES-VS-STOCK.md)**,
+> **[Applets & Recipes](docs/APPLETS-AND-RECIPES.md)**, and **[Container Images & Recipes](containers/README.md)**.
 
-| target | format | link | applets | runs on |
-|---|---|---|---|---|
-| `linux-amd64` | ELF x86-64 | **fully static** (musl, 0 `NEEDED`) | 477 | any Linux kernel (`FROM scratch` ready) |
-| `linux-arm64` | ELF aarch64 | **fully static** (musl, 0 `NEEDED`) | 477 | any Linux kernel (`FROM scratch` ready) |
-| `darwin-arm64` | Mach-O arm64 | **libSystem only** (5 dyld inits; lazy `IOKit`/`Security`) | 329 | **every Apple Silicon Mac (11.0+)** |
-| `darwin-amd64` | Mach-O x86-64 | **libSystem only** (lazy `IOKit`/`Security`) | 329 | **every Intel Mac (10.13+) + Rosetta** |
-| `darwin-universal` | universal2 (both) | **libSystem only** (lazy `IOKit`/`Security`) | 329 | **every Mac, one file** |
-| `darwin-arm64-pure` | Mach-O arm64 | **libSystem only** (no `dlopen`) | 326 | every Apple Silicon Mac (11.0+) |
-| `darwin-amd64-pure` | Mach-O x86-64 | **libSystem only** (no `dlopen`) | 326 | every Intel Mac (10.13+) |
+| target | format | link | binary + sidecar | applets | runs on |
+|---|---|---|---|---:|---|
+| `linux-amd64` | ELF x86-64 | **fully static** (musl, `0 NEEDED`; sidecar `0 NEEDED`) | 8.1 MB + 11 MB `.grammars.so` | 544 | any Linux kernel (`FROM scratch` ready) |
+| `linux-arm64` | ELF aarch64 | **fully static** (musl, `0 NEEDED`; sidecar `0 NEEDED`) | 7.6 MB + 11 MB `.grammars.so` | 544 | any Linux kernel (`FROM scratch` ready) |
+| `darwin-arm64` | Mach-O arm64 | **libSystem only** (5 dyld inits; lazy `IOKit`/`Security`) | 7.6 MB + 11 MB `.grammars.dylib` | 397 | **every Apple Silicon Mac (11.0+)** |
+| `darwin-amd64` | Mach-O x86-64 | **libSystem only** (lazy `IOKit`/`Security`) | 8.2 MB + 10.5 MB `.grammars.dylib` | 397 | **every Intel Mac (10.13+) + Rosetta** |
+| `darwin-universal` | universal2 (both) | **libSystem only** (lazy `IOKit`/`Security`) | 15.8 MB + 21 MB `.grammars.dylib` | 397 | **every Mac, one binary + one dylib** |
+| `darwin-arm64-pure` | Mach-O arm64 | **libSystem only** (no framework `dlopen`) | 7.6 MB + 11 MB `.grammars.dylib` | 392 | every Apple Silicon Mac (11.0+) |
+| `darwin-amd64-pure` | Mach-O x86-64 | **libSystem only** (no framework `dlopen`) | 8.1 MB + 10.5 MB `.grammars.dylib` | 392 | every Intel Mac (10.13+) |
+| `freebsd-arm64` | ELF aarch64 | base `libc`/`libthr`/`libm` only | 7.0 MB + 12 MB `.grammars.so` | 396 | FreeBSD 14+/15+ arm64 |
+| `freebsd-amd64` | ELF x86-64 | base `libc`/`libthr`/`libm` only | 7.6 MB + 12 MB `.grammars.so` | 396 | FreeBSD 14+/15+ amd64 |
+| `windows-amd64` | PE32+ x86-64 | standard Windows OS DLLs only | 8.3 MB + 11 MB `.grammars.dll` | 378 | Windows 10/11 x64 (`hush` NOMMU shell) |
+| `windows-arm64` | PE32+ aarch64 | standard Windows OS DLLs only | 7.6 MB + 11 MB `.grammars.dll` | 378 | Windows 10/11 ARM64 (`hush` NOMMU shell) |
+
+Dynamic Linux variants (`linux-{amd64,arm64}-musl-dyn`, `linux-{amd64,arm64}-glibc`) are also
+supported by `./build.sh` for Alpine and AlmaLinux/RHEL containers (see [containers/README.md](containers/README.md)).
+
+### On-demand grammar sidecars (`TS_LAZY=1`, all 4 platforms)
+
+Every release target ships a **~7.5–8.5 MB** main binary plus an optional **~11 MB**
+tree-sitter grammar sidecar (`libbb_grammars.{so,dylib,dll}`):
+
+- **Static Linux (`0 DT_NEEDED`):** both `busybox` and `libbb_grammars.so` have zero
+  `DT_NEEDED` entries. An in-process ELF64 loader (`libbb/ts_langs.c`) maps and relocates
+  the sidecar on first grammar use, so `FROM scratch` containers stay fully static and load
+  grammars without `ld.so` or libc.
+- **macOS & FreeBSD:** `dlopen()`s `libbb_grammars.dylib` / `libbb_grammars.so` on first use.
+- **Windows:** `LoadLibraryA()` / `GetProcAddress()` loads `libbb_grammars.dll` on first use.
+- **Search order:** `$BB_GRAMMARS` → beside the executable → `../lib/libbb_grammars.{so,dylib,dll}`.
+  Without the sidecar, all non-AST applets work normally (~8 MB footprint) and grammar applets
+  degrade cleanly with exit code 2 instead of crashing.
+- **Knobs:** `TS_GRAMMARS=core` (default 14 languages, ~11 MB) or `TS_GRAMMARS=full` (all 53
+  languages, ~55 MB); `TS_LAZY=0` links grammars into a single fat file.
 
 Since 0.9.0 (`patches/0050`), **even the full Darwin builds link `/usr/lib/libSystem.B.dylib`
 alone** — `iostat` and `lsblk` lazy-`dlopen()` `IOKit` and `CoreFoundation` on first use
 (`libbb/darwin_lazy.c`), and `nslookup` uses its in-tree DNS resolver instead of `-lresolv`.
 That cuts link-time dylibs from 4 to **1** and dyld initializers from 386 to **5** (~1.3 ms
 saved on every process launch). The `-pure` variants drop `nslookup`, `iostat`, and `lsblk`
-at compile time so they never call `dlopen()` at all.
+at compile time.
 
 ---
 
 ## Why this build exists (highlights)
 
-- **One binary, 84 `--caps` features, 10 embedded C engines:** full POSIX userland +
+- **One binary, 56 `--caps` features, 10 embedded C engines:** full POSIX userland +
   LLM dev toolbelt (`rg`, `fd`, `git`, `jq`, `yq`, `bat`, `sd`, `fzf`, `scc`, `gron`,
   `difft`, `ast-grep`, `ninja`, `just`, `mlr`, `curl`, `duckdb`), supervised execution
   (`run`/`log`/`job`/`waitfor`/`brief`), version-guarded atomic edits
@@ -77,14 +102,36 @@ benchmark tables and feature matrix.
 ## Quick start
 
 ```sh
-./build.sh linux-amd64      # or linux-arm64 / darwin-arm64 / darwin-amd64 / darwin-*-pure
-./build-all.sh              # all targets from clean build dirs, then universal2 lipo
+# Build any single target (Linux, macOS, FreeBSD, Windows)
+./build.sh linux-arm64          # or linux-amd64, linux-*-musl-dyn, linux-*-glibc
+./build.sh darwin-arm64         # or darwin-amd64, darwin-*-pure
+./build.sh freebsd-arm64        # or freebsd-amd64
+./build.sh windows-amd64        # or windows-arm64
+./build-all.sh                  # all Linux/Darwin/Windows targets + universal2 lipo
+
+# Build container images (FROM scratch ~19 MB, Alpine, AlmaLinux 9)
+containers/build.sh --build     # or: containers/build.sh scratch
+containers/test.sh
+
+# Run verification suites
 ./test.sh dist/darwin-arm64/bin/busybox
-./tests/perf-0.9.0.sh dist/darwin-arm64/bin/busybox
+./tests/grammar-sidecar.sh dist/darwin-arm64/bin/busybox
+./tests/rgb-all-tools.sh dist/darwin-arm64/bin/busybox
 ```
 
-Output lands in `dist/<target>/` (binary at `bin/busybox`, plus the symlink farm in `bin/`,
-`sbin/`, `usr/bin/`, `usr/sbin/`).
+Output lands in `dist/<target>/` (`bin/busybox` or `bin/busybox.exe`, `lib/libbb_grammars.{so,dylib,dll}`,
+plus the symlink farm on POSIX targets).
+
+### Container recipes (`containers/`)
+
+Ready-to-build container definitions live in [containers/](containers/README.md):
+
+- **`containers/Containerfile.scratch`** (`busybox-static:scratch`, ~19 MB arm64 / ~8 MB without sidecar): `FROM scratch` with static musl `/bin/busybox` (`0 NEEDED`), optional `/lib/libbb_grammars.so` (`0 NEEDED`), 544 applet symlinks, and reverse-SSH/PTY entrypoint `rssh-entry`.
+- **`containers/Containerfile.alpine`** (`busybox-static:alpine`): Alpine 3.22 with `/opt/busybox` (`linux-ARCH-musl-dyn`), leaving Alpine's own `/bin/busybox` untouched.
+- **`containers/Containerfile.alma9`** (`busybox-static:alma9`): AlmaLinux 9 minimal with `/opt/busybox` (`linux-ARCH-glibc`, system NSS).
+
+See [containers/README.md](containers/README.md) for `FROM scratch` Dockerfiles, `kubectl debug`
+ephemeral debug recipes, `dial`/`catch` reverse callbacks, and `box` sandbox usage.
 
 ---
 
@@ -167,7 +214,7 @@ at `-O1`) via `./vendor/build-vendor.sh`. Every library is GPLv2-compatible:
 | **SQLite** | 3.49.1 | Public Domain | `sqlite` (JSON1 + FTS5 + 16 MB page cache), `index`, `bb.sqlite_query` |
 | **zstd** | 1.5.7 | BSD-3-Clause / GPLv2 | `zstd`, `unzstd`, `zstdcat`, `tar --zstd`, `bb.zstd_*` |
 | **PCRE2** | 10.45 | BSD-3-Clause | `search -P`, `bb.pcre_match`, `bb.pcre_gsub` |
-| **tree-sitter** | 0.25.3 + 14 grammars | MIT | `ast`, `outline`, `index`, `bb.treesitter_sexp` (C, C++, Python, JS, TS, TSX, Go, Rust, Bash, Java, JSON, YAML, HTML, CSS) |
+| **tree-sitter** | 0.25.3 + 53 grammars | MIT | `ast`, `outline`, `index`, `bb.treesitter_sexp`, `bat`, `difft`, `ast-grep` (grammars lazy-load per language; `busybox ast langs` lists them) |
 | **libyaml** | 0.2.5 | MIT | `yaml` (query, validate, edit, convert) |
 | **Mbed TLS** | 3.6.3 LTS | GPL-2.0-or-later | `http` (HTTPS), `waitfor --https`, `cert` (X.509 inspect & verify) |
 
@@ -177,10 +224,9 @@ at `-O1`) via `./vendor/build-vendor.sh`. Every library is GPLv2-compatible:
 
 - **`src/`** is a clone of `https://git.busybox.net/busybox` (branch `master`,
   `aac079e98e19d25ed4274211e8799b64955f67be`, `1.39.0.git`) patched in place by
-  `patches/0001`–`0058`. Verify exact reconstruction at any time with
-  `./tests/patch-reconstruct.sh` (0 differing files) and `busybox patchcheck -d patches`.
-- **`zig`** — provides a self-contained musl cross-compiler (`zig cc -target x86_64-linux-musl`
-  / `aarch64-linux-musl`). No Docker, no `musl-cross-make`, no custom sysroot.
+  `patches/0001`–`0178`. Verify patch structural integrity with `busybox patchcheck -d patches`.
+- **`zig`** — provides a self-contained cross-compiler for Linux (`*-linux-musl`, `*-linux-gnu.2.28`),
+  FreeBSD (`*-freebsd`), and Windows (`*-windows-gnu`). No Docker, no `musl-cross-make`, no custom sysroot.
 - **LLVM binutils (`brew install llvm`)** — `llvm-ar`, `llvm-ranlib`, `llvm-nm`, `llvm-strip`
   (Apple's `/usr/bin/ar` fails on empty archives created by kbuild, and cannot handle ELF).
   `build.sh` looks in `/opt/homebrew/opt/llvm@22/bin`; override with `LLVM_BIN=/path/to/bin`.
@@ -188,11 +234,10 @@ at `-O1`) via `./vendor/build-vendor.sh`. Every library is GPLv2-compatible:
 
 ---
 
-## Patch series (`patches/0001`–`0084`)
+## Patch series (`patches/0001`–`0178`)
 
-The entire divergence from upstream BusyBox is maintained as 84 ordered, independently
-auditable patches (verified by `busybox patchcheck -d patches` and
-`./tests/patch-reconstruct.sh`):
+The entire divergence from upstream BusyBox is maintained as 178 ordered, independently
+auditable patches (verified `checked=178 bad=0` by `busybox patchcheck -d patches`):
 
 | Range | Area | Summary |
 |---|---|---|
@@ -211,6 +256,29 @@ auditable patches (verified by `busybox patchcheck -d patches` and
 | `0075` | **Native `git` applet** | `libgit2` 1.9.7 + `bb.git` Lua bindings: full local/remote workflow, HTTPS/HTTP/SSH (`GIT_SSH_EXEC`), real hooks, GPG/SSH signing, credential helpers, `rebase`/`worktree`/`submodule`/`reflog`/`shortlog`/`for-each-ref`/`format-patch`/plumbing (`tests/git-parity.sh` 61/61 on Darwin & Linux) |
 | `0081` | **Unified Mbed TLS 3.6.3 LTS** | `libbb/bb_tls.c` powering `http`, `curl`, `wget`, `ssl_client`, `ssl_server`, `nc --ssl`, `waitfor`, `cert`, `git` (TLS 1.2 + 1.3, X.509/SAN verify, mTLS, system CA bundles); retires legacy unverified `networking/tls*.c` (`CONFIG_TLS=n`, `CONFIG_FEATURE_WGET_OPENSSL=n`) |
 | `0082`–`0084` | **Security & gotcha hardening** | `patchapply`/`run`/`job`/`bat`/`git`/`rg` hardening, `nc -e` compiled out (`CONFIG_NC_EXEC=n`), `dpkg -x`, live macOS `Security.framework` lazy CA trust store (still 1 dylib), accurate `http`/`curl` `TLS_CERT_ERROR`/`TLS_ERROR` codes, `wget` CA docs/aliases & clean error prefixes, `ssl_client -w` idle timeout, `tar` symlink traversal guard + `O_NOFOLLOW` + safe empty-dir replacement |
+| `0085`–`0114` | **Post-0.10 latency & correctness sweep** | lazy-loading 53 tree-sitter grammars; `wc`/`base64`/`head`/`cmp`/`xxd` block fastpaths; `ash` `posix_spawn` + `[[ =~ ]]`/arrays/`mapfile`; ARMv8 CRC32; Darwin unlocked stdio; gunzip/gzip stored-block + skip-search fastpaths (and their off-by-one fixes); `git config --replace-all`/push refspecs/URLs/dry-run + `gh` credentials; `dig`/`openssl`/`gzcat`/`shasum` muscle-memory aliases; dpkg/bc/nmeter/Darwin-`xsendto` fixes |
+| `0113`, `0122`, `0140`, `0142` | **`dial`/`catch` connect-back terminal** | TLS-PSK/mTLS reverse terminal, identity allow-lists, ephemeral keys, NAT traversal + relay |
+| `0115`–`0118` | **`box` sandbox** | core CLI with seatbelt (Darwin), namespace (Linux), and jail (BSD) backends |
+| `0119`–`0121`, `0123`–`0125`, `0130`, `0132` | **FreeBSD portability, multi-libc, dead-code guards** | native system applets, glibc/musl variants, Darwin `route`/`inetd` fixes |
+| `0126`–`0127`, `0129`, `0131`, `0135`, `0137`, `0139` | **Windows (win32) target** | single-binary support, sockets/https/tar/hush parity, native backends, dev/vfs/sysctl parity |
+| `0128`, `0133`, `0136` | **SSH-2 client + hardening** | curve25519/ECDSA/RSA-SHA2, chacha20-poly1305/AES-GCM, strict KEX (Terrapin), TOFU known_hosts, secrets off disk, sandboxing, adversarial packet hardening |
+| `0134` | **`sniff` + `proxy` applets** | BPF/AF_PACKET capture, pcap write/read, DNS/HTTP decode, structured logging; TCP/serial proxy |
+| `0138` | **Four-platform test parity** | darwin/linux/freebsd/windows suite matrix |
+| `0141`, `0145` | **`fetch` file transfer** | fetch protocol over dial/catch/ssh; parallel streams, WAL resume, proxying, OpenSSH interop |
+| `0143`–`0144` | **Networking latency & throughput** | `TCP_NODELAY` everywhere, throughput + body-integrity fixes |
+| `0154` | **`redteam` offensive posture engine** | privesc (`SUID`/GTFOBins, file caps, sudo+`sudo -n -l`, cron/launchd, PATH, container sockets, NFS, units), config abuse (perms, sshd, secrets, daemons, mounts, cloud), kernel-CVE matching, `expose` unauth-service proofs, `chains`; `-p` proves without persisting; text/JSON/NDJSON, exit 3 on findings, `--root` for offline images (`tests/redteam.sh`, 52 cases) |
+| `0155` | **Leaner artifacts by default** | `TS_GRAMMARS=core` (14 languages, 14.1 MB of grammar objects vs 62.6 MB for 53): `linux-arm64` 60 → 18 MB, darwin grammar dylib 54 → 11 MB; `BUILD_DIR`/`DIST_DIR` build isolation; per-target install lock with retry; `applets/Kbuild.src` depends on the source-tree `include/applets.h` so a new `//applet:` can never be dropped from the name table; retires 12 unreferenced `volume_id/unused_*.c`; `WITH_HUSH=0` drops the second POSIX shell (−66,384 B, −13,492 lines) |
+| `0156` | **Legacy TLS stack deleted** | 10 files / 9,926 lines (`networking/tls*.c`) that no shipped config has compiled since Mbed TLS replaced them (patch 0081); `config TLS` remains as a no-op symbol so `ENABLE_TLS` guards in `http.c`/`waitfor.c` keep compiling |
+| `0157` | **`blueteam` defensive mirror** | 17 control modules, signed baselines/drift, reversible `harden -x/-u` ledger, SARIF/HTML/CSV/Prom, `fleet` over ssh, policy/waivers (`tests/blueteam.sh`, 237 cases) |
+| `0158`–`0168` | **`redteam` engagement suite & `prof` v1** | rule packs, SARIF/HTML/DOT reports, parallel fleet + UDP probes, state/drift/receipts, OPSEC counter-measures, defender baseline/waiver analysis; initial `prof` kernel counters & flame graphs |
+| `0169`–`0170`, `0177` | **Reference docs & `clip`/`term`** | 566-applet reference generator in 22 family pages (under 800-file index cap); `clip`/`pbcopy`/`pbpaste` (tmux/screen/OSC 52/native) and `term` terminal-contract detector; `run --pty` live SIGWINCH resize |
+| `0171` | **Container networking & pentest debug suite** | `dnsq`, `sntp`, `iperf`, `ndp`, `mdns`, `ss`, `nstat`, `ethtool`, `fwstat`, `netmap`, `conntrack`, `ctraudit`, `cgstat`, `elfinfo`, `secscan`, `grpc`, `k8sprobe`, `imds`, `oci`, `ws`, `traceroute`/`traceroute6` (`tests/net-container-debug.sh`, `tests/container-stack-audit.sh`) |
+| `0172` | **Cross-platform `strace`** | syscall tracer across Linux (`ptrace`), Darwin (`dtruss`/Mach), and FreeBSD (`ptrace`) with filtering, timing, summary tables, and JSON (`tests/strace-ptrace.sh`) |
+| `0173` | **`prof` v2 & v3 profiler suite** | hardware PMC/IPC (`prof hw`), `-T` process-tree stat, `watch`/`guard` breach snapshots, `merge`, interactive HTML5 flame graphs + pprof Protobuf + differential regression gates (`-M`), multi-way `bench` with MAD/CV histograms (`tests/prof-v2.sh`, `tests/prof-v3.sh`) |
+| `0174` | **`tree` modes, WireGuard client & `box` tunnel isolation** | `tree --scan`/`--net` (subnet host + open-port tree), `tree --hw`/`--devices`/`--mounts` (physical devices, drivers, addresses, mounts), `tree --trace` (tree traceroute), `tree --proc`/`--lsof`/`--deleted` (open/deleted files & deleted running executables), minimal WireGuard client + proxy/tunnel exec, HTTP CONNECT proxy tunnel exec, and `box --ro-above DIR` read-only-above / RW-below isolation |
+| `0175` | **`blueteam` v2 (secrets, cloud, hunt, triage)** | `secrets` (credentials/keys), `cloud` (K8s/kubelet/containerd), MITRE ATT&CK tags, `hunt` IOC/YARA-style rule engine, `triage` HMAC-attested evidence manifests, interactive SOC HTML dashboard (`tests/blueteam-v2.sh`) |
+| `0176` | **Global 24-bit RGB truecolor engine** | `bb_color.h`/`bb_color.c`: 24-bit RGB truecolor by default on TTYs across all tools (native RGB on ~30 major applets + `--help`/`--list` + universal auto-RGB stdout wrapper), rainbow MAC/IPv6 coloring, `ls`-equivalent file colors, global `--color=auto|rgb|256|16|never` / `--no-color` / `BB_COLOR` / `NO_COLOR`, raw-safe pipes & JSON (`tests/rgb-all-tools.sh`, `tests/tree-proc-color.sh`) |
+| `0178` | **Linux & Windows grammar sidecars** | `TS_LAZY=1` on all 4 platforms: static Linux in-process ELF64 loader for `0 DT_NEEDED` `libbb_grammars.so` (19 MB → ~8 MB binary, `FROM scratch` intact) and Win32 `LoadLibraryA` loader for `libbb_grammars.dll` (`tests/grammar-sidecar.sh`) |
 
 ---
 
@@ -246,14 +314,138 @@ terminal (slave on fds 0/1/2, child as session leader, `/dev/tty` functional):
 
 ---
 
+## Connect-back debug terminal (`dial` + `catch`)
+
+When a container or namespace has outbound reachability but no inbound path — the usual
+case behind NAT and egress-only firewalls — a forward shell is useless. `dial` is a
+**payload that calls back**: you run it where the problem is, it opens one *outbound* TLS
+connection to a `catch` listener you already have, and that connection carries a real
+terminal the other way. It is the reverse-tunnel model (think `ssh -R`, `ngrok`,
+`cloudflared`) reduced to one static binary with no daemon, no account, and no config file,
+for getting a shell into a wedged system in seconds instead of rebuilding an image.
+
+- **`catch`** — the operator side. Listens (default `:8443`), puts your terminal into raw
+  mode, and bridges it to the first payload that connects. `-L` keeps listening for more.
+- **`dial`** — the payload side. Connects out to `host:port`, allocates a PTY for the
+  requested program (default `sh`), and bridges it back. `-T` uses plain pipes instead of a
+  PTY; `-r` reconnects with backoff so it survives a flaky link or a restarting operator.
+
+The channel is **always authenticated and encrypted** — there is no anonymous-shell mode:
+
+- **Passphrase (default).** A shared secret (`-k`, `--key-file`, or `$DIAL_KEY`/`$CATCH_KEY`)
+  keys a forward-secret TLS 1.2 **ECDHE-PSK** handshake (`TLS-ECDHE-PSK-WITH-CHACHA20-POLY1305`).
+  No certificates to mint or distribute; a wrong passphrase fails the handshake and no shell
+  is ever spawned.
+- **mTLS.** Supply `catch -f server.pem` and `dial --cacert server.crt -n <name>` and the
+  pair authenticates with X.509 up to TLS 1.3; add `--client-ca` on `catch` to also verify
+  the payload's certificate. `dial` always verifies the operator in cert mode.
+
+Egress that only allows a web proxy is handled: `dial -x http://proxy:port` (or
+`$HTTPS_PROXY`) tunnels the connection through an **HTTP `CONNECT`** proxy. Window size is
+propagated live (`SIGWINCH` → framed resize → `TIOCSWINSZ` on the remote PTY), so full-screen
+tools redraw correctly and resize with your terminal.
+
+```sh
+# operator, on a host the container can reach:
+export CATCH_KEY='correct horse battery staple'
+busybox catch -p 8443
+
+# payload, inside the wedged container (one outbound connection, interactive root shell):
+DIAL_KEY='correct horse battery staple' busybox dial -r debug.example.com:8443
+```
+
+This is a deliberately *openly-operated* debugging tool: it authenticates both ends, encrypts
+the stream, and spawns nothing without a key — the opposite of a covert `nc -e` backdoor
+(which this build compiles **out**, see `patches`). Covered by
+[tests/dial-catch.sh](tests/dial-catch.sh): passphrase roundtrip, wrong-passphrase rejection,
+no-auth refusal, PTY + initial/live resize, HTTP `CONNECT` proxying, and mTLS with wrong-CA
+rejection.
+
+---
+
+## Minimal SSH-2 client and server (`ssh` / `sshd`)
+
+A small `ssh` that talks to stock OpenSSH (verified against OpenSSH 10.5p1 and asyncssh).
+It stays intentionally narrow — one session channel, no config files, no agent, no
+remote forwarding — but negotiates a full modern algorithm set, so it drops into
+real environments rather than demanding they bend to it. It is built on the unified
+Mbed TLS; Ed25519, which Mbed TLS lacks, comes from a bundled, byte-verified TweetNaCl
+subset (`networking/tweetnacl_ed25519.h`).
+
+```sh
+busybox ssh user@host                      # interactive pty login shell
+busybox ssh -i ~/.ssh/id_ed25519 host tar c /data | tar x   # exec, clean plumbing
+busybox ssh user@host --get /srv/backup.img ./backup.img    # parallel SFTP download
+```
+
+- **Everything negotiated, modern only.** Key exchange `curve25519-sha256` (and the
+  `@libssh.org` alias), `ecdh-sha2-nistp256`/`384`/`521`, or MODP Diffie-Hellman
+  `group14-sha256`/`group16-sha512` for ECC-disabled servers (exchange hash SHA-256/384/512);
+  host keys and publickey auth over
+  `ssh-ed25519`, `ecdsa-sha2-nistp256` or `rsa-sha2-256`/`rsa-sha2-512` (RFC 8332 — never
+  SHA-1 `ssh-rsa`); transport `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com`,
+  or `aes128-ctr`/`aes256-ctr` with `hmac-sha2-256`/`512` in both `-etm` and
+  encrypt-and-MAC framings. No SHA-1, CBC, 3DES or compression.
+- **Keys in the formats you have.** OpenSSH v1, SEC1 EC (PEM/DER) and PKCS#1/PKCS#8 PEM,
+  read directly — no `openssl` conversion step. Default identity is the first of
+  `~/.ssh/id_ed25519`, `id_ecdsa`, `id_rsa`.
+- **Interactive or exec.** No command on a tty requests a pty + login shell with raw mode
+  and live `SIGWINCH` resize; `-T` forces no pty. A command execs with stdout/stderr kept
+  separate, the remote exit status propagated, stdin forwarded, and EOF half-closed.
+- **`--get` from any stock OpenSSH server, faster and sturdier than scp/sftp.** Over the
+  `sftp` subsystem every OpenSSH sshd ships (no remote install): `-j N` parallel
+  connections (auto by size, up to 8), 8 MiB of 255 KiB READs in flight per connection
+  in a 16 MiB window, `pwrite()` straight from the decrypted packet. The file lands in
+  `LOCAL.part` and replaces LOCAL only when complete, with the server's mode and mtime,
+  and only if the remote size/mtime did not change during the copy. Dead or stalled
+  streams (`-o StallTimeout=SEC`) are respawned; an interrupted run keeps
+  `LOCAL.part.map` and the same command resumes; `-o RateLimit=50M` caps bandwidth.
+  Against OpenSSH 9.9 / OpenSSL 3 on Linux (512 MiB, best stock client = 100%):
+
+  | path | stock scp/sftp/cat | `--get -j 1` | `-j 4` | `-j 8` |
+  |---|---|---|---|---|
+  | loopback | 458–597 MB/s | 553 | **1129** | 988 |
+  | 20 ms RTT | 68–75 MB/s | 98 | 245 | **342 (4.6×)** |
+  | 50 ms RTT | 26–31 MB/s | 41 | 111 | **150 (4.8×)** |
+
+  macOS (OpenSSH 10.5 / LibreSSL, loopback): stock sftp 182 MB/s, `--get` 692 MB/s on one
+  stream, 1180 MB/s on four. One OpenSSH connection is bounded by the server (one sshd
+  core; its TCP send buffer per round trip), so the speed comes from parallel connections.
+  A server without sftp falls back to busybox sshd's `fetch` subsystem.
+- **Host keys checked and remembered** against `~/.ssh/known_hosts` (trust-on-first-use;
+  `-o StrictHostKeyChecking=yes|no`), and **strict key exchange** advertised to close
+  Terrapin (CVE-2023-48795).
+
+Listed in `busybox --caps` with a `--caps --tools` discovery record. Covered by
+[tests/ssh-client.sh](tests/ssh-client.sh), self-contained on loopback: every kex, cipher,
+MAC, host-key and auth type, the pty shell, exec/exit/stdin plumbing, known-hosts
+behaviour and the refusals — 91 assertions; and
+[tests/ssh-sftp-openssh.sh](tests/ssh-sftp-openssh.sh) (`--linux`, `--rtt MS`, `--bench`)
+drives `--get` against a real OpenSSH sshd: sizes and block edges at 1–8 streams,
+metadata, clean failures that never touch LOCAL, rekey storms, a SIGKILLed stream, a
+frozen sftp-server, SIGINT + resume, a file changing mid-copy and RateLimit — 48 checks.
+
+The same hardened transport ships as a minimal **`sshd`** (`busybox sshd -p PORT -b ADDR
+-a authorized_keys`): publickey-only, strict KEX, per-connection fork with a 120 s grace,
+`exec`/shell channels, server-initiated rekey, a `@revoked` key list checked first, and a
+`fetch` subsystem so `ssh --get` works even without sftp — verified against the busybox
+client, OpenSSH 10.5, and asyncssh ([tests/sshd-suite.sh](tests/sshd-suite.sh) 35 checks,
+[tests/sshd-hostile.py](tests/sshd-hostile.py) 22 cases,
+[tests/sshd-postauth.py](tests/sshd-postauth.py) 12 cases,
+[tests/ssh-hostile.sh](tests/ssh-hostile.sh) 24 cases, and
+[tests/ssh-keyfuzz.py](tests/ssh-keyfuzz.py) 299 malformed-key cases).
+
+---
+
 ## Disabled applets on Darwin (`prune/darwin-off.txt`)
 
 Everything disabled on macOS is hard-wired to Linux kernel ABIs or meaningless on Darwin:
 
-- **Linux-only networking / netlink / packet ioctls:** `arp`, `brctl`, `tc`, `tunctl`,
-  `nameif`, `ifup`/`ifdown`, `udhcpc`, `udhcpc6`, `udhcpd`, `ntpd` (`adjtimex`),
-  `traceroute` (note: `ip`, `ifconfig`, `route`, `ping`, `ping6`, `nc`, `http`, `ports`,
-  and `nslookup` **are** enabled and work on Darwin).
+- **Linux-only networking / netlink / packet ioctls:** `arp`, `arping`, `ether-wake`,
+  `conntrack`, `brctl`, `tc`, `tunctl`, `nameif`, `ifup`/`ifdown`, `udhcpc`, `udhcpc6`,
+  `udhcpd`, `ntpd` (`adjtimex`) (note: `traceroute`/`traceroute6`, `iperf`, `ndp`, `mdns`,
+  `ip`, `ifconfig`, `route`, `ping`, `ping6`, `nc`, `http`, `ports`, `sniff`, and `nslookup`
+  **are** enabled and work on Darwin).
 - **Linux kernel modules & sysfs/proc-only daemons:** `insmod`, `rmmod`, `lsmod`,
   `modprobe`, `depmod`, `sysctl`, `syslogd`, `klogd`, `killall5` (SysVinit shutdown tool,
   disabled in `0049`).
@@ -273,7 +465,9 @@ Everything disabled on macOS is hard-wired to Linux kernel ABIs or meaningless o
 
 ## Testing, coverage & benchmarks
 
-52 targeted test suites live in `tests/`, plus root harnesses and benchmarks:
+Test suites and hostile corpora live in `tests/` — 169 files: the core and feature suites
+below, the SSH client/server suites, and the networking battery with its fourteen hostile
+corpora plus the incident-response functional checks:
 
 ```sh
 # Core & feature suites
@@ -289,6 +483,10 @@ Everything disabled on macOS is hard-wired to Linux kernel ABIs or meaningless o
 ./tests/brief.sh                dist/darwin-arm64/bin/busybox   # 910 brief checks
 ./tests/tier4-embedded.sh       dist/darwin-arm64/bin/busybox   # 42 Lua/SQLite/zstd/PCRE2/AST checks
 ./tests/bugfix-0.8.3.sh         dist/darwin-arm64/bin/busybox   # 40 regression checks
+./tests/ssh-client.sh            dist/darwin-arm64/bin/busybox   # 91 ssh client assertions
+./tests/sshd-suite.sh            dist/darwin-arm64/bin/busybox   # 35 sshd assertions
+./tests/net-tools.sh             dist/darwin-arm64/bin/busybox   # 84 checks + 14 hostile corpora
+./tests/ssh-sftp-openssh.sh      dist/darwin-arm64/bin/busybox   # 48 --get checks vs real OpenSSH
 
 # rg/fd takeover: 230 differential cases against the upstream Rust binaries
 ./tests/rg-fd-parity.sh                                   # needs rg and fd on PATH
@@ -302,6 +500,18 @@ Everything disabled on macOS is hard-wired to Linux kernel ABIs or meaningless o
 ./stress.sh                     dist/darwin-arm64/bin/busybox
 ./adversarial.sh                dist/darwin-arm64/bin/busybox
 
+# Cross-platform parity: every suite on darwin (native), linux (docker image
+# bb-test-linux, unprivileged), freebsd (Lima VM bb-freebsd) and windows (UTM
+# VM "Windows", MSYS2 bash over ssh); failures re-run alone to separate
+# flakes; exits 1 on a parity gap (passes on darwin+linux, fails on freebsd
+# or windows). Results land in build/test-matrix/<stamp>/summary.tsv.
+./scripts/freebsd-vm.sh up                                # once: FreeBSD 15.1 arm64 VM
+./scripts/windows-vm.sh up                                # start + provision MSYS2
+./tests/new-capabilities.sh dist/darwin-arm64/bin/busybox # 50 checks, any platform
+./scripts/test-matrix.sh                                  # all suites, all platforms
+./scripts/test-matrix.sh -p freebsd net-tools ssh-client  # a subset
+./scripts/parity-nightly.sh       # wait for a quiet src/, build 4 targets, run, log history.tsv
+
 # LLVM source-based coverage gate & latency benchmarks
 ./scripts/coverage.sh --fail-under 60
 ./scripts/bench-darwin.sh       dist/darwin-arm64/bin/busybox
@@ -313,29 +523,31 @@ Everything disabled on macOS is hard-wired to Linux kernel ABIs or meaningless o
 ## Repository layout
 
 ```text
-README.md               project overview, targets, architecture, test commands
-CHANGELOG.md            release history (0.1.0 – 0.10.0)
-VERSION                 current project release version (0.10.0)
+README.md               project overview, 4-platform targets, sidecars, container recipes
+CHANGELOG.md            release history (0.1.0 – 0.11.0)
+VERSION                 current project release version (0.11.0)
 RELEASING.md            release & upstream-bump runbook
 BUSYBOX-CONTRACT.md     stable CLI/JSON contract consumed by pi/agy plugins
 AGENT-FEATURES.md       original agent-applet design record (patches 0006–0008)
+containers/             Containerfile.{scratch,alpine,alma9}, build.sh, test.sh, rssh-entry
 docs/
   CAPABILITIES-VS-STOCK.md  measured comparison vs stock BusyBox & macOS/Linux tools
-  APPLETS-AND-RECIPES.md    cookbook for all custom applets, Lua bb.*, SQLite, AST
-  README.md                 full index of 170+ engineering notes (rules/decisions/gotchas/…)
-build.sh                build one target (COVERAGE=1 for instrumented coverage builds)
-build-all.sh            clean build of all targets + universal2 lipo
-mklipo.sh               combine Darwin arm64 + amd64 into universal2 + ad-hoc sign
-pack-release.sh         assemble release/ (binaries + GPLv2 source tarball + patches + configs)
+  APPLETS-AND-RECIPES.md    cookbook for all custom applets, Lua bb.*, SQLite, AST, RGB, tree
+  reference/                566 applets documented across 22 family pages + components
+  README.md                 index of engineering notes (rules/decisions/gotchas/…)
+build.sh                build one target (Linux/Darwin/FreeBSD/Windows; TS_LAZY=1 default)
+build-all.sh            clean build of release targets + universal2 lipo
+mklipo.sh               combine Darwin arm64 + amd64 (+ grammars dylib) into universal2
+pack-release.sh         assemble release/ (11 binaries + 11 grammar sidecars + GPLv2 sources)
 vendor/                 pinned GPLv2-compatible C libraries + fetch/build scripts
-patches/                84 ordered patches reproducing src/ with 0 diffs
-prune/                  Darwin Kconfig disable list (darwin-off.txt) + helpers
-scripts/                coverage gate, Darwin & Docker guest latency harnesses
-tests/                  68 regression, coverage, parity, and perf test suites
+patches/                178 ordered patches (verified by busybox patchcheck -d patches)
+prune/                  Darwin, FreeBSD, and Windows Kconfig disable lists + helpers
+scripts/                coverage gate, reference-doc generator, VM/test-matrix harnesses
+tests/                  203 test files: regression, hostile corpora, sidecar, RGB, parity, perf
 LICENSE                 BusyBox GPLv2 text (v2 only, no "or later")
 src/                    upstream clone, patched in place (git-ignored)
 build/<target>/         out-of-tree build dirs (git-ignored)
-dist/<target>/          install tree + symlink farm (git-ignored)
+dist/<target>/          install tree + sidecar + symlink farm (git-ignored)
 release/<tag>/          packaged release assets (git-ignored)
 ```
 

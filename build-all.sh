@@ -18,6 +18,8 @@ ALL_TARGETS=(
 	darwin-amd64
 	darwin-arm64-pure
 	darwin-amd64-pure
+	windows-amd64
+	windows-arm64
 )
 
 if [[ $# -gt 0 ]]; then
@@ -45,11 +47,23 @@ fi
 # ELF input; either one would otherwise kill the script via `set -e`/pipefail.
 report() {
 	local t="$1" f="dist/$1/bin/busybox" size needed arch minos deps
+	if [[ "$t" == windows-* ]]; then
+		f="dist/$1/bin/busybox.exe"
+	fi
 	if [[ ! -f "$f" ]]; then
 		printf '%-22s (not built)\n' "$t"
 		return 0
 	fi
 	size="$(stat -f%z "$f")"
+
+	if [[ "$(file -b "$f")" == PE32+* ]]; then
+		needed="$(objdump -p "$f" 2>/dev/null | grep -c 'DLL Name:' || true)"
+		arch="$(file -b "$f" | grep -qi 'aarch64' && echo 'aarch64' || echo 'x86-64')"
+		printf '%-22s %-14s %10s  %-9s %s\n' \
+			"$t" "$arch" "$size" "win10+" \
+			"PE32+ (${needed:-0} OS DLLs)"
+		return 0
+	fi
 
 	if [[ "$(file -b "$f")" == ELF* ]]; then
 		needed="$("$LLVM_BIN/llvm-readelf" -d "$f" 2>/dev/null | grep -c NEEDED || true)"

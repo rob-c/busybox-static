@@ -1,0 +1,796 @@
+--- a/include/platform.h
++++ b/include/platform.h
+@@ -615,7 +615,31 @@
+ # include <osreldate.h>
+ # if __FreeBSD_version < 1000029
+ #  undef HAVE_STRCHRNUL /* FreeBSD added strchrnul() between 1000028 and 1000029 */
++# endif
++# ifndef s6_addr32
++#  define s6_addr32 __u6_addr.__u6_addr32
++# endif
++# ifndef ETH_P_LOOP
++#  define ETH_P_LOOP     0x0060
+ # endif
++# ifndef ETH_P_PUP
++#  define ETH_P_PUP      0x0200
++# endif
++# ifndef ETH_P_IP
++#  define ETH_P_IP       0x0800
++# endif
++# ifndef ETH_P_ARP
++#  define ETH_P_ARP      0x0806
++# endif
++# ifndef ETH_P_8021Q
++#  define ETH_P_8021Q    0x8100
++# endif
++# ifndef ETH_P_IPV6
++#  define ETH_P_IPV6     0x86DD
++# endif
++# ifndef ETH_P_ALL
++#  define ETH_P_ALL      0x0003
++# endif
+ #endif
+ 
+ #if defined(__NetBSD__)
+@@ -731,6 +755,9 @@
+ 	/* keep the compiler from eliding the memset */
+ 	__asm__ __volatile__("" : : "r"(p) : "memory");
+ }
++#elif defined(__FreeBSD__)
++# include <sys/param.h>
++# define BB_STATFS_NAMELEN(sf) ((unsigned long)(sf)->f_namemax)
+ #else
+ # define BB_STATFS_NAMELEN(sf) ((sf)->f_namelen)
+ #endif
+--- a/include/libbb.h
++++ b/include/libbb.h
+@@ -84,9 +84,9 @@
+ # include <mntent.h>
+ # define BB_HAVE_MNTENT 1
+ #endif
+-#if defined(__APPLE__)
+-/* Darwin has no <mntent.h>. libbb/mntent.c implements this API on top of
+- * getmntinfo(3), which is where Darwin keeps its mount table.
++#if defined(__APPLE__) || defined(__FreeBSD__)
++/* Darwin/FreeBSD have no <mntent.h>. libbb/mntent.c implements this API on top
++ * of getmntinfo(3), where BSD keeps its mount table.
+  */
+ # define BB_HAVE_MNTENT 1
+ struct mntent {
+@@ -1574,7 +1574,7 @@
+  * By ~2008, OpenBSD 3.4 was changed to survive glibc-like optind = 0
+  * (to interpret it as if optreset was set).
+  */
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ #define GETOPT_RESET() (optind = 1, optreset = 1)
+ #elif 1 /*def __GLIBC__*/
+ #define GETOPT_RESET() (optind = 0)
+--- a/include/sysinfo_compat.h
++++ b/include/sysinfo_compat.h
+@@ -128,8 +128,67 @@
+ 	return 0;
+ }
+ #define posix_fallocate(fd, off, len) bb_posix_fallocate(fd, off, len)
+-#endif /* __APPLE__ */
++#elif defined(__FreeBSD__)
++#include <sys/sysctl.h>
+ 
++static int bb_sysinfo(struct sysinfo *si)
++{
++	struct timeval boot, now;
++	size_t len;
++	unsigned long physmem = 0;
++	unsigned int free_pages = 0, cache_pages = 0, inact_pages = 0, page_size = 4096;
++	int64_t swap_total = 0;
++	double loads[3];
++	int mib[2];
++
++	memset(si, 0, sizeof(*si));
++	mib[0] = CTL_KERN;
++	mib[1] = KERN_BOOTTIME;
++	len = sizeof(boot);
++	if (sysctl(mib, 2, &boot, &len, NULL, 0) == 0) {
++		gettimeofday(&now, NULL);
++		if (now.tv_sec > boot.tv_sec)
++			si->uptime = (unsigned long)(now.tv_sec - boot.tv_sec);
++	}
++	len = sizeof(physmem);
++	if (sysctlbyname("hw.physmem", &physmem, &len, NULL, 0) == 0)
++		si->totalram = physmem;
++	len = sizeof(page_size);
++	sysctlbyname("hw.pagesize", &page_size, &len, NULL, 0);
++	len = sizeof(free_pages);
++	sysctlbyname("vm.stats.vm.v_free_count", &free_pages, &len, NULL, 0);
++	len = sizeof(inact_pages);
++	sysctlbyname("vm.stats.vm.v_inactive_count", &inact_pages, &len, NULL, 0);
++	len = sizeof(cache_pages);
++	sysctlbyname("vm.stats.vm.v_laundry_count", &cache_pages, &len, NULL, 0);
++	si->freeram = (unsigned long)free_pages * (unsigned long)page_size;
++	si->bufferram = (unsigned long)(inact_pages + cache_pages) * (unsigned long)page_size;
++	len = sizeof(swap_total);
++	if (sysctlbyname("vm.swap_total", &swap_total, &len, NULL, 0) == 0 && swap_total > 0) {
++		si->totalswap = (unsigned long)swap_total;
++		si->freeswap = (unsigned long)swap_total;
++	}
++	si->mem_unit = 1;
++	if (getloadavg(loads, 3) == 3) {
++		si->loads[0] = (unsigned long)(loads[0] * 2048.0);
++		si->loads[1] = (unsigned long)(loads[1] * 2048.0);
++		si->loads[2] = (unsigned long)(loads[2] * 2048.0);
++	}
++	return 0;
++}
++#define sysinfo(info) bb_sysinfo(info)
++
++static unsigned long long bb_freebsd_cached_bytes(void)
++{
++	unsigned int inact = 0, page_size = 4096;
++	size_t len = sizeof(inact);
++	sysctlbyname("vm.stats.vm.v_inactive_count", &inact, &len, NULL, 0);
++	len = sizeof(page_size);
++	sysctlbyname("hw.pagesize", &page_size, &len, NULL, 0);
++	return (unsigned long long)inact * (unsigned long long)page_size;
++}
++#endif /* __APPLE__ / __FreeBSD__ */
++
+ #endif /* !__linux__ */
+ 
+ #endif
+--- a/libbb/appletlib.c
++++ b/libbb/appletlib.c
+@@ -1159,6 +1159,8 @@
+ 				BB_VER,
+ #if defined(__APPLE__)
+ 				"darwin",
++#elif defined(__FreeBSD__)
++				"freebsd",
+ #elif defined(__linux__)
+ 				"linux",
+ #else
+@@ -1298,6 +1300,8 @@
+ 				BB_VER,
+ #if defined(__APPLE__)
+ 				"darwin",
++#elif defined(__FreeBSD__)
++				"freebsd",
+ #elif defined(__linux__)
+ 				"linux",
+ #else
+@@ -1385,140 +1389,7 @@
+ 		fflush(NULL);
+ 		return 0;
+ 	}
+-
+-#if !defined(ENABLE_PEEK)
+-# define ENABLE_PEEK 0
+-#endif
+-#if !defined(ENABLE_REPLACE)
+-# define ENABLE_REPLACE 0
+-#endif
+-#if !defined(ENABLE_WAITFOR)
+-# define ENABLE_WAITFOR 0
+-#endif
+-#if !defined(ENABLE_RUN)
+-# define ENABLE_RUN 0
+-#endif
+-#if !defined(ENABLE_LOG)
+-# define ENABLE_LOG 0
+-#endif
+-#if !defined(ENABLE_DOCTOR)
+-# define ENABLE_DOCTOR 0
+-#endif
+-#if !defined(ENABLE_AGENT_JSON)
+-# define ENABLE_AGENT_JSON 0
+-#endif
+-#if !defined(ENABLE_FEATURE_GNU_LONG_OPTS)
+-# define ENABLE_FEATURE_GNU_LONG_OPTS 0
+-#endif
+-
+-	if (strcmp(argv[1], "--caps") == 0) {
+-		const char *a;
+-		unsigned n = 0;
+-		int json = 0;
+-		int feat_n = 0;
+ 
+-		if (argv[2] && strcmp(argv[2], "--format") == 0) {
+-			if (!argv[3] || strcmp(argv[3], "json") != 0)
+-				bb_error_msg_and_die("--format needs json");
+-			json = 1;
+-		} else if (argv[2]) {
+-			bb_error_msg_and_die("unknown argument '%s'", argv[2]);
+-		}
+-
+-		a = applet_names;
+-		while (*a) {
+-			n++;
+-			a += strlen(a) + 1;
+-		}
+-
+-#define CAP_FEATURE(cond, name) \
+-	do { \
+-		if (cond) { \
+-			if (feat_n++) \
+-				putchar(','); \
+-			if (json) \
+-				printf("\"%s\"", name); \
+-			else \
+-				fputs(name, stdout); \
+-		} \
+-	} while (0)
+-
+-		if (json) {
+-			printf("{\"schema\":1,\"version\":\"%s\",\"platform\":\"%s\","
+-				"\"arch\":\"%s\",\"count\":%u,\"features\":[",
+-				BB_VER,
+-#if defined(__APPLE__)
+-				"darwin",
+-#elif defined(__linux__)
+-				"linux",
+-#else
+-				"unknown",
+-#endif
+-				bb_utsname_machine(), n);
+-			CAP_FEATURE(ENABLE_FEATURE_GNU_LONG_OPTS, "gnu-long-opts");
+-			CAP_FEATURE(ENABLE_PEEK, "peek");
+-			CAP_FEATURE(ENABLE_REPLACE, "replace");
+-			CAP_FEATURE(ENABLE_WAITFOR, "waitfor");
+-			CAP_FEATURE(ENABLE_RUN, "run");
+-			CAP_FEATURE(ENABLE_LOG, "log");
+-			CAP_FEATURE(ENABLE_DOCTOR, "doctor");
+-			CAP_FEATURE(ENABLE_AGENT_JSON, "json");
+-			CAP_FEATURE(ENABLE_BRIEF, "brief");
+-			CAP_FEATURE(ENABLE_RUN, "timeline");
+-			CAP_FEATURE(ENABLE_RUN, "pty");
+-			CAP_FEATURE(ENABLE_RUN, "brief-json");
+-			CAP_FEATURE(ENABLE_RUN, "error-ids");
+-			CAP_FEATURE(ENABLE_RUN, "stamp-ns");
+-			CAP_FEATURE(ENABLE_RUN, "idle-timeout");
+-			CAP_FEATURE(ENABLE_LOG, "log-query");
+-			CAP_FEATURE(ENABLE_MARK, "mark");
+-			CAP_FEATURE(ENABLE_OUTLINE, "outline");
+-			CAP_FEATURE(ENABLE_PATCHAPPLY, "patchapply");
+-			{
+-				struct stat st;
+-				long sz = 0;
+-				if (argv[0] && stat(argv[0], &st) == 0)
+-					sz = (long)st.st_size;
+-				printf("],\"build\":{\"size\":%ld},", sz);
+-				fputs("\"names\":[", stdout);
+-			}
+-			a = applet_names;
+-			{
+-				unsigned i;
+-				for (i = 0; i < n; i++) {
+-					if (i)
+-						putchar(',');
+-					printf("\"%s\"", a);
+-					a += strlen(a) + 1;
+-				}
+-			}
+-			fputs("]}\n", stdout);
+-		} else {
+-			printf("busybox %s\nplatform=%s arch=%s schema=1 applets=%u\nfeatures=",
+-				BB_VER,
+-#if defined(__APPLE__)
+-				"darwin",
+-#elif defined(__linux__)
+-				"linux",
+-#else
+-				"unknown",
+-#endif
+-				bb_utsname_machine(), n);
+-			CAP_FEATURE(ENABLE_FEATURE_GNU_LONG_OPTS, "gnu-long-opts");
+-			CAP_FEATURE(ENABLE_PEEK, "peek");
+-			CAP_FEATURE(ENABLE_REPLACE, "replace");
+-			CAP_FEATURE(ENABLE_WAITFOR, "waitfor");
+-			CAP_FEATURE(ENABLE_RUN, "run");
+-			CAP_FEATURE(ENABLE_LOG, "log");
+-			CAP_FEATURE(ENABLE_DOCTOR, "doctor");
+-			CAP_FEATURE(ENABLE_AGENT_JSON, "json");
+-			putchar('\n');
+-		}
+-#undef CAP_FEATURE
+-		fflush(NULL);
+-		return 0;
+-	}
+-
+ 	if (is_prefixed_with(argv[1], "--list")) {
+ 		/* One write for the whole list, not two per applet: 329 names used to cost
+ 		 * 658 write(2) calls (~1.5 ms on Darwin). See
+--- a/libbb/get_cpu_count.c
++++ b/libbb/get_cpu_count.c
+@@ -7,7 +7,7 @@
+  * Licensed under GPLv2, see file LICENSE in this source tree.
+  */
+ #include "libbb.h"
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ # include <sys/sysctl.h>
+ #endif
+ 
+@@ -24,7 +24,7 @@
+  */
+ unsigned FAST_FUNC get_cpu_count(void)
+ {
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ 	int ncpu = 0;
+ 	size_t len = sizeof(ncpu);
+ 	if (sysctlbyname("hw.ncpu", &ncpu, &len, NULL, 0) == 0 && ncpu > 0)
+--- a/libbb/getpty.c
++++ b/libbb/getpty.c
+@@ -46,7 +46,11 @@
+ #if ENABLE_FEATURE_DEVPTS
+ 	int ptyfd;
+ 
++#if defined(__FreeBSD__)
++	ptyfd = posix_openpt(O_RDWR | O_NOCTTY);
++#else
+ 	ptyfd = open("/dev/ptmx", O_RDWR);
++#endif
+ 	if (ptyfd < 0)
+ 		bb_simple_perror_msg_and_die("can't find free pty");
+ 	grantpt(ptyfd); /* chmod+chown corresponding slave pty */
+--- a/libbb/in_ether.c
++++ b/libbb/in_ether.c
+@@ -10,7 +10,7 @@
+ #include <net/if_arp.h>
+ #include <net/ethernet.h>
+ 
+-#if defined(__APPLE__) && !defined(ETH_ALEN)
++#if (defined(__APPLE__) || defined(__FreeBSD__)) && !defined(ETH_ALEN)
+ /* macOS has no <net/ethernet.h> ETH_ALEN; a MAC address is 6 bytes */
+ # define ETH_ALEN 6
+ #endif
+--- a/libbb/mntent.c
++++ b/libbb/mntent.c
+@@ -10,7 +10,7 @@
+  */
+ #include "libbb.h"
+ 
+-#if defined(__APPLE__) && !defined(HAVE_MNTENT_H)
++#if (defined(__APPLE__) || defined(__FreeBSD__)) && !defined(HAVE_MNTENT_H)
+ 
+ #include <sys/param.h>
+ #include <sys/mount.h>
+@@ -36,10 +36,14 @@
+ 		strcat(opts, ",noexec");
+ 	if (sf->f_flags & MNT_NOSUID)
+ 		strcat(opts, ",nosuid");
++#ifdef MNT_NODEV
+ 	if (sf->f_flags & MNT_NODEV)
+ 		strcat(opts, ",nodev");
++#endif
++#ifdef MNT_DONTBROWSE
+ 	if (sf->f_flags & MNT_DONTBROWSE)
+ 		strcat(opts, ",nobrowse");
++#endif
+ 	if (sf->f_flags & MNT_UNION)
+ 		strcat(opts, ",union");
+ 	if (sf->f_flags & MNT_LOCAL)
+--- a/libbb/parwalk.c
++++ b/libbb/parwalk.c
+@@ -19,7 +19,7 @@
+ #include <fcntl.h>
+ #include <sys/stat.h>
+ 
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ # include <sys/sysctl.h>
+ #endif
+ 
+@@ -52,7 +52,7 @@
+ 
+ static unsigned online_cpus(void)
+ {
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ 	int mib[2] = { CTL_HW, HW_NCPU };
+ 	int n = 0;
+ 	size_t len = sizeof(n);
+--- a/libbb/ts_langs.c
++++ b/libbb/ts_langs.c
+@@ -76,6 +76,8 @@
+ # include <dlfcn.h>
+ # if defined(__APPLE__)
+ #  include <mach-o/dyld.h>
++# elif defined(__FreeBSD__)
++#  include <sys/sysctl.h>
+ # endif
+ # define BB_TS_FN_SLOT(sym) ts_unavailable
+ static const TSLanguage *ts_unavailable(void);
+@@ -178,6 +180,13 @@
+ 		uint32_t sz = sizeof(exe);
+ 		if (_NSGetExecutablePath(exe, &sz) == 0)
+ 			dir = exe;
++# elif defined(__FreeBSD__)
++		{
++			int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1 };
++			size_t sz = sizeof(exe);
++			if (sysctl(mib, 4, exe, &sz, NULL, 0) == 0 && exe[0])
++				dir = exe;
++		}
+ # elif defined(__linux__)
+ 		{
+ 			ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+--- a/libbb/vfork_daemon_rexec.c
++++ b/libbb/vfork_daemon_rexec.c
+@@ -178,7 +178,7 @@
+ 
+ /* This does a fork/exec in one call, using vfork().  Returns PID of new child,
+  * -1 for failure.  Runs argv[0], searching path if that has no / in it. */
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ #include <spawn.h>
+ extern char **environ;
+ 
+--- a/shell/ash.c
++++ b/shell/ash.c
+@@ -6460,7 +6460,7 @@
+ }
+ 
+ 
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ # include <spawn.h>
+ /*
+  * posix_spawn() instead of fork() for the shape that needs no child-side work.
+@@ -9286,6 +9286,8 @@
+ #if ENABLE_FEATURE_SH_NOFORK && NUM_APPLETS > 1
+ #if defined(__APPLE__)
+ # include <mach-o/dyld.h>
++#elif defined(__FreeBSD__)
++# include <sys/sysctl.h>
+ #endif
+ /*
+  * Is a resolved executable this very binary?
+@@ -9326,6 +9328,14 @@
+ 				ok = stat(buf, &st);
+ 			free(buf);
+ 		}
++	}
++#elif defined(__FreeBSD__)
++	{
++		int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1 };
++		char buf[PATH_MAX];
++		size_t sz = sizeof(buf);
++		if (sysctl(mib, 4, buf, &sz, NULL, 0) == 0 && buf[0])
++			ok = stat(buf, &st);
+ 	}
+ #else
+ 	ok = stat("/proc/self/exe", &st);
+@@ -12018,7 +12028,7 @@
+ 			/* No, forking off a child is necessary */
+ 			INTOFF;
+ 			get_tty_state();
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ 			{
+ 				pid_t sp = ash_posix_spawn(cmd, argv, varlist.list != NULL);
+ 
+--- a/coreutils/run.c
++++ b/coreutils/run.c
+@@ -113,6 +113,12 @@
+ # include <libproc.h>
+ # include <sys/proc_info.h>
+ # include <mach/mach_time.h>
++#elif defined(__FreeBSD__)
++# include <sys/param.h>
++# include <sys/event.h>
++# include <spawn.h>
++# include <sys/sysctl.h>
++# include <sys/user.h>
+ #elif defined(__linux__)
+ # include <sys/syscall.h>
+ # include <sys/prctl.h>
+@@ -255,7 +261,7 @@
+ 			kill(pid, SIGKILL);
+ 			return 0;
+ 		}
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ 		{
+ 			int kq = kqueue();
+ 			struct kevent ev;
+@@ -915,6 +921,13 @@
+ 		return buf;
+ 	}
+ 	free(buf);
++	return NULL;
++#elif defined(__FreeBSD__)
++	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1 };
++	char buf[PATH_MAX];
++	size_t sz = sizeof(buf);
++	if (sysctl(mib, 4, buf, &sz, NULL, 0) == 0 && buf[0])
++		return xstrdup(buf);
+ 	return NULL;
+ #else
+ 	return realpath("/proc/self/exe", NULL);
+@@ -1359,7 +1372,11 @@
+ 	int m;
+ 	const char *name;
+ 
++#if defined(__FreeBSD__)
++	m = posix_openpt(O_RDWR | O_NOCTTY);
++#else
+ 	m = open("/dev/ptmx", O_RDWR | O_NOCTTY);
++#endif
+ 	if (m < 0)
+ 		return -1;
+ 	if (grantpt(m) != 0 || unlockpt(m) != 0) {
+@@ -1605,6 +1622,25 @@
+ 	}
+ 	/* mach time units -> ns -> ms */
+ 	return (long long)(total * tb.numer / tb.denom / 1000000ULL);
++#elif defined(__FreeBSD__)
++	{
++		int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PGRP, (int)pgid };
++		size_t sz = 0;
++		struct kinfo_proc *kp;
++		unsigned n, i;
++		unsigned long long total_us = 0;
++		if (sysctl(mib, 4, NULL, &sz, NULL, 0) != 0 || sz == 0)
++			return -1;
++		kp = xmalloc(sz);
++		if (sysctl(mib, 4, kp, &sz, NULL, 0) != 0) {
++			free(kp);
++			return -1;
++		}
++		n = (unsigned)(sz / sizeof(*kp));
++		for (i = 0; i < n; i++) total_us += (unsigned long long)kp[i].ki_runtime;
++		free(kp);
++		return (long long)(total_us / 1000ULL);
++	}
+ #elif defined(__linux__)
+ 	DIR *dir = opendir("/proc");
+ 	struct dirent *de;
+@@ -2510,7 +2546,7 @@
+ 		if (errno == EBADF)
+ 			break;      /* fds are allocated low-first: nothing above this one */
+ 	}
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ 	/* Block on the parent's exit instead of polling it every 100 ms: the guest
+ 	 * group must die promptly, and a 100 ms × N sleep loop both burns CPU and
+ 	 * delays the kill by up to 100 ms. */
+--- a/coreutils/stat.c
++++ b/coreutils/stat.c
+@@ -105,13 +105,13 @@
+ //usage:	)
+ 
+ #include "libbb.h"
+-#if defined(__APPLE__)
+-/* struct statfs and statfs(2) live in <sys/mount.h> on Darwin */
++#if defined(__APPLE__) || defined(__FreeBSD__)
++/* struct statfs and statfs(2) live in <sys/mount.h> on BSD/Darwin */
+ # include <sys/mount.h>
+ # include <sys/ucred.h>
+ #endif
+-#if defined(__APPLE__)
+-/* Darwin's statfs.f_type is not a Linux magic number; the filesystem name is
++#if defined(__APPLE__) || defined(__FreeBSD__)
++/* BSD/Darwin statfs.f_type is not a Linux magic number; the filesystem name is
+  * carried in f_fstypename instead of being looked up in a magic table.
+  */
+ # define BB_STATFS_FSTYPE(sf) ((const char *)(sf)->f_fstypename)
+--- a/coreutils/uname.c
++++ b/coreutils/uname.c
+@@ -192,7 +192,11 @@
+ 
+ 		strcpy(uname_info.processor, unknown_str);
+ 		strcpy(uname_info.platform, unknown_str);
++#if defined(__FreeBSD__)
++		strcpy(uname_info.os, "FreeBSD");
++#else
+ 		strcpy(uname_info.os, CONFIG_UNAME_OSNAME);
++#endif
+ # if ENABLE_FEDORA_COMPAT
+ 		/* Fedora does something like this */
+ 		strcpy(uname_info.processor, uname_info.name.machine);
+--- a/miscutils/doctor.c
++++ b/miscutils/doctor.c
+@@ -27,6 +27,8 @@
+ #include <sys/statvfs.h>
+ #if defined(__APPLE__)
+ # include <mach-o/dyld.h>
++#elif defined(__FreeBSD__)
++# include <sys/sysctl.h>
+ #endif
+ #include "libbb.h"
+ #include "json_write.h"
+@@ -44,6 +46,13 @@
+ 		return buf;
+ 	free(buf);
+ 	return NULL;
++#elif defined(__FreeBSD__)
++	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1 };
++	char buf[PATH_MAX];
++	size_t sz = sizeof(buf);
++	if (sysctl(mib, 4, buf, &sz, NULL, 0) == 0 && buf[0])
++		return xstrdup(buf);
++	return NULL;
+ #else
+ 	return realpath("/proc/self/exe", NULL);
+ #endif
+@@ -190,6 +199,8 @@
+ 		printf("{\"schema\":1,\"platform\":\"%s\",\"cwd\":",
+ #if defined(__APPLE__)
+ 				"darwin");
++#elif defined(__FreeBSD__)
++				"freebsd");
+ #elif defined(__linux__)
+ 				"linux");
+ #else
+@@ -305,6 +316,8 @@
+ 		printf("platform=%s\n",
+ #if defined(__APPLE__)
+ 				"darwin"
++#elif defined(__FreeBSD__)
++				"freebsd"
+ #elif defined(__linux__)
+ 				"linux"
+ #else
+--- a/miscutils/fswatch.c
++++ b/miscutils/fswatch.c
+@@ -30,8 +30,11 @@
+ #include "json_write.h"
+ #include "gitignore.h"
+ 
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ # include <sys/event.h>
++# ifndef O_EVTONLY
++#  define O_EVTONLY O_RDONLY
++# endif
+ #elif defined(__linux__)
+ # include <sys/inotify.h>
+ #endif
+@@ -59,7 +62,7 @@
+ 	fflush(stdout);
+ }
+ 
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ static void add_watch_kqueue(int kq, const char *path, const char *rel_base)
+ {
+ 	struct stat st;
+@@ -191,7 +194,7 @@
+ 		fw_gi = bb_gitignore_new();
+ 	bb_signals((1 << SIGINT) | (1 << SIGTERM), on_fw_sig);
+ 
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ 	{
+ 		int kq = kqueue();
+ 		if (kq < 0) bb_perror_msg_and_die("kqueue");
+--- a/miscutils/git_applet.c
++++ b/miscutils/git_applet.c
+@@ -93,6 +93,9 @@
+ 		"/etc/ssl/cert.pem",
+ #else
+ 		"/etc/ssl/certs/ca-certificates.crt",
++		"/etc/ssl/cert.pem",
++		"/usr/local/share/certs/ca-root-nss.crt",
++		"/usr/local/etc/ssl/cert.pem",
+ 		"/etc/pki/tls/certs/ca-bundle.crt",
+ 		"/etc/ssl/ca-bundle.pem",
+ 		"/etc/ssl/cert.pem",
+--- a/miscutils/job.c
++++ b/miscutils/job.c
+@@ -38,6 +38,13 @@
+ # include <libproc.h>
+ # include <mach/mach_time.h>
+ # include <sys/event.h>
++#elif defined(__FreeBSD__)
++# include <sys/sysctl.h>
++# include <sys/user.h>
++# include <sys/event.h>
++# ifndef O_EVTONLY
++#  define O_EVTONLY O_RDONLY
++# endif
+ #elif defined(__linux__)
+ # include <sys/inotify.h>
+ # include <poll.h>
+@@ -92,6 +99,14 @@
+ 			return rp ? rp : xstrdup(buf);
+ 		}
+ 	}
++#elif defined(__FreeBSD__)
++	{
++		int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1 };
++		char buf[PATH_MAX];
++		size_t sz = sizeof(buf);
++		if (sysctl(mib, 4, buf, &sz, NULL, 0) == 0 && buf[0])
++			return xstrdup(buf);
++	}
+ #endif
+ 	return xstrdup("busybox");
+ }
+@@ -187,6 +202,25 @@
+ 			total += ri.ri_user_time + ri.ri_system_time;
+ 		}
+ 		return (long long)(total * tb.numer / tb.denom / 1000000ULL);
++	}
++#elif defined(__FreeBSD__)
++	{
++		int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PGRP, (int)pgid };
++		size_t sz = 0;
++		struct kinfo_proc *kp;
++		unsigned n, i;
++		unsigned long long total_us = 0;
++		if (sysctl(mib, 4, NULL, &sz, NULL, 0) != 0 || sz == 0)
++			return -1;
++		kp = xmalloc(sz);
++		if (sysctl(mib, 4, kp, &sz, NULL, 0) != 0) {
++			free(kp);
++			return -1;
++		}
++		n = (unsigned)(sz / sizeof(*kp));
++		for (i = 0; i < n; i++) total_us += (unsigned long long)kp[i].ki_runtime;
++		free(kp);
++		return (long long)(total_us / 1000ULL);
+ 	}
+ #elif defined(__linux__)
+ 	{
+@@ -387,7 +421,7 @@
+ {
+ 	unsigned long long dl = monotonic_ms() + timeout_ms;
+ 	struct stat st;
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ 	int kq = kqueue();
+ 	int dfd = open(jdir, O_EVTONLY | O_CLOEXEC);
+ 	if (kq >= 0 && dfd >= 0) {
+@@ -464,7 +498,7 @@
+ 	size_t max_nlen = 0;
+ 	unsigned i;
+ 	int reason = WAIT_TIMEOUT;
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ 	int kq = kqueue();
+ 	int dfd = open(jdir, O_EVTONLY | O_CLOEXEC);
+ 	int watched[2] = { 0, 0 };
+@@ -534,7 +568,7 @@
+ 			break;
+ 		}
+ 		rem = deadline - now;
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ 		if (ev_ready) {
+ 			int recheck = 0;
+ 			struct kevent evs[4];
+@@ -574,7 +608,7 @@
+ #endif
+ 		usleep((rem < 25 ? rem : 25) * 1000);
+ 	}
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__FreeBSD__)
+ 	if (dfd >= 0) close(dfd);
+ 	if (kq >= 0) close(kq);
+ #elif defined(__linux__)
+--- a/miscutils/readahead.c
++++ b/miscutils/readahead.c
+@@ -71,7 +71,11 @@
+ 			/* fdlength was reported to be unreliable - use seek */
+ 			len = xlseek(fd, 0, SEEK_END);
+ 			xlseek(fd, 0, SEEK_SET);
++#if defined(__FreeBSD__)
++			r = (posix_fadvise(fd, 0, len, POSIX_FADV_WILLNEED) == 0) ? 0 : -1;
++#else
+ 			r = readahead(fd, 0, len);
++#endif
+ 			close(fd);
+ 			if (r >= 0)
+ 				continue;
+--- a/libbb/bb_tls.c
++++ b/libbb/bb_tls.c
+@@ -185,6 +185,8 @@
+ 		"/etc/pki/tls/certs/ca-bundle.crt",
+ 		"/etc/ssl/ca-bundle.pem",
+ 		"/etc/ssl/cert.pem",
++		"/usr/local/share/certs/ca-root-nss.crt",
++		"/usr/local/etc/ssl/cert.pem",
+ #endif
+ 	};
+ 	const char *env_file, *env_dir;

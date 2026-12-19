@@ -1,0 +1,2079 @@
+Add `sniff` and `proxy`: two small networking-observability applets that share a
+single line-per-event log format (include/netlog.h, header-only).
+
+  sniff   Capture frames from an interface (BPF on Darwin/BSD, AF_PACKET on
+          Linux) or replay a pcap file, decode each packet to one log line, and
+          optionally rewrite a pcap. Decodes Ethernet/VLAN, IPv4/IPv6, TCP/UDP/
+          ICMP/ICMPv6/ARP, and sniffs the DNS question name and the HTTP start
+          line + Host header out of the payload. Filters by host, port, protocol
+          and a literal payload substring; -x hex / -A ascii dump the payload.
+  proxy   Listen on a TCP (or UDP) port and forward every accepted connection to
+          another host:port, logging each connection -- bytes each way, duration,
+          and with -u the request line, Host header and status line.
+
+Both parse adversarial input -- a captured frame or a relayed stream is fully
+attacker-controlled -- so the decoders are written to that threat model: every
+read is bounded by the bytes actually present, never by a length the packet
+*claims*. In particular a packet carries two payload lengths, the header's claim
+(e.g. IPv4 total-length) and the bytes actually captured under snaplen; the
+hex/ascii dumps and the substring match are bounded by the captured count, so a
+truncated or lying packet cannot walk off the end of the frame. The DNS and HTTP
+field extraction, the pcap record reader (caplen capped before alloc), and the
+proxy's start-line/Host scan are bounded the same way. This behaviour is pinned
+by the "hardening: truncated capture" case in tests/net-tools.sh.
+
+Both wire themselves in through their own //config: / //applet: / //kbuild: /
+//usage: blocks; netlog.h is header-only static-inline by design (keeping it out
+of libbb avoids touching two applets' generated Kbuild files). No shared source
+file is modified, so this patch is pure additions.
+diff --git a/include/netlog.h b/include/netlog.h
+new file mode 100644
+index 0000000..b3ea521
+--- /dev/null
++++ b/include/netlog.h
+@@ -0,0 +1,254 @@
++/* netlog.h - one event per line, as text or JSON, to a file, stderr or syslog.
++ *
++ * Shared by proxy and sniff. Header-only with static inline bodies on purpose:
++ * putting it in libbb would mean touching generated Kbuild files for two applets,
++ * and the whole thing is a few hundred bytes of formatting.
++ *
++ * Text:  2026-12-13T01:23:45.123456Z accept src=1.2.3.4:5 bytes_in=12
++ * JSON:  {"ts":"2026-12-13T01:23:45.123456Z","event":"accept","src":"1.2.3.4:5","bytes_in":12}
++ *
++ * Timestamps are UTC with microseconds, so two logs from different machines can
++ * be merged without guessing the offset.
++ */
++#ifndef NETLOG_H
++#define NETLOG_H 1
++
++#include <sys/time.h>
++#include <syslog.h>
++
++struct nlog {
++	char buf[2048];
++	unsigned len;
++	int fd;			/* -1: emit through syslog() */
++	smallint json;
++	smallint syslog_on;
++};
++
++/* path == NULL or "-" means "write to fd_default" (stderr for a daemon-ish
++ * tool, stdout for a filter). A path is opened 0600 and appended to. */
++static inline void nlog_init(struct nlog *n, const char *path, smallint json,
++		smallint use_syslog, const char *ident, int fd_default)
++{
++	memset(n, 0, sizeof(*n));
++	n->json = json;
++	n->syslog_on = use_syslog;
++	if (use_syslog) {
++		openlog(ident, LOG_PID, LOG_DAEMON);
++		n->fd = -1;
++	} else if (!path || strcmp(path, "-") == 0) {
++		n->fd = fd_default;
++	} else {
++		n->fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
++		if (n->fd < 0)
++			bb_perror_msg_and_die("can't open log file %s", path);
++	}
++}
++
++static inline void nlog_raw(struct nlog *n, const char *s)
++{
++	/* Reserve 3 bytes so nlog_end() can always append "}\n" + NUL */
++	unsigned cap = sizeof(n->buf) - 3;
++	unsigned room = (n->len < cap) ? (cap - n->len) : 0;
++	unsigned l = strlen(s);
++
++	if (l > room)
++		l = room;
++	memcpy(n->buf + n->len, s, l);
++	n->len += l;
++}
++
++/* Text-mode string escaping: neutralize newlines/control/ESC bytes to prevent
++ * log-line forging and terminal escape injection while keeping printable ASCII. */
++static inline void nlog_esc_text(struct nlog *n, const char *s)
++{
++	char one[8];
++
++	for (; *s; s++) {
++		unsigned char c = (unsigned char)*s;
++
++		if (c == '\n') {
++			nlog_raw(n, "\\n");
++		} else if (c == '\r') {
++			nlog_raw(n, "\\r");
++		} else if (c == '\t') {
++			nlog_raw(n, "\\t");
++		} else if (c < 0x20 || c >= 0x7f) {
++			sprintf(one, "\\x%02x", c);
++			nlog_raw(n, one);
++		} else {
++			one[0] = (char)c;
++			one[1] = '\0';
++			nlog_raw(n, one);
++		}
++	}
++}
++
++/* JSON string escaping: quote, backslash, and every control byte. */
++static inline void nlog_esc(struct nlog *n, const char *s)
++{
++	char one[8];
++
++	for (; *s; s++) {
++		unsigned char c = (unsigned char)*s;
++
++		if (c == '"' || c == '\\') {
++			one[0] = '\\';
++			one[1] = c;
++			one[2] = '\0';
++			nlog_raw(n, one);
++		} else if (c < 0x20 || c == 0x7f) {
++			sprintf(one, "\\u%04x", c);
++			nlog_raw(n, one);
++		} else {
++			one[0] = c;
++			one[1] = '\0';
++			nlog_raw(n, one);
++		}
++	}
++}
++
++/* Opens an event. When tv is NULL the timestamp is "now"; a packet log passes
++ * the packet's own capture time, otherwise replaying an old pcap with -r would
++ * date every line at the moment of the replay. */
++static inline void nlog_begin_at(struct nlog *n, const char *event,
++		const struct timeval *tv_in)
++{
++	struct timeval tv;
++	struct tm tm;
++
++	if (tv_in)
++		tv = *tv_in;
++	else
++		gettimeofday(&tv, NULL);
++	{
++		time_t sec = (time_t)tv.tv_sec;
++		memset(&tm, 0, sizeof(tm));
++		if (!gmtime_r(&sec, &tm)) {
++			sec = 0;
++			gmtime_r(&sec, &tm);
++		}
++		if (tv.tv_usec < 0 || tv.tv_usec >= 1000000)
++			tv.tv_usec = 0;
++	}
++	n->len = 0;
++	if (n->json) {
++		char ts[48];
++
++		snprintf(ts, sizeof(ts), "%04d-%02d-%02dT%02d:%02d:%02d.%06uZ",
++			tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
++			tm.tm_hour, tm.tm_min, tm.tm_sec, (unsigned)tv.tv_usec);
++		nlog_raw(n, "{\"ts\":\"");
++		nlog_raw(n, ts);
++		nlog_raw(n, "\",\"event\":\"");
++		nlog_esc(n, event);
++		nlog_raw(n, "\"");
++	} else {
++		char ts[48];
++
++		snprintf(ts, sizeof(ts), "%04d-%02d-%02dT%02d:%02d:%02d.%06uZ",
++			tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
++			tm.tm_hour, tm.tm_min, tm.tm_sec, (unsigned)tv.tv_usec);
++		nlog_raw(n, ts);
++		nlog_raw(n, " ");
++		nlog_raw(n, event);
++	}
++}
++
++static inline void nlog_begin(struct nlog *n, const char *event)
++{
++	nlog_begin_at(n, event, NULL);
++}
++
++static inline void nlog_str(struct nlog *n, const char *key, const char *val)
++{
++	if (!val)
++		return;
++	if (n->json) {
++		nlog_raw(n, ",\"");
++		nlog_raw(n, key);
++		nlog_raw(n, "\":\"");
++		nlog_esc(n, val);
++		nlog_raw(n, "\"");
++	} else {
++		char k[64];
++
++		snprintf(k, sizeof(k), " %s=", key);
++		nlog_raw(n, k);
++		nlog_esc_text(n, val);
++	}
++}
++
++/* Binary payloads: printable ASCII is kept, everything else is escaped, so one
++ * packet stays on one line and the JSON stays valid. A captured request line with
++ * a CRLF in the middle would otherwise split the record and break every reader. */
++static inline void nlog_printable(struct nlog *n, const char *key,
++		const unsigned char *buf, unsigned len)
++{
++	char *out = xmalloc(len * 4 + 1);
++	unsigned i, o = 0;
++
++	for (i = 0; i < len; i++) {
++		unsigned char c = buf[i];
++
++		if (c == '\n') { out[o++] = '\\'; out[o++] = 'n'; }
++		else if (c == '\r') { out[o++] = '\\'; out[o++] = 'r'; }
++		else if (c == '\t') { out[o++] = '\\'; out[o++] = 't'; }
++		else if (c == '"' || c == '\\') { out[o++] = '\\'; out[o++] = c; }
++		else if (c >= 0x20 && c < 0x7f) { out[o++] = c; }
++		else o += sprintf(out + o, "\\x%02x", c);
++	}
++	out[o] = '\0';
++	nlog_str(n, key, out);
++	free(out);
++}
++
++static inline void nlog_num(struct nlog *n, const char *key, long long val)
++{
++	char k[64];
++
++	if (n->json) {
++		snprintf(k, sizeof(k), ",\"%s\":%lld", key, val);
++		nlog_raw(n, k);
++	} else {
++		snprintf(k, sizeof(k), " %s=%lld", key, val);
++		nlog_raw(n, k);
++	}
++}
++
++/* host:port, with the brackets IPv6 addresses need. */
++static inline void nlog_addr(struct nlog *n, const char *key,
++		const char *host, unsigned port)
++{
++	char a[INET6_ADDRSTRLEN + 12];
++
++	if (strchr(host, ':'))
++		snprintf(a, sizeof(a), "[%s]:%u", host, port);
++	else
++		snprintf(a, sizeof(a), "%s:%u", host, port);
++	nlog_str(n, key, a);
++}
++
++static inline void nlog_end(struct nlog *n)
++{
++	if (n->json) {
++		if (n->len + 2 < sizeof(n->buf)) {
++			n->buf[n->len++] = '}';
++			n->buf[n->len++] = '\n';
++		}
++	} else {
++		if (n->len + 1 < sizeof(n->buf))
++			n->buf[n->len++] = '\n';
++	}
++	n->buf[n->len] = '\0';
++	if (n->syslog_on) {
++		/* the trailing newline is syslog's business, not ours */
++		if (n->len && n->buf[n->len - 1] == '\n')
++			n->buf[n->len - 1] = '\0';
++		syslog(LOG_INFO, "%s", n->buf);
++	} else {
++		full_write(n->fd, n->buf, n->len);
++	}
++	n->len = 0;
++}
++
++#endif /* NETLOG_H */
+diff --git a/networking/proxy.c b/networking/proxy.c
+new file mode 100644
+index 0000000..d8a925f
+--- /dev/null
++++ b/networking/proxy.c
+@@ -0,0 +1,815 @@
++/* vi: set sw=4 ts=4:
++ *
++ * proxy - forward a TCP port to another address, and log what goes through.
++ *
++ * Licensed under GPLv2 or later, see file LICENSE in this source tree.
++ */
++//config:config PROXY
++//config:	bool "proxy (TCP relay with per-connection logging)"
++//config:	default y
++//config:	help
++//config:	Listen on a port and forward every accepted connection to another
++//config:	host:port, logging each connection as a line of text or JSON.
++//config:	One listener per process; run several for several forwards.
++//config:
++//config:	Useful where a service is bound to loopback or to one namespace and
++//config:	someone else needs to reach it, and where a record of who used the
++//config:	forward should be kept (bytes in each direction, duration, reason).
++//config:
++//config:	Options: -s serial instead of fork-per-connection, -t idle
++//config:	timeout, -m concurrency cap, -L log file, -S syslog, -J JSON,
++//config:	-q quiet. No TLS: put stunnel or `busybox catch` in front if the
++//config:	hop is not already private.
++
++//applet:IF_PROXY(APPLET(proxy, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_PROXY) += proxy.o
++
++//usage:#define proxy_trivial_usage
++//usage:       "[-s] [-u] [-U] [-v] [-q] [-J] [-S] [-L FILE] [-t SEC] [-m N] LISTEN CONNECT"
++//usage:#define proxy_full_usage "\n\n"
++//usage:       "Forward a TCP port, logging every connection"
++//usage:     "\n	LISTEN	[HOST:]PORT to listen on (PORT 0 picks a free one)"
++//usage:     "\n	CONNECT	HOST:PORT to forward to"
++//usage:     "\n	-s	Serve one connection at a time (default: fork per connection)"
++//usage:     "\n	-t SEC	Close a connection idle for SEC seconds (0 disables, default 300)"
++//usage:     "\n	-m N	Refuse new connections above N in flight (default 64)"
++//usage:     "\n	-u	Also log the request line, Host header and status line"
++//usage:     "\n	-U	Forward UDP datagrams instead of a TCP stream"
++//usage:     "\n	-v	With -U, log every datagram, not just each session"
++//usage:     "\n	-L FILE	Append events to FILE (0600) instead of stderr"
++//usage:     "\n	-J	Log as JSON lines"
++//usage:     "\n	-S	Log through syslog instead"
++//usage:     "\n	-q	Log nothing"
++
++#include "libbb.h"
++#include "netlog.h"
++
++#include <sys/wait.h>
++#include <arpa/inet.h>
++
++#define PROXY_MAXPEND 64
++
++static struct nlog lg;
++static smallint opt_json;
++static smallint opt_syslog;
++static smallint opt_serial;
++static smallint opt_applog;	/* -u: log the request line, Host and status */
++static smallint opt_udp;		/* -U: forward datagrams instead of a stream */
++static smallint opt_verbose;	/* -v: log every datagram */
++static int udp_fd = -1;
++static const char *opt_udp_dst;
++static smallint opt_quiet;
++static const char *opt_logfile;
++static unsigned opt_idle = 300;
++static unsigned opt_max = 64;
++static unsigned live_children;
++
++static void log_event(const char *event)
++{
++	if (opt_quiet)
++		return;
++	nlog_begin(&lg, event);
++}
++
++static void log_flush(void)
++{
++	if (opt_quiet)
++		return;
++	nlog_end(&lg);
++}
++
++/* "host:port" that also survives IPv6 literals: parse from the right so
++ * [::1]:22, ::1:22 and example.com:22 all work. */
++static void split_host_port(const char *s, char **host, unsigned *port, unsigned min_port)
++{
++	const char *colon;
++	char *p;
++
++	if (!s || !*s)
++		bb_error_msg_and_die("empty address");
++
++	if (s[0] == '[') {
++		const char *close_b = strchr(s, ']');
++
++		if (!close_b)
++			bb_error_msg_and_die("unterminated [ ] in %s", s);
++		*host = xstrndup(s + 1, close_b - s - 1);
++		colon = close_b + 1;
++		if (*colon == ':')
++			colon++;
++	} else {
++		colon = strrchr(s, ':');
++		if (!colon)
++			bb_error_msg_and_die("expected HOST:PORT, got %s", s);
++		*host = xstrndup(s, colon - s);
++		colon++;
++	}
++	p = (char *)colon;
++	*port = xatou_range(p, min_port, 65535);
++}
++
++/* Port only, for the listen side: "PORT", "HOST:PORT" or "[v6]:PORT". */
++static void parse_listen(const char *s, char **host, unsigned *port)
++{
++	if (!strchr(s, ':') && !strchr(s, '[')) {
++		*host = NULL;
++		*port = xatou_range(s, 0, 65535);
++		return;
++	}
++	split_host_port(s, host, port, 0);	/* 0 asks the kernel for a free port */
++	if (!**host) {
++		free(*host);
++		*host = NULL;
++	}
++}
++
++/* Nonblocking connect with a deadline, so a dead upstream cannot wedge the
++ * relay for the whole TCP timeout while a client waits on it. */
++static int connect_upstream(const char *host, unsigned port, int timeout_ms, int *err)
++{
++	len_and_sockaddr *lsa = host2sockaddr(host, port);
++	int fd;
++	int rc;
++
++	*err = 0;
++	if (!lsa) {
++		*err = EHOSTUNREACH;
++		return -1;
++	}
++	fd = socket(lsa->u.sa.sa_family, SOCK_STREAM, 0);
++	if (fd < 0) {
++		*err = errno;
++		free(lsa);
++		return -1;
++	}
++	ndelay_on(fd);
++	rc = connect(fd, &lsa->u.sa, lsa->len);
++	if (rc != 0 && errno != EINPROGRESS) {
++		*err = errno;
++		free(lsa);
++		close(fd);
++		return -1;
++	}
++	if (rc != 0) {
++		struct pollfd pfd;
++
++		pfd.fd = fd;
++		pfd.events = POLLOUT;
++		pfd.revents = 0;
++		rc = safe_poll(&pfd, 1, timeout_ms);
++		if (rc <= 0) {
++			*err = rc == 0 ? ETIMEDOUT : errno;
++			free(lsa);
++			close(fd);
++			return -1;
++		}
++		{
++			int soerr = 0;
++			socklen_t sl = sizeof(soerr);
++
++			if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) != 0 || soerr) {
++				*err = soerr ? soerr : errno;
++				free(lsa);
++				close(fd);
++				return -1;
++			}
++		}
++	}
++	ndelay_off(fd);
++	free(lsa);
++	return fd;
++}
++
++/* Copies the first CRLF-terminated line of a chunk into out, printable bytes
++ * only, and scans the same chunk for a "Host: " header. A start line split across
++ * two reads is simply not shown -- reassembling it would mean buffering the
++ * relay, which is the one thing this proxy does not do. */
++static void capture_start_line(char *out, unsigned outsz, char *host, unsigned hostsz,
++		const unsigned char *p, unsigned n)
++{
++	unsigned o = 0;
++
++	while (o + 1 < outsz && o < n && p[o] != '\r' && p[o] != '\n'
++	 && p[o] >= 0x20 && p[o] < 0x7f
++	) {
++		out[o] = p[o];
++		o++;
++	}
++	out[o] = '\0';
++	if (host && hostsz) {
++		static const char hdr[] = "Host: ";
++		unsigned lim = n < 512 ? n : 512, i;
++
++		host[0] = '\0';
++		/* Only scan after the request line's CRLF/LF so a request URI
++		 * cannot spoof the logged Host: header. */
++		for (i = 0; i < lim && p[i] != '\n'; i++)
++			;
++		if (i < lim) i++;
++		for (; i + sizeof(hdr) - 1 < lim; i++) {
++			if ((i == 0 || p[i - 1] == '\n')
++			 && strncasecmp((const char *)(p + i), hdr, sizeof(hdr) - 1) == 0) {
++				unsigned j = i + sizeof(hdr) - 1, h = 0;
++
++				while (j < lim && h + 1 < hostsz && p[j] != '\r' && p[j] != '\n'
++				 && p[j] >= 0x20 && p[j] < 0x7f)
++					host[h++] = p[j++];
++				host[h] = '\0';
++				break;
++			}
++		}
++	}
++}
++
++struct relay_stats {
++	unsigned long long up;		/* client -> upstream */
++	unsigned long long down;	/* upstream -> client */
++	const char *why;
++	/* With -u, the first line of each direction: what the connection actually
++	 * was, not just how many bytes it moved. Forwarding is byte-exact either
++	 * way; this only reads what already passed through. */
++	char req[200];
++	char host[96];
++	char status[120];
++};
++
++/* Shuttle both directions with non-blocking I/O until both sides close (or the
++ * idle timeout expires). Using per-direction buffers + POLLOUT prevents a slow
++ * reader from deadlocking the reverse direction or bypassing -t idle timeout. */
++static void relay(int cfd, int ufd, struct relay_stats *st)
++{
++	char c2u[32768], u2c[32768];
++	size_t c2u_off = 0, c2u_len = 0, u2c_off = 0, u2c_len = 0;
++	smallint c_rd = 1, u_rd = 1, c_shut = 0, u_shut = 0;
++	unsigned long long idle_ms = (unsigned long long)opt_idle * 1000;
++	unsigned long long deadline = idle_ms ? monotonic_ms() + idle_ms : 0;
++
++	st->up = st->down = 0;
++	st->why = "eof";
++	ndelay_on(cfd);
++	ndelay_on(ufd);
++
++	while (c_rd || u_rd || c2u_len || u2c_len) {
++		struct pollfd pfd[2];
++		int rc;
++
++		pfd[0].fd = cfd;
++		pfd[0].events = (short)((c_rd && c2u_len == 0 ? POLLIN : 0)
++			| (u2c_len > 0 ? POLLOUT : 0));
++		pfd[0].revents = 0;
++		pfd[1].fd = ufd;
++		pfd[1].events = (short)((u_rd && u2c_len == 0 ? POLLIN : 0)
++			| (c2u_len > 0 ? POLLOUT : 0));
++		pfd[1].revents = 0;
++
++		if (!pfd[0].events && !pfd[1].events)
++			break;
++		{
++			unsigned long long now = monotonic_ms();
++			int wait_ms = -1;
++
++			if (deadline) {
++				if (now >= deadline) {
++					st->why = "idle";
++					return;
++				}
++				wait_ms = (int)(deadline - now);
++			}
++			rc = safe_poll(pfd, 2, wait_ms);
++		}
++		if (rc < 0) {
++			if (errno == EINTR)
++				continue;
++			st->why = "poll-error";
++			return;
++		}
++		if (rc == 0) {
++			st->why = "idle";
++			return;
++		}
++
++		/* Drain pending writes first */
++		if (c2u_len > 0 && (pfd[1].revents & (POLLOUT | POLLERR | POLLHUP))) {
++			ssize_t w = write(ufd, c2u + c2u_off, c2u_len);
++			if (w > 0) {
++				c2u_off += (size_t)w;
++				c2u_len -= (size_t)w;
++				st->up += (unsigned long long)w;
++				if (c2u_len == 0) {
++					c2u_off = 0;
++					if (!c_rd && !u_shut) { shutdown(ufd, SHUT_WR); u_shut = 1; }
++				}
++				if (deadline) deadline = monotonic_ms() + idle_ms;
++			} else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
++				st->why = "upstream-write";
++				return;
++			}
++		}
++		if (u2c_len > 0 && (pfd[0].revents & (POLLOUT | POLLERR | POLLHUP))) {
++			ssize_t w = write(cfd, u2c + u2c_off, u2c_len);
++			if (w > 0) {
++				u2c_off += (size_t)w;
++				u2c_len -= (size_t)w;
++				st->down += (unsigned long long)w;
++				if (u2c_len == 0) {
++					u2c_off = 0;
++					if (!u_rd && !c_shut) { shutdown(cfd, SHUT_WR); c_shut = 1; }
++				}
++				if (deadline) deadline = monotonic_ms() + idle_ms;
++			} else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
++				st->why = "client-write";
++				return;
++			}
++		}
++
++		/* Read new chunks when their outbound buffer is empty */
++		if (c_rd && c2u_len == 0 && (pfd[0].revents & (POLLIN | POLLHUP | POLLERR))) {
++			ssize_t n = read(cfd, c2u, sizeof(c2u));
++			if (n > 0) {
++				c2u_off = 0;
++				c2u_len = (size_t)n;
++				if (opt_applog && !st->req[0])
++					capture_start_line(st->req, sizeof(st->req), st->host,
++						sizeof(st->host), (unsigned char *)c2u, (unsigned)n);
++				/* Optimistic immediate write */
++				{
++					ssize_t w = write(ufd, c2u, c2u_len);
++					if (w > 0) {
++						c2u_off += (size_t)w;
++						c2u_len -= (size_t)w;
++						st->up += (unsigned long long)w;
++						if (c2u_len == 0) c2u_off = 0;
++					} else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
++						st->why = "upstream-write";
++						return;
++					}
++				}
++				if (deadline) deadline = monotonic_ms() + idle_ms;
++			} else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
++				c_rd = 0;
++				if (c2u_len == 0 && !u_shut) { shutdown(ufd, SHUT_WR); u_shut = 1; }
++			}
++		}
++		if (u_rd && u2c_len == 0 && (pfd[1].revents & (POLLIN | POLLHUP | POLLERR))) {
++			ssize_t n = read(ufd, u2c, sizeof(u2c));
++			if (n > 0) {
++				u2c_off = 0;
++				u2c_len = (size_t)n;
++				if (opt_applog && !st->status[0])
++					capture_start_line(st->status, sizeof(st->status), NULL, 0,
++						(unsigned char *)u2c, (unsigned)n);
++				{
++					ssize_t w = write(cfd, u2c, u2c_len);
++					if (w > 0) {
++						u2c_off += (size_t)w;
++						u2c_len -= (size_t)w;
++						st->down += (unsigned long long)w;
++						if (u2c_len == 0) u2c_off = 0;
++					} else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
++						st->why = "client-write";
++						return;
++					}
++				}
++				if (deadline) deadline = monotonic_ms() + idle_ms;
++			} else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
++				u_rd = 0;
++				if (u2c_len == 0 && !c_shut) { shutdown(cfd, SHUT_WR); c_shut = 1; }
++			}
++		}
++	}
++}
++
++static void serve_one(int cfd, const char *client_name, const char *up_host,
++		unsigned up_port, const char *up_name)
++{
++	struct relay_stats st;
++	int uerr = 0, ufd;
++
++	memset(&st, 0, sizeof(st));	/* req/host/status are checked before use */
++	unsigned long long t0 = monotonic_ms();
++	char *up = xasprintf("%s:%u", up_host, up_port);
++
++	ufd = connect_upstream(up_host, up_port, opt_idle ? (int)opt_idle * 1000 : 10000, &uerr);
++	if (ufd < 0) {
++		log_event("error");
++		nlog_addr(&lg, "src", client_name, 0);
++		nlog_str(&lg, "dst", up);
++		nlog_str(&lg, "reason", "upstream-connect");
++		nlog_num(&lg, "errno", uerr);
++		nlog_str(&lg, "error", strerror(uerr));
++		log_flush();
++		close(cfd);
++		free(up);
++		return;
++	}
++	log_event("connect");
++	nlog_str(&lg, "src", client_name);
++	nlog_str(&lg, "dst", up);
++	nlog_num(&lg, "ms", (long long)(monotonic_ms() - t0));
++	log_flush();
++
++	relay(cfd, ufd, &st);
++
++	log_event("close");
++	nlog_str(&lg, "src", client_name);
++	nlog_str(&lg, "dst", up);
++	nlog_num(&lg, "bytes_in", (long long)st.up);
++	nlog_num(&lg, "bytes_out", (long long)st.down);
++	nlog_num(&lg, "ms", (long long)(monotonic_ms() - t0));
++	nlog_str(&lg, "reason", st.why);
++	if (st.req[0])
++		nlog_str(&lg, "req", st.req);
++	if (st.host[0])
++		nlog_str(&lg, "host", st.host);
++	if (st.status[0])
++		nlog_str(&lg, "status", st.status);
++	log_flush();
++
++	close(ufd);
++	close(cfd);
++	free(up);
++	(void)up_name;
++}
++
++/* Reap finished children without blocking, and keep an accurate count so -m
++ * means something. */
++static void reap_children(smallint block)
++{
++	for (;;) {
++		pid_t p = waitpid(-1, NULL, block ? 0 : WNOHANG);
++
++		if (p > 0) {
++			if (live_children)
++				live_children--;
++			if (!block)
++				continue;
++			return;
++		}
++		return;
++	}
++}
++
++
++/* ------------------------------------------------------------------- UDP
++ * Datagram forwarding needs a session table rather than a fork: the reply to a
++ * client's datagram has to go back to *that* client, and a connected upstream
++ * socket keeps the kernel from accepting replies meant for someone else. One
++ * socket per client, polled together, expired on the same idle timeout. */
++#define UDP_MAXSESS 256
++
++struct usess {
++	int fd;				/* connected upstream socket, -1 = free */
++	struct sockaddr_storage peer;
++	socklen_t peerlen;
++	char name[64];			/* client as "addr:port", for the log */
++	unsigned long long bytes_in, bytes_out;
++	unsigned long long last_ms;
++	unsigned long long opened_ms;
++};
++
++static struct usess usessions[UDP_MAXSESS];
++
++static void udp_close_session(struct usess *u, const char *why)
++{
++	if (u->fd < 0)
++		return;
++	close(u->fd);
++	log_event("udp_close");
++	nlog_str(&lg, "client", u->name);
++	nlog_str(&lg, "dst", opt_udp_dst);
++	nlog_num(&lg, "bytes_in", (long long)u->bytes_in);
++	nlog_num(&lg, "bytes_out", (long long)u->bytes_out);
++	nlog_num(&lg, "ms", (long long)(monotonic_ms() - u->opened_ms));
++	nlog_str(&lg, "reason", why);
++	log_flush();
++	u->fd = -1;
++}
++
++static struct usess *udp_find(struct sockaddr_storage *peer, socklen_t plen)
++{
++	unsigned i;
++	struct usess *free_slot = NULL;
++
++	for (i = 0; i < UDP_MAXSESS; i++) {
++		struct usess *u = &usessions[i];
++
++		if (u->fd < 0) {
++			if (!free_slot)
++				free_slot = u;
++			continue;
++		}
++		if (u->peerlen == plen && memcmp(&u->peer, peer, plen) == 0)
++			return u;
++	}
++	if (!free_slot) {
++		/* table full: drop the least recently used session */
++		unsigned long long oldest = ~0ULL;
++		struct usess *victim = &usessions[0];
++
++		for (i = 0; i < UDP_MAXSESS; i++) {
++			if (usessions[i].last_ms < oldest) {
++				oldest = usessions[i].last_ms;
++				victim = &usessions[i];
++			}
++		}
++		udp_close_session(victim, "evicted");
++		free_slot = victim;
++	}
++	return free_slot;
++}
++
++static void udp_serve(const char *up_host, unsigned up_port, const char *up_name)
++{
++	len_and_sockaddr *uls = xhost2sockaddr(up_host, up_port);
++	unsigned i;
++
++	/* Every slot must start closed. A zeroed table says fd 0, which is stdin:
++	 * all 256 slots then look live, expire immediately, and the log fills with
++	 * a "udp_close" per slot before the first datagram arrives. */
++	for (i = 0; i < UDP_MAXSESS; i++)
++		usessions[i].fd = -1;
++
++	for (;;) {
++		struct pollfd pfd[1 + UDP_MAXSESS];
++		struct usess *slot[1 + UDP_MAXSESS];
++		unsigned nfds = 1;
++
++		i = 0;
++		unsigned long long now = monotonic_ms();
++		int rc;
++
++		pfd[0].fd = udp_fd;
++		pfd[0].events = POLLIN;
++		pfd[0].revents = 0;
++		slot[0] = NULL;
++		for (i = 0; i < UDP_MAXSESS; i++) {
++			if (usessions[i].fd < 0)
++				continue;
++			if (opt_idle && now - usessions[i].last_ms > (unsigned long long)opt_idle * 1000) {
++				udp_close_session(&usessions[i], "idle");
++				continue;
++			}
++			pfd[nfds].fd = usessions[i].fd;
++			pfd[nfds].events = POLLIN;
++			pfd[nfds].revents = 0;
++			slot[nfds] = &usessions[i];
++			nfds++;
++		}
++		rc = safe_poll(pfd, nfds, 1000);
++		if (rc < 0) {
++			if (errno == EINTR)
++				continue;
++			bb_perror_msg_and_die("poll");
++		}
++		if (rc == 0)
++			continue;
++
++		for (i = 1; i < nfds; i++) {
++			char buf[65536];
++			ssize_t n;
++
++			if (!(pfd[i].revents & (POLLIN | POLLERR | POLLHUP)))
++				continue;
++			n = recv(pfd[i].fd, buf, sizeof(buf), 0);
++			if (n <= 0)
++				continue;
++			if (sendto(udp_fd, buf, n, 0, (struct sockaddr *)&slot[i]->peer,
++					slot[i]->peerlen) == n) {
++				slot[i]->bytes_out += (unsigned long long)n;
++				slot[i]->last_ms = monotonic_ms();
++			}
++		}
++		if (pfd[0].revents & POLLIN) {
++			char buf[65536];
++			struct sockaddr_storage peer;
++			socklen_t plen = sizeof(peer);
++			ssize_t n = recvfrom(udp_fd, buf, sizeof(buf), 0,
++					(struct sockaddr *)&peer, &plen);
++
++			if (n > 0) {
++				struct usess *u = udp_find(&peer, plen);
++
++				if (u && u->fd < 0) {
++					u->fd = socket(uls->u.sa.sa_family, SOCK_DGRAM, 0);
++					if (u->fd < 0)
++						continue;
++					if (connect(u->fd, &uls->u.sa, uls->len) != 0) {
++						close(u->fd);
++						u->fd = -1;
++						continue;
++					}
++					u->peer = peer;
++					u->peerlen = plen;
++					{
++						char *nm = xmalloc_sockaddr2dotted((struct sockaddr *)&peer);
++
++						snprintf(u->name, sizeof(u->name), "%s", nm);
++						free(nm);
++					}
++					u->bytes_in = u->bytes_out = 0;
++					u->opened_ms = monotonic_ms();
++					log_event("udp_open");
++					nlog_str(&lg, "client", u->name);
++					nlog_str(&lg, "dst", up_name);
++					log_flush();
++				}
++				if (u && send(u->fd, buf, n, 0) == n) {
++					u->bytes_in += (unsigned long long)n;
++					u->last_ms = monotonic_ms();
++					if (opt_verbose) {
++						log_event("udp");
++						nlog_str(&lg, "client", u->name);
++						nlog_num(&lg, "len", (long long)n);
++						log_flush();
++					}
++				}
++			}
++		}
++	}
++}
++
++#ifdef _WIN32
++struct proxy_thr_arg {
++	int cfd;
++	char *client;
++	const char *uhost;
++	int uport;
++	const char *target;
++};
++static int proxy_thr_fn(void *p)
++{
++	struct proxy_thr_arg *a = (struct proxy_thr_arg *)p;
++	serve_one(a->cfd, a->client, a->uhost, a->uport, a->target);
++	free(a->client);
++	free(a);
++	if (live_children > 0)
++		live_children--;
++	return 0;
++}
++#endif
++
++int proxy_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int proxy_main(int argc, char **argv)
++{
++	int opt, lfd;
++	char *lhost, *uhost;
++	unsigned lport, uport;
++	const char *cname = "proxy";
++
++	signal(SIGPIPE, SIG_IGN);
++	{
++		/* '+' marks a numeric argument: without it getopt32 stores a string
++		 * pointer into the int, so -t would become a random timeout */
++		int i_idle = 300, i_max = 64;
++
++		opt = getopt32(argv, "sqJSuUvt:+m:+L:", &i_idle, &i_max, &opt_logfile);
++		opt_idle = i_idle < 0 ? 0 : (unsigned)i_idle;
++		opt_max = i_max > 0 ? (unsigned)i_max : 1;
++	}
++	if (opt & 0x1) opt_serial = 1;
++	if (opt & 0x2) opt_quiet = 1;
++	if (opt & 0x4) opt_json = 1;
++	if (opt & 0x8) opt_syslog = 1;
++	if (opt & 0x10) opt_applog = 1;
++	if (opt & 0x20) opt_udp = 1;
++	if (opt & 0x40) opt_verbose = 1;
++	argc -= optind;
++	argv += optind;
++	if (argc != 2)
++		bb_show_usage();
++
++	parse_listen(argv[0], &lhost, &lport);
++	split_host_port(argv[1], &uhost, &uport, 1);
++
++	nlog_init(&lg, opt_logfile, opt_json, opt_syslog, cname, STDERR_FILENO);
++
++	if (opt_udp) {
++		/* UDP binds a datagram socket; there is no listen() and no accept() */
++		len_and_sockaddr *ls = xhost2sockaddr(lhost ? lhost : "0.0.0.0", lport);
++
++		udp_fd = xsocket(ls->u.sa.sa_family, SOCK_DGRAM, 0);
++		setsockopt_reuseaddr(udp_fd);
++		xbind(udp_fd, &ls->u.sa, ls->len);
++		opt_udp_dst = argv[1];
++		{
++			struct sockaddr_storage ss;
++			socklen_t sl = sizeof(ss);
++			char *bound;
++
++			getsockname(udp_fd, (struct sockaddr *)&ss, &sl);
++			bound = xmalloc_sockaddr2dotted_noport((struct sockaddr *)&ss);
++			log_event("listen");
++			nlog_str(&lg, "proto", "udp");
++			nlog_str(&lg, "addr", bound);
++			nlog_num(&lg, "port", (long long)ntohs(get_nport((struct sockaddr *)&ss)));
++			nlog_str(&lg, "forward", argv[1]);
++			log_flush();
++			if (!lport) {
++				printf("%u\n", (unsigned)ntohs(get_nport((struct sockaddr *)&ss)));
++				fflush(stdout);
++			}
++			free(bound);
++		}
++		udp_serve(uhost, uport, argv[1]);
++		return EXIT_SUCCESS;
++	}
++
++	lfd = create_and_bind_stream_or_die(lhost, lport);
++	xlisten(lfd, PROXY_MAXPEND);
++	/* report the port actually bound, which matters for "LISTEN 0" */
++	{
++		struct sockaddr_storage ss;
++		socklen_t sl = sizeof(ss);
++		char *bound;
++
++		getsockname(lfd, (struct sockaddr *)&ss, &sl);
++		bound = xmalloc_sockaddr2dotted_noport((struct sockaddr *)&ss);
++		log_event("listen");
++		nlog_str(&lg, "addr", bound);
++		nlog_num(&lg, "port", lport && lport != 0 ? lport
++			: ntohs(get_nport((struct sockaddr *)&ss)));
++		nlog_str(&lg, "forward", argv[1]);
++		log_flush();
++		if (!lport) {
++			/* the caller asked for any port: print it on stdout so a script
++			 * can pick it up even with logging going elsewhere */
++			printf("%u\n", (unsigned)ntohs(get_nport((struct sockaddr *)&ss)));
++			fflush(stdout);
++		}
++		free(bound);
++	}
++
++	for (;;) {
++		struct sockaddr_storage ss;
++		socklen_t sl = sizeof(ss);
++		char *client;
++		int cfd;
++
++		reap_children(0);
++		if (!opt_serial && live_children >= opt_max) {
++			/* at the cap: wait for one to finish rather than refuse */
++			reap_children(1);
++		}
++		sl = sizeof(ss);
++		cfd = accept(lfd, (struct sockaddr *)&ss, &sl);
++		if (cfd < 0) {
++			if (errno == EINTR || errno == ECONNABORTED)
++				continue;
++			bb_perror_msg("accept");
++			sleep1();
++			continue;
++		}
++		client = xmalloc_sockaddr2dotted((struct sockaddr *)&ss);
++
++		log_event("accept");
++		nlog_str(&lg, "src", client);
++		nlog_num(&lg, "in_flight", (long long)live_children);
++		log_flush();
++
++		if (opt_serial) {
++			serve_one(cfd, client, uhost, uport, argv[1]);
++			free(client);
++			continue;
++		}
++		{
++#ifdef _WIN32
++			struct proxy_thr_arg *ta = xmalloc(sizeof(*ta));
++			void *thr;
++			ta->cfd = cfd;
++			ta->client = client;
++			ta->uhost = uhost;
++			ta->uport = uport;
++			ta->target = argv[1];
++			live_children++;
++			thr = bb_win32_thread_start(proxy_thr_fn, ta);
++			if (!thr) {
++				if (live_children > 0) live_children--;
++				close(cfd);
++				free(client);
++				free(ta);
++			} else {
++				bb_win32_thread_detach(thr);
++			}
++#else
++			pid_t p = fork();
++
++			if (p == 0) {
++				/* child: the listener is the parent's business */
++				close(lfd);
++				serve_one(cfd, client, uhost, uport, argv[1]);
++				free(client);
++				_exit(EXIT_SUCCESS);
++			}
++			if (p < 0) {
++				bb_perror_msg("fork");
++				close(cfd);
++			} else {
++				live_children++;
++			}
++			close(cfd);
++			free(client);
++#endif
++		}
++	}
++}
+diff --git a/networking/sniff.c b/networking/sniff.c
+new file mode 100644
+index 0000000..61cd426
+--- /dev/null
++++ b/networking/sniff.c
+@@ -0,0 +1,964 @@
++/* vi: set sw=4 ts=4:
++ *
++ * sniff - capture packets, decode them to one log line each, write pcap files.
++ *
++ * Licensed under GPLv2 or later, see file LICENSE in this source tree.
++ */
++//config:config SNIFF
++//config:	bool "sniff (packet capture, pcap writer, per-packet logging)"
++//config:	default y
++//config:	help
++//config:	Capture frames from an interface and print one decoded line per
++//config:	packet (timestamp, addresses, ports, protocol, TCP flags, length),
++//config:	optionally writing a standard pcap file (-w) for Wireshark, or
++//config:	reading one back (-r) with no privileges.
++//config:
++//config:	Uses /dev/bpf* on Darwin and AF_PACKET on Linux; capturing needs
++//config:	root (or read access to /dev/bpf*). Filters (-H host, -p port,
++//config:	-P proto) are applied in userland after capture, so they do not
++//config:	reduce the amount of data the kernel copies.
++//config:
++//config:	Logging is shared with `proxy`: -J JSON lines, -L file, -S syslog,
++//config:	-q quiet.
++
++//applet:IF_SNIFF(APPLET(sniff, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_SNIFF) += sniff.o
++
++//usage:#define sniff_trivial_usage
++//usage:       "[-i IFACE] [-w FILE] [-r FILE] [-c N] [-t SEC] [-s LEN]"
++//usage:       "\n	[-H HOST] [-p PORT] [-P tcp|udp|icmp|arp] [-x] [-J] [-S] [-L FILE] [-q]"
++//usage:#define sniff_full_usage "\n\n"
++//usage:       "Capture packets, log them decoded, write or read pcap"
++//usage:     "\n	-i IFACE	Interface to capture on (capture mode)"
++//usage:     "\n	-w FILE	Write packets to FILE as pcap"
++//usage:     "\n	-r FILE	Read packets from FILE instead of capturing"
++//usage:     "\n	-c N	Stop after N matching packets"
++//usage:     "\n	-t SEC	Stop after SEC seconds"
++//usage:     "\n	-s LEN	Snaplen (default 262144 when capturing)"
++//usage:     "\n	-H HOST	Only packets whose source or destination is HOST"
++//usage:     "\n	-p PORT	Only packets with PORT as source or destination"
++//usage:     "\n	-P PROTO	Only tcp, udp or icmp"
++//usage:     "\n	-m PATTERN	Only packets whose payload contains PATTERN"
++//usage:     "\n	-I	Case-insensitive -m"
++//usage:     "\n	-x	Hex dump the payload"
++//usage:     "\n	-A	Print the payload as escaped ASCII"
++//usage:     "\n"
++//usage:     "\nDNS question names and HTTP start lines with their Host header are"
++//usage:     "\ndecoded and logged whenever a packet carries them."
++//usage:     "\n	-J	Log as JSON lines"
++//usage:     "\n	-L FILE	Append events to FILE instead of stdout"
++//usage:     "\n	-S	Log through syslog"
++//usage:     "\n	-q	No per-packet lines (still writes -w)"
++
++#include "libbb.h"
++#include "netlog.h"
++
++#include <net/if.h>
++#include <netinet/in.h>
++#include <arpa/inet.h>
++#include <sys/ioctl.h>
++
++#ifdef __APPLE__
++# include <net/bpf.h>
++#else
++# include <linux/if_packet.h>
++# include <net/ethernet.h>
++#endif
++
++#ifndef DLT_NULL
++# define DLT_NULL 0
++#endif
++#ifndef DLT_EN10MB
++# define DLT_EN10MB 1
++#endif
++#ifndef DLT_RAW
++# define DLT_RAW 12
++#endif
++
++#define PCAP_MAGIC        0xa1b2c3d4
++#define PCAP_MAGIC_NSEC   0xa1b23c4d
++#define PCAP_VERSION_MAJ 2
++#define PCAP_VERSION_MIN 4
++
++struct pinfo {
++	const char *l3;		/* ipv4, ipv6, arp, other */
++	const char *proto;	/* tcp, udp, icmp, gre, <number>, none */
++	char src[64];
++	char dst[64];
++	unsigned sport, dport;
++	smallint has_ports;
++	char flags[24];
++	unsigned l3len;		/* IP payload length */
++	unsigned payload;	/* L4 payload length */
++	unsigned payload_cap;	/* how many of those bytes we actually captured */
++	unsigned char *payload_p;
++	const char *app_kind;	/* "dns", "http" or NULL */
++	char app[160];		/* qname, or the request/status line */
++	char apphost[96];	/* Host header, when it is there */
++};
++
++static struct nlog lg;
++static smallint opt_json, opt_syslog, opt_quiet, opt_hex, opt_ascii, opt_ignorecase;
++static const char *opt_match;
++static const char *opt_logfile;
++static unsigned opt_count, opt_secs, opt_snaplen = 262144;
++static const char *opt_host, *opt_iface, *opt_write, *opt_read;
++static unsigned opt_port;
++static char opt_proto[8];	/* "tcp" etc; empty means no filter */
++static int out_fd = -1;			/* pcap writer */
++static unsigned long long stat_pkts, stat_bytes, stat_written, stat_matched;
++
++/* ------------------------------------------------------------- pcap files */
++static void pcap_put32(unsigned char *p, uint32_t v)
++{
++	p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24;
++}
++
++static void pcap_header(int fd, unsigned snaplen, int dlt)
++{
++	unsigned char h[24];
++
++	pcap_put32(h + 0, PCAP_MAGIC);
++	h[4] = PCAP_VERSION_MAJ; h[5] = 0;
++	h[6] = PCAP_VERSION_MIN; h[7] = 0;
++	pcap_put32(h + 8, 0);		/* thiszone */
++	pcap_put32(h + 12, 0);		/* sigfigs */
++	pcap_put32(h + 16, snaplen);
++	pcap_put32(h + 20, dlt);
++	full_write(fd, h, sizeof(h));
++}
++
++static void pcap_record(int fd, const struct timeval *tv,
++		const unsigned char *data, unsigned caplen, unsigned origlen)
++{
++	unsigned char h[16];
++
++	pcap_put32(h + 0, (uint32_t)tv->tv_sec);
++	pcap_put32(h + 4, (uint32_t)tv->tv_usec);
++	pcap_put32(h + 8, caplen);
++	pcap_put32(h + 12, origlen);
++	full_write(fd, h, sizeof(h));
++	full_write(fd, data, caplen);
++}
++
++/* ----------------------------------------------------------------- decoders */
++static void fmt_addr(char *out, unsigned outsz, const char *what, unsigned port,
++		smallint has_port)
++{
++	if (has_port) {
++		if (strchr(what, ':'))
++			snprintf(out, outsz, "[%s]:%u", what, port);
++		else
++			snprintf(out, outsz, "%s:%u", what, port);
++	} else {
++		snprintf(out, outsz, "%s", what);
++	}
++}
++
++static void decode_l4(struct pinfo *pi, const unsigned char *p, unsigned len,
++		unsigned char proto)
++{
++	switch (proto) {
++	case 6:		/* TCP */
++		pi->proto = "tcp";
++		if (len < 20)
++			break;
++		pi->sport = (p[0] << 8) | p[1];
++		pi->dport = (p[2] << 8) | p[3];
++		pi->has_ports = 1;
++		{
++			unsigned off = (p[12] >> 4) * 4;
++			unsigned char f = p[13];
++			char *f2 = pi->flags;
++
++			if (f & 0x01) *f2++ = 'F';
++			if (f & 0x02) *f2++ = 'S';
++			if (f & 0x04) *f2++ = 'R';
++			if (f & 0x08) *f2++ = 'P';
++			if (f & 0x10) *f2++ = '.';
++			if (f & 0x20) *f2++ = 'U';
++			*f2 = '\0';
++			if (off >= 20 && off <= len) {
++				pi->payload = pi->l3len >= off ? pi->l3len - off : 0;
++				pi->payload_p = (unsigned char *)p + off;
++				pi->payload_cap = len - off;
++				if (pi->payload_cap > pi->payload)
++					pi->payload_cap = pi->payload;
++			} else {
++				pi->payload = 0;
++				pi->payload_p = NULL;
++				pi->payload_cap = 0;
++			}
++		}
++		break;
++	case 17:	/* UDP */
++		pi->proto = "udp";
++		if (len < 8)
++			break;
++		pi->sport = (p[0] << 8) | p[1];
++		pi->dport = (p[2] << 8) | p[3];
++		pi->has_ports = 1;
++		pi->payload = pi->l3len > 8 ? pi->l3len - 8 : 0;
++		pi->payload_p = (unsigned char *)p + 8;
++		pi->payload_cap = len - 8;
++		if (pi->payload_cap > pi->payload)
++			pi->payload_cap = pi->payload;
++		break;
++	case 1:		/* ICMP */
++		pi->proto = "icmp";
++		if (len >= 2)
++			snprintf(pi->flags, sizeof(pi->flags), "%u/%u", p[0], p[1]);
++		pi->payload = len > 8 ? len - 8 : 0;
++		break;
++	case 58:	/* ICMPv6 */
++		pi->proto = "icmp6";
++		if (len >= 2)
++			snprintf(pi->flags, sizeof(pi->flags), "%u/%u", p[0], p[1]);
++		break;
++	case 47:
++		pi->proto = "gre";
++		break;
++	case 2:
++		pi->proto = "igmp";
++		break;
++	default:
++		{
++			static char namebuf[16];
++
++			snprintf(namebuf, sizeof(namebuf), "ip-%u", proto);
++			pi->proto = namebuf;
++		}
++		break;
++	}
++}
++
++static void decode_packet(struct pinfo *pi, const unsigned char *p, unsigned caplen, int dlt)
++{
++	memset(pi, 0, sizeof(*pi));
++	pi->l3 = "other";
++	pi->proto = "none";
++
++	if (dlt == DLT_NULL) {
++		if (caplen < 4)
++			return;
++		/* the loopback header is a host-order address family; skip it and treat
++		 * what follows as bare IP (dlt -1 selects that path below) */
++		p += 4;
++		caplen -= 4;
++		dlt = -1;
++	}
++
++	if (dlt == DLT_EN10MB) {
++		unsigned type;
++
++		if (caplen < 14)
++			return;
++		type = (p[12] << 8) | p[13];
++		p += 14;
++		caplen -= 14;
++		{
++			unsigned vlan_depth = 0;
++			while ((type == 0x8100 || type == 0x88a8) && caplen >= 4 && vlan_depth++ < 8) {
++				type = (p[2] << 8) | p[3];
++				p += 4;
++				caplen -= 4;
++			}
++		}
++		if (type == 0x0806) {
++			pi->l3 = "arp";
++			pi->proto = "arp";
++			if (caplen >= 28) {
++				char a[INET_ADDRSTRLEN], b[INET_ADDRSTRLEN];
++
++				/* sender/target protocol addresses */
++				inet_ntop(AF_INET, p + 14, a, sizeof(a));
++				inet_ntop(AF_INET, p + 24, b, sizeof(b));
++				snprintf(pi->src, sizeof(pi->src), "%s", a);
++				snprintf(pi->dst, sizeof(pi->dst), "%s", b);
++				pi->flags[0] = '\0';
++				snprintf(pi->flags, sizeof(pi->flags), "%s",
++					((p[6] << 8) | p[7]) == 1 ? "request" : "reply");
++			}
++			return;
++		}
++		if (type != 0x0800 && type != 0x86dd) {
++			pi->l3 = "other";
++			pi->proto = "none";
++			snprintf(pi->flags, sizeof(pi->flags), "ethertype=0x%04x", type);
++			return;
++		}
++		if (type == 0x0800) {
++			unsigned ihl;
++
++			if (caplen < 20)
++				return;
++			ihl = (p[0] & 0xf) * 4;
++			if (ihl < 20 || ihl > caplen)
++				return;
++			pi->l3 = "ipv4";
++			{
++				char a[INET_ADDRSTRLEN], b[INET_ADDRSTRLEN];
++				unsigned tot = (p[2] << 8) | p[3];
++				unsigned char proto = p[9];
++				unsigned l4_cap;
++
++				if (tot < ihl)
++					return;
++				inet_ntop(AF_INET, p + 12, a, sizeof(a));
++				inet_ntop(AF_INET, p + 16, b, sizeof(b));
++				snprintf(pi->src, sizeof(pi->src), "%s", a);
++				snprintf(pi->dst, sizeof(pi->dst), "%s", b);
++				pi->l3len = tot - ihl;
++				l4_cap = caplen - ihl;
++				if (l4_cap > pi->l3len)
++					l4_cap = pi->l3len;
++				decode_l4(pi, p + ihl, l4_cap, proto);
++				if (pi->has_ports) {
++					char s2[80], d2[80];
++
++					fmt_addr(s2, sizeof(s2), pi->src, pi->sport, 1);
++					fmt_addr(d2, sizeof(d2), pi->dst, pi->dport, 1);
++					snprintf(pi->src, sizeof(pi->src), "%s", s2);
++					snprintf(pi->dst, sizeof(pi->dst), "%s", d2);
++				}
++			}
++			return;
++		}
++		/* IPv6: no extension-header walking, next header is taken at face value */
++		if (caplen < 40)
++			return;
++		pi->l3 = "ipv6";
++		{
++			char a[INET6_ADDRSTRLEN], b[INET6_ADDRSTRLEN];
++			unsigned plen = (p[4] << 8) | p[5];
++			unsigned char nh = p[6];
++			unsigned l4_cap;
++
++			inet_ntop(AF_INET6, p + 8, a, sizeof(a));
++			inet_ntop(AF_INET6, p + 24, b, sizeof(b));
++			snprintf(pi->src, sizeof(pi->src), "%s", a);
++			snprintf(pi->dst, sizeof(pi->dst), "%s", b);
++			pi->l3len = plen;
++			l4_cap = caplen - 40;
++			if (l4_cap > plen)
++				l4_cap = plen;
++			decode_l4(pi, p + 40, l4_cap, nh);
++			if (pi->has_ports) {
++				char s2[80], d2[80];
++
++				fmt_addr(s2, sizeof(s2), pi->src, pi->sport, 1);
++				fmt_addr(d2, sizeof(d2), pi->dst, pi->dport, 1);
++				snprintf(pi->src, sizeof(pi->src), "%s", s2);
++				snprintf(pi->dst, sizeof(pi->dst), "%s", d2);
++			}
++		}
++		return;
++	}
++
++	/* dlt < 0 or DLT_RAW: bare IP without a link header */
++	if (caplen < 1)
++		return;
++	{
++		unsigned ver = p[0] >> 4;
++
++		if (ver == 4) {
++			unsigned ihl = (p[0] & 0xf) * 4;
++			char a[INET_ADDRSTRLEN], b[INET_ADDRSTRLEN];
++
++			if (caplen < 20 || ihl < 20 || ihl > caplen)
++				return;
++			pi->l3 = "ipv4";
++			inet_ntop(AF_INET, p + 12, a, sizeof(a));
++			inet_ntop(AF_INET, p + 16, b, sizeof(b));
++			snprintf(pi->src, sizeof(pi->src), "%s", a);
++			snprintf(pi->dst, sizeof(pi->dst), "%s", b);
++			{
++				unsigned tot = (p[2] << 8) | p[3];
++				unsigned l4_cap;
++
++				if (tot < ihl)
++					return;
++				pi->l3len = tot - ihl;
++				l4_cap = caplen - ihl;
++				if (l4_cap > pi->l3len)
++					l4_cap = pi->l3len;
++				decode_l4(pi, p + ihl, l4_cap, p[9]);
++			}
++		} else if (ver == 6) {
++			char a[INET6_ADDRSTRLEN], b[INET6_ADDRSTRLEN];
++			unsigned l4_cap;
++
++			if (caplen < 40)
++				return;
++			pi->l3 = "ipv6";
++			inet_ntop(AF_INET6, p + 8, a, sizeof(a));
++			inet_ntop(AF_INET6, p + 24, b, sizeof(b));
++			snprintf(pi->src, sizeof(pi->src), "%s", a);
++			snprintf(pi->dst, sizeof(pi->dst), "%s", b);
++			pi->l3len = (p[4] << 8) | p[5];
++			l4_cap = caplen - 40;
++			if (l4_cap > pi->l3len)
++				l4_cap = pi->l3len;
++			decode_l4(pi, p + 40, l4_cap, p[6]);
++		} else {
++			return;
++		}
++		if (pi->has_ports) {
++			char s2[80], d2[80];
++
++			fmt_addr(s2, sizeof(s2), pi->src, pi->sport, 1);
++			fmt_addr(d2, sizeof(d2), pi->dst, pi->dport, 1);
++			snprintf(pi->src, sizeof(pi->src), "%s", s2);
++			snprintf(pi->dst, sizeof(pi->dst), "%s", d2);
++		}
++	}
++}
++
++/* ------------------------------------------------------------- application
++ * "Sniffing" as distinct from capturing: pull the readable thing out of the
++ * payload. Two cases cover almost every plaintext protocol anyone debugs on
++ * loopback: a DNS question name, and an HTTP start line plus its Host header.
++ * Nothing is reassembled, so a name or request split across segments is shown
++ * only when the segment carries it -- which is fine for a log, and honest. */
++static void decode_app(struct pinfo *pi)
++{
++	const unsigned char *p = pi->payload_p;
++	unsigned n = pi->payload_cap;
++
++	if (!p || n < 2)
++		return;
++
++	/* DNS over UDP/TCP/5353 (mDNS): QNAME after the 12-byte header */
++	if (!strcmp(pi->proto, "udp") && (pi->sport == 53 || pi->dport == 53
++			|| pi->sport == 5353 || pi->dport == 5353)
++	 && n > 13) {
++		unsigned i = 12, o = 0;
++
++		/* QR bit clear = a query; a response repeats the question too */
++		while (i < n && p[i] && o < sizeof(pi->app) - 2) {
++			unsigned l = p[i];
++
++			if (l & 0xc0)
++				break;		/* compression pointer: stop, keep what we have */
++			if (i + 1 + l > n)
++				break;
++			if (o)
++				pi->app[o++] = '.';
++			if (o + l >= sizeof(pi->app))
++				break;
++			{
++				unsigned k;
++				for (k = 0; k < l; k++) {
++					unsigned char c = p[i + 1 + k];
++					pi->app[o++] = (c >= 0x21 && c < 0x7f) ? (char)c : '?';
++				}
++			}
++			i += 1 + l;
++		}
++		if (o) {
++			pi->app[o] = '\0';
++			pi->app_kind = "dns";
++		}
++		return;
++	}
++
++	/* HTTP start line: method for a request, or "HTTP/" for a response */
++	{
++		static const char *const methods[] = {
++			"GET ", "POST ", "PUT ", "HEAD ", "DELETE ", "OPTIONS ",
++			"PATCH ", "TRACE ", "CONNECT ", "PRI ",
++		};
++		unsigned i, is_req = 0;
++
++		for (i = 0; i < ARRAY_SIZE(methods); i++) {
++			unsigned l = strlen(methods[i]);
++
++			if (n >= l && memcmp(p, methods[i], l) == 0) {
++				is_req = 1;
++				break;
++			}
++		}
++		if (!is_req && !(n >= 5 && memcmp(p, "HTTP/", 5) == 0))
++			return;
++		{
++			unsigned o = 0;
++
++			while (o + 1 < sizeof(pi->app) && o < n
++			 && p[o] != '\r' && p[o] != '\n'
++			 && p[o] >= 0x20 && p[o] < 0x7f
++			) {
++				pi->app[o] = p[o];
++				o++;
++			}
++			pi->app[o] = '\0';
++			if (o)
++				pi->app_kind = is_req ? "http" : "status";
++		}
++		/* Host: header, only after the request line's LF */
++		if (is_req) {
++			static const char host_hdr[] = "Host: ";
++			unsigned i2 = 0, lim = n < 512 ? n : 512;
++
++			while (i2 < lim && p[i2] != '\n')
++				i2++;
++			if (i2 < lim) i2++;
++			for (; i2 + sizeof(host_hdr) - 1 < lim; i2++) {
++				if ((i2 == 0 || p[i2 - 1] == '\n')
++				 && strncasecmp((const char *)(p + i2), host_hdr, sizeof(host_hdr) - 1) == 0) {
++					unsigned j = i2 + sizeof(host_hdr) - 1, o2 = 0;
++
++					while (j < lim && o2 + 1 < sizeof(pi->apphost)
++					 && p[j] != '\r' && p[j] != '\n'
++					 && p[j] >= 0x20 && p[j] < 0x7f
++					) {
++						pi->apphost[o2++] = p[j++];
++					}
++					pi->apphost[o2] = '\0';
++					break;
++				}
++			}
++		}
++	}
++}
++
++/* --------------------------------------------------------------- filtering */
++static smallint host_matches(const char *field, const char *want)
++{
++	const char *p;
++	unsigned wl = strlen(want);
++
++	/* field is "1.2.3.4:22" or "[::1]:22" or a bare address */
++	if (*field == '[') {
++		p = field + 1;
++		return strncmp(p, want, wl) == 0 && p[wl] == ']';
++	}
++	p = field;
++	if (strncmp(p, want, wl) == 0 && (p[wl] == '\0' || p[wl] == ':'))
++		return 1;
++	/* also compare ignoring the port suffix unconditionally */
++	{
++		char tmp[80];
++		unsigned n = 0;
++
++		while (field[n] && field[n] != ':' && n < sizeof(tmp) - 1) {
++			tmp[n] = field[n];
++			n++;
++		}
++		tmp[n] = '\0';
++		return strcmp(tmp, want) == 0;
++	}
++}
++
++static smallint packet_matches(const struct pinfo *pi)
++{
++	if (opt_host && !host_matches(pi->src, opt_host) && !host_matches(pi->dst, opt_host))
++		return 0;
++	if (opt_port) {
++		if (!pi->has_ports)
++			return 0;
++		if (pi->sport != opt_port && pi->dport != opt_port)
++			return 0;
++	}
++	if (opt_proto[0] && strcmp(pi->proto, opt_proto) != 0)
++		return 0;
++	if (opt_match) {
++		/* literal substring over whatever payload was captured */
++		unsigned ml = strlen(opt_match), i;
++		smallint hit = 0;
++
++		if (!pi->payload_p || pi->payload_cap < ml)
++			return 0;
++		for (i = 0; i + ml <= pi->payload_cap; i++) {
++			if (opt_ignorecase
++				? strncasecmp((const char *)pi->payload_p + i, opt_match, ml) == 0
++				: memcmp(pi->payload_p + i, opt_match, ml) == 0
++			) {
++				hit = 1;
++				break;
++			}
++		}
++		if (!hit)
++			return 0;
++	}
++	return 1;
++}
++
++/* ------------------------------------------------------------------ output */
++static void hexdump(struct nlog *n, const unsigned char *p, unsigned len)
++{
++	char hex[64 * 2 + 1];
++	unsigned i, o = 0, lim = len > 64 ? 64 : len;
++
++	for (i = 0; i < lim; i++)
++		o += sprintf(hex + o, "%02x", p[i]);
++	hex[o] = '\0';
++	nlog_str(n, "hex", hex);
++}
++
++static void emit_packet(const struct timeval *tv, const unsigned char *data,
++		unsigned caplen, unsigned origlen, int dlt)
++{
++	struct pinfo pi;
++	unsigned matched;
++
++	stat_pkts++;
++	stat_bytes += origlen;
++
++	decode_packet(&pi, data, caplen, dlt);
++	decode_app(&pi);
++	matched = packet_matches(&pi);
++	if (matched) {
++		stat_matched++;
++		if (out_fd >= 0) {
++			pcap_record(out_fd, tv, data, caplen, origlen);
++			stat_written++;
++		}
++	}
++	if (!matched || opt_quiet)
++		return;
++
++	nlog_begin_at(&lg, "packet", tv);
++	if (opt_iface)
++		nlog_str(&lg, "if", opt_iface);
++	nlog_num(&lg, "len", origlen);
++	nlog_num(&lg, "caplen", caplen);
++	nlog_str(&lg, "l3", pi.l3);
++	nlog_str(&lg, "proto", pi.proto);
++	if (pi.src[0])
++		nlog_str(&lg, "src", pi.src);
++	if (pi.dst[0])
++		nlog_str(&lg, "dst", pi.dst);
++	if (pi.flags[0])
++		nlog_str(&lg, "flags", pi.flags);
++	if (pi.has_ports || pi.payload)
++		nlog_num(&lg, "payload", pi.payload);
++	if (pi.app_kind)
++		nlog_str(&lg, pi.app_kind, pi.app);
++	if (pi.apphost[0])
++		nlog_str(&lg, "host", pi.apphost);
++	/* hex/ascii dump only the bytes actually captured (payload_cap), never the
++	 * length the IP header *claims* (pi.payload): the claim can exceed the
++	 * capture under snaplen truncation or a lying/short packet, and reading to
++	 * it walks off the end of the captured frame. */
++	if (opt_hex && pi.payload_p && pi.payload_cap)
++		hexdump(&lg, pi.payload_p, pi.payload_cap);
++	if (opt_ascii && pi.payload_p && pi.payload_cap)
++		nlog_printable(&lg, "ascii",
++			pi.payload_p, pi.payload_cap < 160 ? pi.payload_cap : 160);
++	nlog_end(&lg);
++}
++
++/* ---------------------------------------------------------------- capture */
++#ifdef __APPLE__
++static int capture_open(const char *iface, int *dlt, unsigned *bufsize)
++{
++	int i, fd = -1;
++	unsigned v;
++
++	for (i = 0; i < 256; i++) {
++		char dev[32];
++
++		sprintf(dev, "/dev/bpf%d", i);
++		fd = open(dev, O_RDWR);
++		if (fd >= 0)
++			break;
++		if (errno != EBUSY)
++			break;
++	}
++	if (fd < 0) {
++		bb_perror_msg("can't open /dev/bpf* (needs root, or chmod on the device)");
++		return -1;
++	}
++	/* the buffer size must be chosen before the interface is bound */
++	v = *bufsize;
++	ioctl(fd, BIOCSBLEN, &v);
++	{
++		struct ifreq ifr;
++
++		memset(&ifr, 0, sizeof(ifr));
++		strncpy(ifr.ifr_name, iface, sizeof(ifr.ifr_name) - 1);
++		if (ioctl(fd, BIOCSETIF, &ifr) < 0) {
++			bb_perror_msg("can't bind bpf to %s", iface);
++			close(fd);
++			return -1;
++		}
++	}
++	/* return each packet as soon as it arrives rather than when the buffer fills */
++	v = 1;
++	ioctl(fd, BIOCIMMEDIATE, &v);
++	{
++		struct timeval tv;
++
++		tv.tv_sec = 0;
++		tv.tv_usec = 250000;
++		ioctl(fd, BIOCSRTIMEOUT, &tv);
++	}
++	if (ioctl(fd, BIOCGDLT, dlt) < 0) {
++		close(fd);
++		bb_perror_msg("can't read the link type for %s", iface);
++		return -1;
++	}
++	ioctl(fd, BIOCGBLEN, bufsize);
++	return fd;
++}
++
++static smallint capture_loop(int fd, unsigned bufsize, int dlt)
++{
++	unsigned char *buf = xmalloc(bufsize);
++	unsigned long long t_end = opt_secs ? monotonic_ms() + opt_secs * 1000ULL : 0;
++
++	for (;;) {
++		ssize_t n = read(fd, buf, bufsize);
++
++		if (n <= 0) {
++			if (n < 0 && errno == EINTR)
++				continue;
++			if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
++				if (t_end && monotonic_ms() >= t_end)
++					break;
++				continue;
++			}
++			break;
++		}
++		{
++			unsigned char *p = buf;
++
++			while (p + sizeof(struct bpf_hdr) <= buf + n) {
++				struct bpf_hdr *bh = (struct bpf_hdr *)p;
++				size_t rem = (size_t)(buf + n - p);
++				size_t step;
++
++				if (bh->bh_hdrlen < sizeof(struct bpf_hdr)
++				 || bh->bh_hdrlen > rem
++				 || bh->bh_caplen > rem - bh->bh_hdrlen)
++					break;
++				emit_packet(&bh->bh_tstamp, p + bh->bh_hdrlen,
++						bh->bh_caplen, bh->bh_datalen, dlt);
++				if (opt_count && stat_matched >= opt_count)
++					goto done;
++				if (t_end && monotonic_ms() >= t_end)
++					goto done;
++				step = BPF_WORDALIGN((size_t)bh->bh_hdrlen + (size_t)bh->bh_caplen);
++				if (step == 0 || step > rem)
++					break;
++				p += step;
++			}
++		}
++	}
++ done:
++	free(buf);
++	return 0;
++}
++#else /* Linux */
++static int capture_open(const char *iface, int *dlt, unsigned *bufsize)
++{
++	struct sockaddr_ll sll;
++	int fd, ifindex;
++
++	ifindex = if_nametoindex(iface);
++	if (!ifindex)
++		bb_error_msg_and_die("no such interface: %s", iface);
++	fd = xsocket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
++#ifdef PACKET_IGNORE_OUTGOING
++	/* AF_PACKET on loopback delivers each packet twice, once as outgoing and once
++	 * as incoming, so a capture on lo shows every frame in duplicate. Asking the
++	 * kernel to drop the outgoing copy is what makes `-i lo` read like tcpdump.
++	 * (Linux 4.20+; older kernels just ignore the failed setsockopt.) */
++	{
++		int one = 1;
++
++		setsockopt(fd, SOL_PACKET, PACKET_IGNORE_OUTGOING, &one, sizeof(one));
++	}
++#endif
++	memset(&sll, 0, sizeof(sll));
++	sll.sll_family = AF_PACKET;
++	sll.sll_protocol = htons(ETH_P_ALL);
++	sll.sll_ifindex = ifindex;
++	if (bind(fd, (struct sockaddr *)&sll, sizeof(sll)) < 0)
++		bb_perror_msg_and_die("can't bind to %s (needs root)", iface);
++	*dlt = DLT_EN10MB;
++	*bufsize = 262144;
++	return fd;
++}
++
++static smallint capture_loop(int fd, unsigned bufsize, int dlt)
++{
++	unsigned char *buf = xmalloc(bufsize);
++	unsigned long long t_end = opt_secs ? monotonic_ms() + opt_secs * 1000ULL : 0;
++
++	for (;;) {
++		struct timeval tv;
++		ssize_t n;
++
++		if (t_end && monotonic_ms() >= t_end)
++			break;
++		n = recv(fd, buf, bufsize, 0);
++		if (n <= 0) {
++			if (errno == EINTR)
++				continue;
++			break;
++		}
++		gettimeofday(&tv, NULL);
++		emit_packet(&tv, buf, n, n, dlt);
++		if (opt_count && stat_matched >= opt_count)
++			break;
++	}
++	free(buf);
++	return 0;
++}
++#endif
++
++/* ----------------------------------------------------------------- reading */
++/* le == 1 means the file's fields are little-endian (the magic read that way),
++ * le == 0 means big-endian. Getting this backwards makes every record look
++ * absurd and the file silently decodes to nothing. */
++static uint32_t pcap_get32(const unsigned char *p, smallint le)
++{
++	if (le)
++		return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24);
++	return ((uint32_t)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
++}
++
++static void read_pcap(const char *path)
++{
++	int fd = xopen(path, O_RDONLY);
++	unsigned char h[24], rh[16];
++	smallint field_le;
++	int dlt;
++	uint32_t magic;
++
++	if (full_read(fd, h, sizeof(h)) != (ssize_t)sizeof(h))
++		bb_error_msg_and_die("%s: too short for a pcap header", path);
++	{
++		uint32_t le = h[0] | (h[1] << 8) | (h[2] << 16) | ((uint32_t)h[3] << 24);
++		uint32_t be = ((uint32_t)h[0] << 24) | (h[1] << 16) | (h[2] << 8) | h[3];
++
++		if (le == PCAP_MAGIC || le == PCAP_MAGIC_NSEC) {
++			magic = le;
++			field_le = 1;
++		} else if (be == PCAP_MAGIC || be == PCAP_MAGIC_NSEC) {
++			magic = be;
++			field_le = 0;
++		} else {
++			bb_error_msg_and_die("%s: not a pcap file (magic %08x)", path, le);
++		}
++	}
++	dlt = (int)pcap_get32(h + 20, field_le);
++	/* rewriting a capture keeps the input's link type, so the output header must
++	 * be written here and not only in the capture path -- otherwise the file
++	 * starts with a record and no reader will touch it */
++	if (out_fd >= 0)
++		pcap_header(out_fd, opt_snaplen, dlt);
++	for (;;) {
++		ssize_t n = full_read(fd, rh, sizeof(rh));
++		uint32_t sec, usec, caplen, origlen;
++		unsigned char *data;
++
++		if (n == 0)
++			break;
++		if (n != (ssize_t)sizeof(rh))
++			break;
++		sec = pcap_get32(rh + 0, field_le);
++		usec = pcap_get32(rh + 4, field_le);
++		caplen = pcap_get32(rh + 8, field_le);
++		origlen = pcap_get32(rh + 12, field_le);
++		if (caplen > 1 << 24)
++			break;
++		data = xmalloc(caplen ? caplen : 1);
++		if (caplen && full_read(fd, data, caplen) != (ssize_t)caplen) {
++			free(data);
++			break;
++		}
++		{
++			struct timeval tv;
++			uint32_t us = (magic == PCAP_MAGIC_NSEC) ? (usec / 1000) : usec;
++
++			if (us >= 1000000) us = 999999;
++			tv.tv_sec = sec;
++			tv.tv_usec = us;
++			emit_packet(&tv, data, caplen, origlen, dlt);
++		}
++		free(data);
++		if (opt_count && stat_matched >= opt_count)
++			break;
++	}
++	close(fd);
++}
++
++int sniff_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int sniff_main(int argc, char **argv)
++{
++	int opt, fd = -1, dlt = DLT_EN10MB;
++	unsigned bufsize;
++	/* getopt32 stores a *string pointer* for an option with ':' unless the
++	 * spec marks the argument numeric with '+'. Without the '+', -c/-t/-s/-p
++	 * write a pointer into an int and the filter silently becomes garbage. */
++	int i_count = 0, i_secs = 0, i_snap = 262144, i_port = 0;
++	char *s_iface = NULL, *s_write = NULL, *s_read = NULL;
++	char *s_host = NULL, *s_proto = NULL;
++
++	opt = getopt32(argv, "i:w:r:c:+t:+s:+H:p:+P:xASJm:IL:q",
++			&s_iface, &s_write, &s_read, &i_count, &i_secs,
++			&i_snap, &s_host, &i_port, &s_proto, &opt_match, &opt_logfile);
++	/* bits, in spec order: i1 w2 r4 c8 t10 s20 H40 p80 P100 x200 A400 S800 J1000 m2000 i4000 L8000 q10000 */
++	if (opt & 0x200) opt_hex = 1;
++	if (opt & 0x400) opt_ascii = 1;
++	if (opt & 0x800) opt_syslog = 1;
++	if (opt & 0x1000) opt_json = 1;
++	if (opt & 0x4000) opt_ignorecase = 1;
++	if (opt & 0x10000) opt_quiet = 1;
++	opt_iface = s_iface;
++	opt_write = s_write;
++	opt_read = s_read;
++	opt_host = s_host;
++	opt_count = i_count < 0 ? 0 : (unsigned)i_count;
++	opt_secs = i_secs < 0 ? 0 : (unsigned)i_secs;
++	opt_snaplen = i_snap > 0 ? (unsigned)i_snap : 262144;
++	if (opt_snaplen < 64) opt_snaplen = 64;
++	if (opt_snaplen > (16U << 20)) opt_snaplen = (16U << 20);
++	opt_port = (i_port > 0 && i_port <= 65535) ? (unsigned)i_port : 0;
++	if (s_proto)
++		snprintf(opt_proto, sizeof(opt_proto), "%s", s_proto);
++	bufsize = opt_snaplen;
++
++	nlog_init(&lg, opt_logfile, opt_json, opt_syslog, "sniff", STDOUT_FILENO);
++
++	if (opt_write) {
++		out_fd = open(opt_write, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
++		if (out_fd < 0)
++			bb_perror_msg_and_die("can't create %s", opt_write);
++	}
++
++	if (opt_read) {
++		read_pcap(opt_read);
++	} else {
++		if (!opt_iface)
++			bb_error_msg_and_die("need -i IFACE to capture (or -r FILE to read one back)");
++		fd = capture_open(opt_iface, &dlt, &bufsize);
++		if (fd < 0)
++			return EXIT_FAILURE;
++		/* the pcap header needs the link type, which only capture_open knows */
++		if (out_fd >= 0)
++			pcap_header(out_fd, opt_snaplen, dlt);
++		capture_loop(fd, bufsize, dlt);
++		close(fd);
++	}
++
++	if (out_fd >= 0)
++		close(out_fd);
++
++	{
++		nlog_begin(&lg, "summary");
++		nlog_num(&lg, "packets_seen", (long long)stat_pkts);
++		nlog_num(&lg, "bytes_seen", (long long)stat_bytes);
++		if (out_fd >= 0 || opt_write)
++			nlog_num(&lg, "packets_written", (long long)stat_written);
++		nlog_str(&lg, "filter_host", opt_host);
++		nlog_str(&lg, "filter_proto", opt_proto[0] ? opt_proto : NULL);
++		if (opt_port)
++			nlog_num(&lg, "filter_port", (long long)opt_port);
++		nlog_end(&lg);
++	}
++	return EXIT_SUCCESS;
++}

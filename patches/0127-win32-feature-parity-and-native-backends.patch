@@ -1,0 +1,2376 @@
+Win32 feature parity: native process/sysinfo/network backends, hush pipelines, run/job/fswatch/ninja
+
+- Upgrade Win32 POSIX shim (win32_compat.c, win32_compat.h, spawn.h, libbb.h):
+  - POSIX dup2 return value (newfd), fcntl(F_DUPFD/F_DUPFD_CLOEXEC, min_fd),
+    poll() deadline loop, WaitForMultipleObjects in waitpid(-1), /bin/sh &
+    built-in applet self-exec fallback in bb_win32_spawn_argv(), bb_dev_null
+    "NUL", SetPriorityClass/GetPriorityClass nice/getpriority/setpriority,
+    sigjmp_buf/sigsetjmp/siglongjmp shims, and net/if_arp.h, net/ethernet.h,
+    arpa/telnet.h headers.
+- Port core runners & shell to native Win32 spawn (no vfork/fork):
+  - coreutils/run.c (posix_spawn fast path, TEMP/TMP artifact root, self_exe),
+    coreutils/timeout.c, miscutils/bench.c, miscutils/check.c,
+    miscutils/just_applet.c (-c shell arg), miscutils/job.c (Win32 self_exe +
+    detached busybox run + pid liveness/stop), miscutils/fswatch.c (snapshot
+    watcher), and shell/hush.c (Win32 multi-stage pipelines & external spawn).
+- Add native Win32 system, process, and network backends:
+  - include/sysinfo_compat.h (GlobalMemoryStatusEx + GetTickCount64 +
+    SetEndOfFile posix_fallocate) for free, uptime, fallocate.
+  - libbb/procps.c (Toolhelp32 + K32GetProcessMemoryInfo + GetProcessTimes)
+    for ps, pgrep, pkill, pidof, pstree, top.
+  - procps/{free,mpstat,ports,procinfo,pstree,top,vmstat}.c and
+    networking/{ifconfig,interface,route,ping,httpd}.c + include/netlog.h
+    and archival/dpkg.c.
+- Raises windows-amd64 & windows-arm64 from 233 to 282 applets and enables
+  all 10/10 embedded C engines (including samurai/ninja) in one static .exe.
+
+diff --git a/win32/include/spawn.h b/win32/include/spawn.h
+--- a/win32/include/spawn.h
++++ b/win32/include/spawn.h
+@@ -1,15 +1,30 @@
+ #ifndef BB_WIN32_SPAWN_H
+ #define BB_WIN32_SPAWN_H
+ #include <sys/types.h>
++#include <stdint.h>
++#include <signal.h>
++#ifndef _SIGSET_T_DEFINED
++# define _SIGSET_T_DEFINED
++typedef uint64_t sigset_t;
++#endif
++#ifndef POSIX_SPAWN_RESETIDS
++# define POSIX_SPAWN_RESETIDS      0x01
++# define POSIX_SPAWN_SETPGROUP     0x02
++# define POSIX_SPAWN_SETSIGDEF     0x04
++# define POSIX_SPAWN_SETSIGMASK    0x08
++#endif
+ typedef struct {
+ 	int stdin_fd;
+ 	int stdout_fd;
+ 	int stderr_fd;
+ 	int close_fds[16];
+ 	int n_close;
++	int open_fds[8];
++	int n_open;
+ } posix_spawn_file_actions_t;
+ typedef struct {
+ 	short flags;
++	pid_t pgroup;
+ } posix_spawnattr_t;
+ int posix_spawn_file_actions_init(posix_spawn_file_actions_t *fa);
+ int posix_spawn_file_actions_destroy(posix_spawn_file_actions_t *fa);
+@@ -18,6 +33,10 @@
+ int posix_spawn_file_actions_addopen(posix_spawn_file_actions_t *fa, int fd, const char *path, int oflag, mode_t mode);
+ int posix_spawnattr_init(posix_spawnattr_t *attr);
+ int posix_spawnattr_destroy(posix_spawnattr_t *attr);
++int posix_spawnattr_setflags(posix_spawnattr_t *attr, short flags);
++int posix_spawnattr_setpgroup(posix_spawnattr_t *attr, pid_t pgroup);
++int posix_spawnattr_setsigdefault(posix_spawnattr_t *attr, const sigset_t *sigdefault);
++int posix_spawnattr_setsigmask(posix_spawnattr_t *attr, const sigset_t *sigmask);
+ int posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa,
+ 	const posix_spawnattr_t *attr, char *const argv[], char *const envp[]);
+ int posix_spawnp(pid_t *pid, const char *file, const posix_spawn_file_actions_t *fa,
+diff --git a/win32/include/win32_compat.h b/win32/include/win32_compat.h
+--- a/win32/include/win32_compat.h
++++ b/win32/include/win32_compat.h
+@@ -443,6 +443,9 @@
+ int bb_win32_pipe(int fds[2]);
+ #undef pipe
+ #define pipe(fds) bb_win32_pipe(fds)
++int bb_win32_dup2(int oldfd, int newfd);
++#undef dup2
++#define dup2(a, b) bb_win32_dup2((a), (b))
+ 
+ /* POSIX syscall & libc wrappers implemented in libbb/win32_compat.c */
+ int lstat(const char *path, struct stat *st);
+@@ -504,12 +507,18 @@
+ #undef vfork
+ #define vfork bb_win32_vfork
+ int daemon(int nochdir, int noclose);
++#include <setjmp.h>
++typedef jmp_buf sigjmp_buf;
++#define sigsetjmp(env, savemask) setjmp(env)
++#define siglongjmp(env, val)     longjmp(env, val)
++
+ int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact);
+ int sigprocmask(int how, const sigset_t *set, sigset_t *oldset);
+ int kill(pid_t pid, int sig);
+ int killpg(int pgrp, int sig);
+ unsigned int alarm(unsigned int seconds);
+ int pause(void);
++int nice(int inc);
+ 
+ long sysconf(int name);
+ int getpagesize(void);
+@@ -519,6 +528,7 @@
+ long gethostid(void);
+ int getlogin_r(char *buf, size_t bufsize);
+ ssize_t getdelim(char **lineptr, size_t *n, int delim, FILE *stream);
++ssize_t getline(char **lineptr, size_t *n, FILE *stream);
+ struct rusage;
+ pid_t wait4(pid_t pid, int *status, int options, struct rusage *rusage);
+ int grantpt(int fd);
+diff --git a/libbb/win32_compat.c b/libbb/win32_compat.c
+--- a/libbb/win32_compat.c
++++ b/libbb/win32_compat.c
+@@ -204,6 +204,12 @@
+ 	return _pipe(fds, 65536, _O_BINARY | _O_NOINHERIT);
+ }
+ 
++int bb_win32_dup2(int oldfd, int newfd)
++{
++	/* MSVCRT _dup2 returns 0 on success; POSIX dup2 returns newfd. */
++	return (_dup2(oldfd, newfd) == 0) ? newfd : -1;
++}
++
+ int lstat(const char *path, struct stat *st)
+ {
+ 	DWORD attr;
+@@ -390,8 +396,30 @@
+ 	switch (cmd) {
+ 	case F_DUPFD:
+ 	case F_DUPFD_CLOEXEC: {
+-		int nfd = _dup(fd);
++		int min_fd = va_arg(ap, int);
++		int tmp[64], nt = 0, nfd = -1;
+ 		va_end(ap);
++		if (min_fd < 0) min_fd = 0;
++		for (;;) {
++			nfd = _dup(fd);
++			if (nfd < 0 || nfd >= min_fd)
++				break;
++			if (nt < 64) {
++				tmp[nt++] = nfd;
++			} else {
++				_close(nfd);
++				nfd = -1;
++				errno = EMFILE;
++				break;
++			}
++		}
++		while (nt > 0)
++			_close(tmp[--nt]);
++		if (nfd >= 0 && cmd == F_DUPFD_CLOEXEC) {
++			HANDLE h = (HANDLE)_get_osfhandle(nfd);
++			if (h != INVALID_HANDLE_VALUE)
++				SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
++		}
+ 		return nfd;
+ 	}
+ 	case F_GETFD: {
+@@ -1079,8 +1107,49 @@
+ 	return 0;
+ }
+ int setrlimit(int resource, const struct rlimit *rlim) { (void)resource; (void)rlim; return 0; }
+-int getpriority(int which, int who) { (void)which; (void)who; return 0; }
+-int setpriority(int which, int who, int prio) { (void)which; (void)who; (void)prio; return 0; }
++int getpriority(int which, int who)
++{
++	HANDLE h = (who == 0) ? GetCurrentProcess() : OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, (DWORD)who);
++	DWORD pc;
++	(void)which;
++	if (!h) { errno = ESRCH; return -1; }
++	pc = GetPriorityClass(h);
++	if (who != 0) CloseHandle(h);
++	switch (pc) {
++	case IDLE_PRIORITY_CLASS:         return 19;
++	case BELOW_NORMAL_PRIORITY_CLASS: return 10;
++	case NORMAL_PRIORITY_CLASS:       return 0;
++	case ABOVE_NORMAL_PRIORITY_CLASS: return -5;
++	case HIGH_PRIORITY_CLASS:         return -15;
++	case REALTIME_PRIORITY_CLASS:     return -20;
++	default:                          return 0;
++	}
++}
++int setpriority(int which, int who, int prio)
++{
++	HANDLE h = (who == 0) ? GetCurrentProcess() : OpenProcess(PROCESS_SET_INFORMATION, 0, (DWORD)who);
++	DWORD pc;
++	BOOL ok;
++	(void)which;
++	if (!h) { errno = ESRCH; return -1; }
++	if (prio >= 15)       pc = IDLE_PRIORITY_CLASS;
++	else if (prio > 0)    pc = BELOW_NORMAL_PRIORITY_CLASS;
++	else if (prio == 0)   pc = NORMAL_PRIORITY_CLASS;
++	else if (prio >= -10) pc = ABOVE_NORMAL_PRIORITY_CLASS;
++	else                  pc = HIGH_PRIORITY_CLASS;
++	ok = SetPriorityClass(h, pc);
++	if (who != 0) CloseHandle(h);
++	if (!ok) { errno = winerr_to_errno(GetLastError()); return -1; }
++	return 0;
++}
++int nice(int inc)
++{
++	int cur = getpriority(PRIO_PROCESS, 0);
++	int np = cur + inc;
++	if (setpriority(PRIO_PROCESS, 0, np) < 0)
++		return -1;
++	return getpriority(PRIO_PROCESS, 0);
++}
+ 
+ /* =========================================================================
+  * pwd / grp
+@@ -1420,49 +1489,62 @@
+ 	r = WSAPoll(fds, (ULONG)nfds, timeout);
+ 	if (r >= 0)
+ 		return r;
+-	/* Fallback for pipe/file/console fds: check PeekNamedPipe / readiness */
++	/* Fallback for pipe/file/console fds: check PeekNamedPipe / readiness with deadline */
+ 	{
+-		nfds_t i;
+-		int ready = 0;
+-		for (i = 0; i < nfds; i++) {
+-			HANDLE h;
+-			DWORD avail = 0;
+-			fds[i].revents = 0;
+-			if ((int)fds[i].fd < 0) continue;
+-			h = (HANDLE)_get_osfhandle((int)fds[i].fd);
+-			if (h == INVALID_HANDLE_VALUE) {
+-				fds[i].revents = POLLNVAL;
+-				ready++;
+-				continue;
+-			}
+-			if (fds[i].events & POLLOUT) {
+-				fds[i].revents |= POLLOUT;
+-				ready++;
+-			}
+-			if (fds[i].events & POLLIN) {
+-				DWORD ftype = GetFileType(h);
+-				if (ftype == FILE_TYPE_PIPE) {
+-					if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) {
+-						fds[i].revents |= POLLHUP;
+-						ready++;
+-					} else if (avail > 0) {
++		ULONGLONG start_ms = GetTickCount64();
++		for (;;) {
++			nfds_t i;
++			int ready = 0;
++			for (i = 0; i < nfds; i++) {
++				HANDLE h;
++				DWORD avail = 0;
++				fds[i].revents = 0;
++				if ((int)fds[i].fd < 0) continue;
++				h = (HANDLE)_get_osfhandle((int)fds[i].fd);
++				if (h == INVALID_HANDLE_VALUE) {
++					fds[i].revents = POLLNVAL;
++					ready++;
++					continue;
++				}
++				if (fds[i].events & POLLOUT) {
++					fds[i].revents |= POLLOUT;
++					ready++;
++				}
++				if (fds[i].events & POLLIN) {
++					DWORD ftype = GetFileType(h);
++					if (ftype == FILE_TYPE_PIPE) {
++						if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) {
++							fds[i].revents |= POLLHUP;
++							ready++;
++						} else if (avail > 0) {
++							fds[i].revents |= POLLIN;
++							ready++;
++						}
++					} else if (ftype == FILE_TYPE_DISK) {
+ 						fds[i].revents |= POLLIN;
+ 						ready++;
+-					}
+-				} else if (ftype == FILE_TYPE_DISK) {
+-					fds[i].revents |= POLLIN;
+-					ready++;
+-				} else if (ftype == FILE_TYPE_CHAR) {
+-					if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) {
+-						fds[i].revents |= POLLIN;
+-						ready++;
++					} else if (ftype == FILE_TYPE_CHAR) {
++						if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) {
++							fds[i].revents |= POLLIN;
++							ready++;
++						}
+ 					}
+ 				}
+ 			}
+-		}
+-		if (ready == 0 && timeout != 0)
+-			Sleep((DWORD)(timeout > 10 ? 10 : (timeout < 0 ? 10 : timeout)));
+-		return ready;
++			if (ready > 0 || timeout == 0)
++				return ready;
++			if (timeout > 0) {
++				ULONGLONG elapsed = GetTickCount64() - start_ms;
++				if (elapsed >= (ULONGLONG)timeout)
++					return 0;
++				{
++					DWORD rem = (DWORD)((ULONGLONG)timeout - elapsed);
++					Sleep(rem > 5 ? 5 : rem);
++				}
++			} else {
++				Sleep(5);
++			}
++		}
+ 	}
+ }
+ 
+@@ -1857,15 +1939,33 @@
+ 	return blk;
+ }
+ 
++extern int find_applet_by_name(const char *name);
++
++static const char *win32_base_name(const char *p)
++{
++	const char *s1 = strrchr(p, '/');
++	const char *s2 = strrchr(p, '\\');
++	const char *s = (s2 && (!s1 || s2 > s1)) ? s2 : s1;
++	return s ? s + 1 : p;
++}
++
+ int bb_win32_spawn_argv(const char *prog, char *const argv[], char *const envp[],
+ 	int stdin_fd, int stdout_fd, int stderr_fd, int wait_exit, pid_t *out_pid)
+ {
+ 	STARTUPINFOA si;
+ 	PROCESS_INFORMATION pi;
+ 	char *cmdline, *envblk;
++	char self_buf[PATH_MAX];
+ 	HANDLE h_in = INVALID_HANDLE_VALUE, h_out = INVALID_HANDLE_VALUE, h_err = INVALID_HANDLE_VALUE;
+ 	HANDLE cur = GetCurrentProcess();
+-	BOOL ok;
++	BOOL ok = 0;
++	const char *base = prog ? win32_base_name(prog) : (argv && argv[0] ? win32_base_name(argv[0]) : "");
++	int force_self = (strcmp(prog ? prog : "", "/bin/sh") == 0
++		|| strcmp(prog ? prog : "", "/usr/bin/sh") == 0
++		|| strcmp(prog ? prog : "", "/bin/bash") == 0
++		|| strcmp(prog ? prog : "", "/bin/ash") == 0
++		|| strcmp(base, "sh") == 0
++		|| strcmp(base, "busybox") == 0);
+ 
+ 	memset(&si, 0, sizeof(si));
+ 	memset(&pi, 0, sizeof(pi));
+@@ -1887,10 +1987,20 @@
+ 	cmdline = quote_win32_cmdline(argv);
+ 	envblk = build_env_block(envp);
+ 
+-	ok = CreateProcessA(prog, cmdline, NULL, NULL, 1, 0, envblk, NULL, &si, &pi);
++	if (force_self && bb_win32_self_exe(self_buf, sizeof(self_buf)) > 0) {
++		ok = CreateProcessA(self_buf, cmdline, NULL, NULL, 1, 0, envblk, NULL, &si, &pi);
++	}
++	if (!ok) {
++		ok = CreateProcessA(prog, cmdline, NULL, NULL, 1, 0, envblk, NULL, &si, &pi);
++	}
+ 	if (!ok && prog) {
+ 		/* Retry letting CreateProcess search PATH via cmdline */
+ 		ok = CreateProcessA(NULL, cmdline, NULL, NULL, 1, 0, envblk, NULL, &si, &pi);
++	}
++	if (!ok && base[0] && find_applet_by_name(base) >= 0
++	 && bb_win32_self_exe(self_buf, sizeof(self_buf)) > 0) {
++		/* Built-in BusyBox applet fallback: self-exec busybox.exe with argv[0]=applet */
++		ok = CreateProcessA(self_buf, cmdline, NULL, NULL, 1, 0, envblk, NULL, &si, &pi);
+ 	}
+ 	free(cmdline);
+ 	free(envblk);
+@@ -1920,9 +2030,43 @@
+ 	int i;
+ 	DWORD timeout = (options & WNOHANG) ? 0 : INFINITE;
+ 
++	if (pid <= 0) {
++		HANDLE hs[MAX_WIN32_CHILDREN];
++		int idx[MAX_WIN32_CHILDREN];
++		DWORD cnt = 0;
++		for (i = 0; i < MAX_WIN32_CHILDREN && cnt < MAXIMUM_WAIT_OBJECTS; i++) {
++			if (!win32_children[i].hproc) continue;
++			hs[cnt] = win32_children[i].hproc;
++			idx[cnt] = i;
++			cnt++;
++		}
++		if (cnt == 0) {
++			errno = ECHILD;
++			return -1;
++		}
++		{
++			DWORD wr = WaitForMultipleObjects(cnt, hs, 0, timeout);
++			if (wr >= WAIT_OBJECT_0 && wr < WAIT_OBJECT_0 + cnt) {
++				int slot = idx[wr - WAIT_OBJECT_0];
++				DWORD ec = 0;
++				pid_t ret = win32_children[slot].pid;
++				GetExitCodeProcess(win32_children[slot].hproc, &ec);
++				CloseHandle(win32_children[slot].hproc);
++				win32_children[slot].hproc = NULL;
++				win32_children[slot].pid = 0;
++				if (status) *status = (int)((ec & 0xff) << 8);
++				return ret;
++			}
++			if (wr == WAIT_TIMEOUT)
++				return 0;
++		}
++		errno = ECHILD;
++		return -1;
++	}
++
+ 	for (i = 0; i < MAX_WIN32_CHILDREN; i++) {
+ 		if (!win32_children[i].hproc) continue;
+-		if (pid > 0 && win32_children[i].pid != pid) continue;
++		if (win32_children[i].pid != pid) continue;
+ 		{
+ 			DWORD wr = WaitForSingleObject(win32_children[i].hproc, timeout);
+ 			if (wr == WAIT_OBJECT_0) {
+@@ -1970,9 +2114,20 @@
+ 	fa->stdout_fd = -1;
+ 	fa->stderr_fd = -1;
+ 	fa->n_close = 0;
+-	return 0;
+-}
+-int posix_spawn_file_actions_destroy(posix_spawn_file_actions_t *fa) { (void)fa; return 0; }
++	fa->n_open = 0;
++	return 0;
++}
++int posix_spawn_file_actions_destroy(posix_spawn_file_actions_t *fa)
++{
++	int i;
++	if (!fa) return 0;
++	for (i = 0; i < fa->n_open; i++) {
++		if (fa->open_fds[i] >= 0)
++			_close(fa->open_fds[i]);
++	}
++	fa->n_open = 0;
++	return 0;
++}
+ int posix_spawn_file_actions_adddup2(posix_spawn_file_actions_t *fa, int fd, int newfd)
+ {
+ 	if (!fa) return EINVAL;
+@@ -1988,12 +2143,19 @@
+ }
+ int posix_spawn_file_actions_addopen(posix_spawn_file_actions_t *fa, int fd, const char *path, int oflag, mode_t mode)
+ {
+-	int ofd = _open(path, oflag | _O_BINARY, mode);
++	const char *realp = (path && strcmp(path, "/dev/null") == 0) ? "NUL" : path;
++	int ofd = _open(realp, oflag | _O_BINARY | _O_NOINHERIT, mode);
+ 	if (ofd < 0) return errno;
++	if (fa && fa->n_open < 8)
++		fa->open_fds[fa->n_open++] = ofd;
+ 	return posix_spawn_file_actions_adddup2(fa, ofd, fd);
+ }
+-int posix_spawnattr_init(posix_spawnattr_t *attr) { if (attr) attr->flags = 0; return 0; }
++int posix_spawnattr_init(posix_spawnattr_t *attr) { if (attr) { attr->flags = 0; attr->pgroup = 0; } return 0; }
+ int posix_spawnattr_destroy(posix_spawnattr_t *attr) { (void)attr; return 0; }
++int posix_spawnattr_setflags(posix_spawnattr_t *attr, short flags) { if (attr) attr->flags = flags; return 0; }
++int posix_spawnattr_setpgroup(posix_spawnattr_t *attr, pid_t pgroup) { if (attr) attr->pgroup = pgroup; return 0; }
++int posix_spawnattr_setsigdefault(posix_spawnattr_t *attr, const sigset_t *s) { (void)attr; (void)s; return 0; }
++int posix_spawnattr_setsigmask(posix_spawnattr_t *attr, const sigset_t *s) { (void)attr; (void)s; return 0; }
+ 
+ int posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa,
+ 	const posix_spawnattr_t *attr, char *const argv[], char *const envp[])
+diff --git a/include/libbb.h b/include/libbb.h
+--- a/include/libbb.h
++++ b/include/libbb.h
+@@ -2518,7 +2518,11 @@
+ 
+ #define bb_path_motd_file "/etc/motd"
+ 
++#ifdef _WIN32
++#define bb_dev_null "NUL"
++#else
+ #define bb_dev_null "/dev/null"
++#endif
+ extern const char bb_busybox_exec_path[] ALIGN1;
+ /* allow default system PATH to be extended via CFLAGS */
+ #ifndef BB_ADDITIONAL_PATH
+diff --git a/include/sysinfo_compat.h b/include/sysinfo_compat.h
+--- a/include/sysinfo_compat.h
++++ b/include/sysinfo_compat.h
+@@ -177,7 +177,59 @@
+ 	sysctlbyname("hw.pagesize", &page_size, &len, NULL, 0);
+ 	return (unsigned long long)inact * (unsigned long long)page_size;
+ }
+-#endif /* __APPLE__ / __FreeBSD__ */
++#elif defined(_WIN32)
++#include <win32_net_prelude.h>
++#include <windows.h>
++
++static inline int bb_sysinfo(struct sysinfo *si)
++{
++	MEMORYSTATUSEX ms;
++	memset(si, 0, sizeof(*si));
++	si->uptime = (unsigned long)(GetTickCount64() / 1000ULL);
++	ms.dwLength = sizeof(ms);
++	if (GlobalMemoryStatusEx(&ms)) {
++		/* Use 4 KiB unit so >4 GiB systems fit in Win64 32-bit unsigned long */
++		si->mem_unit = 4096;
++		si->totalram = (unsigned long)(ms.ullTotalPhys / 4096ULL);
++		si->freeram  = (unsigned long)(ms.ullAvailPhys / 4096ULL);
++		if (ms.ullTotalPageFile > ms.ullTotalPhys) {
++			unsigned long long stot = ms.ullTotalPageFile - ms.ullTotalPhys;
++			unsigned long long sfree = (ms.ullAvailPageFile > ms.ullAvailPhys)
++				? (ms.ullAvailPageFile - ms.ullAvailPhys) : 0;
++			si->totalswap = (unsigned long)(stot / 4096ULL);
++			si->freeswap  = (unsigned long)(sfree / 4096ULL);
++		}
++	} else {
++		si->mem_unit = 1;
++	}
++	return 0;
++}
++#define sysinfo(info) bb_sysinfo(info)
++
++static inline int bb_posix_fallocate(int fd, off_t offset, off_t len)
++{
++	HANDLE h = (HANDLE)_get_osfhandle(fd);
++	LARGE_INTEGER cur, target, fsize;
++	if (h == INVALID_HANDLE_VALUE)
++		return EBADF;
++	if (offset < 0 || len < 0)
++		return EINVAL;
++	target.QuadPart = (LONGLONG)offset + (LONGLONG)len;
++	if (!GetFileSizeEx(h, &fsize))
++		return EIO;
++	if (fsize.QuadPart >= target.QuadPart)
++		return 0;
++	cur.QuadPart = 0;
++	SetFilePointerEx(h, cur, &cur, FILE_CURRENT);
++	if (!SetFilePointerEx(h, target, NULL, FILE_BEGIN) || !SetEndOfFile(h)) {
++		SetFilePointerEx(h, cur, NULL, FILE_BEGIN);
++		return EIO;
++	}
++	SetFilePointerEx(h, cur, NULL, FILE_BEGIN);
++	return 0;
++}
++#define posix_fallocate(fd, off, len) bb_posix_fallocate(fd, off, len)
++#endif /* __APPLE__ / __FreeBSD__ / _WIN32 */
+ 
+ #endif /* !__linux__ */
+ 
+diff --git a/archival/dpkg.c b/archival/dpkg.c
+--- a/archival/dpkg.c
++++ b/archival/dpkg.c
+@@ -154,6 +154,11 @@
+ 	EDGE_RECOMMENDS = 13,
+ 	EDGE_ENHANCES = 15
+ };
++#ifdef _WIN32
++# undef VER_EQUAL
++# undef VER_LESS
++# undef VER_LESS_EQUAL
++#endif
+ enum operator_e {
+ 	VER_NULL = 0,
+ 	VER_EQUAL = 1,
+diff --git a/coreutils/timeout.c b/coreutils/timeout.c
+--- a/coreutils/timeout.c
++++ b/coreutils/timeout.c
+@@ -116,6 +116,39 @@
+ 	 * making child watch parent results in programs having
+ 	 * unexpected children.	*/
+ 
++#ifdef _WIN32
++	{
++		pid_t cpid = -1;
++		int st = 0;
++		unsigned long long start_ms = monotonic_ms();
++		unsigned long long limit_ms = (unsigned long long)(timeout * 1000.0);
++		if (bb_win32_spawn_argv(argv[optind], argv + optind, NULL, -1, -1, -1, 0, &cpid) != 0)
++			bb_perror_msg_and_die("can't execute '%s'", argv[optind]);
++		for (;;) {
++			pid_t r = waitpid(cpid, &st, WNOHANG);
++			if (r == cpid)
++				return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
++			if (r < 0)
++				return EXIT_FAILURE;
++			if (limit_ms == 0 || (monotonic_ms() - start_ms) >= limit_ms) {
++				kill(cpid, signo);
++				if (kill_timeout > 0) {
++					unsigned long long kstart = monotonic_ms();
++					unsigned long long klimit = (unsigned long long)(kill_timeout * 1000.0);
++					while ((monotonic_ms() - kstart) < klimit) {
++						if (waitpid(cpid, &st, WNOHANG) == cpid)
++							return 124;
++						usleep(10000);
++					}
++					kill(cpid, SIGKILL);
++				}
++				waitpid(cpid, &st, 0);
++				return 124;
++			}
++			usleep(10000);
++		}
++	}
++#endif
+ 	if (parent) /* we were re-execed, already grandchild */
+ 		goto grandchild;
+ 
+diff --git a/coreutils/run.c b/coreutils/run.c
+--- a/coreutils/run.c
++++ b/coreutils/run.c
+@@ -119,6 +119,8 @@
+ # include <spawn.h>
+ # include <sys/sysctl.h>
+ # include <sys/user.h>
++#elif defined(_WIN32)
++# include <spawn.h>
+ #elif defined(__linux__)
+ # include <sys/syscall.h>
+ # include <sys/prctl.h>
+@@ -322,6 +324,11 @@
+  * which is the only place that knows the guest is still alive. */
+ static void maybe_spawn_reaper(unsigned long long now)
+ {
++#ifdef _WIN32
++	(void)now;
++	reaper_target = 0;
++	return;
++#endif
+ 	if (reaper_target == 0 || reaper_pid > 0)
+ 		return;
+ 	if (now < reaper_at)
+@@ -369,9 +376,20 @@
+ 	if (given)
+ 		return given;
+ 	t = getenv("TMPDIR");
++#ifdef _WIN32
++	if (!t || !t[0]) t = getenv("TEMP");
++	if (!t || !t[0]) t = getenv("TMP");
++	if (t && t[0]) {
++		size_t l = strlen(t);
++		while (l > 1 && (t[l - 1] == '/' || t[l - 1] == '\\')) l--;
++		return xasprintf("%.*s/busybox-run-%u", (int)l, t, (unsigned)geteuid());
++	}
++	return xasprintf("C:/Windows/Temp/busybox-run-%u", (unsigned)geteuid());
++#else
+ 	if (t && t[0])
+ 		return xasprintf("%s/busybox-run-%u", t, (unsigned)geteuid());
+ 	return xasprintf("/tmp/busybox-run-%u", (unsigned)geteuid());
++#endif
+ }
+ 
+ static void ensure_private_dir(const char *dir, int tighten)
+@@ -385,8 +403,10 @@
+ 		bb_error_msg_and_die("refusing non-directory artifact dir %s", dir);
+ 	if (st.st_uid != geteuid())
+ 		bb_error_msg_and_die("refusing foreign-owned artifact dir %s", dir);
++#ifndef _WIN32
+ 	if ((st.st_mode & 0022) != 0)
+ 		bb_error_msg_and_die("refusing group/world-writable artifact dir %s", dir);
++#endif
+ 	if (tighten)
+ 		chmod(dir, 0700);
+ }
+@@ -927,6 +947,11 @@
+ 	char buf[PATH_MAX];
+ 	size_t sz = sizeof(buf);
+ 	if (sysctl(mib, 4, buf, &sz, NULL, 0) == 0 && buf[0])
++		return xstrdup(buf);
++	return NULL;
++#elif defined(_WIN32)
++	char buf[PATH_MAX];
++	if (bb_win32_self_exe(buf, sizeof(buf)) > 0)
+ 		return xstrdup(buf);
+ 	return NULL;
+ #else
+@@ -2398,6 +2423,17 @@
+ 	fflush_all();
+ 	if (jsonl_on)
+ 		jsonl_start_us = monotonic_us();
++#ifdef _WIN32
++	{
++		av[0] = (char *)"brief";
++		av[1] = (char *)"-d";
++		av[2] = (char *)"-F";
++		av[3] = json ? (char *)"json" : (char *)"text";
++		av[4] = NULL;
++		if (bb_win32_spawn_argv("brief", av, NULL, fd, p[1], -1, 0, &pid) != 0)
++			pid = -1;
++	}
++#else
+ 	pid = fork();
+ 	if (pid == 0) {
+ 		dup2(fd, 0);
+@@ -2416,6 +2452,7 @@
+ 		brief_main_main(4, av);
+ 		_exit(0);
+ 	}
++#endif
+ 	close(fd);
+ 	close(p[1]);
+ 	buf = xzalloc(budget + 1);
+@@ -3212,12 +3249,16 @@
+ 	}
+ 	started = now_ms();
+ 	pid = -1;
+-#if defined(__APPLE__)
+-	/* Fast path on Darwin: posix_spawn() avoids copying the 15 MB process VM
+-	 * page tables via fork() for the common non-PTY case. On any error (e.g.
+-	 * ENOENT/EACCES), fall through to fork() so error reporting & rc=127 stay
+-	 * byte-for-byte identical. */
++#if defined(__APPLE__) || defined(_WIN32)
++	/* Fast path on Darwin & Win32: posix_spawn() avoids fork() for the
++	 * non-PTY case. On Win32, also handles opt_stdin and opt_cwd. */
++#ifdef _WIN32
++	if (!pty_mode && outp[0] > 2 && outp[1] > 2 && errp[0] > 2 && errp[1] > 2) {
++		char saved_cwd[PATH_MAX];
++		int did_chdir = 0;
++#else
+ 	if (!pty_mode && !opt_stdin && !opt_cwd && outp[0] > 2 && outp[1] > 2 && errp[0] > 2 && errp[1] > 2) {
++#endif
+ 		posix_spawn_file_actions_t fa;
+ 		posix_spawnattr_t attr;
+ 		sigset_t def_sigs;
+@@ -3276,9 +3317,17 @@
+ 				posix_spawn_file_actions_addclose(&fa, ctl_in_pipe[0]);
+ 			if (ctl_in_pipe[1] > 2)
+ 				posix_spawn_file_actions_addclose(&fa, ctl_in_pipe[1]);
++		} else if (opt_stdin) {
++			posix_spawn_file_actions_addopen(&fa, 0, opt_stdin, O_RDONLY, 0);
+ 		} else if (no_stdin_mode) {
+ 			posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+ 		}
++#ifdef _WIN32
++		if (opt_cwd && getcwd(saved_cwd, sizeof(saved_cwd))) {
++			if (chdir(opt_cwd) == 0)
++				did_chdir = 1;
++		}
++#endif
+ 
+ 		posix_spawnattr_init(&attr);
+ 		posix_spawnattr_setflags(&attr,
+@@ -3305,6 +3354,10 @@
+ 
+ 		posix_spawn_file_actions_destroy(&fa);
+ 		posix_spawnattr_destroy(&attr);
++#ifdef _WIN32
++		if (did_chdir)
++			(void)chdir(saved_cwd);
++#endif
+ 		free(envp);
+ 		free(extra[0]);
+ 		free(extra[1]);
+diff --git a/libbb/procps.c b/libbb/procps.c
+--- a/libbb/procps.c
++++ b/libbb/procps.c
+@@ -66,7 +66,7 @@
+ 
+ #define PROCPS_BUFSIZE 1024
+ 
+-#if !defined(__APPLE__) && !defined(__FreeBSD__)
++#if !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(_WIN32)
+ static int read_to_buf(const char *filename, void *buf)
+ {
+ 	int fd;
+@@ -187,7 +187,7 @@
+ }
+ #endif
+ 
+-#if ENABLE_FEATURE_TOPMEM && !defined(__APPLE__) && !defined(__FreeBSD__)
++#if ENABLE_FEATURE_TOPMEM && !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(_WIN32)
+ static NOINLINE void procps_read_smaps(pid_t pid, procps_status_t *sp)
+ {
+ 	// There is A LOT of /proc/PID/smaps data on a big system.
+@@ -270,7 +270,7 @@
+ }
+ #endif
+ 
+-#if !defined(__APPLE__) && !defined(__FreeBSD__)
++#if !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(_WIN32)
+ procps_status_t* FAST_FUNC procps_scan(procps_status_t* sp, int flags)
+ {
+ 	if (!sp)
+@@ -1046,5 +1046,144 @@
+ 	free(sp.argv0);
+ 	return 0;
+ }
+-#endif /* __APPLE__ / __FreeBSD__ */
+-
++#elif defined(_WIN32)
++#include <win32_net_prelude.h>
++#include <windows.h>
++#include <tlhelp32.h>
++#include <psapi.h>
++
++static struct {
++	HANDLE snap;
++	PROCESSENTRY32 pe;
++	int started;
++	int more;
++} win32_proc_it;
++
++static void win32_stop_iter(void)
++{
++	if (win32_proc_it.snap && win32_proc_it.snap != INVALID_HANDLE_VALUE)
++		CloseHandle(win32_proc_it.snap);
++	win32_proc_it.snap = INVALID_HANDLE_VALUE;
++	win32_proc_it.started = 0;
++	win32_proc_it.more = 0;
++}
++
++static int win32_start_iter(void)
++{
++	win32_stop_iter();
++	win32_proc_it.snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
++	if (win32_proc_it.snap == INVALID_HANDLE_VALUE)
++		return 0;
++	memset(&win32_proc_it.pe, 0, sizeof(win32_proc_it.pe));
++	win32_proc_it.pe.dwSize = sizeof(win32_proc_it.pe);
++	win32_proc_it.started = 1;
++	win32_proc_it.more = Process32First(win32_proc_it.snap, &win32_proc_it.pe) ? 1 : 0;
++	return win32_proc_it.more;
++}
++
++procps_status_t* FAST_FUNC alloc_procps_scan(void)
++{
++	return xzalloc(sizeof(procps_status_t));
++}
++
++void FAST_FUNC free_procps_scan(procps_status_t* sp)
++{
++	if (!sp) return;
++	free(sp->argv0);
++	free(sp->exe);
++	free(sp);
++	win32_stop_iter();
++}
++
++procps_status_t* FAST_FUNC procps_scan(procps_status_t* sp, int flags)
++{
++	PROCESSENTRY32 pe;
++	HANDLE h;
++	unsigned hz = bb_clk_tck();
++
++	(void)flags;
++	if (!sp) sp = alloc_procps_scan();
++	if (!win32_proc_it.started && !win32_start_iter()) {
++		free_procps_scan(sp);
++		return NULL;
++	}
++	if (!win32_proc_it.more) {
++		free_procps_scan(sp);
++		return NULL;
++	}
++	pe = win32_proc_it.pe;
++	win32_proc_it.more = Process32Next(win32_proc_it.snap, &win32_proc_it.pe) ? 1 : 0;
++
++	sp->pid = (unsigned)pe.th32ProcessID;
++	sp->ppid = (unsigned)pe.th32ParentProcessID;
++	sp->pgid = sp->pid;
++	sp->sid = 0;
++	sp->uid = 0;
++	sp->gid = 0;
++	sp->state[0] = 'R';
++	sp->state[1] = '\0';
++	safe_strncpy(sp->comm, pe.szExeFile, COMM_LEN);
++	sp->vsz = 0;
++	sp->rss = 0;
++	sp->utime = 0;
++	sp->stime = 0;
++	free(sp->argv0);
++	free(sp->exe);
++	sp->argv0 = xstrdup(pe.szExeFile);
++	sp->argv_len = (unsigned)strlen(sp->argv0);
++	sp->exe = NULL;
++
++	h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pe.th32ProcessID);
++	if (!h)
++		h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pe.th32ProcessID);
++	if (h) {
++		char pathbuf[PATH_MAX];
++		DWORD plen = sizeof(pathbuf);
++		PROCESS_MEMORY_COUNTERS pmc;
++		FILETIME ct, et, kt, ut;
++
++		if (QueryFullProcessImageNameA(h, 0, pathbuf, &plen) && plen > 0) {
++			sp->exe = xstrdup(pathbuf);
++			free(sp->argv0);
++			sp->argv0 = xstrdup(pathbuf);
++			sp->argv_len = (unsigned)strlen(sp->argv0);
++		}
++		memset(&pmc, 0, sizeof(pmc));
++		pmc.cb = sizeof(pmc);
++		if (K32GetProcessMemoryInfo(h, &pmc, sizeof(pmc))) {
++			sp->rss = (unsigned long)(pmc.WorkingSetSize >> 10);
++			sp->vsz = (unsigned long)(pmc.PagefileUsage >> 10);
++		}
++		if (GetProcessTimes(h, &ct, &et, &kt, &ut)) {
++			uint64_t u100 = ((uint64_t)ut.dwHighDateTime << 32) | ut.dwLowDateTime;
++			uint64_t k100 = ((uint64_t)kt.dwHighDateTime << 32) | kt.dwLowDateTime;
++			uint64_t tck = hz ? hz : 100;
++			sp->utime = (unsigned long)((u100 / 10000000ULL) * tck);
++			sp->stime = (unsigned long)((k100 / 10000000ULL) * tck);
++		}
++		CloseHandle(h);
++	}
++	return sp;
++}
++
++int FAST_FUNC read_cmdline(char *buf, int col, unsigned pid, const char *comm)
++{
++	HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, (DWORD)pid);
++	if (h) {
++		char pathbuf[PATH_MAX];
++		DWORD plen = sizeof(pathbuf);
++		if (QueryFullProcessImageNameA(h, 0, pathbuf, &plen) && plen > 0) {
++			CloseHandle(h);
++			safe_strncpy(buf, pathbuf, col);
++			return 0;
++		}
++		CloseHandle(h);
++	}
++	if (comm && comm[0]) {
++		safe_strncpy(buf, comm, col);
++		return 0;
++	}
++	return -1;
++}
++#endif /* __APPLE__ / __FreeBSD__ / _WIN32 */
++
+diff --git a/miscutils/bench.c b/miscutils/bench.c
+--- a/miscutils/bench.c
++++ b/miscutils/bench.c
+@@ -50,6 +50,9 @@
+ 	int st;
+ 
+ 	fflush_all();
++#ifdef _WIN32
++	return bb_win32_spawn_argv(argv[0], argv, NULL, -1, -1, -1, 1, NULL);
++#endif
+ 	pid = fork();
+ 	if (pid < 0)
+ 		return -1;
+diff --git a/miscutils/check.c b/miscutils/check.c
+--- a/miscutils/check.c
++++ b/miscutils/check.c
+@@ -76,6 +76,16 @@
+ 	if (pipe(fds) != 0)
+ 		return -1;
+ 	fflush_all();
++#ifdef _WIN32
++	{
++		char *shv[4] = { (char *)"sh", (char *)"-c", (char *)cmd, NULL };
++		if (bb_win32_spawn_argv("/bin/sh", shv, NULL, -1, fds[1], -1, 0, &pid) != 0) {
++			close(fds[0]);
++			close(fds[1]);
++			return -1;
++		}
++	}
++#else
+ 	pid = fork();
+ 	if (pid < 0) {
+ 		close(fds[0]);
+@@ -89,6 +99,7 @@
+ 		execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+ 		_exit(127);
+ 	}
++#endif
+ 	close(fds[1]);
+ 	while ((n = safe_read(fds[0], out + used, outsz - 1 - used)) > 0) {
+ 		used += n;
+diff --git a/miscutils/just_applet.c b/miscutils/just_applet.c
+--- a/miscutils/just_applet.c
++++ b/miscutils/just_applet.c
+@@ -928,7 +928,11 @@
+ 	struct just_state st;
+ 	memset(&st, 0, sizeof(st));
+ 	st.shell_bin = xstrdup("sh");
++#ifdef _WIN32
++	st.shell_arg = xstrdup("-c");
++#else
+ 	st.shell_arg = xstrdup("-cu");
++#endif
+ 
+ 	char cwd[PATH_MAX];
+ 	st.invoc_dir = xstrdup(getcwd(cwd, sizeof(cwd)) ? cwd : ".");
+diff --git a/networking/httpd.c b/networking/httpd.c
+--- a/networking/httpd.c
++++ b/networking/httpd.c
+@@ -2386,11 +2386,15 @@
+ 		remote_ip = ntohl(fromAddr->u.sin.sin_addr.s_addr);
+ 	}
+ # if ENABLE_FEATURE_IPV6
+-	if (fromAddr->u.sa.sa_family == AF_INET6
+-	 && fromAddr->u.sin6.sin6_addr.s6_addr32[0] == 0
+-	 && fromAddr->u.sin6.sin6_addr.s6_addr32[1] == 0
+-	 && ntohl(fromAddr->u.sin6.sin6_addr.s6_addr32[2]) == 0xffff)
+-		remote_ip = ntohl(fromAddr->u.sin6.sin6_addr.s6_addr32[3]);
++	if (fromAddr->u.sa.sa_family == AF_INET6) {
++		const uint8_t *a6 = fromAddr->u.sin6.sin6_addr.s6_addr;
++		static const uint8_t v4map[12] = { 0,0,0,0, 0,0,0,0, 0,0,0xff,0xff };
++		if (memcmp(a6, v4map, 12) == 0) {
++			uint32_t v4;
++			memcpy(&v4, a6 + 12, 4);
++			remote_ip = ntohl(v4);
++		}
++	}
+ # endif
+ 	if_ip_denied_send_HTTP_FORBIDDEN_and_exit(remote_ip);
+ #endif
+diff --git a/networking/interface.c b/networking/interface.c
+--- a/networking/interface.c
++++ b/networking/interface.c
+@@ -31,6 +31,12 @@
+  *			(default AF was wrong)
+  */
+ #include "libbb.h"
++#ifdef _WIN32
++int FAST_FUNC display_interfaces(char *ifname UNUSED_PARAM)
++{
++	return 0;
++}
++#else
+ #include "inet_common.h"
+ #include <net/if.h>
+ #include <net/if_arp.h>
+@@ -1309,3 +1315,4 @@
+ 	return 0;
+ }
+ #endif
++#endif /* !_WIN32 */
+diff --git a/procps/free.c b/procps/free.c
+--- a/procps/free.c
++++ b/procps/free.c
+@@ -78,7 +78,7 @@
+ 	return make_human_readable_str(d, g->mem_unit, G_unit);
+ }
+ 
+-#if !defined(__APPLE__) && !defined(__FreeBSD__)
++#if !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(_WIN32)
+ /* NOINLINE reduces main() stack usage, which makes code smaller (on x86 at least) */
+ static NOINLINE unsigned int parse_meminfo(struct globals *g)
+ {
+@@ -153,14 +153,16 @@
+ 
+ 	sysinfo(&info);
+ 	/* Extract cached and memavailable from /proc/meminfo and convert to mem_units */
+-#if defined(__APPLE__) || defined(__FreeBSD__)
++#if defined(__APPLE__) || defined(__FreeBSD__) || defined(_WIN32)
+ 	G.mem_unit = (info.mem_unit ? info.mem_unit : 1);
+ 	available = info.freeram;
+ # if defined(__APPLE__)
+ 	cached = info.bufferram + bb_darwin_cached_bytes();
+-# else
++# elif defined(__FreeBSD__)
+ 	cached = info.bufferram + bb_freebsd_cached_bytes();
+ 	available = info.freeram + bb_freebsd_cached_bytes();
++# else
++	cached = info.bufferram;
+ # endif
+ 	cached_plus_free = cached + info.freeram;
+ 	seen_available = 1;
+@@ -185,7 +187,7 @@
+ 		scale(&G, cached),                       //buff/cache
+ 		scale(&G, available)                     //available
+ 	);
+-#if !defined(__APPLE__) && !defined(__FreeBSD__)
++#if !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(_WIN32)
+ 	/* On kernels < 3.14, MemAvailable is not provided.
+ 	 * Show alternate, more meaningful busy/free numbers by counting
+ 	 * buffer cache as free memory. */
+@@ -199,7 +201,7 @@
+ #else
+ 	(void)seen_available;
+ #endif
+-#if BB_MMU
++#if BB_MMU || defined(_WIN32)
+ 	printf("Swap:  ");
+ 	printf("%12s%12s%12s\n",
+ 		scale(&G, info.totalswap),                 //total
+diff --git a/procps/pstree.c b/procps/pstree.c
+--- a/procps/pstree.c
++++ b/procps/pstree.c
+@@ -40,6 +40,9 @@
+ # define COMM_DISP_LEN COMM_LEN
+ #endif
+ 
++#ifdef _WIN32
++# define PROC bb_pstree_PROC
++#endif
+ typedef struct proc {
+ 	char comm[COMM_DISP_LEN + 1];
+ //	char flags; - unused, delete?
+diff --git a/miscutils/fswatch.c b/miscutils/fswatch.c
+--- a/miscutils/fswatch.c
++++ b/miscutils/fswatch.c
+@@ -49,6 +49,60 @@
+ static int opt_recursive, opt_no_ignore;
+ static struct bb_gitignore *fw_gi;
+ 
++#if defined(_WIN32)
++struct w32_snap {
++	char *path;
++	time_t mtime;
++	off_t size;
++	int is_dir;
++	int seen;
++};
++
++static void w32_collect(const char *path, const char *rel_base,
++		struct w32_snap **arr, unsigned *cnt)
++{
++	struct stat st;
++	if (*cnt >= 4096 || lstat(path, &st) != 0)
++		return;
++	*arr = xrealloc_vector(*arr, 4, *cnt);
++	(*arr)[*cnt].path = xstrdup(path);
++	(*arr)[*cnt].mtime = st.st_mtime;
++	(*arr)[*cnt].size = st.st_size;
++	(*arr)[*cnt].is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
++	(*arr)[*cnt].seen = 1;
++	(*cnt)++;
++
++	if (S_ISDIR(st.st_mode)) {
++		DIR *d = opendir(path);
++		struct dirent *de;
++		unsigned gmark = 0;
++		if (!d) return;
++		if (fw_gi) {
++			gmark = bb_gitignore_mark(fw_gi);
++			bb_gitignore_load_dir(fw_gi, path, rel_base);
++		}
++		while ((de = readdir(d)) != NULL && *cnt < 4096) {
++			char *child, *rel;
++			struct stat cst;
++			if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0
++			 || strcmp(de->d_name, ".git") == 0)
++				continue;
++			child = concat_path_file(path, de->d_name);
++			rel = rel_base[0] ? xasprintf("%s/%s", rel_base, de->d_name) : xstrdup(de->d_name);
++			if (lstat(child, &cst) == 0) {
++				if (!fw_gi || !bb_gitignore_match(fw_gi, rel, S_ISDIR(cst.st_mode))) {
++					if (opt_recursive || !S_ISDIR(cst.st_mode))
++						w32_collect(child, rel, arr, cnt);
++				}
++			}
++			free(child);
++			free(rel);
++		}
++		closedir(d);
++		if (fw_gi) bb_gitignore_pop(fw_gi, gmark);
++	}
++}
++#endif
+ 
+ static void emit_ev(const char *path, const char *ev, int json)
+ {
+@@ -285,6 +339,64 @@
+ 		for (pi = 0; pi < n_witems; pi++) free(witems[pi].path);
+ 		close(ifd);
+ 	}
++#elif defined(_WIN32)
++	{
++		struct w32_snap *prev = NULL;
++		unsigned nprev = 0, i, j;
++
++		for (pi = 0; pi < npaths; pi++)
++			w32_collect(paths[pi], "", &prev, &nprev);
++		if (nprev == 0)
++			bb_error_msg_and_die("no watchable paths");
++
++		while (!bb_got_signal) {
++			struct w32_snap *cur = NULL;
++			unsigned ncur = 0;
++			if (deadline && monotonic_ms() >= deadline)
++				break;
++			usleep(25 * 1000);
++			if (deadline && monotonic_ms() >= deadline)
++				break;
++			for (pi = 0; pi < npaths; pi++)
++				w32_collect(paths[pi], "", &cur, &ncur);
++			for (i = 0; i < nprev; i++) prev[i].seen = 0;
++			for (j = 0; j < ncur; j++) {
++				int found = -1;
++				for (i = 0; i < nprev; i++) {
++					if (strcmp(prev[i].path, cur[j].path) == 0) {
++						found = (int)i;
++						prev[i].seen = 1;
++						break;
++					}
++				}
++				if (found < 0) {
++					emit_ev(cur[j].path, "created", json);
++					events_seen++;
++				} else if (!cur[j].is_dir &&
++					(prev[found].mtime != cur[j].mtime || prev[found].size != cur[j].size)) {
++					emit_ev(cur[j].path, "modified", json);
++					events_seen++;
++				}
++				if (once && events_seen) break;
++			}
++			if (!(once && events_seen)) {
++				for (i = 0; i < nprev; i++) {
++					if (!prev[i].seen) {
++						emit_ev(prev[i].path, "deleted", json);
++						events_seen++;
++						if (once) break;
++					}
++				}
++			}
++			for (i = 0; i < nprev; i++) free(prev[i].path);
++			free(prev);
++			prev = cur;
++			nprev = ncur;
++			if (once && events_seen) break;
++		}
++		for (i = 0; i < nprev; i++) free(prev[i].path);
++		free(prev);
++	}
+ #endif
+ 	free(witems);
+ 	witems = NULL;
+diff --git a/miscutils/job.c b/miscutils/job.c
+--- a/miscutils/job.c
++++ b/miscutils/job.c
+@@ -53,8 +53,19 @@
+ static char *job_default_root(void)
+ {
+ 	const char *t = getenv("TMPDIR");
++#ifdef _WIN32
++	if (!t || !*t) t = getenv("TEMP");
++	if (!t || !*t) t = getenv("TMP");
++	if (!t || !*t) t = "C:/Windows/Temp";
++	{
++		size_t l = strlen(t);
++		while (l > 1 && (t[l - 1] == '/' || t[l - 1] == '\\')) l--;
++		return xasprintf("%.*s/busybox-jobs-%u", (int)l, t, (unsigned)geteuid());
++	}
++#else
+ 	if (!t || !*t) t = "/tmp";
+ 	return xasprintf("%s/busybox-jobs-%u", t, (unsigned)geteuid());
++#endif
+ }
+ 
+ static void job_ensure_private_dir(const char *dir, int tighten)
+@@ -68,8 +79,10 @@
+ 		bb_error_msg_and_die("refusing non-directory job root %s", dir);
+ 	if (st.st_uid != geteuid())
+ 		bb_error_msg_and_die("refusing foreign-owned job root %s", dir);
++#ifndef _WIN32
+ 	if ((st.st_mode & 0022) != 0)
+ 		bb_error_msg_and_die("refusing group/world-writable job root %s", dir);
++#endif
+ 	if (tighten)
+ 		chmod(dir, 0700);
+ }
+@@ -87,6 +100,13 @@
+ 
+ static char *job_self_exe(void)
+ {
++#ifdef _WIN32
++	{
++		char buf[PATH_MAX];
++		if (bb_win32_self_exe(buf, sizeof(buf)) > 0)
++			return xstrdup(buf);
++	}
++#endif
+ 	char *p = xmalloc_readlink("/proc/self/exe");
+ 	if (p) return p;
+ #ifdef __APPLE__
+@@ -312,6 +332,9 @@
+ 	WAIT_NONE = 0,
+ 	WAIT_MATCHED = 1,
+ 	WAIT_EXITED = 2,
++#ifdef WAIT_TIMEOUT
++# undef WAIT_TIMEOUT
++#endif
+ 	WAIT_TIMEOUT = 3,
+ };
+ 
+@@ -660,6 +683,10 @@
+ 	}
+ 	if (strcmp(state, "done") != 0 && ctl_is_alive(ctl))
+ 		alive = 1;
++#ifdef _WIN32
++	if (!alive && strcmp(state, "done") != 0 && pgid > 0 && kill((pid_t)pgid, 0) == 0)
++		alive = 1;
++#endif
+ 	if (alive && pgid > 0)
+ 		cpu_ms = job_group_cpu_ms((pid_t)pgid);
+ 	out_view = read_stream_tail(outp, from_byte, budget, &out_total, &trunc_out);
+@@ -793,6 +820,37 @@
+ 		ctlp = xasprintf("%s/ctl.sock", jdir);
+ 		exe = job_self_exe();
+ 
++#ifdef _WIN32
++		{
++			const char **av = NULL;
++			unsigned na = 0;
++			int nul = open(bb_dev_null, O_RDWR);
++			av = xrealloc_vector(av, 4, na); av[na++] = exe;
++			av = xrealloc_vector(av, 4, na); av[na++] = "run";
++			av = xrealloc_vector(av, 4, na); av[na++] = "--run-dir";
++			av = xrealloc_vector(av, 4, na); av[na++] = jdir;
++			av = xrealloc_vector(av, 4, na); av[na++] = "--ready-file";
++			av = xrealloc_vector(av, 4, na); av[na++] = readyf;
++			av = xrealloc_vector(av, 4, na); av[na++] = "-T";
++			av = xrealloc_vector(av, 4, na); av[na++] = timeout_s;
++			if (cwd) {
++				av = xrealloc_vector(av, 4, na); av[na++] = "-d";
++				av = xrealloc_vector(av, 4, na); av[na++] = cwd;
++			}
++			if (use_shell) {
++				av = xrealloc_vector(av, 4, na); av[na++] = "-s";
++			}
++			av = xrealloc_vector(av, 4, na); av[na++] = "--";
++			for (; argv[k]; k++) {
++				av = xrealloc_vector(av, 4, na); av[na++] = argv[k];
++			}
++			av = xrealloc_vector(av, 4, na); av[na] = NULL;
++			if (bb_win32_spawn_argv(exe, (char *const *)av, NULL, nul, nul, nul, 0, &pid) != 0)
++				bb_perror_msg_and_die("spawn");
++			if (nul >= 0) close(nul);
++			free(av);
++		}
++#else
+ 		pid = fork();
+ 		if (pid < 0)
+ 			bb_perror_msg_and_die("fork");
+@@ -837,6 +895,7 @@
+ 			execvp(exe, (char *const *)av);
+ 			_exit(127);
+ 		}
++#endif
+ 		/* Wait up to 3s for ready file */
+ 		wait_for_ready_file(jdir, readyf, 3000ULL);
+ 		{
+@@ -937,6 +996,20 @@
+ 			ok = 1;
+ 			wait_for_job(jdir, NULL, 0, NULL, 0, 0, 3.0);
+ 		}
++#ifdef _WIN32
++		if (!ok) {
++			char *readyf = xasprintf("%s/ready", jdir);
++			char pgid_s[32] = "";
++			if (read_kv_file_field(readyf, "pgid", pgid_s, sizeof(pgid_s))) {
++				long p = atol(pgid_s);
++				if (p > 0 && kill((pid_t)p, SIGTERM) == 0) {
++					ok = 1;
++					wait_for_job(jdir, NULL, 0, NULL, 0, 0, 3.0);
++				}
++			}
++			free(readyf);
++		}
++#endif
+ 		if (json) {
+ 			fputs("{\"schema\":1,\"job\":", stdout);
+ 			bb_json_write_str(stdout, id);
+@@ -971,6 +1044,16 @@
+ 				read_meta_field(jdir, "exit_code", exit_s, sizeof(exit_s));
+ 				if (strcmp(state, "done") != 0 && ctl_is_alive(ctl))
+ 					alive = 1;
++#ifdef _WIN32
++				if (!alive && strcmp(state, "done") != 0) {
++					char *rf = xasprintf("%s/ready", jdir);
++					char ps[32] = "";
++					if (read_kv_file_field(rf, "pgid", ps, sizeof(ps)) && atol(ps) > 0
++					 && kill((pid_t)atol(ps), 0) == 0)
++						alive = 1;
++					free(rf);
++				}
++#endif
+ 				if (json) {
+ 					printf("%s{\"job\":", first ? "" : ",");
+ 					bb_json_write_str(stdout, de->d_name);
+diff --git a/networking/ifconfig.c b/networking/ifconfig.c
+--- a/networking/ifconfig.c
++++ b/networking/ifconfig.c
+@@ -97,7 +97,100 @@
+ 
+ #include "libbb.h"
+ 
+-#if defined(__APPLE__) || defined(__FreeBSD__)
++#if defined(_WIN32)
++#include <win32_net_prelude.h>
++#ifndef VOID
++# define VOID void
++#endif
++#ifndef FAR
++# define FAR
++#endif
++#include <windows.h>
++#include <iphlpapi.h>
++#undef VOID
++#undef FAR
++
++int ifconfig_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int ifconfig_main(int argc UNUSED_PARAM, char **argv)
++{
++	const char *filter = NULL;
++	int show_all = 0;
++	ULONG flags = GAA_FLAG_INCLUDE_PREFIX;
++	ULONG sz = 16384;
++	PIP_ADAPTER_ADDRESSES addrs = NULL, aa;
++	ULONG rc;
++
++	argv++;
++	while (*argv) {
++		if (strcmp(*argv, "-a") == 0) {
++			show_all = 1;
++		} else if (!filter) {
++			filter = *argv;
++		} else {
++			bb_error_msg_and_die("ifconfig modification is not supported on Windows");
++		}
++		argv++;
++	}
++
++	addrs = xmalloc(sz);
++	rc = GetAdaptersAddresses(AF_UNSPEC, flags, NULL, addrs, &sz);
++	if (rc == ERROR_BUFFER_OVERFLOW) {
++		addrs = xrealloc(addrs, sz);
++		rc = GetAdaptersAddresses(AF_UNSPEC, flags, NULL, addrs, &sz);
++	}
++	if (rc != ERROR_SUCCESS) {
++		free(addrs);
++		bb_error_msg_and_die("GetAdaptersAddresses failed (%lu)", (unsigned long)rc);
++	}
++
++	for (aa = addrs; aa; aa = aa->Next) {
++		char fname[256];
++		const char *name;
++		int is_up = (aa->OperStatus == IfOperStatusUp);
++		PIP_ADAPTER_UNICAST_ADDRESS ua;
++
++		if (aa->FriendlyName) {
++			WideCharToMultiByte(CP_UTF8, 0, aa->FriendlyName, -1, fname, sizeof(fname), NULL, NULL);
++			name = fname;
++		} else {
++			name = aa->AdapterName ? aa->AdapterName : "if0";
++		}
++		if (filter && strcmp(name, filter) != 0 && (!aa->AdapterName || strcmp(aa->AdapterName, filter) != 0))
++			continue;
++		if (!show_all && !filter && !is_up)
++			continue;
++
++		printf("%-10sLink encap:%s", name,
++			aa->IfType == IF_TYPE_SOFTWARE_LOOPBACK ? "Local Loopback" : "Ethernet");
++		if (aa->PhysicalAddressLength == 6) {
++			printf("  HWaddr %02X:%02X:%02X:%02X:%02X:%02X",
++				aa->PhysicalAddress[0], aa->PhysicalAddress[1],
++				aa->PhysicalAddress[2], aa->PhysicalAddress[3],
++				aa->PhysicalAddress[4], aa->PhysicalAddress[5]);
++		}
++		putchar('\n');
++		for (ua = aa->FirstUnicastAddress; ua; ua = ua->Next) {
++			char abuf[INET6_ADDRSTRLEN] = "";
++			struct sockaddr *sa = ua->Address.lpSockaddr;
++			if (!sa) continue;
++			if (sa->sa_family == AF_INET) {
++				inet_ntop(AF_INET, &((struct sockaddr_in *)sa)->sin_addr, abuf, sizeof(abuf));
++				printf("          inet addr:%s/%u\n", abuf, (unsigned)ua->OnLinkPrefixLength);
++			} else if (sa->sa_family == AF_INET6) {
++				inet_ntop(AF_INET6, &((struct sockaddr_in6 *)sa)->sin6_addr, abuf, sizeof(abuf));
++				printf("          inet6 addr: %s/%u\n", abuf, (unsigned)ua->OnLinkPrefixLength);
++			}
++		}
++		printf("          %s%s%sMTU:%lu\n\n",
++			is_up ? "UP " : "",
++			aa->IfType == IF_TYPE_SOFTWARE_LOOPBACK ? "LOOPBACK " : "BROADCAST ",
++			is_up ? "RUNNING " : "",
++			(unsigned long)aa->Mtu);
++	}
++	free(addrs);
++	return 0;
++}
++#elif defined(__APPLE__) || defined(__FreeBSD__)
+ /*
+  * BSD/Darwin port.  Everything after the #else is the Linux rtnetlink/ioctl
+  * implementation, which cannot compile here (no ifr_netmask / ifr_ifindex /
+diff --git a/networking/route.c b/networking/route.c
+--- a/networking/route.c
++++ b/networking/route.c
+@@ -35,6 +35,64 @@
+ //kbuild:lib-$(CONFIG_ROUTE) += route.o
+ 
+ #include <sys/types.h>
++#include "libbb.h"
++#if defined(_WIN32)
++#include <win32_net_prelude.h>
++#ifndef VOID
++# define VOID void
++#endif
++#ifndef FAR
++# define FAR
++#endif
++#include <windows.h>
++#include <iphlpapi.h>
++#undef VOID
++#undef FAR
++
++void FAST_FUNC bb_displayroutes(int noresolve, int netstatfmt)
++{
++	ULONG sz = 0;
++	PMIB_IPFORWARDTABLE tbl;
++	DWORD i;
++
++	(void)noresolve;
++	(void)netstatfmt;
++	printf("Kernel IP routing table\n"
++		"Destination     Gateway         Genmask         Flags Metric Ref    Use Iface\n");
++	if (GetIpForwardTable(NULL, &sz, 1) != ERROR_INSUFFICIENT_BUFFER || sz == 0)
++		return;
++	tbl = xmalloc(sz);
++	if (GetIpForwardTable(tbl, &sz, 1) == ERROR_SUCCESS) {
++		for (i = 0; i < tbl->dwNumEntries; i++) {
++			const MIB_IPFORWARDROW *r = &tbl->table[i];
++			char dst[32], gw[32], mask[32];
++			struct in_addr a;
++			a.s_addr = r->dwForwardDest;
++			inet_ntop(AF_INET, &a, dst, sizeof(dst));
++			a.s_addr = r->dwForwardNextHop;
++			inet_ntop(AF_INET, &a, gw, sizeof(gw));
++			a.s_addr = r->dwForwardMask;
++			inet_ntop(AF_INET, &a, mask, sizeof(mask));
++			printf("%-15s %-15s %-15s %-5s %-6lu %-6u %-3u if%lu\n",
++				dst, gw, mask,
++				(r->dwForwardType == MIB_IPROUTE_TYPE_INDIRECT) ? "UG" : "U",
++				(unsigned long)r->dwForwardMetric1, 0u, 0u,
++				(unsigned long)r->dwForwardIfIndex);
++		}
++	}
++	free(tbl);
++}
++
++int route_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int route_main(int argc UNUSED_PARAM, char **argv)
++{
++	unsigned opt = getopt32(argv, "neA:");
++	if (argv[optind])
++		bb_error_msg_and_die("route modification is not supported on Windows");
++	bb_displayroutes((opt & 1) != 0, 0);
++	return 0;
++}
++#else
+ #include <sys/socket.h>
+ #include <net/route.h>
+ #include <net/if.h>
+@@ -1044,3 +1102,4 @@
+ 
+ 	return EXIT_SUCCESS;
+ }
++#endif /* !_WIN32 */
+diff --git a/networking/ping.c b/networking/ping.c
+--- a/networking/ping.c
++++ b/networking/ping.c
+@@ -121,6 +121,133 @@
+ //usage:       "1 packets transmitted, 1 packets received, 0% packet loss\n"
+ //usage:       "round-trip min/avg/max = 20.1/20.1/20.1 ms\n"
+ 
++#include "libbb.h"
++#if defined(_WIN32)
++#include <win32_net_prelude.h>
++#ifndef VOID
++# define VOID void
++#endif
++#ifndef FAR
++# define FAR
++#endif
++#include <windows.h>
++#include <iphlpapi.h>
++#include <icmpapi.h>
++#undef VOID
++#undef FAR
++
++static int win32_ping_main(char **argv)
++{
++	unsigned count = 4;
++	unsigned wait_ms = 1000;
++	unsigned interval_ms = 1000;
++	unsigned datalen = 56;
++	int quiet = 0;
++	char *host = NULL;
++	struct addrinfo hints, *res = NULL;
++	struct sockaddr_in *sin;
++	char ipstr[INET_ADDRSTRLEN] = "";
++	HANDLE hicmp;
++	char *sendbuf;
++	DWORD reply_sz;
++	void *replybuf;
++	unsigned sent = 0, rcvd = 0;
++	unsigned long min_rtt = ~0UL, max_rtt = 0, sum_rtt = 0;
++	unsigned i;
++
++	argv++;
++	while (*argv) {
++		if (strcmp(*argv, "-c") == 0 && argv[1]) {
++			count = xatou(*++argv);
++		} else if (strcmp(*argv, "-W") == 0 && argv[1]) {
++			wait_ms = xatou(*++argv) * 1000U;
++		} else if (strcmp(*argv, "-i") == 0 && argv[1]) {
++			double iv = strtod(*++argv, NULL);
++			interval_ms = iv > 0 ? (unsigned)(iv * 1000.0) : 100;
++		} else if (strcmp(*argv, "-s") == 0 && argv[1]) {
++			datalen = xatou(*++argv);
++			if (datalen > 65000) datalen = 65000;
++		} else if (strcmp(*argv, "-q") == 0) {
++			quiet = 1;
++		} else if ((*argv)[0] != '-') {
++			host = *argv;
++		}
++		argv++;
++	}
++	if (!host)
++		bb_show_usage();
++
++	memset(&hints, 0, sizeof(hints));
++	hints.ai_family = AF_INET;
++	if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res)
++		bb_error_msg_and_die("bad address '%s'", host);
++	sin = (struct sockaddr_in *)res->ai_addr;
++	inet_ntop(AF_INET, &sin->sin_addr, ipstr, sizeof(ipstr));
++
++	hicmp = IcmpCreateFile();
++	if (hicmp == INVALID_HANDLE_VALUE) {
++		freeaddrinfo(res);
++		bb_simple_perror_msg_and_die("IcmpCreateFile");
++	}
++	printf("PING %s (%s): %u data bytes\n", host, ipstr, datalen);
++	sendbuf = xmalloc(datalen ? datalen : 1);
++	memset(sendbuf, 0x42, datalen);
++	reply_sz = sizeof(ICMP_ECHO_REPLY) + datalen + 32;
++	replybuf = xmalloc(reply_sz);
++
++	for (i = 0; count == 0 || i < count; i++) {
++		DWORD nr;
++		sent++;
++		nr = IcmpSendEcho(hicmp, sin->sin_addr.s_addr, sendbuf, (WORD)datalen,
++				NULL, replybuf, reply_sz, wait_ms);
++		if (nr > 0) {
++			PICMP_ECHO_REPLY rep = (PICMP_ECHO_REPLY)replybuf;
++			if (rep->Status == IP_SUCCESS) {
++				rcvd++;
++				if (rep->RoundTripTime < min_rtt) min_rtt = rep->RoundTripTime;
++				if (rep->RoundTripTime > max_rtt) max_rtt = rep->RoundTripTime;
++				sum_rtt += rep->RoundTripTime;
++				if (!quiet) {
++					printf("%u bytes from %s: seq=%u ttl=%u time=%lu ms\n",
++						(unsigned)rep->DataSize + 8, ipstr, i,
++						(unsigned)rep->Options.Ttl,
++						(unsigned long)rep->RoundTripTime);
++				}
++			}
++		}
++		if (count == 0 || i + 1 < count)
++			Sleep(interval_ms);
++	}
++
++	printf("\n--- %s ping statistics ---\n", host);
++	printf("%u packets transmitted, %u packets received, %u%% packet loss\n",
++		sent, rcvd, sent ? ((sent - rcvd) * 100U) / sent : 0U);
++	if (rcvd > 0) {
++		printf("round-trip min/avg/max = %lu/%lu/%lu ms\n",
++			min_rtt, sum_rtt / rcvd, max_rtt);
++	}
++	IcmpCloseHandle(hicmp);
++	free(sendbuf);
++	free(replybuf);
++	freeaddrinfo(res);
++	return rcvd > 0 ? 0 : 1;
++}
++
++#if ENABLE_PING
++int ping_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int ping_main(int argc UNUSED_PARAM, char **argv)
++{
++	return win32_ping_main(argv);
++}
++#endif
++#if ENABLE_PING6
++int ping6_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int ping6_main(int argc UNUSED_PARAM, char **argv)
++{
++	return win32_ping_main(argv);
++}
++#endif
++#else /* !_WIN32 */
+ #include <net/if.h>
+ #if defined(__FreeBSD__)
+ # include <netinet/in.h> /* struct ip and friends */
+@@ -1087,3 +1214,4 @@
+  * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+  * SUCH DAMAGE.
+  */
++#endif /* !_WIN32 */
+diff --git a/procps/ports.c b/procps/ports.c
+--- a/procps/ports.c
++++ b/procps/ports.c
+@@ -34,6 +34,19 @@
+ # include <sys/param.h>
+ # include <sys/sysctl.h>
+ # include <sys/user.h>
++#elif defined(_WIN32)
++# include <win32_net_prelude.h>
++# ifndef VOID
++#  define VOID void
++# endif
++# ifndef FAR
++#  define FAR
++# endif
++# include <windows.h>
++# include <iphlpapi.h>
++# include <tlhelp32.h>
++# undef VOID
++# undef FAR
+ #endif
+ #include "libbb.h"
+ #include "json_write.h"
+@@ -263,6 +276,140 @@
+ 	}
+ 	free(procs);
+ }
++#elif defined(_WIN32)
++static void win32_pid_name(DWORD pid, char *buf, size_t cap)
++{
++	HANDLE h;
++	buf[0] = '\0';
++	if (pid == 0) { safe_strncpy(buf, "System", cap); return; }
++	h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
++	if (h) {
++		char p[PATH_MAX];
++		DWORD plen = sizeof(p);
++		if (QueryFullProcessImageNameA(h, 0, p, &plen) && plen > 0) {
++			const char *sl = strrchr(p, '\\');
++			safe_strncpy(buf, sl ? sl + 1 : p, cap);
++		}
++		CloseHandle(h);
++	}
++	if (!buf[0]) {
++		HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
++		if (snap != INVALID_HANDLE_VALUE) {
++			PROCESSENTRY32 pe;
++			pe.dwSize = sizeof(pe);
++			if (Process32First(snap, &pe)) {
++				do {
++					if (pe.th32ProcessID == pid) {
++						safe_strncpy(buf, pe.szExeFile, cap);
++						break;
++					}
++				} while (Process32Next(snap, &pe));
++			}
++			CloseHandle(snap);
++		}
++	}
++}
++
++static const char *win32_tcp_state(DWORD st)
++{
++	switch (st) {
++	case MIB_TCP_STATE_LISTEN:      return "LISTEN";
++	case MIB_TCP_STATE_ESTAB:       return "ESTABLISHED";
++	case MIB_TCP_STATE_SYN_SENT:    return "SYN_SENT";
++	case MIB_TCP_STATE_SYN_RCVD:    return "SYN_RECV";
++	case MIB_TCP_STATE_FIN_WAIT1:   return "FIN_WAIT1";
++	case MIB_TCP_STATE_FIN_WAIT2:   return "FIN_WAIT2";
++	case MIB_TCP_STATE_TIME_WAIT:   return "TIME_WAIT";
++	case MIB_TCP_STATE_CLOSE_WAIT:  return "CLOSE_WAIT";
++	case MIB_TCP_STATE_LAST_ACK:    return "LAST_ACK";
++	case MIB_TCP_STATE_CLOSING:     return "CLOSING";
++	default:                        return "CLOSED";
++	}
++}
++
++static void collect_sockets(void)
++{
++	ULONG sz = 0;
++	DWORD i;
++
++	/* TCP IPv4 */
++	if (GetExtendedTcpTable(NULL, &sz, 1, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) == ERROR_INSUFFICIENT_BUFFER && sz > 0) {
++		PMIB_TCPTABLE_OWNER_PID tbl = xmalloc(sz);
++		if (GetExtendedTcpTable(tbl, &sz, 1, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) == ERROR_SUCCESS) {
++			for (i = 0; i < tbl->dwNumEntries; i++) {
++				const MIB_TCPROW_OWNER_PID *r = &tbl->table[i];
++				const char *st = win32_tcp_state(r->dwState);
++				unsigned port = ntohs((uint16_t)r->dwLocalPort);
++				char addr[INET6_ADDRSTRLEN] = "", comm[64];
++				struct in_addr ia;
++				if (!show_all && r->dwState != MIB_TCP_STATE_LISTEN) continue;
++				if (filter_pid >= 0 && (int)r->dwOwningPid != filter_pid) continue;
++				ia.s_addr = r->dwLocalAddr;
++				inet_ntop(AF_INET, &ia, addr, sizeof(addr));
++				win32_pid_name(r->dwOwningPid, comm, sizeof(comm));
++				add_sock("tcp", addr, (int)port, st, (int)r->dwOwningPid, comm, NULL);
++			}
++		}
++		free(tbl);
++	}
++	/* TCP IPv6 */
++	sz = 0;
++	if (GetExtendedTcpTable(NULL, &sz, 1, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0) == ERROR_INSUFFICIENT_BUFFER && sz > 0) {
++		PMIB_TCP6TABLE_OWNER_PID tbl = xmalloc(sz);
++		if (GetExtendedTcpTable(tbl, &sz, 1, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0) == ERROR_SUCCESS) {
++			for (i = 0; i < tbl->dwNumEntries; i++) {
++				const MIB_TCP6ROW_OWNER_PID *r = &tbl->table[i];
++				const char *st = win32_tcp_state(r->dwState);
++				unsigned port = ntohs((uint16_t)r->dwLocalPort);
++				char addr[INET6_ADDRSTRLEN] = "", comm[64];
++				if (!show_all && r->dwState != MIB_TCP_STATE_LISTEN) continue;
++				if (filter_pid >= 0 && (int)r->dwOwningPid != filter_pid) continue;
++				inet_ntop(AF_INET6, r->ucLocalAddr, addr, sizeof(addr));
++				win32_pid_name(r->dwOwningPid, comm, sizeof(comm));
++				add_sock("tcp6", addr, (int)port, st, (int)r->dwOwningPid, comm, NULL);
++			}
++		}
++		free(tbl);
++	}
++	/* UDP IPv4 */
++	sz = 0;
++	if (GetExtendedUdpTable(NULL, &sz, 1, AF_INET, UDP_TABLE_OWNER_PID, 0) == ERROR_INSUFFICIENT_BUFFER && sz > 0) {
++		PMIB_UDPTABLE_OWNER_PID tbl = xmalloc(sz);
++		if (GetExtendedUdpTable(tbl, &sz, 1, AF_INET, UDP_TABLE_OWNER_PID, 0) == ERROR_SUCCESS) {
++			for (i = 0; i < tbl->dwNumEntries; i++) {
++				const MIB_UDPROW_OWNER_PID *r = &tbl->table[i];
++				unsigned port = ntohs((uint16_t)r->dwLocalPort);
++				char addr[INET6_ADDRSTRLEN] = "", comm[64];
++				struct in_addr ia;
++				if (port == 0 && !show_all) continue;
++				if (filter_pid >= 0 && (int)r->dwOwningPid != filter_pid) continue;
++				ia.s_addr = r->dwLocalAddr;
++				inet_ntop(AF_INET, &ia, addr, sizeof(addr));
++				win32_pid_name(r->dwOwningPid, comm, sizeof(comm));
++				add_sock("udp", addr, (int)port, "BOUND", (int)r->dwOwningPid, comm, NULL);
++			}
++		}
++		free(tbl);
++	}
++	/* UDP IPv6 */
++	sz = 0;
++	if (GetExtendedUdpTable(NULL, &sz, 1, AF_INET6, UDP_TABLE_OWNER_PID, 0) == ERROR_INSUFFICIENT_BUFFER && sz > 0) {
++		PMIB_UDP6TABLE_OWNER_PID tbl = xmalloc(sz);
++		if (GetExtendedUdpTable(tbl, &sz, 1, AF_INET6, UDP_TABLE_OWNER_PID, 0) == ERROR_SUCCESS) {
++			for (i = 0; i < tbl->dwNumEntries; i++) {
++				const MIB_UDP6ROW_OWNER_PID *r = &tbl->table[i];
++				unsigned port = ntohs((uint16_t)r->dwLocalPort);
++				char addr[INET6_ADDRSTRLEN] = "", comm[64];
++				if (port == 0 && !show_all) continue;
++				if (filter_pid >= 0 && (int)r->dwOwningPid != filter_pid) continue;
++				inet_ntop(AF_INET6, r->ucLocalAddr, addr, sizeof(addr));
++				win32_pid_name(r->dwOwningPid, comm, sizeof(comm));
++				add_sock("udp6", addr, (int)port, "BOUND", (int)r->dwOwningPid, comm, NULL);
++			}
++		}
++		free(tbl);
++	}
++}
+ #else /* Linux /proc */
+ struct ino_owner {
+ 	unsigned long ino;
+diff --git a/procps/procinfo.c b/procps/procinfo.c
+--- a/procps/procinfo.c
++++ b/procps/procinfo.c
+@@ -34,6 +34,11 @@
+ #elif defined(__FreeBSD__)
+ # include <sys/sysctl.h>
+ # include <sys/user.h>
++#elif defined(_WIN32)
++# include <win32_net_prelude.h>
++# include <windows.h>
++# include <tlhelp32.h>
++# include <psapi.h>
+ #endif
+ 
+ #ifdef __linux__
+@@ -362,6 +367,56 @@
+ 		}
+ 		return 0;
+ 	}
++#elif defined(_WIN32)
++	{
++		HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
++		PROCESSENTRY32 pe;
++		int found = 0;
++		HANDLE h;
++
++		(void)want_fds;
++		if (snap != INVALID_HANDLE_VALUE) {
++			pe.dwSize = sizeof(pe);
++			if (Process32First(snap, &pe)) {
++				do {
++					if ((pid_t)pe.th32ProcessID == pid) {
++						out->ppid = (pid_t)pe.th32ParentProcessID;
++						out->pgid = pid;
++						safe_strncpy(out->comm, pe.szExeFile, sizeof(out->comm));
++						found = 1;
++						break;
++					}
++				} while (Process32Next(snap, &pe));
++			}
++			CloseHandle(snap);
++		}
++		if (!found)
++			return -1;
++		h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, (DWORD)pid);
++		if (!h)
++			h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, (DWORD)pid);
++		if (h) {
++			PROCESS_MEMORY_COUNTERS pmc;
++			FILETIME ct, et, kt, ut;
++			DWORD plen = sizeof(out->cwd);
++			if (QueryFullProcessImageNameA(h, 0, out->cwd, &plen) && plen > 0) {
++				/* Strip executable name to directory for best-effort cwd/dir */
++				char *sl = strrchr(out->cwd, '\\');
++				if (sl && sl > out->cwd) *sl = '\0';
++			}
++			memset(&pmc, 0, sizeof(pmc));
++			pmc.cb = sizeof(pmc);
++			if (K32GetProcessMemoryInfo(h, &pmc, sizeof(pmc)))
++				out->rss_kb = (unsigned long long)(pmc.WorkingSetSize >> 10);
++			if (GetProcessTimes(h, &ct, &et, &kt, &ut)) {
++				uint64_t u100 = ((uint64_t)ut.dwHighDateTime << 32) | ut.dwLowDateTime;
++				uint64_t k100 = ((uint64_t)kt.dwHighDateTime << 32) | kt.dwLowDateTime;
++				out->cpu_ms = (unsigned long long)((u100 + k100) / 10000ULL);
++			}
++			CloseHandle(h);
++		}
++		return 0;
++	}
+ #else
+ 	(void)want_fds;
+ 	return -1;
+@@ -393,6 +448,26 @@
+ 				for (k = 0; k < cnt; k++) all[nall++] = kp[k].ki_pid;
+ 			}
+ 			free(kp);
++		}
++	}
++#elif defined(_WIN32)
++	{
++		HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
++		if (snap != INVALID_HANDLE_VALUE) {
++			PROCESSENTRY32 pe;
++			unsigned cap = 64;
++			all = xmalloc(cap * sizeof(pid_t));
++			pe.dwSize = sizeof(pe);
++			if (Process32First(snap, &pe)) {
++				do {
++					if (nall >= cap) {
++						cap *= 2;
++						all = xrealloc(all, cap * sizeof(pid_t));
++					}
++					all[nall++] = (pid_t)pe.th32ProcessID;
++				} while (Process32Next(snap, &pe));
++			}
++			CloseHandle(snap);
+ 		}
+ 	}
+ #elif defined(__linux__)
+diff --git a/procps/top.c b/procps/top.c
+--- a/procps/top.c
++++ b/procps/top.c
+@@ -287,7 +287,7 @@
+ 	return inverted ? -cmp_val : cmp_val;
+ }
+ 
+-#if !defined(__APPLE__) && !defined(__FreeBSD__)
++#if !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(_WIN32)
+ static NOINLINE int read_cpu_jiffy(FILE *fp, jiffy_counts_t *p_jif)
+ {
+ #if !ENABLE_FEATURE_TOP_SMP_CPU
+@@ -423,7 +423,35 @@
+ 	if (prev_jif.total == 0)
+ 		prev_jif = cur_jif;
+ }
+-#endif /* __APPLE__ / __FreeBSD__ */
++#elif defined(_WIN32)
++#include <win32_net_prelude.h>
++#include <windows.h>
++
++static void get_jiffy_counts_win32(void)
++{
++	FILETIME idl, krn, usr;
++	prev_jif = cur_jif;
++	if (GetSystemTimes(&idl, &krn, &usr)) {
++		uint64_t i100 = ((uint64_t)idl.dwHighDateTime << 32) | idl.dwLowDateTime;
++		uint64_t k100 = ((uint64_t)krn.dwHighDateTime << 32) | krn.dwLowDateTime;
++		uint64_t u100 = ((uint64_t)usr.dwHighDateTime << 32) | usr.dwLowDateTime;
++		/* GetSystemTimes kernel time includes idle time */
++		uint64_t sys100 = (k100 > i100) ? (k100 - i100) : 0;
++		cur_jif.usr     = (unsigned long long)(u100 / 100000ULL);
++		cur_jif.nic     = 0;
++		cur_jif.sys     = (unsigned long long)(sys100 / 100000ULL);
++		cur_jif.idle    = (unsigned long long)(i100 / 100000ULL);
++		cur_jif.iowait  = 0;
++		cur_jif.irq     = 0;
++		cur_jif.softirq = 0;
++		cur_jif.steal   = 0;
++		cur_jif.total   = cur_jif.usr + cur_jif.sys + cur_jif.idle;
++		cur_jif.busy    = cur_jif.usr + cur_jif.sys;
++	}
++	if (prev_jif.total == 0)
++		prev_jif = cur_jif;
++}
++#endif /* __APPLE__ / __FreeBSD__ / _WIN32 */
+ 
+ static void get_jiffy_counts(void)
+ {
+@@ -432,6 +460,9 @@
+ 	return;
+ #elif defined(__FreeBSD__)
+ 	get_jiffy_counts_freebsd();
++	return;
++#elif defined(_WIN32)
++	get_jiffy_counts_win32();
+ 	return;
+ #else
+ 	FILE* fp = xfopen_for_read("stat");
+@@ -753,7 +784,25 @@
+ 	meminfo[MI_SWAPTOTAL] = (unsigned long)(si.totalswap >> 10);
+ 	meminfo[MI_SWAPFREE]  = (unsigned long)(si.freeswap >> 10);
+ }
+-#endif /* __APPLE__ / __FreeBSD__ */
++#elif defined(_WIN32)
++#include "sysinfo_compat.h"
++
++static void parse_meminfo_win32(unsigned long meminfo[MI_MAX])
++{
++	struct sysinfo si;
++	unsigned long mult;
++	memset(meminfo, 0, sizeof(meminfo[0]) * MI_MAX);
++	sysinfo(&si);
++	mult = si.mem_unit ? (si.mem_unit / 1024UL) : 1;
++	if (mult == 0) mult = 1;
++	meminfo[MI_MEMTOTAL]  = si.totalram * mult;
++	meminfo[MI_MEMFREE]   = si.freeram * mult;
++	meminfo[MI_BUFFERS]   = 0;
++	meminfo[MI_CACHED]    = 0;
++	meminfo[MI_SWAPTOTAL] = si.totalswap * mult;
++	meminfo[MI_SWAPFREE]  = si.freeswap * mult;
++}
++#endif /* __APPLE__ / __FreeBSD__ / _WIN32 */
+ 
+ static void parse_meminfo(unsigned long meminfo[MI_MAX])
+ {
+@@ -762,6 +811,9 @@
+ 	return;
+ #elif defined(__FreeBSD__)
+ 	parse_meminfo_freebsd(meminfo);
++	return;
++#elif defined(_WIN32)
++	parse_meminfo_win32(meminfo);
+ 	return;
+ #else
+ 	static const char fields[] ALIGN1 =
+@@ -836,6 +888,8 @@
+ 		if (getloadavg(load, 3) > 0)
+ 			sprintf(buf, "%.2f %.2f %.2f", load[0], load[1], load[2]);
+ 	}
++#elif defined(_WIN32)
++	sprintf(buf, "0.00 0.00 0.00");
+ #else
+ 	open_read_close("loadavg", buf, sizeof(G.line_buf) - sizeof("Load average: "));
+ 	G.line_buf[sizeof(G.line_buf) - 1] = '\0'; /* paranoia */
+@@ -1447,7 +1501,7 @@
+ 	}
+ #endif
+ 
+-#if !defined(__APPLE__) && !defined(__FreeBSD__)
++#if !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(_WIN32)
+ 	xchdir("/proc");
+ #endif
+ 
+diff --git a/procps/vmstat.c b/procps/vmstat.c
+--- a/procps/vmstat.c
++++ b/procps/vmstat.c
+@@ -167,7 +167,7 @@
+ 	return 1;
+ }
+ 
+-#if !defined(__APPLE__) && !defined(__FreeBSD__)
++#if !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(_WIN32)
+ /* Compares two fromspec strings for equality.
+  * A fromspec can be a C string, or be terminated inclusively with
+  * a byte 1..31. */
+@@ -308,6 +308,31 @@
+ 		data[12] = (data_t)(cp[CP_USER] + cp[CP_NICE]);
+ 		data[13] = (data_t)(cp[CP_SYS] + cp[CP_INTR]);
+ 		data[14] = (data_t)cp[CP_IDLE];
++	}
++}
++#elif defined(_WIN32)
++#include "sysinfo_compat.h"
++
++static void load_row_win32(data_t data[NCOLS])
++{
++	struct sysinfo si;
++	FILETIME idl, krn, usr;
++	unsigned long mult;
++
++	memset(data, 0, NCOLS * sizeof(data[0]));
++	sysinfo(&si);
++	mult = si.mem_unit ? (si.mem_unit / 1024UL) : 1;
++	if (mult == 0) mult = 1;
++	data[2] = (data_t)((si.totalswap - si.freeswap) * mult);
++	data[3] = (data_t)(si.freeram * mult);
++	if (GetSystemTimes(&idl, &krn, &usr)) {
++		uint64_t i100 = ((uint64_t)idl.dwHighDateTime << 32) | idl.dwLowDateTime;
++		uint64_t k100 = ((uint64_t)krn.dwHighDateTime << 32) | krn.dwLowDateTime;
++		uint64_t u100 = ((uint64_t)usr.dwHighDateTime << 32) | usr.dwLowDateTime;
++		uint64_t sys100 = (k100 > i100) ? (k100 - i100) : 0;
++		data[12] = (data_t)(u100 / 100000ULL);
++		data[13] = (data_t)(sys100 / 100000ULL);
++		data[14] = (data_t)(i100 / 100000ULL);
+ 	}
+ }
+ #else
+@@ -573,6 +598,8 @@
+ 	load_row_darwin(data);
+ #elif defined(__FreeBSD__)
+ 	load_row_freebsd(data);
++#elif defined(_WIN32)
++	load_row_win32(data);
+ #else
+ 	load_row_proc(data);
+ #endif
+diff --git a/procps/mpstat.c b/procps/mpstat.c
+--- a/procps/mpstat.c
++++ b/procps/mpstat.c
+@@ -172,7 +172,7 @@
+ 	return G.cpu_bitmap[cpu >> 3] & (1 << (cpu & 7));
+ }
+ 
+-#if !defined(__APPLE__) && !defined(__FreeBSD__)
++#if !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(_WIN32)
+ static void write_irqcpu_stats(struct stats_irqcpu *per_cpu_stats[],
+ 		int total_irqs,
+ 		data_t itv,
+@@ -416,7 +416,7 @@
+ 		}
+ 	}
+ 
+-#if !defined(__APPLE__) && !defined(__FreeBSD__)
++#if !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(_WIN32)
+ 	if (display_opt(D_IRQ_CPU)) {
+ 		write_irqcpu_stats(G.st_irqcpu, G.irqcpu_nr,
+ 				itv,
+@@ -573,7 +573,36 @@
+ 	if (now.tv_sec > boot.tv_sec)
+ 		*uptime = (data_t)(now.tv_sec - boot.tv_sec) * G.hz;
+ }
+-#endif /* __APPLE__ / __FreeBSD__ */
++#elif defined(_WIN32)
++#include <win32_net_prelude.h>
++#include <windows.h>
++
++static void mpstat_cpu_win32(struct stats_cpu *cpu, data_t *up, data_t *up0)
++{
++	FILETIME idl, krn, usr;
++	memset(cpu, 0, sizeof(*cpu) * (G.cpu_nr + 1));
++	if (GetSystemTimes(&idl, &krn, &usr)) {
++		uint64_t i100 = ((uint64_t)idl.dwHighDateTime << 32) | idl.dwLowDateTime;
++		uint64_t k100 = ((uint64_t)krn.dwHighDateTime << 32) | krn.dwLowDateTime;
++		uint64_t u100 = ((uint64_t)usr.dwHighDateTime << 32) | usr.dwLowDateTime;
++		uint64_t sys100 = (k100 > i100) ? (k100 - i100) : 0;
++		data_t u = (data_t)(u100 / 100000ULL);
++		data_t s = (data_t)(sys100 / 100000ULL);
++		data_t id = (data_t)(i100 / 100000ULL);
++		data_t tot = u + s + id;
++		cpu[0].cpu_user   = u;
++		cpu[0].cpu_system = s;
++		cpu[0].cpu_idle   = id;
++		*up = tot;
++		*up0 = tot / (G.cpu_nr ? G.cpu_nr : 1);
++	}
++}
++
++static void mpstat_uptime_win32(data_t *uptime)
++{
++	*uptime = (data_t)(GetTickCount64() / 1000ULL) * G.hz;
++}
++#endif /* __APPLE__ / __FreeBSD__ / _WIN32 */
+ 
+ /*
+  * Read CPU statistics
+@@ -585,6 +614,9 @@
+ 	return;
+ #elif defined(__FreeBSD__)
+ 	mpstat_cpu_freebsd(cpu, up, up0);
++	return;
++#elif defined(_WIN32)
++	mpstat_cpu_win32(cpu, up, up0);
+ 	return;
+ #else
+ 	FILE *fp;
+@@ -652,7 +684,7 @@
+  */
+ static void get_irqs_from_stat(struct stats_irq *irq UNUSED_PARAM)
+ {
+-#if defined(__APPLE__) || defined(__FreeBSD__)
++#if defined(__APPLE__) || defined(__FreeBSD__) || defined(_WIN32)
+ 	return;
+ #else
+ 	FILE *fp;
+@@ -679,7 +711,7 @@
+ 		struct stats_irqcpu *per_cpu_stats[] UNUSED_PARAM,
+ 		int irqs_per_cpu UNUSED_PARAM, int current UNUSED_PARAM)
+ {
+-#if defined(__APPLE__) || defined(__FreeBSD__)
++#if defined(__APPLE__) || defined(__FreeBSD__) || defined(_WIN32)
+ 	return;
+ #else
+ 	FILE *fp;
+@@ -785,6 +817,9 @@
+ #elif defined(__FreeBSD__)
+ 	mpstat_uptime_freebsd(uptime);
+ 	return;
++#elif defined(_WIN32)
++	mpstat_uptime_win32(uptime);
++	return;
+ #else
+ 	FILE *fp;
+ 	char buf[sizeof(long)*3 * 2 + 4]; /* enough for long.long */
+@@ -952,7 +987,7 @@
+  */
+ static int get_irqcpu_nr(const char *f UNUSED_PARAM, int max_irqs UNUSED_PARAM)
+ {
+-#if defined(__APPLE__) || defined(__FreeBSD__)
++#if defined(__APPLE__) || defined(__FreeBSD__) || defined(_WIN32)
+ 	return 0;
+ #else
+ 	FILE *fp;
+diff --git a/shell/hush.c b/shell/hush.c
+--- a/shell/hush.c
++++ b/shell/hush.c
+@@ -10272,6 +10272,54 @@
+ #if ENABLE_HUSH_LINENO_VAR
+ 		G.execute_lineno = command->lineno;
+ #endif
++#ifdef _WIN32
++		{
++			char **av = argv_expanded;
++			int own_av = 0;
++			int orig0 = fcntl(0, F_DUPFD_CLOEXEC, 3);
++			int orig1 = fcntl(1, F_DUPFD_CLOEXEC, 3);
++			int orig2 = fcntl(2, F_DUPFD_CLOEXEC, 3);
++			struct squirrel *sq = NULL;
++
++			if (!av && command->argv) {
++				av = expand_strvec_to_strvec(command->argv);
++				own_av = 1;
++			}
++			command->pid = -1;
++			if (av) {
++				char **cmd_av = av + command->assignment_cnt;
++				if (cmd_av[0]) {
++					int redir_err;
++					if (pi->alive_cmds == 0 && pi->followup == PIPE_BG) {
++						int nfd = open(bb_dev_null, O_RDONLY);
++						if (nfd >= 0) { dup2(nfd, 0); close(nfd); }
++					} else if (next_infd != 0) {
++						dup2(next_infd, 0);
++					}
++					if (pipefds.wr != 1)
++						dup2(pipefds.wr, 1);
++					redir_err = setup_redirects(command, &sq);
++					if (!redir_err) {
++						fflush_all();
++						if (bb_win32_spawn_argv(cmd_av[0], cmd_av, NULL, 0, 1, 2, 0, &command->pid) != 0)
++							command->pid = -1;
++					}
++					restore_redirects(sq);
++				}
++			}
++			if (orig0 >= 0) { dup2(orig0, 0); close(orig0); }
++			if (orig1 >= 0) { dup2(orig1, 1); close(orig1); }
++			if (orig2 >= 0) { dup2(orig2, 2); close(orig2); }
++			if (own_av) free(av);
++		}
++		free(argv_expanded);
++		argv_expanded = NULL;
++		if (command->pid < 0) {
++			bb_simple_perror_msg("spawn");
++		} else {
++			pi->alive_cmds++;
++		}
++#else
+ 		command->pid = BB_MMU ? fork() : vfork();
+ 		if (!command->pid) { /* child */
+ 			disable_restore_tty_pgrp_on_exit();
+@@ -10364,6 +10412,7 @@
+ 				pi->pgrp = command->pid;
+ #endif
+ 		}
++#endif /* _WIN32 */
+ 
+ 		if (cmd_no > 1)
+ 			close(next_infd);
+diff --git a/win32/include/net/if_arp.h b/win32/include/net/if_arp.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/net/if_arp.h
+@@ -0,0 +1,17 @@
++#ifndef BB_WIN32_NET_IF_ARP_H
++#define BB_WIN32_NET_IF_ARP_H
++#include <sys/socket.h>
++#ifndef ARPHRD_ETHER
++# define ARPHRD_ETHER 1
++#endif
++#ifndef ARPHRD_LOOPBACK
++# define ARPHRD_LOOPBACK 772
++#endif
++struct arpreq {
++	struct sockaddr arp_pa;
++	struct sockaddr arp_ha;
++	int arp_flags;
++	struct sockaddr arp_netmask;
++	char arp_dev[16];
++};
++#endif
+diff --git a/win32/include/net/ethernet.h b/win32/include/net/ethernet.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/net/ethernet.h
+@@ -0,0 +1,13 @@
++#ifndef BB_WIN32_NET_ETHERNET_H
++#define BB_WIN32_NET_ETHERNET_H
++#include <stdint.h>
++#ifndef ETH_ALEN
++# define ETH_ALEN 6
++#endif
++#ifndef ETHER_ADDR_LEN
++# define ETHER_ADDR_LEN 6
++#endif
++struct ether_addr {
++	uint8_t ether_addr_octet[ETH_ALEN];
++};
++#endif
+diff --git a/win32/include/arpa/telnet.h b/win32/include/arpa/telnet.h
+new file mode 100644
+--- /dev/null
++++ b/win32/include/arpa/telnet.h
+@@ -0,0 +1,46 @@
++#ifndef BB_WIN32_ARPA_TELNET_H
++#define BB_WIN32_ARPA_TELNET_H
++/* RFC 854 / 1073 / 1091 standard Telnet protocol constants */
++#define IAC    255
++#define DONT   254
++#define DO     253
++#define WONT   252
++#define WILL   251
++#define SB     250
++#define GA     249
++#define EL     248
++#define EC     247
++#define AYT    246
++#define AO     245
++#define IP     244
++#define BREAK  243
++#define DM     242
++#define NOP    241
++#define SE     240
++#define EOR    239
++#define ABORT  238
++#define SUSP   237
++#define xEOF   236
++
++#define TELOPT_BINARY   0
++#define TELOPT_ECHO     1
++#define TELOPT_RCP      2
++#define TELOPT_SGA      3
++#define TELOPT_STATUS   5
++#define TELOPT_TM       6
++#define TELOPT_TTYPE   24
++#define TELOPT_NAWS    31
++#define TELOPT_TSPEED  32
++#define TELOPT_LFLOW   33
++#define TELOPT_LINEMODE 34
++#define TELOPT_NEW_ENVIRON 39
++
++#define TELQUAL_IS      0
++#define TELQUAL_SEND    1
++#define TELQUAL_INFO    2
++
++#define NEW_ENV_VAR     0
++#define NEW_ENV_VALUE   1
++#define ENV_ESC         2
++#define ENV_USERVAR     3
++#endif

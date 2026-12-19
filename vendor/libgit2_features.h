@@ -6,13 +6,18 @@
 
 #define GIT_ARCH_64 1
 
-#define GIT_USE_NSEC 1
-#ifdef __APPLE__
-# define GIT_USE_STAT_MTIMESPEC 1
-# define GIT_USE_FUTIMENS 1
+#ifdef _WIN32
+# define GIT_WIN32 1
+# define GIT_USE_NSEC 1
 #else
-# define GIT_USE_STAT_MTIM 1
-# define GIT_USE_FUTIMENS 1
+# define GIT_USE_NSEC 1
+# ifdef __APPLE__
+#  define GIT_USE_STAT_MTIMESPEC 1
+#  define GIT_USE_FUTIMENS 1
+# else
+#  define GIT_USE_STAT_MTIM 1
+#  define GIT_USE_FUTIMENS 1
+# endif
 #endif
 
 /* Regex: reuse already-vendored PCRE2 10.45 */
@@ -36,7 +41,11 @@
 /* Compression: bundled zlib (zlib license) */
 #define GIT_COMPRESSION_BUILTIN 1
 
-/* Entropy & I/O (leave GIT_RAND_GETENTROPY off so macOS 10.13 + musl both use /dev/urandom) */
-#define GIT_IO_POLL 1
+/* Entropy & I/O */
+#ifdef _WIN32
+# define GIT_IO_WSAPOLL 1
+#else
+# define GIT_IO_POLL 1
+#endif
 
 #endif

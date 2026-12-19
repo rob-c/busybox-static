@@ -1,0 +1,2153 @@
+Networking throughput and body integrity: curl streams, curl and wget reuse
+connections, proxy splices, and a body that is not all there is never
+reported as success.
+
+curl/http (one engine, networking/http.c):
+- The response body is decoded incrementally (a streaming RFC 9112 chunked
+  decoder: 1*HEXDIG sizes only, CRLF after each chunk enforced, trailers
+  consumed) and, through a new optional sink (bb_http_set_sink), written to
+  its destination as it arrives. curl -o / stdout therefore has no size
+  limit and holds ~3 MB however large the file: before this, every body was
+  buffered, the buffer stopped growing at 64 MiB, and `curl -o` of a larger
+  file silently wrote the first 64 MiB and exited 0. curl buffers only what
+  it must see whole: a redirect it follows, a 5xx it retries, a -f error,
+  a gzip body to inflate.
+- Completeness is checked: short of Content-Length, cut or malformed
+  chunking, no last chunk, or two Content-Lengths that disagree set
+  resp.partial; bytes past Content-Length are not body. curl exits 18
+  (partial), 23 (write failed) or 63 (buffered body over 64 MiB); http
+  fails with a message and reports "complete" in its JSON.
+- curl has no total time limit unless -m is given (it had a hidden 30 s
+  one, which cut off any large download slower than ~30 MB/s); without -m a
+  stalled server still fails after 30 s to connect or 30 s of silence.
+  --connect-timeout now bounds the connect alone instead of aliasing -m.
+- The engine's own non-blocking connect gets tcp_nodelay() (0143's helper;
+  this connect does not go through xconnect_stream).
+- curl takes several URLs (before this only the first was fetched and the
+  rest were silently dropped); -o FILE / -O pair with URLs in order, the
+  rest go to stdout, and the last failure is the exit code.
+- Keep-alive (bb_http_set_keepalive, used by curl): one idle connection is
+  cached per scheme/host/port/proxy/TLS options and reused only after a
+  response that provably ended where it said -- HTTP/1.1, no "Connection:
+  close", a length or last chunk, nothing read past it, no timeout. A cached
+  connection the server closed while idle (no response byte) is retried
+  once on a fresh one.
+
+wget:
+- A chunk-size line must be 1*HEXDIG then only an extension or blanks.
+  strtoul() alone accepted garbage as a 0-size final chunk on musl/glibc
+  (only Darwin sets errno there), so a hostile chunked body was reported as
+  success.
+- "wget URL1 URL2..." keeps the connection to an origin open for the next
+  URL (HTTP and HTTPS, not through a proxy) under the same rules: HTTP/1.1,
+  no "Connection: close", a known end, chunk trailers eaten, and nothing
+  left in stdio's read-ahead or the socket. An idle connection the server
+  closed is retried on a new one. 204 is bodiless (it was read to EOF).
+
+Linux TCP_QUICKACK after each request (http.c, wget.c, and libbb's TLS
+relay right after it writes): a server without TCP_NODELAY that answers in
+two small writes -- TLS 1.3 session tickets then the response, or headers
+then body -- holds the second for the client's 40 ms delayed ACK. Sending
+re-enters delayed-ACK mode, so it is re-armed after every write.
+
+proxy: 256 KiB heap relay buffers per direction (was 32 KiB), tcp_nodelay()
+on both legs, and on Linux a zero-copy splice() relay through a 1 MiB pipe;
+-u's first-line capture peeks (MSG_PEEK) so it costs no copy.
+
+Measured over loopback (scripts/bench-net-throughput.sh, 512 MiB, best of 5):
+  download to file   darwin: curl 5.4 GB/s, wget 4.1 vs /usr/bin/curl 1.4
+                     linux:  curl 4.6 GB/s, wget 4.4 vs curl 8.23 4.0
+  proxy relay        darwin: 3.7-3.9 GB/s vs a hand-tuned C relay 3.3
+                     linux:  10.6-11.0 GB/s vs the same relay using splice 10.4-10.8
+  20 URLs, one origin (keep-alive), linux, server without TCP_NODELAY:
+                     http  curl 9-12 ms, wget 9-13 vs curl 8.23 787 ms
+                     https curl 19-28 ms, wget 18-22 vs curl 8.23 831 ms
+  one HTTPS GET, linux, TLS 1.3 server without TCP_NODELAY:
+                     curl 6.2-6.4 ms, wget 6.1-6.7 vs curl 8.23 46.5-47.1 ms
+  20 URLs, darwin:   http curl 18-21 ms, wget 18-21 vs /usr/bin/curl 25-29
+                     https curl 25 ms, wget 21-23 vs /usr/bin/curl 27-29
+tests/net-curl-hostile.py (29 cases, run by tests/net-tools.sh) pins every
+exit code and body; the pre-change binary fails 13 of the first 21.
+tests/net-wget-hostile.py adds 7 multi-URL cases (connection counts, junk
+after a body, HTTP/1.0, Connection: close, 204, idle close).
+
+diff --git a/include/bb_http.h b/include/bb_http.h
+index 2e97ce9..ecaca97 100644
+--- a/include/bb_http.h
++++ b/include/bb_http.h
+@@ -16,9 +16,40 @@ struct bb_http_resp {
+ 	char *location;
+ 	int chunked;
+ 	char *body;
+-	size_t body_len;
++	size_t body_len;		/* bytes delivered: buffered, or streamed */
++	long long content_length;	/* from the head, -1 when not given */
++	int streamed;		/* body went to the sink; body is NULL */
++	int partial;		/* ended before Content-Length / the last chunk,
++				 * or the chunked framing was invalid */
++	int truncated;		/* buffered body hit the 64 MiB cap */
++	int sink_failed;	/* the sink's write() refused (e.g. disk full) */
+ };
+ 
++/* Optional body sink, for callers that write the body somewhere rather than
++ * inspect it (curl -o). Once the head is parsed, on_headers() decides: return
++ * 0 to stream the de-chunked body to write() as it arrives, with no size
++ * limit, or nonzero to buffer it into resp->body as usual (a redirect to
++ * follow, a response to retry). write() returns 0, or <0 to stop the transfer.
++ * NULL (the default) always buffers. */
++struct bb_http_sink {
++	int (*on_headers)(void *ctx, const struct bb_http_resp *resp);
++	int (*write)(void *ctx, const char *data, size_t len);
++	void *ctx;
++};
++void bb_http_set_sink(const struct bb_http_sink *sink) FAST_FUNC;
++/* Bound the TCP connect alone (curl --connect-timeout); 0 = no separate bound */
++void bb_http_set_connect_timeout(unsigned ms) FAST_FUNC;
++/* Fail a read that sees nothing for this long; 0 = only the overall deadline */
++void bb_http_set_idle_timeout(unsigned ms) FAST_FUNC;
++/* Keep a connection open after a cleanly-ended response and reuse it for the
++ * next request to the same origin (with the same transport and TLS options):
++ * no "Connection: close", one idle connection cached, a stale one retried
++ * once on a fresh connection. Off by default; ignored on Windows. Ignores
++ * SIGPIPE while on. */
++void bb_http_set_keepalive(int on) FAST_FUNC;
++/* Close the cached idle connection, if any (call before exiting). */
++void bb_http_close_cached(void) FAST_FUNC;
++
+ void bb_http_set_tls_opts(int insecure, const char *ca_bundle) FAST_FUNC;
+ void bb_http_set_client_cert(const char *cert_file, const char *key_file) FAST_FUNC;
+ void bb_http_set_transport(const char *unix_sock, const char *proxy_url) FAST_FUNC;
+diff --git a/libbb/bb_tls.c b/libbb/bb_tls.c
+index e6ed298..0a1020b 100644
+--- a/libbb/bb_tls.c
++++ b/libbb/bb_tls.c
+@@ -6,6 +6,9 @@
+  * Licensed under GPLv2, see file LICENSE in this source tree.
+  */
+ #include "bb_tls.h"
++#ifdef __linux__
++# include <netinet/tcp.h>
++#endif
+ 
+ #if defined(__APPLE__)
+ #include <dlfcn.h>
+@@ -647,6 +650,18 @@ int FAST_FUNC bb_tls_proxy_loop_timeout(bb_tls_conn *c, int local_in_fd, int loc
+ 				last_io_ms = monotonic_us() / 1000ULL;
+ 				if (bb_tls_write(c, buf, (size_t)r) < 0)
+ 					break;
++#ifdef TCP_QUICKACK
++				/* A request just went out: ACK the reply's segments at
++				 * once. Sending re-enters delayed-ACK ("pingpong") mode,
++				 * and a server without TCP_NODELAY that answers in two
++				 * small writes (TLS 1.3 session tickets, then the
++				 * response) would hold the second one for our 40 ms
++				 * delayed ACK. Must follow the write to stick. */
++				{
++					int one = 1;
++					setsockopt(c->fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
++				}
++#endif
+ 			}
+ 		}
+ 		if (pf[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+diff --git a/networking/curl_applet.c b/networking/curl_applet.c
+index d90d453..cf53e62 100644
+--- a/networking/curl_applet.c
++++ b/networking/curl_applet.c
+@@ -18,7 +18,7 @@
+ //kbuild:lib-$(CONFIG_CURL) += curl_applet.o
+ 
+ //usage:#define curl_trivial_usage
+-//usage:       "[-fsSLiIkGO] [-X METHOD] [-H 'K: V']... [-d DATA] [-u U:P] [-o FILE] [-w FMT] URL"
++//usage:       "[-fsSLiIkGO] [-X METHOD] [-H 'K: V']... [-d DATA] [-u U:P] [-o FILE] [-w FMT] URL..."
+ //usage:#define curl_full_usage "\n\n"
+ //usage:       "Transfer data over HTTP/HTTPS (curl-compatible)\n"
+ //usage:     "\n	-X, --request METHOD	HTTP method"
+@@ -44,8 +44,12 @@
+ //usage:     "\n	-S, --show-error	Show error even with -s"
+ //usage:     "\n	-o, --output FILE	Write response body to FILE"
+ //usage:     "\n	-O, --remote-name	Save to basename of URL"
++//usage:     "\n	--remote-name-all	-O for every URL"
++//usage:     "\n\nSeveral URLs are fetched in order over one reused connection per origin;"
++//usage:     "\nthe Nth -o/-O applies to the Nth URL, the rest go to stdout."
+ //usage:     "\n	-w, --write-out FMT	Print metadata (%{http_code}, %{size_download}, ...)"
+-//usage:     "\n	-m, --max-time SECS	Max total time (default 30)"
++//usage:     "\n	-m, --max-time SECS	Max total time per URL (default: none;"
++//usage:     "\n				30 s to connect and 30 s of silence still fail)"
+ //usage:     "\n	--connect-timeout SECS	Connection timeout"
+ //usage:     "\n	--retry N		Retry transient failures N times"
+ //usage:     "\n	-k, --insecure		Skip TLS certificate verification"
+@@ -157,6 +161,118 @@ static void emit_write_out(const char *fmt, const struct bb_http_resp *resp,
+ 	free(ct);
+ }
+ 
++/* Where the body goes, and what decides it. Shared by the streaming path,
++ * which opens the output as soon as the head says the body is wanted, and the
++ * buffered one, which writes it after the transfer. */
++struct curl_out {
++	const char *url;		/* as typed by the user: -O names from it */
++	const char *out_file;
++	const char *dump_hdr_file;
++	int remote_name, include_hdrs, fail, compressed, verbose, resume;
++	int follow, max_redirs, hops, retries_left;
++	FILE *ofp;
++	char *rname;
++	int head_done;		/* -v / -D already reported for the response */
++	int write_failed;
++};
++
++static void curl_report_head(struct curl_out *o, const struct bb_http_resp *resp)
++{
++	o->head_done = 1;
++	if (o->verbose) {
++		fprintf(stderr, "< %s\n", resp->status_line);
++		if (resp->headers_raw && resp->headers_len)
++			fprintf(stderr, "%.*s\n", (int)resp->headers_len, resp->headers_raw);
++	}
++	if (o->dump_hdr_file) {
++		FILE *df = strcmp(o->dump_hdr_file, "-") == 0 ? stdout : fopen(o->dump_hdr_file, "wb");
++		if (df) {
++			if (resp->headers_raw && resp->headers_len)
++				fwrite(resp->headers_raw, 1, resp->headers_len, df);
++			fputs("\r\n\r\n", df);
++			if (df != stdout) fclose(df);
++		}
++	}
++}
++
++static void curl_open_out(struct curl_out *o, const struct bb_http_resp *resp)
++{
++	if (o->ofp && o->ofp != stdout)
++		fclose(o->ofp);		/* a retry starts the output over */
++	o->ofp = stdout;
++	if (o->remote_name && !o->out_file) {
++		/* Always derive -O filename from the user-supplied URL (never a
++		 * server-controlled redirect target), stripping query/fragment and
++		 * refusing '.' / '..' / path separators. */
++		const char *url = o->url;
++		const char *q = strpbrk(url, "?#");
++		size_t ulen = q ? (size_t)(q - url) : strlen(url);
++		const char *scheme = strstr(url, "://");
++		const char *path_start = scheme ? memchr(scheme + 3, '/', ulen - (size_t)((scheme + 3) - url)) : NULL;
++		const char *base = NULL;
++		size_t blen = 0;
++		if (path_start) {
++			const char *p = url + ulen;
++			while (p > path_start && p[-1] != '/') p--;
++			base = p;
++			blen = (size_t)((url + ulen) - base);
++		}
++		if (!base || blen == 0 || (blen == 1 && base[0] == '.')
++		 || (blen == 2 && base[0] == '.' && base[1] == '.'))
++			o->rname = xstrdup("index.html");
++		else
++			o->rname = xstrndup(base, blen);
++		o->out_file = o->rname;
++	}
++	if (o->out_file) {
++		o->ofp = fopen(o->out_file, (o->resume && resp->status == 206) ? "ab" : "wb");
++		if (!o->ofp) bb_perror_msg_and_die("%s", o->out_file);
++	}
++	if (o->include_hdrs) {
++		if (resp->headers_raw && resp->headers_len) fwrite(resp->headers_raw, 1, resp->headers_len, o->ofp);
++		fputs("\r\n\r\n", o->ofp);
++	}
++}
++
++/* Stream the body unless it is one curl will not write as it stands: a
++ * redirect being followed, a 5xx about to be retried, a -f failure (its body
++ * is never shown) or a gzip body to inflate. Those are buffered. */
++static int curl_on_headers(void *ctx, const struct bb_http_resp *resp)
++{
++	struct curl_out *o = ctx;
++	int s = resp->status;
++
++	if (o->follow && resp->location && o->hops < o->max_redirs
++	 && (s == 301 || s == 302 || s == 303 || s == 307 || s == 308))
++		return 1;
++	if (o->retries_left > 0 && s >= 500)
++		return 1;
++	if (o->fail && s >= 400)
++		return 1;
++	if (o->compressed) {
++		char *ce = find_header_ci(resp->headers_raw, resp->headers_len, "Content-Encoding");
++		int gz = ce && strcasestr(ce, "gzip");
++
++		free(ce);
++		if (gz)
++			return 1;
++	}
++	curl_report_head(o, resp);
++	curl_open_out(o, resp);
++	return 0;
++}
++
++static int curl_write(void *ctx, const char *data, size_t len)
++{
++	struct curl_out *o = ctx;
++
++	if (fwrite(data, 1, len, o->ofp) != len) {
++		o->write_failed = 1;
++		return -1;
++	}
++	return 0;
++}
++
+ int curl_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int curl_main(int argc, char **argv)
+ {
+@@ -167,7 +283,7 @@ int curl_main(int argc, char **argv)
+ 	int silent = 0, show_err = 0, fail = 0, fail_body = 0, include_hdrs = 0;
+ 	int head_only = 0, follow = 0, max_redirs = 10, remote_name = 0;
+ 	int use_get = 0, insecure = 0, retries = 0, verbose = 0, compressed = 0;
+-	double timeout_s = 30.0;
++	double timeout_s = 0, connect_s = 0;
+ 	char **hdrs = xzalloc(sizeof(char *) * ((unsigned)argc * 2 + 24));
+ 	char **owned = xzalloc(sizeof(char *) * ((unsigned)argc * 2 + 24));
+ 	unsigned nhdrs = 0, nowned = 0;
+@@ -175,10 +291,19 @@ int curl_main(int argc, char **argv)
+ 	size_t body_len = 0;
+ 	int has_form = 0, is_json = 0;
+ 	const char *boundary = "----BusyBoxCurlBoundary7MA4YWxkTrZu0gW";
++	/* URLs in order, and the output each -o/-O names, paired by position */
++	static const char remote_mark[] = "-O";
++	const char **urls = xzalloc(sizeof(char *) * (unsigned)argc);
++	const char **outs = xzalloc(sizeof(char *) * (unsigned)argc);
++	unsigned nurls = 0, nouts = 0;
++	int remote_all = 0, final_code = 0;
++	char *body0 = NULL, **hdrs0 = NULL;
++	size_t body0_len = 0;
++	unsigned nhdrs0 = 0;
+ 
+ 	for (int i = 1; i < argc; i++) {
+ 		const char *a = argv[i];
+-		if (strcmp(a, "--") == 0) { if (i + 1 < argc) url = argv[++i]; break; }
++		if (strcmp(a, "--") == 0) { while (i + 1 < argc) urls[nurls++] = argv[++i]; break; }
+ 		if (strcmp(a, "-V") == 0 || strcmp(a, "--version") == 0) {
+ 			puts("curl (busybox-static, Mbed TLS 3.6.3)");
+ 			goto done_ok;
+@@ -228,9 +353,10 @@ int curl_main(int argc, char **argv)
+ 				memcpy(body + body_len, part, pl); body_len += pl; body[body_len] = '\0';
+ 				free(part);
+ 			}
+-		} else if ((strcmp(a, "-o") == 0 || strcmp(a, "--output") == 0) && i + 1 < argc) out_file = argv[++i];
++		} else if ((strcmp(a, "-o") == 0 || strcmp(a, "--output") == 0) && i + 1 < argc) outs[nouts++] = argv[++i];
+ 		else if ((strcmp(a, "-w") == 0 || strcmp(a, "--write-out") == 0) && i + 1 < argc) write_out = argv[++i];
+-		else if ((strcmp(a, "-m") == 0 || strcmp(a, "--max-time") == 0 || strcmp(a, "--connect-timeout") == 0) && i + 1 < argc) timeout_s = strtod(argv[++i], NULL);
++		else if ((strcmp(a, "-m") == 0 || strcmp(a, "--max-time") == 0) && i + 1 < argc) timeout_s = strtod(argv[++i], NULL);
++		else if (strcmp(a, "--connect-timeout") == 0 && i + 1 < argc) connect_s = strtod(argv[++i], NULL);
+ 		else if (strcmp(a, "--max-redirs") == 0 && i + 1 < argc) max_redirs = atoi(argv[++i]);
+ 		else if (strcmp(a, "--retry") == 0 && i + 1 < argc) retries = atoi(argv[++i]);
+ 		else if (strcmp(a, "--cacert") == 0 && i + 1 < argc) ca_file = argv[++i];
+@@ -262,7 +388,8 @@ int curl_main(int argc, char **argv)
+ 		else if (strcmp(a, "--head") == 0) { head_only = 1; include_hdrs = 1; }
+ 		else if (strcmp(a, "--get") == 0) use_get = 1;
+ 		else if (strcmp(a, "--insecure") == 0) insecure = 1;
+-		else if (strcmp(a, "--remote-name") == 0) remote_name = 1;
++		else if (strcmp(a, "--remote-name") == 0) outs[nouts++] = remote_mark;
++		else if (strcmp(a, "--remote-name-all") == 0) remote_all = 1;
+ 		else if (a[0] == '-' && a[1] != '-' && a[1] != '\0') {
+ 			for (const char *f = a + 1; *f; f++) {
+ 				switch (*f) {
+@@ -274,7 +401,7 @@ int curl_main(int argc, char **argv)
+ 				case 'I': head_only = 1; include_hdrs = 1; break;
+ 				case 'G': use_get = 1; break;
+ 				case 'k': insecure = 1; break;
+-				case 'O': remote_name = 1; break;
++				case 'O': outs[nouts++] = remote_mark; break;
+ 				case 'v': verbose = 1; break;
+ 				default: bb_error_msg_and_die("unknown option -%c", *f);
+ 				}
+@@ -282,11 +409,11 @@ int curl_main(int argc, char **argv)
+ 		} else if (a[0] == '-') {
+ 			bb_error_msg_and_die("unknown option %s", a);
+ 		} else {
+-			url = a;
++			urls[nurls++] = a;
+ 		}
+ 	}
+ 
+-	if (!url) bb_show_usage();
++	if (!nurls) bb_show_usage();
+ 	if (is_json) {
+ 		int has_ct = 0, has_ac = 0;
+ 		for (unsigned hi = 0; hi < nhdrs; hi++) {
+@@ -298,6 +425,38 @@ int curl_main(int argc, char **argv)
+ 	}
+ 	if (compressed)
+ 		hdrs[nhdrs++] = (char *)"Accept-Encoding: gzip";
++	if (has_form && body) {
++		char *endb = xasprintf("--%s--\r\n", boundary);
++		size_t el = strlen(endb);
++		body = xrealloc(body, body_len + el + 1);
++		memcpy(body + body_len, endb, el); body_len += el; body[body_len] = '\0';
++		free(endb);
++		char *cth = xasprintf("Content-Type: multipart/form-data; boundary=%s", boundary);
++		owned[nowned++] = cth; hdrs[nhdrs++] = cth;
++	}
++
++	/* what every URL starts from; a transfer may change its own copies
++	 * (303 drops the body, a cross-origin redirect drops credentials) */
++	body0 = body; body0_len = body_len; body = NULL;
++	hdrs0 = xmalloc(sizeof(char *) * (nhdrs + 1));
++	memcpy(hdrs0, hdrs, sizeof(char *) * nhdrs);
++	nhdrs0 = nhdrs;
++	/* one connection per origin, reused URL to URL */
++	bb_http_set_keepalive(1);
++
++	for (unsigned ui = 0; ui < nurls; ui++) {
++	char *range_hdr = NULL;
++	url = urls[ui];
++	out_file = (ui < nouts && outs[ui] != remote_mark) ? outs[ui] : NULL;
++	remote_name = remote_all || (ui < nouts && outs[ui] == remote_mark);
++	if (body0) {
++		body = xmalloc(body0_len + 1);
++		memcpy(body, body0, body0_len);
++		body[body0_len] = '\0';
++	}
++	body_len = body0_len;
++	memcpy(hdrs, hdrs0, sizeof(char *) * nhdrs0);
++	nhdrs = nhdrs0;
+ 	if (resume_at) {
+ 		unsigned long long off = 0;
+ 		if (strcmp(resume_at, "-") == 0) {
+@@ -308,19 +467,10 @@ int curl_main(int argc, char **argv)
+ 			off = strtoull(resume_at, NULL, 10);
+ 		}
+ 		if (off > 0) {
+-			char *rh = xasprintf("Range: bytes=%llu-", off);
+-			owned[nowned++] = rh; hdrs[nhdrs++] = rh;
++			range_hdr = xasprintf("Range: bytes=%llu-", off);
++			hdrs[nhdrs++] = range_hdr;
+ 		}
+ 	}
+-	if (has_form && body) {
+-		char *endb = xasprintf("--%s--\r\n", boundary);
+-		size_t el = strlen(endb);
+-		body = xrealloc(body, body_len + el + 1);
+-		memcpy(body + body_len, endb, el); body_len += el; body[body_len] = '\0';
+-		free(endb);
+-		char *cth = xasprintf("Content-Type: multipart/form-data; boundary=%s", boundary);
+-		owned[nowned++] = cth; hdrs[nhdrs++] = cth;
+-	}
+ 
+ 	char *cur_url = xstrdup(url);
+ 	if (use_get && body && body_len > 0) {
+@@ -333,13 +483,35 @@ int curl_main(int argc, char **argv)
+ 	bb_http_set_tls_opts(insecure, ca_file);
+ 	bb_http_set_client_cert(cert_file, key_file);
+ 	bb_http_set_transport(unix_sock, proxy_url);
++	/* Like curl, -m bounds the whole transfer and there is none by default,
++	 * so a large download is never cut off for taking long. Without -m a
++	 * stalled server still fails: 30 s to connect, 30 s of silence. */
++	if (connect_s <= 0 && timeout_s <= 0)
++		connect_s = 30.0;
++	if (connect_s > 0)
++		bb_http_set_connect_timeout((unsigned)(connect_s * 1000.0) ? (unsigned)(connect_s * 1000.0) : 1);
++	if (timeout_s <= 0)
++		bb_http_set_idle_timeout(30000);
++	/* Stream the body to its destination as it arrives (no size limit, no
++	 * copy of the whole body in memory); curl_on_headers() falls back to
++	 * buffering for the responses curl must see whole first. */
++	struct curl_out co;
++	memset(&co, 0, sizeof(co));
++	co.url = url; co.out_file = out_file; co.dump_hdr_file = dump_hdr_file;
++	co.remote_name = remote_name; co.include_hdrs = include_hdrs; co.fail = fail;
++	co.compressed = compressed; co.verbose = verbose; co.resume = (resume_at != NULL);
++	co.follow = follow; co.max_redirs = max_redirs;
++	struct bb_http_sink sink = { curl_on_headers, curl_write, &co };
++	bb_http_set_sink(&sink);
+ 	if (verbose) {
+ 		fprintf(stderr, "* Requesting %s %s\n", eff_method, cur_url);
+ 		for (unsigned hi = 0; hi < nhdrs; hi++)
+ 			fprintf(stderr, "> %s\n", hdrs[hi]);
+ 	}
+ 	unsigned long long start_ms = monotonic_us() / 1000ULL;
+-	unsigned long long deadline_ms = start_ms + (unsigned long long)((timeout_s > 0 ? timeout_s : 30.0) * 1000.0);
++	unsigned long long deadline_ms = timeout_s > 0
++		? start_ms + (unsigned long long)(timeout_s * 1000.0)
++		: start_ms + 365ULL * 24 * 3600 * 1000;	/* no total limit */
+ 
+ 	struct bb_http_resp resp;
+ 	memset(&resp, 0, sizeof(resp));
+@@ -348,6 +520,8 @@ int curl_main(int argc, char **argv)
+ 		int hops = 0;
+ 		for (;;) {
+ 			bb_http_free_resp(&resp);
++			co.hops = hops;
++			co.retries_left = retries - attempt;
+ 			rc = bb_http_do_one(cur_url, eff_method, hdrs, nhdrs, body, body_len, deadline_ms, &resp, &timed_out);
+ 			if (rc != 0) break;
+ 			if (follow && resp.location && hops < max_redirs &&
+@@ -379,12 +553,12 @@ int curl_main(int argc, char **argv)
+ 			fprintf(stderr, "curl: (%d) %s\n", ccode, cmsg);
+ 		exit_code = ccode;
+ 	} else {
+-		if (verbose) {
++		if (verbose && !co.head_done) {
+ 			fprintf(stderr, "< %s\n", resp.status_line);
+ 			if (resp.headers_raw && resp.headers_len)
+ 				fprintf(stderr, "%.*s\n", (int)resp.headers_len, resp.headers_raw);
+ 		}
+-		if (dump_hdr_file) {
++		if (dump_hdr_file && !co.head_done) {
+ 			FILE *df = strcmp(dump_hdr_file, "-") == 0 ? stdout : fopen(dump_hdr_file, "wb");
+ 			if (df) {
+ 				if (resp.headers_raw && resp.headers_len)
+@@ -507,53 +681,63 @@ int curl_main(int argc, char **argv)
+ 			exit_code = 22;
+ 		}
+ 		if (!(http_err && fail)) {
+-			FILE *ofp = stdout;
+-			char *rname = NULL;
+-			if (remote_name && !out_file) {
+-				/* Always derive -O filename from the user-supplied URL (never a
+-				 * server-controlled redirect target), stripping query/fragment and
+-				 * refusing '.' / '..' / path separators. */
+-				const char *q = strpbrk(url, "?#");
+-				size_t ulen = q ? (size_t)(q - url) : strlen(url);
+-				const char *scheme = strstr(url, "://");
+-				const char *path_start = scheme ? memchr(scheme + 3, '/', ulen - (size_t)((scheme + 3) - url)) : NULL;
+-				const char *base = NULL;
+-				size_t blen = 0;
+-				if (path_start) {
+-					const char *p = url + ulen;
+-					while (p > path_start && p[-1] != '/') p--;
+-					base = p;
+-					blen = (size_t)((url + ulen) - base);
+-				}
+-				if (!base || blen == 0 || (blen == 1 && base[0] == '.')
+-				 || (blen == 2 && base[0] == '.' && base[1] == '.'))
+-					rname = xstrdup("index.html");
+-				else
+-					rname = xstrndup(base, blen);
+-				out_file = rname;
+-			}
+-			if (out_file) {
+-				ofp = fopen(out_file, (resume_at && resp.status == 206) ? "ab" : "wb");
+-				if (!ofp) bb_perror_msg_and_die("%s", out_file);
++			if (!resp.streamed) {
++				curl_open_out(&co, &resp);
++				if (!head_only && resp.body && resp.body_len
++				 && fwrite(resp.body, 1, resp.body_len, co.ofp) != resp.body_len)
++					co.write_failed = 1;
+ 			}
+-			if (include_hdrs) {
+-				if (resp.headers_raw && resp.headers_len) fwrite(resp.headers_raw, 1, resp.headers_len, ofp);
+-				fputs("\r\n\r\n", ofp);
++			if (co.ofp && co.ofp != stdout && fclose(co.ofp) != 0)
++				co.write_failed = 1;
++			co.ofp = NULL;
++		}
++		/* curl's codes for a body that is not all there: never a silent 0 */
++		if (exit_code == 0) {
++			if (co.write_failed || resp.sink_failed) {
++				if (!silent || show_err)
++					fprintf(stderr, "curl: (23) Failure writing output to destination\n");
++				exit_code = 23;
++			} else if (resp.truncated) {
++				if (!silent || show_err)
++					fprintf(stderr, "curl: (63) Maximum file size exceeded (buffered body over 64 MiB)\n");
++				exit_code = 63;
++			} else if (resp.partial) {
++				if (!silent || show_err) {
++					if (resp.content_length >= 0)
++						fprintf(stderr, "curl: (18) transfer closed with %lld bytes remaining to read\n",
++							resp.content_length - (long long)resp.body_len);
++					else
++						fprintf(stderr, "curl: (18) transfer closed with outstanding read data remaining\n");
++				}
++				exit_code = 18;
+ 			}
+-			if (!head_only && resp.body && resp.body_len)
+-				fwrite(resp.body, 1, resp.body_len, ofp);
+-			if (out_file) fclose(ofp);
+-			free(rname);
+ 		}
+ 		if (write_out) emit_write_out(write_out, &resp, cur_url, dur_ms);
+ 	}
+ 
++	bb_http_set_sink(NULL);
++	if (co.ofp && co.ofp != stdout)
++		fclose(co.ofp);
++	free(co.rname);
+ 	bb_http_free_resp(&resp);
+ 	free(cur_url);
++	free(body);
++	body = NULL;
++	free(range_hdr);
++	fflush(stdout);
++	/* like curl: a later success never hides an earlier failure */
++	if (exit_code)
++		final_code = exit_code;
++	}
++	bb_http_close_cached();
+ done_ok:
+ 	free(body);
++	free(body0);
++	free(hdrs0);
++	free(urls);
++	free(outs);
+ 	for (unsigned k = 0; k < nowned; k++) free(owned[k]);
+ 	free(owned);
+ 	free(hdrs);
+-	return exit_code;
++	return final_code;
+ }
+diff --git a/networking/http.c b/networking/http.c
+index 874d5be..33366c9 100644
+--- a/networking/http.c
++++ b/networking/http.c
+@@ -40,6 +40,9 @@
+ #include <sys/un.h>
+ #include "bb_http.h"
+ #include "bb_tls.h"
++#ifdef __linux__
++# include <netinet/tcp.h>
++#endif
+ #include "json_write.h"
+ 
+ static int opt_tls_insecure;
+@@ -113,52 +116,295 @@ static void free_url(struct url_parts *u)
+ 	free(u->path);
+ }
+ 
+-static char *decode_chunked(const char *src, size_t len, size_t *out_len)
++static const struct bb_http_sink *g_sink;
++static unsigned g_connect_ms;		/* 0: the overall deadline only */
++static unsigned g_idle_ms;		/* 0: no bound on a silent connection */
++
++#define HEAD_MAX (1024 * 1024)		/* no end of head in 1 MiB: hostile */
++#define BODY_MAX (64 * 1024 * 1024)	/* buffered bodies only; a sink is unlimited */
++#define RBUF_SZ  (256 * 1024)
++
++/* Incremental chunked decoder (RFC 9112 7.1): wire bytes go in as they
++ * arrive and de-chunked data comes out through emit(), so a chunked body can
++ * be streamed without ever being held whole. */
++enum { CD_SIZE, CD_DATA, CD_DATA_END, CD_TRAILER, CD_DONE, CD_BAD };
++struct chunk_dec {
++	int state;
++	unsigned long long left;	/* bytes of the current chunk still to come */
++	char line[128];			/* a size or trailer line; long ones are cut */
++	unsigned ll;			/* its full length, counting past line[] */
++	size_t rest;			/* bytes fed after the body ended */
++};
++
++/* chunk-size = 1*HEXDIG, then only a chunk extension (";...") or blanks: no
++ * sign, no "0x", no leading blanks, no overflow. -1 when it is not one. */
++static long long chunk_size(const char *line)
+ {
+-	char *out = xmalloc(len + 1);
+-	size_t i = 0, w = 0;
++	unsigned long long v = 0;
++	const char *p = line;
+ 
+-	while (i < len) {
+-		char *endp = NULL;
+-		unsigned long long csz;
+-		const char *nl = memchr(src + i, '\n', len - i);
+-		char line[64];
+-		size_t ll;
++	while (isxdigit((unsigned char)*p)) {
++		if (v >> 59)
++			return -1;
++		v = (v << 4) | (unsigned)(isdigit((unsigned char)*p)
++			? *p - '0' : (*p | 0x20) - 'a' + 10);
++		p++;
++	}
++	if (p == line || (*p && *p != ';' && *p != ' ' && *p != '\t'))
++		return -1;
++	return (long long)v;
++}
+ 
+-		if (!nl)
+-			break;
+-		ll = (size_t)(nl - (src + i));
+-		if (ll >= sizeof(line))
+-			ll = sizeof(line) - 1;
+-		memcpy(line, src + i, ll);
+-		line[ll] = '\0';
+-		/* Chunk size must be bare hex: no sign, no leading space, no overflow */
+-		if (!isxdigit((unsigned char)line[0]))
+-			break;
+-		errno = 0;
+-		csz = strtoull(line, &endp, 16);
+-		if (errno == ERANGE || endp == line
+-		 || (*endp && *endp != ';' && *endp != '\r' && *endp != ' ' && *endp != '\t'))
+-			break;
+-		i = (size_t)(nl - src) + 1;
+-		if (csz == 0)
+-			break;
+-		/* i <= len here; compare by subtraction so a huge csz cannot wrap */
+-		if (csz > (unsigned long long)(len - i))
+-			csz = len - i;
+-		memcpy(out + w, src + i, (size_t)csz);
+-		w += (size_t)csz;
+-		i += (size_t)csz;
+-		if (i < len && src[i] == '\r') i++;
+-		if (i < len && src[i] == '\n') i++;
++/* Returns 0, or -1 once the framing is invalid or emit() asked to stop. */
++static int chunk_feed(struct chunk_dec *cd, const char *p, size_t n,
++		int (*emit)(void *ctx, const char *d, size_t len), void *ctx)
++{
++	while (n && cd->state != CD_DONE && cd->state != CD_BAD) {
++		char c;
++
++		if (cd->state == CD_DATA) {
++			size_t take = n < cd->left ? n : (size_t)cd->left;
++
++			if (emit(ctx, p, take) < 0)
++				return -1;
++			p += take;
++			n -= take;
++			cd->left -= take;
++			if (cd->left == 0)
++				cd->state = CD_DATA_END;
++			continue;
++		}
++		c = *p++;
++		n--;
++		if (cd->state == CD_DATA_END) {
++			/* the CRLF that closes a chunk's data */
++			if (c == '\n')
++				cd->state = CD_SIZE;
++			else if (c != '\r')
++				cd->state = CD_BAD;
++			continue;
++		}
++		/* CD_SIZE or CD_TRAILER: gather one line */
++		if (c != '\n') {
++			if (cd->ll < sizeof(cd->line) - 1)
++				cd->line[cd->ll] = c;
++			cd->ll++;
++			continue;
++		}
++		{
++			unsigned l = cd->ll < sizeof(cd->line) - 1 ? cd->ll : sizeof(cd->line) - 1;
++			int empty = (cd->ll == 0) || (cd->ll == 1 && cd->line[0] == '\r');
++
++			cd->line[l] = '\0';
++			if (l && cd->line[l - 1] == '\r')
++				cd->line[l - 1] = '\0';
++			cd->ll = 0;
++			if (cd->state == CD_SIZE) {
++				long long sz = chunk_size(cd->line);
++
++				if (sz < 0)
++					cd->state = CD_BAD;
++				else if (sz == 0)
++					cd->state = CD_TRAILER;	/* last chunk: trailers next */
++				else {
++					cd->left = (unsigned long long)sz;
++					cd->state = CD_DATA;
++				}
++			} else if (empty) {
++				cd->state = CD_DONE;		/* the blank line after trailers */
++			}
++		}
++	}
++	cd->rest = n;
++	return cd->state == CD_BAD ? -1 : 0;
++}
++
++/* Where a response body goes: to the sink as it arrives, or into a buffer. */
++struct body_state {
++	struct bb_http_resp *resp;
++	int stream;
++	char *buf;
++	size_t len, cap;
++	unsigned long long got;		/* de-chunked bytes delivered */
++	long long left;			/* Content-Length still to come; -1 unknown */
++	int extra;			/* bytes arrived past the body's end */
++	struct chunk_dec cd;
++};
++
++static int body_emit(void *ctx, const char *d, size_t n)
++{
++	struct body_state *bs = ctx;
++
++	if (bs->stream) {
++		if (n && g_sink->write(g_sink->ctx, d, n) < 0) {
++			bs->resp->sink_failed = 1;
++			return -1;
++		}
++		bs->got += n;
++		return 0;
++	}
++	if (bs->len + n > BODY_MAX) {
++		n = BODY_MAX - bs->len;
++		bs->resp->truncated = 1;
+ 	}
+-	out[w] = '\0';
+-	*out_len = w;
+-	return out;
++	if (bs->len + n + 1 > bs->cap) {
++		size_t nc = bs->cap ? bs->cap : 65536;
++
++		while (nc < bs->len + n + 1)
++			nc *= 2;
++		bs->buf = xrealloc(bs->buf, nc);
++		bs->cap = nc;
++	}
++	memcpy(bs->buf + bs->len, d, n);
++	bs->len += n;
++	bs->got += n;
++	return bs->resp->truncated ? -1 : 0;
++}
++
++/* Feed body bytes off the wire: 1 once the body is complete, 0 for more,
++ * -1 to stop (bad framing, full buffer, refusing sink). */
++static int body_feed(struct body_state *bs, const char *p, size_t n)
++{
++	if (bs->resp->chunked) {
++		if (chunk_feed(&bs->cd, p, n, body_emit, bs) < 0)
++			return -1;
++		if (bs->cd.state == CD_DONE && bs->cd.rest)
++			bs->extra = 1;
++		return bs->cd.state == CD_DONE;
++	}
++	if (bs->left >= 0) {
++		/* bytes past Content-Length are not this body's */
++		if ((unsigned long long)n > (unsigned long long)bs->left) {
++			n = (size_t)bs->left;
++			bs->extra = 1;
++		}
++		if (n && body_emit(bs, p, n) < 0)
++			return -1;
++		bs->left -= (long long)n;
++		return bs->left == 0;
++	}
++	if (n && body_emit(bs, p, n) < 0)
++		return -1;
++	return 0;			/* no length: the body ends at EOF */
++}
++
++/* read() under the request's overall deadline: >0 bytes, 0 at EOF, -1 on an
++ * error or timeout (which sets *timed_out). */
++static ssize_t read_deadline(int fd, char *buf, size_t n,
++		unsigned long long deadline_ms, int *timed_out)
++{
++	for (;;) {
++		struct pollfd pfd = { fd, POLLIN, 0 };
++		unsigned long long now = monotonic_us() / 1000ULL;
++		unsigned long long rem = now < deadline_ms ? deadline_ms - now : 0;
++		ssize_t r;
++		int pr;
++
++		if (rem == 0) {
++			*timed_out = 1;
++			return -1;
++		}
++		if (g_idle_ms && rem > g_idle_ms)
++			rem = g_idle_ms;	/* silence this long is a stall */
++		pr = poll(&pfd, 1, rem > INT_MAX ? INT_MAX : (int)rem);
++		if (pr < 0) {
++			if (errno == EINTR)
++				continue;
++			return -1;
++		}
++		if (pr == 0) {
++			*timed_out = 1;
++			return -1;
++		}
++		r = read(fd, buf, n);
++		if (r < 0 && errno == EINTR)
++			continue;
++		return r;
++	}
++}
++
++/* Content-Length: a bare decimal. -1 absent, -2 malformed or two that
++ * disagree (a request-smuggling tell: then the body cannot be trusted). */
++static long long parse_clen(const char *v, const char *e, long long prev)
++{
++	long long n = 0;
++	int digits = 0;
++
++	while (v < e && (*v == ' ' || *v == '\t'))
++		v++;
++	while (v < e && isdigit((unsigned char)*v)) {
++		if (n > (LLONG_MAX - 9) / 10)
++			return -2;
++		n = n * 10 + (*v - '0');
++		v++;
++		digits++;
++	}
++	while (v < e && (*v == ' ' || *v == '\t'))
++		v++;
++	if (!digits || v != e || prev == -2)
++		return -2;
++	if (prev >= 0 && prev != n)
++		return -2;
++	return n;
+ }
+ 
+ #define http_resp bb_http_resp
+ static void free_resp(struct http_resp *r);
++
++/* One idle keep-alive connection (bb_http_set_keepalive): a caller fetching
++ * several URLs from one origin (curl a b c) pays the TCP and TLS handshakes
++ * once. It is kept only after a response that provably ended where the
++ * server said (Content-Length met / last chunk read / no body), with nothing
++ * after it, on HTTP/1.1 without "Connection: close". */
++struct http_conn {
++	char *key;		/* who it talks to: scheme, host, port, transport, TLS opts */
++	int iofd;		/* the socket, or the TLS bridge's socketpair end */
++	int tls_err_fd;
++	pid_t tls_pid;
++	int via_proxy;		/* plain http through an HTTP proxy (absolute-form) */
++};
++static struct http_conn g_conn = { NULL, -1, -1, -1, 0 };
++static int g_keepalive;
++
++static void conn_drop(struct http_conn *c)
++{
++	if (c->iofd >= 0)
++		close(c->iofd);
++	if (c->tls_err_fd >= 0)
++		close(c->tls_err_fd);
++#ifndef _WIN32
++	if (c->tls_pid > 0) {
++		kill(c->tls_pid, SIGKILL);
++		waitpid(c->tls_pid, NULL, 0);
++	}
++#endif
++	free(c->key);
++	c->key = NULL;
++	c->iofd = c->tls_err_fd = -1;
++	c->tls_pid = -1;
++	c->via_proxy = 0;
++}
++
++static char *conn_key(const struct url_parts *u)
++{
++	return xasprintf("%d|%s|%d|%s|%s|%d|%s|%s|%s|%d|%d", u->is_https, u->host, u->port,
++		opt_proxy_url ? opt_proxy_url : "", opt_unix_sock ? opt_unix_sock : "",
++		opt_tls_insecure, opt_ca_bundle ? opt_ca_bundle : "",
++		opt_client_cert ? opt_client_cert : "", opt_client_key ? opt_client_key : "",
++		opt_tls_min, opt_tls_max);
++}
++
++/* "close" as a token of a Connection header value */
++static int conn_says_close(const char *v, const char *e)
++{
++	for (; v + 5 <= e; v++)
++		if (strncasecmp(v, "close", 5) == 0
++		 && (v + 5 == e || v[5] == ',' || v[5] == ' ' || v[5] == '\t'))
++			return 1;
++	return 0;
++}
++
++#define STALE_REUSED (-10)	/* a reused connection had closed: retry fresh */
+ static char g_http_last_err[256];
+ 
+ const char * FAST_FUNC bb_http_last_error(void)
+@@ -166,7 +412,24 @@ const char * FAST_FUNC bb_http_last_error(void)
+ 	return g_http_last_err;
+ }
+ 
++/* Linux: ACK the server's next segments at once instead of after the 40 ms
++ * delayed-ACK timer. A server without TCP_NODELAY (Nagle) holds a small
++ * write until its previous small one is ACKed -- e.g. a TLS 1.3 session
++ * ticket followed by the response, or headers then body -- so every such
++ * exchange would otherwise stall 40 ms. Not sticky: re-arm per request.
++ * A no-op elsewhere, and on a non-TCP fd. */
++static void tcp_quickack(int fd)
++{
++#ifdef TCP_QUICKACK
++	int one = 1;
++	setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
++#else
++	(void)fd;
++#endif
++}
++
+ #ifdef BB_VENDOR_MBEDTLS
++
+ static int run_mbedtls_proxy_code(int net_fd, int local_fd, int err_fd, const char *host)
+ {
+ 	bb_tls_opts topts;
+@@ -196,6 +459,7 @@ static int run_mbedtls_proxy_code(int net_fd, int local_fd, int err_fd, const ch
+ 	}
+ 	if (err_fd >= 0)
+ 		close(err_fd);
++	tcp_quickack(net_fd);	/* session tickets, then the first response */
+ 	bb_tls_proxy_loop(conn, local_fd, local_fd, 0);
+ 	bb_tls_close(conn);
+ 	return 0;
+@@ -226,13 +490,15 @@ static void run_mbedtls_proxy(int net_fd, int local_fd, int err_fd, const char *
+ #endif
+ #endif
+ 
+-static int do_one_request(const char *url, const char *method,
++static int do_one_request_on(const char *url, const char *method,
+ 		char **req_hdrs, unsigned n_req_hdrs,
+ 		const char *req_body, size_t req_body_len,
+ 		unsigned long long deadline_ms, struct http_resp *resp,
+-		int *timed_out_out)
++		int *timed_out_out, int allow_reuse)
+ {
+ 	struct url_parts u;
++	char *ckey = NULL;	/* this connection's cache key, kept with it */
++	int reused = 0, can_keep = 0;
+ 	len_and_sockaddr *lsa;
+ 	int fd, flags, iofd;
+ 	int tls_err_fd = -1;
+@@ -257,6 +523,23 @@ static int do_one_request(const char *url, const char *method,
+ 		return -3;
+ 	}
+ #endif
++	if (g_keepalive) {
++		ckey = conn_key(&u);
++		if (allow_reuse && g_conn.key && strcmp(g_conn.key, ckey) == 0) {
++			/* take the idle connection over */
++			iofd = g_conn.iofd;
++			tls_err_fd = g_conn.tls_err_fd;
++			tls_pid = g_conn.tls_pid;
++			using_http_proxy = g_conn.via_proxy;
++			free(g_conn.key);
++			g_conn.key = NULL;
++			g_conn.iofd = g_conn.tls_err_fd = -1;
++			g_conn.tls_pid = -1;
++			reused = 1;
++			goto send_request;
++		}
++		conn_drop(&g_conn);	/* another origin: the idle one is done */
++	}
+ 	if (opt_unix_sock && opt_unix_sock[0]) {
+ 		struct sockaddr_un sun;
+ 		if (strlen(opt_unix_sock) >= sizeof(sun.sun_path)) {
+@@ -307,10 +590,15 @@ static int do_one_request(const char *url, const char *method,
+ 		int err = 0;
+ 		socklen_t el = sizeof(err);
+ 		struct pollfd pfd;
+-		long rem = (long)(deadline_ms - (monotonic_us() / 1000ULL));
++		unsigned long long now = monotonic_us() / 1000ULL;
++		unsigned long long rem = now < deadline_ms ? deadline_ms - now : 0;
++		int pr;
+ 
+-		if (errno != EINPROGRESS || rem <= 0) {
+-			if (rem <= 0) *timed_out_out = 1;
++		/* --connect-timeout bounds this phase alone, not the transfer */
++		if (g_connect_ms && rem > g_connect_ms)
++			rem = g_connect_ms;
++		if (errno != EINPROGRESS || rem == 0) {
++			if (rem == 0) *timed_out_out = 1;
+ 			close(fd);
+ 			free(lsa);
+ 			free_url(&u);
+@@ -319,10 +607,11 @@ static int do_one_request(const char *url, const char *method,
+ 		pfd.fd = fd;
+ 		pfd.events = POLLOUT;
+ 		pfd.revents = 0;
+-		if (poll(&pfd, 1, (int)rem) <= 0
++		pr = poll(&pfd, 1, rem > INT_MAX ? INT_MAX : (int)rem);
++		if (pr <= 0
+ 		 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) != 0
+ 		 || err != 0) {
+-			if ((monotonic_us() / 1000ULL) >= deadline_ms)
++			if (pr == 0 || (monotonic_us() / 1000ULL) >= deadline_ms)
+ 				*timed_out_out = 1;
+ 			close(fd);
+ 			free(lsa);
+@@ -332,6 +621,9 @@ static int do_one_request(const char *url, const char *method,
+ 	}
+ 	free(lsa);
+ 	fcntl(fd, F_SETFL, flags);
++	/* no Nagle delay on the request (this connect bypasses xconnect_stream,
++	 * which sets it for every other client); a no-op on a UNIX socket */
++	tcp_nodelay(fd);
+ 	iofd = fd;
+ 	if (using_http_proxy && u.is_https) {
+ 		char cbuf[512];
+@@ -446,6 +738,7 @@ static int do_one_request(const char *url, const char *method,
+ 	}
+ #endif
+ 
++ send_request:
+ 	/* Build and send HTTP/1.1 request */
+ 	{
+ 		char *req_head;
+@@ -455,12 +748,15 @@ static int do_one_request(const char *url, const char *method,
+ 		int has_ua = 0, has_cl = 0;
+ 
+ 		const char *req_target = using_http_proxy ? url : u.path;
++		/* HTTP/1.1 connections persist by default: ask for close unless
++		 * the caller will reuse this one */
++		const char *conn_hdr = g_keepalive ? "" : "Connection: close\r\n";
+ 		if ((u.is_https && u.port != 443) || (!u.is_https && u.port != 80))
+-			req_head = xasprintf("%s %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n",
+-					method, req_target, u.host, u.port);
++			req_head = xasprintf("%s %s HTTP/1.1\r\nHost: %s:%d\r\n%s",
++					method, req_target, u.host, u.port, conn_hdr);
+ 		else
+-			req_head = xasprintf("%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n",
+-					method, req_target, u.host);
++			req_head = xasprintf("%s %s HTTP/1.1\r\nHost: %s\r\n%s",
++					method, req_target, u.host, conn_hdr);
+ 		hlen = strlen(req_head);
+ 		hcap = hlen + 1024;
+ 		hbuf = xmalloc(hcap);
+@@ -497,42 +793,147 @@ static int do_one_request(const char *url, const char *method,
+ 		free(hbuf);
+ 		if (req_body && req_body_len > 0)
+ 			full_write(iofd, req_body, req_body_len);
++		tcp_quickack(iofd);	/* plain TCP; the TLS child arms its own socket */
+ 	}
+ 
+-	/* Read response with deadline (capped at 64 MiB) */
+-	raw_cap = 8192;
++	/* The head: read until the blank line that ends it. */
++	raw_cap = 65536;
+ 	raw = xmalloc(raw_cap);
+-	for (;;) {
+-		struct pollfd pfd = { iofd, POLLIN, 0 };
+-		unsigned long long now = monotonic_us() / 1000ULL;
+-		long rem = (now < deadline_ms) ? (long)(deadline_ms - now) : 0;
+-		int pr;
++	hdr_end = 0;
++	while (!hdr_end) {
+ 		ssize_t r;
++		const char *a, *b;
+ 
+-		if (rem <= 0) {
+-			*timed_out_out = 1;
+-			break;
+-		}
+-		pr = poll(&pfd, 1, (int)rem);
+-		if (pr < 0) {
+-			if (errno == EINTR) continue;
+-			break;
+-		}
+-		if (pr == 0) {
+-			*timed_out_out = 1;
+-			break;
+-		}
+ 		if (raw_len + 4096 >= raw_cap) {
+-			if (raw_cap >= 64 * 1024 * 1024)
++			if (raw_cap >= HEAD_MAX)
+ 				break;
+ 			raw_cap *= 2;
+ 			raw = xrealloc(raw, raw_cap);
+ 		}
+-		r = read(iofd, raw + raw_len, raw_cap - 1 - raw_len);
++		r = read_deadline(iofd, raw + raw_len, raw_cap - 1 - raw_len,
++				deadline_ms, timed_out_out);
+ 		if (r <= 0)
+ 			break;
+ 		raw_len += (size_t)r;
++		raw[raw_len] = '\0';
++		a = memmem(raw, raw_len, "\r\n\r\n", 4);
++		b = memmem(raw, raw_len, "\n\n", 2);
++		if (a && (!b || a <= b)) {
++			resp->headers_len = (size_t)(a - raw);
++			hdr_end = resp->headers_len + 4;
++		} else if (b) {
++			resp->headers_len = (size_t)(b - raw);
++			hdr_end = resp->headers_len + 2;
++		}
+ 	}
++
++	if (hdr_end) {
++		struct body_state bs;
++		long long clen = -1;
++		int no_body, complete, eof = 0, says_close = 0;
++
++		resp->headers_raw = xstrndup(raw, resp->headers_len);
++		if (strncmp(resp->headers_raw, "HTTP/", 5) == 0) {
++			const char *sp = strchr(resp->headers_raw, ' ');
++			if (sp)
++				resp->status = atoi(sp + 1);
++		}
++		/* Scan response headers for Location, Transfer-Encoding and Content-Length */
++		{
++			const char *p = resp->headers_raw;
++			while (*p) {
++				const char *nl = strchr(p, '\n');
++				size_t ll = nl ? (size_t)(nl - p) : strlen(p);
++				while (ll > 0 && p[ll - 1] == '\r') ll--;
++				if (ll > 9 && strncasecmp(p, "Location:", 9) == 0) {
++					const char *v = p + 9;
++					while (v < p + ll && (*v == ' ' || *v == '\t')) v++;
++					free(resp->location);
++					resp->location = xstrndup(v, (size_t)(p + ll - v));
++				} else if (ll > 18 && strncasecmp(p, "Transfer-Encoding:", 18) == 0) {
++					if (memmem(p, ll, "chunked", 7) || memmem(p, ll, "Chunked", 7))
++						resp->chunked = 1;
++				} else if (ll > 15 && strncasecmp(p, "Content-Length:", 15) == 0) {
++					clen = parse_clen(p + 15, p + ll, clen);
++				} else if (ll > 11 && strncasecmp(p, "Connection:", 11) == 0) {
++					says_close |= conn_says_close(p + 11, p + ll);
++				}
++				if (!nl) break;
++				p = nl + 1;
++			}
++		}
++		/* chunked framing wins over any Content-Length (RFC 9112 6.3) */
++		resp->content_length = (resp->chunked || clen < 0) ? -1 : clen;
++		no_body = strcmp(method, "HEAD") == 0 || resp->status == 204
++			|| resp->status == 304 || (resp->status >= 100 && resp->status < 200);
++
++		memset(&bs, 0, sizeof(bs));
++		bs.resp = resp;
++		bs.left = resp->content_length;
++		bs.cd.state = CD_SIZE;
++		if (g_sink && !no_body)
++			bs.stream = (g_sink->on_headers(g_sink->ctx, resp) == 0);
++		resp->streamed = bs.stream;
++
++		if (no_body || bs.left == 0) {
++			complete = 1;
++			if (raw_len > hdr_end)
++				bs.extra = 1;
++		} else {
++			/* the bytes that came in with the head, then the rest */
++			int f = body_feed(&bs, raw + hdr_end, raw_len - hdr_end);
++
++			if (f == 0) {
++				char *rbuf = xmalloc(RBUF_SZ);
++
++				while (f == 0) {
++					ssize_t r = read_deadline(iofd, rbuf, RBUF_SZ,
++							deadline_ms, timed_out_out);
++					if (r <= 0) {
++						eof = (r == 0);
++						break;
++					}
++					f = body_feed(&bs, rbuf, (size_t)r);
++				}
++				free(rbuf);
++			}
++			if (resp->chunked)
++				complete = (bs.cd.state == CD_DONE);
++			else if (bs.left >= 0)
++				complete = (bs.left == 0);
++			else
++				complete = eof;	/* no length: complete at a clean EOF */
++		}
++		/* a body that stopped short, broke its framing or came with two
++		 * Content-Lengths is not the body the server described */
++		if ((!complete && !resp->truncated && !resp->sink_failed) || clen == -2)
++			resp->partial = 1;
++		/* reusable only if the body provably ended where the server said
++		 * and nothing followed it */
++		can_keep = g_keepalive && complete && !resp->partial && !resp->truncated
++			&& !resp->sink_failed && !bs.extra && !*timed_out_out && !says_close
++			&& resp->status >= 200 && strncmp(resp->headers_raw, "HTTP/1.1 ", 9) == 0
++			&& (no_body || resp->chunked || resp->content_length >= 0);
++		if (bs.stream) {
++			resp->body = NULL;
++			resp->body_len = (size_t)bs.got;
++		} else {
++			resp->body = bs.buf ? bs.buf : xzalloc(1);
++			resp->body[bs.len] = '\0';
++			resp->body_len = bs.len;
++		}
++	}
++	if (can_keep) {
++		g_conn.key = ckey;
++		g_conn.iofd = iofd;
++		g_conn.tls_err_fd = tls_err_fd;
++		g_conn.tls_pid = tls_pid;
++		g_conn.via_proxy = using_http_proxy;
++		free_url(&u);
++		free(raw);
++		return 0;
++	}
++	free(ckey);
+ 	close(iofd);
+ 	{
+ 		int tls_status = 0;
+@@ -569,6 +970,10 @@ static int do_one_request(const char *url, const char *method,
+ 
+ 		if (*timed_out_out || raw_len == 0) {
+ 			free(raw);
++			free_resp(resp);
++			/* an idle connection the server had closed meanwhile */
++			if (reused && !*timed_out_out)
++				return STALE_REUSED;
+ 			if (!*timed_out_out && tls_exited && WIFEXITED(tls_status)) {
+ 				int code = WEXITSTATUS(tls_status);
+ 				if (code == 2) return -4; /* TLS cert verification error */
+@@ -577,56 +982,9 @@ static int do_one_request(const char *url, const char *method,
+ 			return -1;
+ 		}
+ 	}
+-	raw[raw_len] = '\0';
+-	sep = strstr(raw, "\r\n\r\n");
+-	if (sep) {
+-		hdr_end = (size_t)(sep - raw) + 4;
+-		resp->headers_len = (size_t)(sep - raw);
+-	} else {
+-		sep = strstr(raw, "\n\n");
+-		if (!sep) {
+-			free(raw);
+-			return -1;
+-		}
+-		hdr_end = (size_t)(sep - raw) + 2;
+-		resp->headers_len = (size_t)(sep - raw);
+-	}
+-	resp->headers_raw = xstrndup(raw, resp->headers_len);
+-	if (strncmp(resp->headers_raw, "HTTP/", 5) == 0) {
+-		const char *sp = strchr(resp->headers_raw, ' ');
+-		if (sp)
+-			resp->status = atoi(sp + 1);
+-	}
+-	/* Scan response headers for Location and Transfer-Encoding */
+-	{
+-		const char *p = resp->headers_raw;
+-		while (*p) {
+-			const char *nl = strchr(p, '\n');
+-			size_t ll = nl ? (size_t)(nl - p) : strlen(p);
+-			while (ll > 0 && p[ll - 1] == '\r') ll--;
+-			if (ll > 9 && strncasecmp(p, "Location:", 9) == 0) {
+-				const char *v = p + 9;
+-				while (v < p + ll && (*v == ' ' || *v == '\t')) v++;
+-				free(resp->location);
+-				resp->location = xstrndup(v, (size_t)(p + ll - v));
+-			} else if (ll > 18 && strncasecmp(p, "Transfer-Encoding:", 18) == 0) {
+-				if (memmem(p, ll, "chunked", 7) || memmem(p, ll, "Chunked", 7))
+-					resp->chunked = 1;
+-			}
+-			if (!nl) break;
+-			p = nl + 1;
+-		}
+-	}
+-	if (resp->chunked) {
+-		resp->body = decode_chunked(raw + hdr_end, raw_len - hdr_end, &resp->body_len);
+-	} else {
+-		resp->body_len = raw_len - hdr_end;
+-		resp->body = xmalloc(resp->body_len + 1);
+-		if (resp->body_len)
+-			memcpy(resp->body, raw + hdr_end, resp->body_len);
+-		resp->body[resp->body_len] = '\0';
+-	}
+ 	free(raw);
++	if (!hdr_end)
++		return -1;	/* no complete head */
+ 	return 0;
+ }
+ 
+@@ -656,6 +1014,55 @@ void FAST_FUNC bb_http_set_transport(const char *unix_sock, const char *proxy_ur
+ 	opt_proxy_url = proxy_url;
+ }
+ 
++static int do_one_request(const char *url, const char *method,
++		char **req_hdrs, unsigned n_req_hdrs,
++		const char *req_body, size_t req_body_len,
++		unsigned long long deadline_ms, struct http_resp *resp,
++		int *timed_out_out)
++{
++	int rc = do_one_request_on(url, method, req_hdrs, n_req_hdrs, req_body,
++			req_body_len, deadline_ms, resp, timed_out_out, 1);
++
++	if (rc == STALE_REUSED)	/* nothing was received: safe to send again */
++		rc = do_one_request_on(url, method, req_hdrs, n_req_hdrs, req_body,
++				req_body_len, deadline_ms, resp, timed_out_out, 0);
++	return rc;
++}
++
++void FAST_FUNC bb_http_set_keepalive(int on)
++{
++#ifdef _WIN32
++	/* the TLS bridge is a thread there; keep the one-shot path */
++	on = 0;
++#else
++	if (on)
++		signal(SIGPIPE, SIG_IGN);	/* a write to a closed idle peer must not kill us */
++#endif
++	g_keepalive = on;
++	if (!on)
++		conn_drop(&g_conn);
++}
++
++void FAST_FUNC bb_http_close_cached(void)
++{
++	conn_drop(&g_conn);
++}
++
++void FAST_FUNC bb_http_set_sink(const struct bb_http_sink *sink)
++{
++	g_sink = sink;
++}
++
++void FAST_FUNC bb_http_set_connect_timeout(unsigned ms)
++{
++	g_connect_ms = ms;
++}
++
++void FAST_FUNC bb_http_set_idle_timeout(unsigned ms)
++{
++	g_idle_ms = ms;
++}
++
+ int FAST_FUNC bb_http_do_one(const char *url, const char *method,
+ 		char **req_hdrs, unsigned n_req_hdrs,
+ 		const char *req_body, size_t req_body_len,
+@@ -910,7 +1317,10 @@ int http_main(int argc UNUSED_PARAM, char **argv)
+ 		{
+ 			size_t shown = resp.body_len > max_bytes ? max_bytes : resp.body_len;
+ 			int trunc = resp.body_len > max_bytes;
+-			int fail = (fail_http && resp.status >= 400);
++			/* a body that is not the whole of what the server described
++			 * (cut short, bad chunking, or past the 64 MiB buffer) fails */
++			int incomplete = resp.partial || resp.truncated;
++			int fail = (fail_http && resp.status >= 400) || incomplete;
+ 
+ 			if (json) {
+ 				const char *p = resp.headers_raw;
+@@ -943,8 +1353,9 @@ int http_main(int argc UNUSED_PARAM, char **argv)
+ 						p = e + 1;
+ 					}
+ 				}
+-				printf("},\"body_bytes\":%zu,\"shown_bytes\":%zu,\"truncated\":%s,\"body\":",
+-						resp.body_len, shown, trunc ? "true" : "false");
++				printf("},\"body_bytes\":%zu,\"shown_bytes\":%zu,\"truncated\":%s,\"complete\":%s,\"body\":",
++						resp.body_len, shown, trunc ? "true" : "false",
++						incomplete ? "false" : "true");
+ 				bb_json_write_str_n(stdout, resp.body ? resp.body : "", shown);
+ 				fputs("}\n", stdout);
+ 			} else {
+@@ -958,6 +1369,15 @@ int http_main(int argc UNUSED_PARAM, char **argv)
+ 					fprintf(stderr, "\nhttp: body truncated (%zu of %zu bytes shown)\n",
+ 							shown, resp.body_len);
+ 			}
++			if (resp.truncated)
++				fprintf(stderr, "http: body exceeds 64 MiB; only the first %zu bytes were kept\n",
++						resp.body_len);
++			else if (resp.partial && resp.content_length >= 0)
++				fprintf(stderr, "http: body incomplete: got %zu of %lld bytes\n",
++						resp.body_len, resp.content_length);
++			else if (resp.partial)
++				fprintf(stderr, "http: body incomplete or badly framed (%zu bytes)\n",
++						resp.body_len);
+ 			free_resp(&resp);
+ 			free(cur_url);
+ 			free(body_buf);
+diff --git a/networking/proxy.c b/networking/proxy.c
+index d8a925f..5db3071 100644
+--- a/networking/proxy.c
++++ b/networking/proxy.c
+@@ -144,6 +144,9 @@ static int connect_upstream(const char *host, unsigned port, int timeout_ms, int
+ 		return -1;
+ 	}
+ 	ndelay_on(fd);
++	/* Throughput/latency: no Nagle on the upstream leg so relayed data is
++	 * not held back waiting to coalesce with the next read. */
++	tcp_nodelay(fd);
+ 	rc = connect(fd, &lsa->u.sa, lsa->len);
+ 	if (rc != 0 && errno != EINPROGRESS) {
+ 		*err = errno;
+@@ -236,12 +239,158 @@ struct relay_stats {
+ 
+ /* Shuttle both directions with non-blocking I/O until both sides close (or the
+  * idle timeout expires). Using per-direction buffers + POLLOUT prevents a slow
+- * reader from deadlocking the reverse direction or bypassing -t idle timeout. */
+-static void relay(int cfd, int ufd, struct relay_stats *st)
++ * reader from deadlocking the reverse direction or bypassing -t idle timeout.
++ *
++ * Two transports carry a direction's bytes. Everywhere, a 256 KiB user-space
++ * buffer (fewer read/write/poll calls per MiB than the old 32 KiB; heap, so a
++ * small worker-thread stack is never at risk). On Linux, splice() instead moves
++ * them socket -> pipe -> socket inside the kernel, never copying them through
++ * user space at all; it falls back to the buffer if a socket will not splice. */
++#define RELAY_BUF (256 * 1024)
++#ifdef __linux__
++# define RELAY_PIPE (1024 * 1024)
++#endif
++
++struct relay_dir {
++	int src, dst;
++	char *buf;			/* user-space transport */
++	size_t off, len;		/* len: taken from src, not yet given to dst */
++	int pipe[2];			/* splice transport: pipe[0] < 0 when unused */
++	size_t pipe_cap;
++	smallint rd;			/* src still open for reading */
++	smallint shut;			/* dst already shut for writing */
++	unsigned long long *count;
++	const char *write_err;
++	char *cap;			/* -u: first line of this direction */
++	unsigned capsz;
++	char *host;
++	unsigned hostsz;
++};
++
++static void dir_init(struct relay_dir *d, int src, int dst, char *buf,
++		unsigned long long *count, const char *write_err)
+ {
+-	char c2u[32768], u2c[32768];
+-	size_t c2u_off = 0, c2u_len = 0, u2c_off = 0, u2c_len = 0;
+-	smallint c_rd = 1, u_rd = 1, c_shut = 0, u_shut = 0;
++	memset(d, 0, sizeof(*d));
++	d->src = src;
++	d->dst = dst;
++	d->buf = buf;
++	d->rd = 1;
++	d->count = count;
++	d->write_err = write_err;
++	d->pipe[0] = d->pipe[1] = -1;
++#ifdef __linux__
++	if (pipe2(d->pipe, O_NONBLOCK | O_CLOEXEC) == 0) {
++		/* a bigger pipe moves more per splice(); the kernel may refuse (a
++		 * per-user pipe budget), and then the default size still works */
++		int sz = fcntl(d->pipe[1], F_SETPIPE_SZ, RELAY_PIPE);
++
++		if (sz <= 0)
++			sz = fcntl(d->pipe[1], F_GETPIPE_SZ);
++		d->pipe_cap = sz > 0 ? (size_t)sz : 65536;
++	} else {
++		d->pipe[0] = d->pipe[1] = -1;
++	}
++#endif
++}
++
++static void dir_close_pipe(struct relay_dir *d)
++{
++	if (d->pipe[0] >= 0) {
++		close(d->pipe[0]);
++		close(d->pipe[1]);
++		d->pipe[0] = d->pipe[1] = -1;
++	}
++}
++
++/* Pass pending bytes on to dst. Returns 1 on progress, 0 if dst would block,
++ * -1 on a write error. Once everything is through and src has ended, half-close
++ * dst so the far side sees the same EOF. */
++static int dir_drain(struct relay_dir *d)
++{
++	ssize_t w;
++
++	if (d->len == 0)
++		return 0;
++#ifdef __linux__
++	if (d->pipe[0] >= 0)
++		w = splice(d->pipe[0], NULL, d->dst, NULL, d->len,
++			SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
++	else
++#endif
++		w = write(d->dst, d->buf + d->off, d->len);
++	if (w > 0) {
++		d->off += (size_t)w;
++		d->len -= (size_t)w;
++		*d->count += (unsigned long long)w;
++		if (d->len == 0) {
++			d->off = 0;
++			if (!d->rd && !d->shut) {
++				shutdown(d->dst, SHUT_WR);
++				d->shut = 1;
++			}
++		}
++		return 1;
++	}
++	if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
++		return -1;
++	return 0;
++}
++
++/* Take the next chunk from src (only called once the last one is through) and
++ * forward it at once. Returns 1 on progress, 0 otherwise, -1 on a write error. */
++static int dir_fill(struct relay_dir *d)
++{
++	ssize_t n;
++
++#ifdef __linux__
++	if (d->pipe[0] >= 0) {
++		/* -u wants this direction's first line, which splice() never shows
++		 * us: peek at it (without consuming) before the kernel moves it */
++		if (d->cap && !d->cap[0]) {
++			unsigned char peek[512];
++			ssize_t k = recv(d->src, peek, sizeof(peek), MSG_PEEK | MSG_DONTWAIT);
++
++			if (k > 0)
++				capture_start_line(d->cap, d->capsz, d->host, d->hostsz,
++					peek, (unsigned)k);
++		}
++		n = splice(d->src, NULL, d->pipe[1], NULL, d->pipe_cap,
++			SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
++		if (n < 0 && errno == EINVAL) {
++			/* not a spliceable pair after all: copy instead; src is still
++			 * readable, so the next pass reads it */
++			dir_close_pipe(d);
++			return 0;
++		}
++	} else
++#endif
++	{
++		n = read(d->src, d->buf, RELAY_BUF);
++		if (n > 0 && d->cap && !d->cap[0])
++			capture_start_line(d->cap, d->capsz, d->host, d->hostsz,
++				(unsigned char *)d->buf, (unsigned)n);
++	}
++	if (n > 0) {
++		d->off = 0;
++		d->len = (size_t)n;
++		/* optimistic immediate forward: usually it all goes now */
++		if (dir_drain(d) < 0)
++			return -1;
++		return 1;
++	}
++	if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
++		d->rd = 0;
++		if (d->len == 0 && !d->shut) {
++			shutdown(d->dst, SHUT_WR);
++			d->shut = 1;
++		}
++	}
++	return 0;
++}
++
++static void relay_pump(int cfd, int ufd, struct relay_stats *st, char *c2u, char *u2c)
++{
++	struct relay_dir up, down;	/* client -> upstream, upstream -> client */
+ 	unsigned long long idle_ms = (unsigned long long)opt_idle * 1000;
+ 	unsigned long long deadline = idle_ms ? monotonic_ms() + idle_ms : 0;
+ 
+@@ -249,18 +398,28 @@ static void relay(int cfd, int ufd, struct relay_stats *st)
+ 	st->why = "eof";
+ 	ndelay_on(cfd);
+ 	ndelay_on(ufd);
++	dir_init(&up, cfd, ufd, c2u, &st->up, "upstream-write");
++	dir_init(&down, ufd, cfd, u2c, &st->down, "client-write");
++	if (opt_applog) {
++		up.cap = st->req;
++		up.capsz = sizeof(st->req);
++		up.host = st->host;
++		up.hostsz = sizeof(st->host);
++		down.cap = st->status;
++		down.capsz = sizeof(st->status);
++	}
+ 
+-	while (c_rd || u_rd || c2u_len || u2c_len) {
++	while (up.rd || down.rd || up.len || down.len) {
+ 		struct pollfd pfd[2];
+ 		int rc;
+ 
+ 		pfd[0].fd = cfd;
+-		pfd[0].events = (short)((c_rd && c2u_len == 0 ? POLLIN : 0)
+-			| (u2c_len > 0 ? POLLOUT : 0));
++		pfd[0].events = (short)((up.rd && up.len == 0 ? POLLIN : 0)
++			| (down.len > 0 ? POLLOUT : 0));
+ 		pfd[0].revents = 0;
+ 		pfd[1].fd = ufd;
+-		pfd[1].events = (short)((u_rd && u2c_len == 0 ? POLLIN : 0)
+-			| (c2u_len > 0 ? POLLOUT : 0));
++		pfd[1].events = (short)((down.rd && down.len == 0 ? POLLIN : 0)
++			| (up.len > 0 ? POLLOUT : 0));
+ 		pfd[1].revents = 0;
+ 
+ 		if (!pfd[0].events && !pfd[1].events)
+@@ -272,7 +431,7 @@ static void relay(int cfd, int ufd, struct relay_stats *st)
+ 			if (deadline) {
+ 				if (now >= deadline) {
+ 					st->why = "idle";
+-					return;
++					goto out;
+ 				}
+ 				wait_ms = (int)(deadline - now);
+ 			}
+@@ -282,102 +441,53 @@ static void relay(int cfd, int ufd, struct relay_stats *st)
+ 			if (errno == EINTR)
+ 				continue;
+ 			st->why = "poll-error";
+-			return;
++			goto out;
+ 		}
+ 		if (rc == 0) {
+ 			st->why = "idle";
+-			return;
++			goto out;
+ 		}
+ 
+ 		/* Drain pending writes first */
+-		if (c2u_len > 0 && (pfd[1].revents & (POLLOUT | POLLERR | POLLHUP))) {
+-			ssize_t w = write(ufd, c2u + c2u_off, c2u_len);
+-			if (w > 0) {
+-				c2u_off += (size_t)w;
+-				c2u_len -= (size_t)w;
+-				st->up += (unsigned long long)w;
+-				if (c2u_len == 0) {
+-					c2u_off = 0;
+-					if (!c_rd && !u_shut) { shutdown(ufd, SHUT_WR); u_shut = 1; }
+-				}
+-				if (deadline) deadline = monotonic_ms() + idle_ms;
+-			} else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+-				st->why = "upstream-write";
+-				return;
+-			}
++		if (up.len > 0 && (pfd[1].revents & (POLLOUT | POLLERR | POLLHUP))) {
++			rc = dir_drain(&up);
++			if (rc < 0) { st->why = up.write_err; goto out; }
++			if (rc > 0 && deadline) deadline = monotonic_ms() + idle_ms;
+ 		}
+-		if (u2c_len > 0 && (pfd[0].revents & (POLLOUT | POLLERR | POLLHUP))) {
+-			ssize_t w = write(cfd, u2c + u2c_off, u2c_len);
+-			if (w > 0) {
+-				u2c_off += (size_t)w;
+-				u2c_len -= (size_t)w;
+-				st->down += (unsigned long long)w;
+-				if (u2c_len == 0) {
+-					u2c_off = 0;
+-					if (!u_rd && !c_shut) { shutdown(cfd, SHUT_WR); c_shut = 1; }
+-				}
+-				if (deadline) deadline = monotonic_ms() + idle_ms;
+-			} else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+-				st->why = "client-write";
+-				return;
+-			}
++		if (down.len > 0 && (pfd[0].revents & (POLLOUT | POLLERR | POLLHUP))) {
++			rc = dir_drain(&down);
++			if (rc < 0) { st->why = down.write_err; goto out; }
++			if (rc > 0 && deadline) deadline = monotonic_ms() + idle_ms;
+ 		}
+ 
+-		/* Read new chunks when their outbound buffer is empty */
+-		if (c_rd && c2u_len == 0 && (pfd[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+-			ssize_t n = read(cfd, c2u, sizeof(c2u));
+-			if (n > 0) {
+-				c2u_off = 0;
+-				c2u_len = (size_t)n;
+-				if (opt_applog && !st->req[0])
+-					capture_start_line(st->req, sizeof(st->req), st->host,
+-						sizeof(st->host), (unsigned char *)c2u, (unsigned)n);
+-				/* Optimistic immediate write */
+-				{
+-					ssize_t w = write(ufd, c2u, c2u_len);
+-					if (w > 0) {
+-						c2u_off += (size_t)w;
+-						c2u_len -= (size_t)w;
+-						st->up += (unsigned long long)w;
+-						if (c2u_len == 0) c2u_off = 0;
+-					} else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+-						st->why = "upstream-write";
+-						return;
+-					}
+-				}
+-				if (deadline) deadline = monotonic_ms() + idle_ms;
+-			} else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+-				c_rd = 0;
+-				if (c2u_len == 0 && !u_shut) { shutdown(ufd, SHUT_WR); u_shut = 1; }
+-			}
++		/* Read new chunks when their outbound side is empty */
++		if (up.rd && up.len == 0 && (pfd[0].revents & (POLLIN | POLLHUP | POLLERR))) {
++			rc = dir_fill(&up);
++			if (rc < 0) { st->why = up.write_err; goto out; }
++			if (rc > 0 && deadline) deadline = monotonic_ms() + idle_ms;
+ 		}
+-		if (u_rd && u2c_len == 0 && (pfd[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+-			ssize_t n = read(ufd, u2c, sizeof(u2c));
+-			if (n > 0) {
+-				u2c_off = 0;
+-				u2c_len = (size_t)n;
+-				if (opt_applog && !st->status[0])
+-					capture_start_line(st->status, sizeof(st->status), NULL, 0,
+-						(unsigned char *)u2c, (unsigned)n);
+-				{
+-					ssize_t w = write(cfd, u2c, u2c_len);
+-					if (w > 0) {
+-						u2c_off += (size_t)w;
+-						u2c_len -= (size_t)w;
+-						st->down += (unsigned long long)w;
+-						if (u2c_len == 0) u2c_off = 0;
+-					} else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+-						st->why = "client-write";
+-						return;
+-					}
+-				}
+-				if (deadline) deadline = monotonic_ms() + idle_ms;
+-			} else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+-				u_rd = 0;
+-				if (u2c_len == 0 && !c_shut) { shutdown(cfd, SHUT_WR); c_shut = 1; }
+-			}
++		if (down.rd && down.len == 0 && (pfd[1].revents & (POLLIN | POLLHUP | POLLERR))) {
++			rc = dir_fill(&down);
++			if (rc < 0) { st->why = down.write_err; goto out; }
++			if (rc > 0 && deadline) deadline = monotonic_ms() + idle_ms;
+ 		}
+ 	}
++ out:
++	dir_close_pipe(&up);
++	dir_close_pipe(&down);
++}
++
++/* Thin wrapper: own the two transfer buffers on the heap so the pump's exit
++ * paths never have to free them, and a small worker-thread stack is never
++ * burdened with 512 KiB of buffers. Pages a splicing relay never touches are
++ * never faulted in. */
++static void relay(int cfd, int ufd, struct relay_stats *st)
++{
++	char *c2u = xmalloc(RELAY_BUF);
++	char *u2c = xmalloc(RELAY_BUF);
++	relay_pump(cfd, ufd, st, c2u, u2c);
++	free(c2u);
++	free(u2c);
+ }
+ 
+ static void serve_one(int cfd, const char *client_name, const char *up_host,
+@@ -761,6 +871,9 @@ int proxy_main(int argc, char **argv)
+ 			continue;
+ 		}
+ 		client = xmalloc_sockaddr2dotted((struct sockaddr *)&ss);
++		/* No Nagle on the client leg either: both ends of the relay now
++		 * forward bytes as soon as they arrive. */
++		tcp_nodelay(cfd);
+ 
+ 		log_event("accept");
+ 		nlog_str(&lg, "src", client);
+diff --git a/networking/wget.c b/networking/wget.c
+index f6b6549..cdb0450 100644
+--- a/networking/wget.c
++++ b/networking/wget.c
+@@ -178,6 +178,9 @@
+ 
+ #include "libbb.h"
+ #include "bb_tls.h"
++#ifdef __linux__
++# include <netinet/tcp.h>
++#endif
+ 
+ static const char *wget_ca_file;
+ static const char *wget_cert_file;
+@@ -288,6 +291,12 @@ struct globals {
+ #endif
+ 	smallint chunked;         /* chunked transfer encoding */
+ 	smallint got_clen;        /* got content-length: from server  */
++	/* Keep-alive across URLs ("wget URL1 URL2..."): an idle connection to
++	 * the origin the next URL will most likely want, kept only after a
++	 * response that provably ended where the server said. */
++	smallint ka_more;         /* another URL follows this one */
++	FILE *ka_fp;
++	char *ka_key;             /* "protocol|host|port" it is connected to */
+ 	/* Local downloads do benefit from big buffer.
+ 	 * With 512 byte buffer, it was measured to be
+ 	 * an order of magnitude slower than with big one.
+@@ -453,6 +462,50 @@ static int is_ip_address(const char *string)
+ }
+ #endif
+ 
++/* Bytes stdio has read ahead from fp but not yet handed out: a reused
++ * connection must start the next response with nothing left over. Unknown
++ * on a libc we cannot ask -> never reuse. */
++static size_t stdio_readahead(FILE *fp)
++{
++#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
++	return fp->_r > 0 ? (size_t)fp->_r : 0;
++#elif defined(__GLIBC__)
++	return (size_t)(fp->_IO_read_end - fp->_IO_read_ptr);
++#elif defined(__linux__)
++	extern size_t __freadahead(FILE *);	/* musl */
++	return __freadahead(fp);
++#else
++	(void)fp;
++	return 1;
++#endif
++}
++
++static void ka_drop(void)
++{
++	/* a keep-alive TLS child exits when its local end closes */
++	if (G.ka_fp)
++		fclose(G.ka_fp);
++	G.ka_fp = NULL;
++	free(G.ka_key);
++	G.ka_key = NULL;
++}
++
++/* Linux: ACK the server's next segments at once instead of after the 40 ms
++ * delayed-ACK timer. A server without TCP_NODELAY (Nagle) holds a small
++ * write until its previous small one is ACKed -- e.g. a TLS 1.3 session
++ * ticket followed by the response, or headers then body -- so every such
++ * exchange would otherwise stall 40 ms. Not sticky: re-arm per request.
++ * A no-op elsewhere, and on a non-TCP fd. */
++static void tcp_quickack(int fd)
++{
++#ifdef TCP_QUICKACK
++	int one = 1;
++	setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
++#else
++	(void)fd;
++#endif
++}
++
+ static FILE *open_socket(len_and_sockaddr *lsa)
+ {
+ 	int fd;
+@@ -906,6 +959,7 @@ static void spawn_ssl_client(const char *host, int network_fd, int flags)
+ 			conn = bb_tls_client_handshake(network_fd, &topts, errbuf, sizeof(errbuf));
+ 			if (!conn)
+ 				bb_simple_error_msg_and_die(errbuf[0] ? errbuf : "TLS handshake failed");
++			tcp_quickack(network_fd);	/* session tickets, then the first response */
+ 			bb_tls_proxy_loop(conn, sp[1], sp[1], (flags & TLSLOOP_EXIT_ON_LOCAL_EOF) ? 1 : 0);
+ 			bb_tls_close(conn);
+ 			_exit(0);
+@@ -1160,6 +1214,20 @@ static int NOINLINE retrieve_file_data(FILE *dfp)
+  get_clen:
+ 		/* chunk size format is "HEXNUM[;name[=val]]\r\n" */
+ 		fgets_trim_sanitize(dfp, NULL);
++		{
++			/* chunk-size = 1*HEXDIG (RFC 9112 7.1), then only a chunk
++			 * extension (";...") or blanks. strtoul() alone is not enough:
++			 * with no digits at all ("ZZZZ") it returns 0, and only some
++			 * libcs (Darwin) set errno for that, so on musl/glibc garbage
++			 * read as the final 0-size chunk and wget reported success.
++			 * It would also take a sign, leading blanks or "0x". */
++			const char *p = G.wget_buf;
++
++			while (isxdigit((unsigned char)*p))
++				p++;
++			if (p == G.wget_buf || (*p && *p != ';' && *p != ' ' && *p != '\t'))
++				bb_error_msg_and_die("bad chunk length '%s'", G.wget_buf);
++		}
+ 		errno = 0;
+ 		G.content_len = STRTOOFF(G.wget_buf, NULL, 16);
+ 		/*
+@@ -1226,6 +1294,10 @@ static void download_one_url(const char *url)
+ 	char *redirected_path = NULL;
+ 	struct host_info server;
+ 	struct host_info target;
++	char *ka_key = NULL;		/* this connection's identity */
++	smallint conn_ka = 0;		/* opened for keep-alive (TLS child exits on local EOF) */
++	smallint reused = 0;		/* taken over from G.ka_fp */
++	smallint resp_ka = 0;		/* HTTP/1.1 and no "Connection: close" */
+ 
+ 	server.allocated = NULL;
+ 	target.allocated = NULL;
+@@ -1299,11 +1371,16 @@ static void download_one_url(const char *url)
+  restart:
+ 	redir_limit = 16;
+  resolve_lsa:
+-	lsa = xhost2sockaddr(server.host, server.port);
+-	if (!(option_mask32 & WGET_OPT_QUIET)) {
+-		char *s = xmalloc_sockaddr2dotted(&lsa->u.sa);
+-		fprintf(stderr, "Connecting to %s (%s)\n", server.host, s);
+-		free(s);
++	free(ka_key);
++	ka_key = xasprintf("%s|%s|%d", server.protocol, server.host, (int)server.port);
++	lsa = NULL;
++	if (!(G.ka_fp && strcmp(G.ka_key, ka_key) == 0)) {
++		lsa = xhost2sockaddr(server.host, server.port);
++		if (!(option_mask32 & WGET_OPT_QUIET)) {
++			char *s = xmalloc_sockaddr2dotted(&lsa->u.sa);
++			fprintf(stderr, "Connecting to %s (%s)\n", server.host, s);
++			free(s);
++		}
+ 	}
+  establish_session:
+ 	/*G.content_len = 0; - redundant, got_clen = 0 is enough */
+@@ -1319,6 +1396,26 @@ static void download_one_url(const char *url)
+ 		int status;
+ 		int tunneled = 0;
+ 
++		reused = 0;
++		if (G.ka_fp && strcmp(G.ka_key, ka_key) == 0) {
++			sfp = G.ka_fp;
++			G.ka_fp = NULL;
++			reused = 1;
++			conn_ka = 1;
++			if (!(option_mask32 & WGET_OPT_QUIET))
++				fprintf(stderr, "Reusing existing connection to %s\n", server.host);
++			goto socket_ready;
++		}
++		ka_drop();
++		if (!lsa)	/* skipped above when reuse looked possible */
++			lsa = xhost2sockaddr(server.host, server.port);
++		/* keep-alive only straight to the origin, over HTTP(S), when another
++		 * URL follows; a CONNECT tunnel or proxy keeps the one-shot path */
++		conn_ka = G.ka_more && !use_proxy;
++#ifdef _WIN32
++		conn_ka = 0;
++#endif
++
+ 		/* Open socket to http(s) server */
+ #if defined(BB_VENDOR_MBEDTLS) && ENABLE_FEATURE_WGET_HTTPS
+ 		/* Unified embedded Mbed TLS 3.6 (hermetic, TLS 1.2+1.3, verified X.509/SAN, mTLS) */
+@@ -1330,7 +1427,8 @@ static void download_one_url(const char *url)
+ # else
+ 		sfp = open_socket(lsa);
+ 		if (server.protocol == P_HTTPS)
+-			spawn_ssl_client(server.host, fileno(sfp), /*flags*/ 0);
++			spawn_ssl_client(server.host, fileno(sfp),
++				conn_ka ? TLSLOOP_EXIT_ON_LOCAL_EOF : 0);
+ # endif
+ 		tunneled = 0;
+ 		if (use_proxy && target.protocol == P_HTTPS) {
+@@ -1393,6 +1491,7 @@ static void download_one_url(const char *url)
+ 		/* ssl (https) support is not configured */
+ 		sfp = open_socket(lsa);
+ #endif
++ socket_ready:
+ 		/* Send HTTP request */
+ 		if (use_proxy && !tunneled) {
+ 			SENDFMT(sfp, "GET %s://%s/%s HTTP/1.1\r\n",
+@@ -1411,9 +1510,11 @@ static void download_one_url(const char *url)
+ 			SENDFMT(sfp, "Accept: */*\r\n");
+ 
+ 		/* Ask server to close the connection as soon as we are done
+-		 * (IOW: we do not intend to send more requests)
++		 * (IOW: we do not intend to send more requests), unless the
++		 * next URL may reuse it
+ 		 */
+-		SENDFMT(sfp, "Connection: close\r\n");
++		if (!(conn_ka && G.ka_more))
++			SENDFMT(sfp, "Connection: close\r\n");
+ 
+ #if ENABLE_FEATURE_WGET_AUTHENTICATION
+ 		if (target.user && !USR_HEADER_AUTH) {
+@@ -1461,12 +1562,15 @@ static void download_one_url(const char *url)
+ 		}
+ 
+ 		fflush(sfp);
++		tcp_quickack(fileno(sfp));	/* plain TCP; the TLS child arms its own socket */
+ 
+ /* Tried doing this unconditionally.
+  * Cloudflare and nginx/1.11.5 are shocked to see SHUT_WR on non-HTTPS.
+  */
+ #if SSL_SUPPORTED
+-		if (target.protocol == P_HTTPS) {
++		/* (a keep-alive connection's TLS child relays until the server's
++		 * close instead, and exits when we close our end) */
++		if (target.protocol == P_HTTPS && !conn_ka) {
+ 			/* If we use SSL helper, keeping our end of the socket open for writing
+ 			 * makes our end (i.e. the same fd!) readable (EAGAIN instead of EOF)
+ 			 * even after child closes its copy of the fd.
+@@ -1480,7 +1584,23 @@ static void download_one_url(const char *url)
+ 		 * Retrieve HTTP response line and check for "200" status code.
+ 		 */
+  read_response:
++		if (reused) {
++			/* an idle connection the server closed meanwhile: nothing
++			 * was received, so send the request again on a new one */
++			int ch;
++			set_alarm();
++			ch = fgetc(sfp);
++			clear_alarm();
++			if (ch == EOF) {
++				fclose(sfp);
++				reused = 0;
++				goto establish_session;
++			}
++			ungetc(ch, sfp);
++			reused = 0;
++		}
+ 		fgets_trim_sanitize(sfp, "  %s\n");
++		resp_ka = (strncmp(G.wget_buf, "HTTP/1.1 ", 9) == 0);
+ 
+ 		str = G.wget_buf;
+ 		str = skip_non_whitespace(str);
+@@ -1565,9 +1685,10 @@ However, in real world it was observed that some web servers
+ 		 */
+ 		while ((str = get_sanitized_hdr(sfp)) != NULL) {
+ 			static const char keywords[] ALIGN1 =
+-				"content-length\0""transfer-encoding\0""location\0";
++				"content-length\0""transfer-encoding\0""location\0""connection\0";
+ 			enum {
+-				KEY_content_length = 1, KEY_transfer_encoding, KEY_location
++				KEY_content_length = 1, KEY_transfer_encoding, KEY_location,
++				KEY_connection
+ 			};
+ 			smalluint key;
+ 
+@@ -1588,6 +1709,11 @@ However, in real world it was observed that some web servers
+ 				G.got_clen = 1;
+ 				continue;
+ 			}
++			if (key == KEY_connection) {
++				if (strstr(str_tolower(str), "close"))
++					resp_ka = 0;
++				continue;
++			}
+ 			if (key == KEY_transfer_encoding) {
+ 				if (strcmp(str_tolower(str), "chunked") != 0)
+ 					bb_error_msg_and_die("transfer encoding '%s' is not supported", str);
+@@ -1621,6 +1747,13 @@ However, in real world it was observed that some web servers
+ 		}
+ //		if (status >= 300)
+ //			bb_error_msg_and_die("bad redirection (no Location: header from server)");
++		/* 204 has no body (RFC 9112 6.3): on a connection the server keeps
++		 * open, reading "until EOF" would just wait */
++		if (status == 204) {
++			G.chunked = 0;
++			G.got_clen = 1;
++			G.content_len = 0;
++		}
+ 
+ 		/* For HTTP, data is pumped over the same connection */
+ 		dfp = sfp;
+@@ -1637,9 +1770,38 @@ However, in real world it was observed that some web servers
+ 	free(lsa);
+ 
+ 	if (!(option_mask32 & WGET_OPT_SPIDER)) {
++		smallint was_chunked = G.chunked;
++		/* the body has a known end: a length, or the last chunk */
++		smallint known_end = G.chunked || G.got_clen;
++		int rfd;
++
+ 		if (G.output_fd < 0)
+ 			G.output_fd = xopen(G.fname_out, G.o_flags);
+-		if (retrieve_file_data(dfp) != 0) {
++		rfd = retrieve_file_data(dfp);
++		if (rfd == 0 && conn_ka && G.ka_more && resp_ka && known_end && dfp == sfp) {
++			/* reusable only if it ended exactly where the server said:
++			 * eat the chunked trailers, then nothing may be left over */
++			char c = 1;
++			if (was_chunked) {
++				do {
++					if (!fgets(G.wget_buf, sizeof(G.wget_buf), sfp)) {
++						c = 0;
++						break;
++					}
++				} while (strcmp(G.wget_buf, "\r\n") != 0 && strcmp(G.wget_buf, "\n") != 0);
++			}
++			if (c && stdio_readahead(sfp) == 0) {
++				char b;
++				ssize_t r = recv(fileno(sfp), &b, 1, MSG_PEEK | MSG_DONTWAIT);
++				if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
++					G.ka_fp = sfp;	/* keep it for the next URL */
++					G.ka_key = ka_key;
++					ka_key = NULL;
++					sfp = dfp = NULL;
++				}
++			}
++		}
++		if (rfd != 0) {
+ 			/* Partial download */
+ 			if (G.tries == 0 || retry_cnt-- != 0) {
+ 				G.beg_range += G.transferred;
+@@ -1663,7 +1825,7 @@ However, in real world it was observed that some web servers
+ 	}
+ 
+ #if ENABLE_FEATURE_WGET_FTP
+-	if (dfp != sfp) {
++	if (sfp && dfp != sfp) {
+ 		/* It's ftp. Close data connection properly */
+ 		fclose(dfp);
+ 		if (ftpcmd(NULL, NULL, sfp) != 226)
+@@ -1671,8 +1833,10 @@ However, in real world it was observed that some web servers
+ 		/* ftpcmd("QUIT", NULL, sfp); - why bother? */
+ 	}
+ #endif
+-	fclose(sfp);
++	if (sfp)
++		fclose(sfp);
+ 
++	free(ka_key);
+ 	free(server.allocated);
+ 	free(target.allocated);
+ 	free(server.user);
+@@ -1845,8 +2009,16 @@ IF_DESKTOP(	"no-parent\0"        No_argument       "\xf0")
+ 		}
+ 	}
+ 
+-	while (*argv)
++	if (argv[0] && argv[1]) {
++		/* several URLs may share connections: a write to one the server
++		 * closed while idle must fail, not kill us */
++		signal(SIGPIPE, SIG_IGN);
++	}
++	while (*argv) {
++		G.ka_more = (argv[1] != NULL);
+ 		download_one_url(*argv++);
++	}
++	ka_drop();
+ 
+ 	if (G.output_fd >= 0)
+ 		xclose(G.output_fd);

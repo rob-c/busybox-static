@@ -63,7 +63,11 @@ ne "ip route show table main" "$("$BB" ip route show table main 2>&1)"
 # an empty neighbour table prints nothing; the exit status is the observable
 ck "ip neigh exits 0 on an empty table" "0" "$("$BB" ip neigh >/dev/null 2>&1; echo $?)"
 ckn "ip with no object"  "Usage" "$("$BB" ip 2>&1 | "$BB" grep -m1 Usage)"
-ckn "ip rejects a bad object" "are supported" "$("$BB" ip nosuchobject 2>&1 | "$BB" head -1)"
+# Darwin's ip names the objects it supports; upstream (Linux, FreeBSD)
+# answers with its usage text. Either way it must refuse, with exit 1.
+got="$("$BB" ip nosuchobject 2>&1)"
+case "$got" in *"are supported"*|*Usage:*) ck "ip rejects a bad object" "1" "$("$BB" ip nosuchobject >/dev/null 2>&1; echo $?)" ;;
+*) ckn "ip rejects a bad object" "are supported|Usage:" "$got" ;; esac
 
 echo "== E. ping (loopback only) =="
 ne "ping -c 1 127.0.0.1"        "$("$BB" timeout 5 "$BB" ping -c 1 -W 2 127.0.0.1 2>&1)"

@@ -112,9 +112,12 @@ printf 'alpha beta\nsecond line\nthird line\n' >edit.txt
 KEYS=""
 drive 5 "$BB" sh -c 'stty -a; stty size; stty -g; stty raw; stty -raw; stty sane; stty -echo; stty echo; stty 9600; stty rows 30; stty cols 100; stty size; stty opost -opost; stty isig -isig; stty icanon -icanon; stty cs8 -parenb; stty intr ^C; stty -F /dev/tty size 2>/dev/null; echo done'
 ck "stty sweep completes" "1" "$("$BB" grep -c done pty.out)"
-ck "stty -a printed flags" "1" "$("$BB" grep -c 'lflags:' pty.out)"
-ck "stty -g printed gfmt" "1" "$("$BB" grep -c 'gfmt1' pty.out)"
-ck "stty rows/cols took" "1" "$("$BB" grep -c '^30 100' pty.out || true)"
+# BSD layout on Darwin ("lflags:"), the POSIX/GNU one elsewhere ("icanon");
+# -g is Darwin's gfmt1 form or upstream's colon-separated hex
+ck "stty -a printed flags" "1" "$("$BB" grep -m1 -cE 'lflags:|icanon' pty.out)"
+ck "stty -g printed gfmt" "1" "$("$BB" grep -m1 -cE 'gfmt1|^[0-9a-f]+(:[0-9a-f]+){10,}' pty.out)"
+# at least once: where stty -F works (Linux) the final -F /dev/tty size prints it too
+ck "stty rows/cols took" "1" "$([ "$("$BB" grep -c '^30 100' pty.out)" -ge 1 ] && echo 1 || echo 0)"
 x "$BB stty badflag < /dev/null"
 x "$BB stty -F /nonexistent size"
 

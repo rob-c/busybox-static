@@ -1,0 +1,773 @@
+diff --git a/miscutils/redteam.c b/miscutils/redteam.c
+--- a/miscutils/redteam.c
++++ b/miscutils/redteam.c
+@@ -97,11 +97,12 @@
+ //usage:     "\n	-H,--hosts LIST	expose targets: host, a.b.c.d/nn, a.b.c.5-20"
+ //usage:     "\n	-G,--targets FILE	Target list, '-' for stdin; host, a.b.c.0/24, a.b.c.5-20,"
+ //usage:     "\n			unix:PATH, ssh:user@host, exec:CMD, report:FILE, file:DIR, #tags"
+-//usage:     "\n	-P,--ports LIST	22,2375,8000-8100, or a set: web, db, k8s, infra, ci, all"
++//usage:     "\n	-P,--ports LIST	22,2375,8000-8100, web|db|k8s|infra|ci|all, or udp:53"
++//usage:     "\n			(udp:PORT=raw|dns|snmp|ntp to parse the answer)"
+ //usage:     "\n	-E,--scope LIST	Only touch these hosts; an entry prefixed ! is a deny"
+ //usage:     "\n	-T,--timeout MS	Connect and probe timeout (default 700)"
+ //usage:     "\n	-R,--rate N	Connects per second (default 20)"
+-//usage:     "\n	-j,--jobs N	Keep N connects in flight (default 1)"
++//usage:     "\n	-j,--jobs N	Keep N connects, or N remote scans, in flight (default 1)"
+ //usage:     "\n"
+ //usage:     "\nPROFILES"
+ //usage:     "\n	-c,--profile FILE[#SECTION]	Defaults from FILE (key=value, [section])"
+@@ -224,6 +225,18 @@
+ static const char *g_collect;		/* --collect DIR */
+ static unsigned long long g_collect_max = 4u << 20;
+ static unsigned g_jobs = 1;		/* -j: connects kept in flight */
++
++enum { UDP_RAW = 0, UDP_DNS, UDP_SNMP, UDP_NTP };
++
++struct uport {
++	int port;
++	int kind;
++};
++
++#define RT_MAX_UPORTS 32
++static struct uport g_uports[32];
++static unsigned g_nuports;
++
+ static const char *g_hosts_spec;	/* the raw --hosts value, for plugins */
+ static const char *g_baseline_path;
+ static const char *g_root_label;	/* set while sweeping several --root dirs */
+@@ -469,6 +482,9 @@
+ static void mod_container(void);
+ static void mod_packages(void);
+ static void mod_net(void);
++static void rt_add_uport(int port, int kind);
++static int rt_udp_kind(const char *name, int port);
++static void rt_udp_sweep(void);
+ static void mod_logs(void);
+ static void rt_add_remote(int exec, const char *spec, const char *tags);
+ static void rt_add_report(const char *path);
+@@ -476,6 +492,7 @@
+ static void rt_state_diff(const char *snap);
+ static void rt_timeline_verify(const char *path);
+ static void rt_scan_remotes(unsigned bits);
++static void rt_scan_remotes_parallel(void);
+ static unsigned rt_ingest_json(char *out, const char *source);
+ static void rt_cover_json(FILE *fp);
+ static void rt_cover_text(FILE *fp);
+@@ -4174,6 +4191,34 @@
+ 		tok = (char *)rt_trim(tok);
+ 		if (!tok[0])
+ 			continue;
++		if (is_prefixed_with(tok, "udp:")) {
++			char *rest = tok + 4;
++			char *eq = strchr(rest, '=');
++			int kind, port;
++
++			if (eq) {
++				*eq++ = '\0';
++				port = atoi(rest);
++				kind = rt_udp_kind(eq, port);
++				if (kind < 0) {
++					bb_error_msg("unknown udp probe '%s' (raw, dns, snmp, ntp)", eq);
++					continue;
++				}
++			} else {
++				int svc = rt_port_by_service(rest);
++
++				port = svc ? svc : atoi(rest);
++				kind = rt_udp_kind(svc ? rest : NULL, port);
++				if (svc && kind == UDP_RAW)
++					kind = rt_udp_kind(rest, port);
++			}
++			if (port < 1 || port > 65535) {
++				bb_error_msg("bad udp port '%s'", tok);
++				continue;
++			}
++			rt_add_uport(port, kind);
++			continue;
++		}
+ 		if (!isdigit((unsigned char)tok[0])) {
+ 			unsigned k;
+ 			int svc = rt_port_by_service(tok);
+@@ -4711,7 +4756,7 @@
+ 
+ 	if (!g_nthosts)
+ 		bb_error_msg_and_die("expose needs --hosts (host, CIDR, or comma list)");
+-	if (!g_ntports)
++	if (!g_ntports && !g_nuports)
+ 		rt_parse_ports("22,80,443,2375,2379,3306,5000,5601,6379,8000,8080,8500,8888,9200,11211,27017");
+ 	rt_net_init();
+ 	if (g_jobs > 1) {
+@@ -6519,6 +6564,41 @@
+ 	}
+ 	printf("%u rule(s) runnable here, %u for another platform, %u pack file(s)\n",
+ 			n, skipped, g_rule_files);
++
++	/* -l -i ID: show the check itself, matcher by matcher, which is what a pack
++	 * author needs to see when a rule does not fire */
++	if (g_ids) {
++		for (i = 0; i < g_nrules; i++) {
++			const struct rrule *r = &g_rules[i];
++			unsigned k;
++
++			if (!rt_id_matches(g_ids, r->id))
++				continue;
++			printf("\ncheck %s\n", r->id);
++			printf("  title     %s\n", r->title);
++			printf("  category  %s   severity %s\n", r->cat, sev_names[r->sev]);
++			printf("  tags      %s\n", r->tags);
++			printf("  platform  %s\n",
++					r->plat == RT_P_ANY ? "any" : "restricted");
++			printf("  source    %s\n", r->src);
++			printf("  artifact  %s\n",
++					r->artifact ? r->artifact : "(the first path a matcher names)");
++			printf("  needs-exec %s\n", r->needs_exec ? "yes" : "no");
++			for (k = 0; k < r->nwhen; k++)
++				printf("  when      %s\n", r->when[k]);
++			for (k = 0; k < r->nreq; k++)
++				printf("  require   %s\n", r->req[k]);
++			for (k = 0; k < r->nprove; k++)
++				printf("  prove     %s\n", r->prove[k]);
++			if (r->hint[0])
++				printf("  hint      %s\n", r->hint);
++			if (r->cwe[0] || r->attack[0])
++				printf("  maps      %s %s\n", r->cwe, r->attack);
++			if (g_vars_spec)
++				printf("  vars      %s (@name@ is substituted at run time)\n",
++						g_vars_spec);
++		}
++	}
+ }
+ 
+ /* Evaluate every selected rule and fold the results into the finding table. */
+@@ -8283,6 +8363,8 @@
+ 
+ struct bkey {
+ 	char *key;
++	unsigned sev;
++	unsigned state;
+ };
+ 
+ static struct bkey *g_base;
+@@ -8294,14 +8376,14 @@
+ 	return xasprintf("%s\x1f%s", id, artifact);
+ }
+ 
+-static int rt_base_has(const char *key)
++static struct bkey *rt_base_find(const char *key)
+ {
+ 	unsigned i;
+ 
+ 	for (i = 0; i < g_nbase; i++)
+ 		if (strcmp(g_base[i].key, key) == 0)
+-			return 1;
+-	return 0;
++			return &g_base[i];
++	return NULL;
+ }
+ 
+ static int rt_baseline_load(const char *path)
+@@ -8322,17 +8404,28 @@
+ 	while (p && (p = strstr(p, "\"id\":")) != NULL) {
+ 		const char *nextobj = strstr(p + 5, "\"id\":");
+ 		char *slice = xstrndup(p, nextobj ? (size_t)(nextobj - p) : strlen(p));
+-		char id[256], art[1024];
++		char id[256], art[1024], sev[16] = "", state[16] = "";
+ 
+ 		if (rt_json_field(slice, "id", id, sizeof(id)) && id[0]) {
+ 			if (!rt_json_field(slice, "artifact", art, sizeof(art))
+ 			 || strcmp(art, "null") == 0)
+ 				art[0] = '\0';
++			rt_json_field(slice, "severity", sev, sizeof(sev));
++			rt_json_field(slice, "state", state, sizeof(state));
+ 			if (g_nbase >= g_capbase) {
+ 				g_capbase = g_capbase ? g_capbase * 2 : 64;
+ 				g_base = xrealloc(g_base, g_capbase * sizeof(g_base[0]));
+ 			}
+-			g_base[g_nbase++].key = rt_fkey(id, art);
++			g_base[g_nbase].key = rt_fkey(id, art);
++			g_base[g_nbase].sev = sev[0] ? rt_sev_by_name(sev) : SEV_INFO;
++			g_base[g_nbase].state = ST_OPEN;
++			if (strcmp(state, "CONFIRMED") == 0)
++				g_base[g_nbase].state = ST_CONFIRMED;
++			else if (strcmp(state, "PROVEN") == 0)
++				g_base[g_nbase].state = ST_PROVEN;
++			else if (strcmp(state, "REFUTED") == 0)
++				g_base[g_nbase].state = ST_REFUTED;
++			g_nbase++;
+ 		}
+ 		free(slice);
+ 		p += 5;
+@@ -8350,10 +8443,28 @@
+ 
+ 	for (i = 0; i < found; i++) {
+ 		char *k = rt_fkey(g_findings[i].id, g_findings[i].artifact);
+-
+-		if (rt_base_has(k)) {
++		struct bkey *old = rt_base_find(k);
++
++		if (old) {
+ 			g_findings[i].kb = 2;	/* known */
+ 			g_nknown++;
++			/* worse than last time is its own finding: a re-audit exists to
++			 * catch the thing that moved up, not only the thing that is new */
++			if (g_findings[i].sev > old->sev
++			 || (g_findings[i].sev == old->sev
++			  && g_findings[i].state > old->state)) {
++				char *ev = xasprintf("%s %s/%s -> %s/%s", g_findings[i].id,
++						sev_names[old->sev], state_names[old->state],
++						sev_names[g_findings[i].sev],
++						state_names[g_findings[i].state]);
++
++				rt_add(g_findings[i].sev, ST_CONFIRMED, "baseline",
++						"BASELINE-WORSE", g_findings[i].artifact,
++						"a finding got worse since the baseline", "CWE-693",
++						"T1562", ev,
++						"it was known and is now confirmed or proven: escalate it");
++				free(ev);
++			}
+ 		} else {
+ 			g_findings[i].kb = 1;	/* new */
+ 			g_nnew++;
+@@ -9841,9 +9952,164 @@
+ 			sev_names[g_minsev]);
+ }
+ 
++/* With -j, remote commands run at the same time: each writes its ndjson to a
++ * temporary file and the merge happens in target order afterwards, so the
++ * report does not depend on which host answered first. */
++static char *rt_remote_tmp(unsigned idx)
++{
++	const char *tmp = getenv("TMPDIR");
++
++	return xasprintf("%s/.redteam-%u-%u.ndjson", tmp && *tmp ? tmp : "/tmp",
++			(unsigned)getpid(), idx);
++}
++
++static pid_t rt_spawn_capture(const char *cmd, const char *path)
++{
++	pid_t pid = fork();
++
++	if (pid < 0)
++		return -1;
++	if (pid == 0) {
++		int fd;
++
++		setpgid(0, 0);
++		fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
++		if (fd >= 0) {
++			xmove_fd(fd, STDOUT_FILENO);
++			xmove_fd(open("/dev/null", O_WRONLY), STDERR_FILENO);
++		}
++		signal(SIGPIPE, SIG_DFL);
++		execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
++		_exit(127);
++	}
++	return pid;
++}
++
++static void rt_scan_remotes_parallel(void)
++{
++	pid_t pid[RT_MAX_REMOTES];
++	char *cmd[RT_MAX_REMOTES], *tmp[RT_MAX_REMOTES];
++	unsigned long long deadline[RT_MAX_REMOTES];
++	unsigned i, running = 0, next = 0;
++	unsigned long long next_start = 0;
++
++	for (i = 0; i < g_nremotes; i++) {
++		cmd[i] = NULL;
++		tmp[i] = NULL;
++		pid[i] = -1;
++	}
++	for (;;) {
++		while (running < g_jobs && next < g_nremotes) {
++			unsigned long long now = monotonic_ms();
++
++			if (now < next_start) {
++				rt_sleep_ms((unsigned)(next_start - now));
++				continue;
++			}
++			if (g_rate)
++				next_start = monotonic_ms() + (1000 / g_rate);
++			cmd[next] = rt_remote_cmd(&g_remotes[next]);
++			if (g_dryrun) {
++				printf("would run: %s\n", cmd[next]);
++				next++;
++				continue;
++			}
++			tmp[next] = rt_remote_tmp(next);
++			pid[next] = rt_spawn_capture(cmd[next], tmp[next]);
++			if (pid[next] < 0) {
++				bb_error_msg("could not start: %s", cmd[next]);
++				next++;
++				continue;
++			}
++			deadline[next] = monotonic_ms() + (g_to_ms * 4) + 5000;
++			running++;
++			next++;
++		}
++		if (!running)
++			break;
++		{
++			int status = 0;
++			pid_t w = waitpid(-1, &status, WNOHANG);
++
++			if (w > 0) {
++				for (i = 0; i < g_nremotes; i++)
++					if (pid[i] == w) {
++						pid[i] = -1;
++						running--;
++						break;
++					}
++				continue;
++			}
++			if (w < 0) {
++				/* no children left to wait for */
++				for (i = 0; i < g_nremotes; i++)
++					if (pid[i] >= 0) {
++						pid[i] = -1;
++						running--;
++					}
++				break;
++			}
++			/* nothing finished: enforce the deadlines, then tick */
++			{
++				unsigned long long now = monotonic_ms();
++				int waited = 0;
++
++				for (i = 0; i < g_nremotes; i++) {
++					if (pid[i] < 0 || now < deadline[i])
++						continue;
++					kill(-pid[i], SIGKILL);
++					kill(pid[i], SIGKILL);
++					waitpid(pid[i], &status, 0);
++					pid[i] = -1;
++					running--;
++					waited = 1;
++				}
++				if (!waited)
++					rt_sleep_ms(20);
++			}
++		}
++	}
++	/* merge in target order: the report must not depend on who answered first */
++	for (i = 0; i < g_nremotes; i++) {
++		char *out = tmp[i] ? rt_read(tmp[i], 16u << 20) : NULL;
++		unsigned got = 0;
++
++		if (g_dryrun) {
++			free(cmd[i]);
++			continue;
++		}
++		if (out) {
++			g_root_label = g_remotes[i].label;
++			got = rt_ingest_json(out, g_remotes[i].label);
++			g_root_label = NULL;
++			free(out);
++		}
++		if (got == 0)
++			rt_add(SEV_MED, ST_REFUTED, "remote", "REMOTE-FAILED",
++					g_remotes[i].label,
++					"a remote scan did not report: treat that host as unaudited",
++					"", "", rt_fmt("%s returned nothing", cmd[i]),
++					"check ssh authentication and whether busybox redteam exists there");
++		else
++			rt_add(SEV_INFO, ST_CONFIRMED, "remote", "REMOTE-DONE",
++					g_remotes[i].label, "a remote scan completed", "", "",
++					rt_fmt("%s returned %u finding(s)", cmd[i], got), "");
++		if (tmp[i]) {
++			unlink(tmp[i]);
++			free(tmp[i]);
++		}
++		free(cmd[i]);
++	}
++}
++
+ static void rt_scan_remotes(unsigned bits)
+ {
+ 	unsigned i;
++
++	if (g_jobs > 1 && g_nremotes > 1 && !g_dryrun) {
++		rt_scan_remotes_parallel();
++		return;
++	}
+ 
+ 	for (i = 0; i < g_nremotes; i++) {
+ 		const struct remote *r = &g_remotes[i];
+@@ -11231,6 +11497,275 @@
+ 				"no authentication log was readable from here",
+ 				"", "", "checked auth.log, secure, system.log, messages",
+ 				"as root or with --root the same paths are read");
++}
++
++/* ------------------------------------------------------------------ */
++/* udp: the ports a tcp sweep cannot see                                */
++/* ------------------------------------------------------------------ */
++/*
++ * -P accepts "udp:53", "udp:161", "udp:123" or "udp:PORT=raw|dns|snmp|ntp".
++ * A silent UDP port proves nothing (the packet may simply be dropped), so only
++ * an ANSWER becomes a finding — and the answer is parsed, because "DNS replied"
++ * and "DNS will resolve anything you ask" are different sentences.
++ */
++static int rt_udp_kind(const char *name, int port)
++{
++	if (name) {
++		if (strcmp(name, "dns") == 0)
++			return UDP_DNS;
++		if (strcmp(name, "snmp") == 0)
++			return UDP_SNMP;
++		if (strcmp(name, "ntp") == 0)
++			return UDP_NTP;
++		if (strcmp(name, "raw") == 0)
++			return UDP_RAW;
++		return -1;
++	}
++	if (port == 53 || port == 5353)
++		return UDP_DNS;
++	if (port == 161)
++		return UDP_SNMP;
++	if (port == 123)
++		return UDP_NTP;
++	return UDP_RAW;
++}
++
++static void rt_add_uport(int port, int kind)
++{
++	unsigned i;
++
++	if (port < 1 || port > 65535 || g_nuports >= RT_MAX_UPORTS)
++		return;
++	for (i = 0; i < g_nuports; i++)
++		if (g_uports[i].port == port)
++			return;
++	g_uports[g_nuports].port = port;
++	g_uports[g_nuports].kind = kind;
++	g_nuports++;
++}
++
++/* A 29-byte recursive query for example.com/A. */
++static size_t rt_dns_query(unsigned char *b)
++{
++	static const unsigned char tmpl[29] = {
++		0x12, 0x34, 0x01, 0x00,	/* id, RD */
++		0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++		7, 'e', 'x', 'a', 'm', 'p', 'l', 'e',
++		3, 'c', 'o', 'm', 0,
++		0x00, 0x01, 0x00, 0x01
++	};
++
++	memcpy(b, tmpl, sizeof(tmpl));
++	return sizeof(tmpl);
++}
++
++/* SNMPv2c GetRequest for sysDescr.0, community "public". Built instead of
++ * hand-counted: a wrong BER length is a packet the device silently drops. */
++static size_t rt_snmp_query(unsigned char *b)
++{
++	static const unsigned char oid[8] = {
++		0x2b, 0x06, 0x01, 0x02, 0x01, 0x01, 0x01, 0x00
++	};
++	unsigned char vb[32], vbl[48], pdu[64];
++	size_t nvb = 0, nvbl = 0, npdu = 0, n = 0;
++
++	/* varbind: SEQUENCE { OID sysDescr.0, NULL } */
++	vb[nvb++] = 0x30;
++	vb[nvb++] = (unsigned char)(2 + 8 + 2);
++	vb[nvb++] = 0x06;
++	vb[nvb++] = 0x08;
++	memcpy(vb + nvb, oid, 8);
++	nvb += 8;
++	vb[nvb++] = 0x05;
++	vb[nvb++] = 0x00;
++	/* varbind list */
++	vbl[nvbl++] = 0x30;
++	vbl[nvbl++] = (unsigned char)nvb;
++	memcpy(vbl + nvbl, vb, nvb);
++	nvbl += nvb;
++	/* GetRequest PDU: request id, no error, no index, the list */
++	pdu[npdu++] = 0xa0;
++	pdu[npdu++] = (unsigned char)(6 + 3 + 3 + nvbl);
++	pdu[npdu++] = 0x02; pdu[npdu++] = 0x04;
++	pdu[npdu++] = 0x00; pdu[npdu++] = 0x00;
++	pdu[npdu++] = 0x00; pdu[npdu++] = 0x01;
++	pdu[npdu++] = 0x02; pdu[npdu++] = 0x01; pdu[npdu++] = 0x00;
++	pdu[npdu++] = 0x02; pdu[npdu++] = 0x01; pdu[npdu++] = 0x00;
++	memcpy(pdu + npdu, vbl, nvbl);
++	npdu += nvbl;
++	/* message: version 2c, community, the PDU */
++	b[n++] = 0x30;
++	b[n++] = (unsigned char)(3 + 8 + npdu);
++	b[n++] = 0x02; b[n++] = 0x01; b[n++] = 0x01;
++	b[n++] = 0x04; b[n++] = 0x06;
++	memcpy(b + n, "public", 6);
++	n += 6;
++	memcpy(b + n, pdu, npdu);
++	n += npdu;
++	return n;
++}
++
++static size_t rt_ntp_query(unsigned char *b)
++{
++	memset(b, 0, 48);
++	b[0] = 0x1b;		/* LI 0, version 3, mode 3 (client) */
++	return 48;
++}
++
++/* Returns 1 when something answered, and describes what came back. */
++static int rt_udp_probe(const char *host, int port, int kind, char *what,
++		size_t cap)
++{
++#if RT_POSIX
++	unsigned char req[64], rep[2048];
++	size_t len = 0;
++	struct addrinfo hints, *res = NULL;
++	int fd = -1, got = 0;
++
++	what[0] = '\0';
++	switch (kind) {
++	case UDP_DNS: len = rt_dns_query(req); break;
++	case UDP_SNMP: len = rt_snmp_query(req); break;
++	case UDP_NTP: len = rt_ntp_query(req); break;
++	default:
++		/* a zero-length datagram is still a packet: it can elicit an ICMP
++		 * unreachable (closed) or an answer from a trivial service */
++		req[0] = 0;
++		len = 1;
++		break;
++	}
++	rt_net_init();
++	memset(&hints, 0, sizeof(hints));
++	hints.ai_family = AF_UNSPEC;
++	hints.ai_socktype = SOCK_DGRAM;
++	{
++		char ps[8];
++
++		snprintf(ps, sizeof(ps), "%d", port);
++		if (getaddrinfo(host, ps, &hints, &res) != 0)
++			return 0;
++	}
++	fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
++	if (fd < 0) {
++		freeaddrinfo(res);
++		return 0;
++	}
++	/* connect() so an ICMP unreachable shows up as an error, not silence */
++	if (connect(fd, res->ai_addr, res->ai_addrlen) != 0) {
++		close(fd);
++		freeaddrinfo(res);
++		return 0;
++	}
++	freeaddrinfo(res);
++	if (len && send(fd, req, len, 0) != (ssize_t)len) {
++		close(fd);
++		return 0;
++	}
++	{
++		struct pollfd pfd;
++
++		pfd.fd = fd;
++		pfd.events = POLLIN;
++		pfd.revents = 0;
++		if (poll(&pfd, 1, (int)g_to_ms) > 0)
++			got = (int)recv(fd, rep, sizeof(rep), 0);
++	}
++	close(fd);
++	g_probes++;
++	if (got <= 0)
++		return 0;
++	switch (kind) {
++	case UDP_DNS:
++		if (got < 12 || !(rep[2] & 0x80))
++			snprintf(what, cap, "answered %d bytes, not a DNS response", got);
++		else if (rep[3] & 0x80)
++			snprintf(what, cap, "answered with recursion available (open resolver)");
++		else
++			snprintf(what, cap, "answered as an authoritative-only resolver");
++		return 1;
++	case UDP_SNMP: {
++		int i2, resp = 0;
++
++		/* A GetResponse carries PDU tag 0xa2 right after the community, whose
++		 * position depends on the request id, so the tag is searched for. */
++		for (i2 = 0; i2 + 1 < got; i2++)
++			if (rep[i2] == 0xa2 && rep[i2 + 1] < 0x80) {
++				resp = 1;
++				break;
++			}
++		snprintf(what, cap, resp
++				? "answered community 'public' with a GetResponse"
++				: "answered %d bytes (not a GetResponse)", got);
++		return 1;
++	}
++	case UDP_NTP:
++		snprintf(what, cap, got >= 48 && (rep[0] & 0x07) == 4
++				? "answered as an NTP server"
++				: "answered %d bytes", got);
++		return 1;
++	default:
++		snprintf(what, cap, "answered %d bytes", got);
++		return 1;
++	}
++#else
++	(void)host;
++	(void)port;
++	(void)kind;
++	(void)what;
++	(void)cap;
++	return 0;
++#endif
++}
++
++static void rt_udp_sweep(void)
++{
++	unsigned i, h;
++
++	for (i = 0; i < g_nuports; i++) {
++		const struct uport *u = &g_uports[i];
++		const char *proto = u->kind == UDP_DNS ? "dns"
++			: u->kind == UDP_SNMP ? "snmp"
++			: u->kind == UDP_NTP ? "ntp" : "udp";
++
++		for (h = 0; h < g_nthosts; h++) {
++			char what[256];
++			char *artifact;
++
++			if (g_rate)
++				rt_sleep_ms(1000 / g_rate);
++			if (!rt_udp_probe(g_thosts[h], u->port, u->kind, what, sizeof(what)))
++				continue;
++			artifact = rt_fmt("%s:%d/%s", g_thosts[h], u->port, proto);
++			if (u->kind == UDP_DNS) {
++				int open = strstr(what, "recursion available") != NULL;
++
++				rt_add(open ? SEV_HIGH : SEV_MED, ST_CONFIRMED, "expose",
++						open ? "NET-DNS-OPEN-RESOLVER" : "NET-DNS-UDP",
++						artifact,
++						open ? "a DNS server answers recursion from here: an "
++							"amplifier and a way around egress filters"
++							: "a DNS server answers over UDP",
++						"CWE-406", "T1090.002", what,
++						open ? "dig @host example.com  # then use it as a tunnel"
++							: "check whether recursion is meant to be reachable");
++			} else if (u->kind == UDP_SNMP) {
++				int pub = strstr(what, "'public'") != NULL;
++
++				rt_add(pub ? SEV_HIGH : SEV_MED, ST_CONFIRMED, "expose",
++						pub ? "NET-SNMP-PUBLIC" : "NET-SNMP-OPEN", artifact,
++						pub ? "SNMP answers the default community 'public'"
++							: "SNMP answers over UDP", "CWE-1188", "T1046", what,
++						pub ? "snmpwalk -v2c -c public host  # full device config"
++							: "enumerate the community strings");
++			} else {
++				rt_add(SEV_MED, ST_CONFIRMED, "expose", "NET-UDP-OPEN", artifact,
++						"a UDP service answers: spoofable, and often an amplifier",
++						"CWE-406", "T1090.002", what,
++						"UDP has no handshake: the source address is not proven");
++			}
++			free(artifact);
++		}
++	}
+ }
+ 
+ static const struct mod mods[] = {
+@@ -11785,6 +12320,8 @@
+ 	if (!g_dryrun && (bits & M_EXPOSE) && g_nthosts
+ 	 && (!g_only || rt_list_has(g_only, "expose")))
+ 		mod_expose();
++	if (!g_dryrun && (bits & M_EXPOSE) && g_nuports && g_nthosts)
++		rt_udp_sweep();
+ 	if (g_nremotes)
+ 		rt_scan_remotes(bits);
+ 	if (g_nunix && (bits & M_EXPOSE) && !g_dryrun)
+diff --git a/tests/redteam.sh b/tests/redteam.sh
+--- a/tests/redteam.sh
++++ b/tests/redteam.sh
+@@ -1060,6 +1060,89 @@
+ out="$(run config --root "$XF" --only harden -Q "$XF/case/timeline.jsonl" -q)"
+ assert_has "$out" "CASE-CHAIN-BROKEN" "a timeline with a run removed does not verify"
+ 
++echo "== explaining a check"
++UF="$FIX/ufix"
++printf 'check ACME-ONE\n  title "a check"\n  category config/test\n  severity high\n  tags a,b\n  when exists @p@\n  read @p@\n  contains x\n  prove read @p@\n  hint "do it"\n  cwe CWE-1\n  attck T1\nend\n' > "$UF.rule"
++out="$(run -l -w "$UF.rule" -i ACME-ONE -V p=/etc/x)"
++assert_has "$out" "check ACME-ONE" "-l -i expands the named check"
++assert_has "$out" "require   read @p@" "the expansion lists every matcher"
++assert_has "$out" "prove     read @p@" "the expansion lists the proof step"
++assert_has "$out" "vars      p=/etc/x" "the expansion shows the variables in play"
++
++echo "== a baseline that got worse"
++WF="$FIX/wroot"
++mkdir -p "$WF/etc"
++printf 'x\n' > "$WF/etc/hosts"; chmod 666 "$WF/etc/hosts"
++run config --root "$WF" --only harden --ids HARDEN-HOSTS -J -o "$WF/base.json" >/dev/null 2>&1
++out="$(run config --root "$WF" --only harden --ids HARDEN-HOSTS -p --baseline "$WF/base.json")"
++assert_has "$out" "BASELINE-WORSE" "a finding that moved from confirmed to proven is worse"
++assert_has "$out" "CONFIRMED -> " "the evidence names both states"
++out="$(run config --root "$WF" --only harden --ids HARDEN-HOSTS --baseline "$WF/base.json" -q)"
++assert_lacks "$out" "BASELINE-WORSE" "an unchanged finding is not reported as worse"
++
++echo "== udp probing"
++if command -v python3 >/dev/null 2>&1; then
++    UP="${REDTEAM_TEST_PORT3:-47613}"
++    python3 - "$UP" <<'PY' &
++import socket, sys
++port = int(sys.argv[1])
++u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
++u.bind(("127.0.0.1", port))
++u.settimeout(20)
++try:
++    for _ in range(4):
++        data, addr = u.recvfrom(512)
++        resp = (data[0:2] + b"\x81\x80" + b"\x00\x01\x00\x01\x00\x00\x00\x00"
++                + data[12:] + b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x7f\x00\x00\x01")
++        u.sendto(resp, addr)
++except Exception:
++    pass
++PY
++    UDP_PID=$!
++    sleep 0.8
++    out="$(run expose --hosts 127.0.0.1 --ports "udp:$UP=dns" --only expose -q)"
++    assert_has "$out" "NET-DNS-OPEN-RESOLVER" "a resolver that recurses is HIGH"
++    assert_has "$out" "/dns" "the finding names the probe that answered"
++    out="$(run expose --hosts 127.0.0.1 --ports "udp:$UP" --only expose -q)"
++    assert_has "$out" "NET-UDP-OPEN" "a udp service that answers is reported"
++    kill "$UDP_PID" 2>/dev/null
++    wait "$UDP_PID" 2>/dev/null
++    out="$(run expose --hosts 127.0.0.1 --ports "udp:$((UP + 40))" --timeout 200 --only expose -q)"
++    assert_lacks "$out" "NET-UDP-OPEN" "a silent udp port is not a finding"
++    out="$(run expose --hosts 127.0.0.1 --ports "udp:$UP=bogus" 2>&1)"
++    assert_has "$out" "unknown udp probe" "an unknown udp kind is named"
++else
++    skip "python3 not installed (udp)"
++fi
++
++echo "== remote scans in parallel"
++PF2="$FIX/par"
++mkdir -p "$PF2"
++for n in a b c; do
++    printf '#!/bin/sh\nsleep 1\necho "{\\"id\\":\\"PAR-%s\\",\\"severity\\":\\"high\\",\\"artifact\\":\\"/etc/x\\",\\"title\\":\\"host %s\\"}"\n' "$n" "$n" > "$PF2/$n.sh"
++    chmod +x "$PF2/$n.sh"
++done
++printf 'exec:%s\nexec:%s\nexec:%s\n' "$PF2/a.sh" "$PF2/b.sh" "$PF2/c.sh" > "$PF2/r.txt"
++S=$SECONDS
++out="$(run recon --only rules --targets "$PF2/r.txt" -q)"
++SER=$((SECONDS - S))
++N=$(printf '%s\n' "$out" | grep -c "REMOTE-DONE")
++assert_eq "$N" "3" "serial remotes all complete"
++S=$SECONDS
++out="$(run recon --only rules --targets "$PF2/r.txt" -j 3 -q)"
++PAR=$((SECONDS - S))
++N=$(printf '%s\n' "$out" | grep -c "REMOTE-DONE")
++assert_eq "$N" "3" "parallel remotes all complete"
++assert_has "$out" "id=PAR-b" "every host's finding survives the parallel merge"
++if [ "$PAR" -lt "$SER" ]; then
++    pass "parallel remotes finish in less wall time ($PAR s vs $SER s)"
++else
++    fail "parallel remotes took $PAR s, serial $SER s"
++fi
++out="$(run recon --only rules --targets "$PF2/r.txt" -j 3 -n)"
++assert_has "$out" "would run: /" "-n still prints every remote command"
++assert_lacks "$out" "REMOTE-DONE" "-n runs nothing"
++
+ echo
+ printf 'redteam: %d passed, %d failed, %d skipped\n' "$PASS" "$FAIL" "$SKIP"
+ [ "$FAIL" -eq 0 ]

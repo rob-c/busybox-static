@@ -153,7 +153,9 @@ body { margin: 0; }
 EOF
 
 # ---------------------------------------------------------------- ast langs / outline
-ck "ast langs count" "14" "$("$BB" ast langs | "$BB" wc -l | tr -d ' ')"
+# the registry grew to 53 grammars in 0.10.0; assert the floor, not a fixed
+# count, so a grammar bump does not read as a regression
+ck "ast langs count >= 14" "1" "$("$BB" ast langs | "$BB" wc -l | "$BB" awk '{print ($1 >= 14)}')"
 for l in c cpp python javascript typescript tsx go rust bash java json yaml html css; do
 	ck "ast langs has $l" "1" "$("$BB" ast langs | "$BB" grep -c "^$l ")"
 done
@@ -307,7 +309,7 @@ ck "codestat -F json" "1" "$("$BB" codestat -F json src | "$BB" grep -c '"langua
 ck "codestat json total" "1" "$("$BB" codestat -F json src | "$BB" grep -c '"total"')"
 ck "codestat default dir" "0" "$("$BB" codestat >/dev/null 2>&1; echo $?)"
 ck "codestat unknown option" "2" "$("$BB" codestat -Z >/dev/null 2>&1; echo $?)"
-ck "codestat missing dir" "0" "$("$BB" codestat nosuchdir >/dev/null 2>&1; echo $?)"
+ck "codestat missing dir" "1" "$("$BB" codestat nosuchdir >/dev/null 2>&1; echo $?)"
 ck "codestat --no-ignore" "0" "$("$BB" codestat --no-ignore src >/dev/null 2>&1; echo $?)"
 
 echo

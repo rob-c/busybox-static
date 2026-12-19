@@ -165,7 +165,11 @@ x "$BB cal 13 2024"
 x "$BB getopt -o a:b --long c -- -a 1 -c"
 x "$BB getopt -n prog -o a -- -z"
 x "$BB getopt -u -o a -- -a"
-ck "man finds a page" "1" "$("$BB" man man 2>/dev/null | "$BB" grep -c . || echo 0)"
+# a fixture page on MANPATH: hosts without man pages (containers) or without
+# nroff (macOS) still tell "found" (exit 0) from "no manual entry" (exit 1)
+mkdir -p mp/man1 && printf '.TH FOO 1\n.SH NAME\nfoo \\- fixture page\n' >mp/man1/foo.1
+ck "man finds a page" "0" "$(MANPATH="$PWD/mp" "$BB" man foo </dev/null >/dev/null 2>&1; echo $?)"
+ck "man reports a missing page" "1" "$(MANPATH="$PWD/mp" "$BB" man nosuchpagezz </dev/null >/dev/null 2>&1; echo $?)"
 x "$BB man nosuchpage"
 x "$BB tree ."
 x "$BB tree -d ."

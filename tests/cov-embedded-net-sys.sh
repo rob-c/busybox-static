@@ -169,8 +169,18 @@ if [ -n "$PORT" ]; then
 	ck "http -f fails on 404" "1" "$("$BB" http -f "$U/nope" >/dev/null 2>&1; echo $?)"
 	ck "http -L follows redirect" "0" "$("$BB" http -L "$U/index.html" >/dev/null 2>&1; echo $?)"
 	ck "http serves index.html" "1" "$("$BB" http "$U/" | "$BB" grep -c 'hello-http')"
-	# http reports a deadline as 3, the same "wrapper timed out" status run uses
-	ck "http -T timeout" "3" "$("$BB" http -T 0.001 "$U/a.txt" >/dev/null 2>&1; echo $?)"
+	# http reports a deadline as 3, the same "wrapper timed out" status run uses.
+	# Aim it at a listener that accepts and never answers, so the deadline
+	# decides and not the host's speed: a loopback GET can finish inside 1 ms
+	# (FreeBSD completes a loopback connect synchronously).
+	python3 -c 'import socket,sys,time
+s=socket.socket(); s.bind(("127.0.0.1",0)); s.listen(8)
+print(s.getsockname()[1], flush=True); time.sleep(15)' >silent.port &
+	SILENT=$!
+	for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s silent.port ] && break; sleep 0.1; done
+	ck "http -T timeout" "3" \
+		"$("$BB" http -T 0.2 "http://127.0.0.1:$(cat silent.port)/a.txt" >/dev/null 2>&1; echo $?)"
+	kill "$SILENT" >/dev/null 2>&1
 	ck "http connection refused" "1" "$("$BB" http -T 1 http://127.0.0.1:1/x >/dev/null 2>&1; echo $?)"
 	ck "http usage" "2" "$("$BB" http >/dev/null 2>&1; echo $?)"
 

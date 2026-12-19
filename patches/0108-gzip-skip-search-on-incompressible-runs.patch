@@ -1,0 +1,115 @@
+--- a/archival/gzip.c
++++ b/archival/gzip.c
+@@ -1689,6 +1689,13 @@
+  * trees or store, and output the encoded block to the zip file. This function
+  * returns the total compressed length for the file so far.
+  */
++/* Set by flush_block: its verdict for the last block was "stored". */
++static smallint gz_last_was_stored;
++/* Remaining bytes to process as plain literals, skipping the hash insert and the
++ * match search. Armed only after a stored block, so a file that compresses never
++ * uses it and keeps byte-identical output. */
++static unsigned gz_skip_literals;
++
+ static void flush_block(const char *buf, ulg stored_len, int eof)
+ {
+ 	ulg opt_lenb, static_lenb;      /* opt_len and static_len in bytes */
+@@ -1739,7 +1746,8 @@
+ //		G2.compressed_len = stored_len << 3;
+ //		copy_block(buf, (unsigned) stored_len, 0);	/* without header */
+ //	} else
+-	if (stored_len + 4 <= opt_lenb && buf != NULL) {
++	gz_last_was_stored = (stored_len + 4 <= opt_lenb && buf != NULL);
++	if (gz_last_was_stored) {
+ 		/* 4: two words for the lengths */
+ 		/* The test buf != NULL is only necessary if LIT_BUFSIZE > WSIZE.
+ 		 * Otherwise we can't have processed more than WSIZE input bytes since
+@@ -1819,6 +1827,36 @@
+ 	head[G1.ins_h] = (s); \
+ } while (0)
+ 
++/* Nearly every byte value present AND nearly every four-byte group distinct:
++ * random and already-compressed data looks like this, text does not. */
++static int gz_looks_random(const uch *p, unsigned n)
++{
++	unsigned char seen[32], grams[256];
++	unsigned distinct = 0, grams_seen = 0, i;
++	uint32_t h = 0;
++
++	memset(seen, 0, sizeof(seen));
++	memset(grams, 0, sizeof(grams));
++	for (i = 0; i < n; i++) {
++		unsigned c = p[i];
++		unsigned b;
++
++		if (!(seen[c >> 3] & (1 << (c & 7)))) {
++			seen[c >> 3] |= 1 << (c & 7);
++			distinct++;
++		}
++		h = h * 33 + c;
++		if (i < 3)
++			continue;
++		b = (h >> 7) & 2047;
++		if (!(grams[b >> 3] & (1 << (b & 7)))) {
++			grams[b >> 3] |= 1 << (b & 7);
++			grams_seen++;
++		}
++	}
++	return distinct >= 250 && grams_seen >= 1500;
++}
++
+ static NOINLINE void deflate(void)
+ {
+ 	IPos hash_head;		/* head of hash chain */
+@@ -1829,6 +1867,27 @@
+ 
+ 	/* Process the input block. */
+ 	while (G1.lookahead != 0) {
++		/* Incompressible run: tally literals without touching the hash chain.
++		 * Every invariant the rest of the loop relies on (strstart stepping one
++		 * byte at a time, fill_window_if_needed at the bottom) is untouched,
++		 * which is what makes this safe -- the stored-block memcpy version that
++		 * jumped the window instead faulted three different ways. */
++		if (gz_skip_literals != 0) {
++			--gz_skip_literals;
++			if (ct_tally(0, G1.window[G1.strstart])) {
++				FLUSH_BLOCK(0);
++				G1.block_start = G1.strstart;
++			}
++			G1.strstart++;
++			G1.lookahead--;
++			match_available = 0;
++			match_length = MIN_MATCH - 1;
++			if (G1.lookahead != 0 && G1.strstart >= (IPos)(WSIZE + MAX_DIST))
++				fill_window();
++			else
++				fill_window_if_needed();
++			continue;
++		}
+ 		/* Insert the string window[strstart .. strstart+2] in the
+ 		 * dictionary, and set hash_head to the head of the hash chain:
+ 		 */
+@@ -1887,6 +1946,11 @@
+ 			if (flush) {
+ 				FLUSH_BLOCK(0);
+ 				G1.block_start = G1.strstart;
++				if (gz_last_was_stored && G1.lookahead >= 0x1000
++				 && gz_looks_random(G1.window + G1.strstart, 0x1000)
++				) {
++					gz_skip_literals = 0x8000;
++				}
+ 			}
+ 		} else if (match_available) {
+ 			/* If there was no match at the previous position, output a
+@@ -1897,6 +1961,11 @@
+ 			if (ct_tally(0, G1.window[G1.strstart - 1])) {
+ 				FLUSH_BLOCK(0);
+ 				G1.block_start = G1.strstart;
++				if (gz_last_was_stored && G1.lookahead >= 0x1000
++				 && gz_looks_random(G1.window + G1.strstart, 0x1000)
++				) {
++					gz_skip_literals = 0x8000;
++				}
+ 			}
+ 			G1.strstart++;
+ 			G1.lookahead--;

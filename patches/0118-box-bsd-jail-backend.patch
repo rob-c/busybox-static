@@ -1,0 +1,448 @@
+--- /dev/null
++++ b/miscutils/box_bsd.c
+@@ -0,0 +1,445 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * box_bsd.c - BSD backend for `box` / `jail` / `ns`.
++ *
++ * Supports:
++ *   - FreeBSD: native jail_set(2) / jail_get(2) / jail_attach(2) / jail_remove(2)
++ *              direct syscalls in libc (no -ljail), live JAIL_UPDATE, jls-style
++ *              host enumeration, and rootless holder fallback when non-root.
++ *   - OpenBSD: native rootless unveil(2) + pledge(2) + tracked holder/PGID.
++ *   - NetBSD:  chroot(2) (when root) + setrlimit(2) + tracked holder/PGID.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++#include "bb_box.h"
++
++#if defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
++#include "json_write.h"
++#include <sys/param.h>
++#include <sys/sysctl.h>
++
++#if defined(__FreeBSD__)
++# include <sys/jail.h>
++# include <sys/uio.h>
++# include <sys/user.h>
++# include <netinet/in.h>
++# include <arpa/inet.h>
++
++static void bsd_iov_add(struct iovec *iov, int *niov, const char *key, void *val, size_t vlen)
++{
++	iov[*niov].iov_base = (void *)(uintptr_t)key;
++	iov[*niov].iov_len  = strlen(key) + 1;
++	(*niov)++;
++	iov[*niov].iov_base = val;
++	iov[*niov].iov_len  = vlen;
++	(*niov)++;
++}
++
++static int fbsd_count_jails(void)
++{
++	int lastjid = 0, cnt = 0;
++	for (;;) {
++		struct iovec iov[2];
++		int niov = 0, jid;
++		bsd_iov_add(iov, &niov, "lastjid", &lastjid, sizeof(lastjid));
++		jid = jail_get(iov, (unsigned)niov, 0);
++		if (jid < 0) break;
++		cnt++;
++		lastjid = jid;
++	}
++	return cnt;
++}
++
++static int fbsd_describe_host(int json)
++{
++	int jailed = 0, racct = 0;
++	size_t sz = sizeof(int);
++	int njails = fbsd_count_jails();
++	sysctlbyname("security.jail.jailed", &jailed, &sz, NULL, 0);
++	sz = sizeof(int);
++	sysctlbyname("kern.racct.enable", &racct, &sz, NULL, 0);
++
++	if (json) {
++		printf("{\"schema\":1,\"platform\":\"freebsd\",\"backend\":\"freebsd-jail\","
++			"\"euid\":%u,\"inside_jail\":%s,\"live_jails\":%d,\"racct_enabled\":%s,"
++			"\"enforcement\":{\"fs\":\"jail-root\",\"net\":\"jail-ip|vnet\","
++			"\"pid\":\"jail\",\"uts\":\"jail-hostname\",\"limits\":\"%s\"}}\n",
++			(unsigned)geteuid(), jailed ? "true" : "false", njails,
++			racct ? "true" : "false", racct ? "rctl+rlimit" : "rlimit");
++	} else {
++		printf("platform:          freebsd\n");
++		printf("backend:           freebsd-jail (jail_set/jail_get/jail_attach/jail_remove)\n");
++		printf("euid:              %u  inside_jail=%s  live_jails=%d  racct=%s\n",
++			(unsigned)geteuid(), jailed ? "yes" : "no", njails, racct ? "yes" : "no");
++		printf("enforcement:       fs=jail-root net=jail-ip|vnet pid=jail uts=jail-hostname limits=%s\n",
++			racct ? "rctl+rlimit" : "rlimit");
++	}
++	return 0;
++}
++
++static int fbsd_describe_pid(pid_t pid, int json)
++{
++	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid };
++	struct kinfo_proc kp;
++	size_t ksz = sizeof(kp);
++	char jname[MAXHOSTNAMELEN] = "", jpath[MAXPATHLEN] = "", jhost[MAXHOSTNAMELEN] = "";
++
++	memset(&kp, 0, sizeof(kp));
++	if (sysctl(mib, 4, &kp, &ksz, NULL, 0) != 0 || ksz == 0)
++		bb_perror_msg_and_die("pid %ld", (long)pid);
++	if (kp.ki_jid > 0) {
++		struct iovec iov[8];
++		int niov = 0;
++		int jid = kp.ki_jid;
++		bsd_iov_add(iov, &niov, "jid", &jid, sizeof(jid));
++		bsd_iov_add(iov, &niov, "name", jname, sizeof(jname));
++		bsd_iov_add(iov, &niov, "path", jpath, sizeof(jpath));
++		bsd_iov_add(iov, &niov, "host.hostname", jhost, sizeof(jhost));
++		(void)jail_get(iov, (unsigned)niov, 0);
++	}
++	if (json) {
++		printf("{\"schema\":1,\"platform\":\"freebsd\",\"pid\":%ld,\"pgid\":%ld,"
++			"\"uid\":%u,\"jid\":%d,\"comm\":",
++			(long)pid, (long)kp.ki_pgid, (unsigned)kp.ki_uid, kp.ki_jid);
++		bb_json_write_str(stdout, kp.ki_comm);
++		fputs(",\"jail_name\":", stdout); bb_json_write_str(stdout, jname);
++		fputs(",\"jail_path\":", stdout); bb_json_write_str(stdout, jpath);
++		fputs(",\"jail_hostname\":", stdout); bb_json_write_str(stdout, jhost);
++		fputs("}\n", stdout);
++	} else {
++		printf("pid:        %ld (%s) uid=%u pgid=%ld jid=%d\n",
++			(long)pid, kp.ki_comm, (unsigned)kp.ki_uid, (long)kp.ki_pgid, kp.ki_jid);
++		if (kp.ki_jid > 0)
++			printf("jail:       name=%s host=%s path=%s\n", jname, jhost, jpath);
++	}
++	return 0;
++}
++
++static int fbsd_list_host_extra(int json, int *first_item)
++{
++	int lastjid = 0;
++	for (;;) {
++		struct iovec iov[8];
++		int niov = 0, jid;
++		char jname[MAXHOSTNAMELEN] = "", jpath[MAXPATHLEN] = "", jhost[MAXHOSTNAMELEN] = "";
++		bsd_iov_add(iov, &niov, "lastjid", &lastjid, sizeof(lastjid));
++		bsd_iov_add(iov, &niov, "name", jname, sizeof(jname));
++		bsd_iov_add(iov, &niov, "path", jpath, sizeof(jpath));
++		bsd_iov_add(iov, &niov, "host.hostname", jhost, sizeof(jhost));
++		jid = jail_get(iov, (unsigned)niov, 0);
++		if (jid < 0) break;
++		if (json) {
++			if (!*first_item) putchar(',');
++			*first_item = 0;
++			printf("{\"type\":\"freebsd-jail\",\"jid\":%d,\"name\":", jid);
++			bb_json_write_str(stdout, jname);
++			fputs(",\"hostname\":", stdout); bb_json_write_str(stdout, jhost);
++			fputs(",\"path\":", stdout); bb_json_write_str(stdout, jpath);
++			putchar('}');
++		} else {
++			printf("# kernel jail jid=%-4d name=%-16s host=%-16s path=%s\n",
++				jid, jname, jhost, jpath);
++		}
++		lastjid = jid;
++	}
++	return 0;
++}
++
++static int fbsd_jail_apply(bb_box_spec *spec, int flags)
++{
++	struct iovec iov[20];
++	int niov = 0;
++	int persist = 1;
++	int ip4_disable = 0;
++	int ip4_inherit = 1;
++	struct in_addr lo_addr;
++	char errmsg[256] = "";
++	const char *path = (spec->root && spec->root[0]) ? spec->root : "/";
++	const char *host = (spec->hostname && spec->hostname[0]) ? spec->hostname : spec->name;
++	int jid;
++
++	if (flags & JAIL_UPDATE) {
++		bsd_iov_add(iov, &niov, "jid", &spec->jid, sizeof(spec->jid));
++		bsd_iov_add(iov, &niov, "host.hostname", (void *)(uintptr_t)host, strlen(host) + 1);
++	} else {
++		bsd_iov_add(iov, &niov, "name", (void *)(uintptr_t)spec->name, strlen(spec->name) + 1);
++		bsd_iov_add(iov, &niov, "path", (void *)(uintptr_t)path, strlen(path) + 1);
++		bsd_iov_add(iov, &niov, "persist", &persist, sizeof(persist));
++		bsd_iov_add(iov, &niov, "host.hostname", (void *)(uintptr_t)host, strlen(host) + 1);
++		if (spec->net_mode == BOX_NET_NONE) {
++			bsd_iov_add(iov, &niov, "ip4", &ip4_disable, sizeof(ip4_disable));
++			bsd_iov_add(iov, &niov, "ip6", &ip4_disable, sizeof(ip4_disable));
++		} else if (spec->net_mode == BOX_NET_LOOPBACK) {
++			lo_addr.s_addr = htonl(INADDR_LOOPBACK);
++			bsd_iov_add(iov, &niov, "ip4.addr", &lo_addr, sizeof(lo_addr));
++		} else if (spec->net_mode == BOX_NET_HOST) {
++			bsd_iov_add(iov, &niov, "ip4", &ip4_inherit, sizeof(ip4_inherit));
++			bsd_iov_add(iov, &niov, "ip6", &ip4_inherit, sizeof(ip4_inherit));
++		}
++	}
++	bsd_iov_add(iov, &niov, "errmsg", errmsg, sizeof(errmsg));
++
++	jid = jail_set(iov, (unsigned)niov, flags);
++	if (jid < 0) {
++		bb_error_msg("jail_set failed: %s (%s)", errmsg[0] ? errmsg : strerror(errno), spec->name);
++		return -1;
++	}
++	spec->jid = jid;
++	return 0;
++}
++#endif /* __FreeBSD__ */
++
++static int bsd_spawn_holder(const char *box_dir, bb_box_spec *spec)
++{
++	pid_t pid = fork();
++	if (pid < 0) return -1;
++	if (pid == 0) {
++		int nul = open("/dev/null", O_RDWR);
++		setsid();
++		if (nul >= 0) {
++			dup2(nul, 0); dup2(nul, 1); dup2(nul, 2);
++			if (nul > 2) close(nul);
++		}
++		for (;;) pause();
++	}
++	spec->holder_pid = pid;
++	bb_box_record_pid(box_dir, pid, pid);
++	return 0;
++}
++
++static int bsd_describe_host(int json)
++{
++#if defined(__FreeBSD__)
++	return fbsd_describe_host(json);
++#elif defined(__OpenBSD__)
++	if (json)
++		printf("{\"schema\":1,\"platform\":\"openbsd\",\"backend\":\"openbsd-unveil-pledge\","
++			"\"rootless_supported\":true,\"euid\":%u,"
++			"\"enforcement\":{\"fs\":\"unveil\",\"net\":\"pledge\",\"pid\":\"pgid-only\",\"uts\":\"unsupported\",\"limits\":\"rlimit\"}}\n",
++			(unsigned)geteuid());
++	else
++		printf("platform:          openbsd\nbackend:           unveil + pledge (rootless)\neuid:              %u\n", (unsigned)geteuid());
++	return 0;
++#else
++	if (json)
++		printf("{\"schema\":1,\"platform\":\"netbsd\",\"backend\":\"netbsd-chroot\","
++			"\"rootless_supported\":false,\"euid\":%u,"
++			"\"enforcement\":{\"fs\":\"chroot\",\"net\":\"host\",\"pid\":\"pgid-only\",\"uts\":\"unsupported\",\"limits\":\"rlimit\"}}\n",
++			(unsigned)geteuid());
++	else
++		printf("platform:          netbsd\nbackend:           chroot + rlimit\neuid:              %u\n", (unsigned)geteuid());
++	return 0;
++#endif
++}
++
++static int bsd_describe_pid(pid_t pid, int json)
++{
++#if defined(__FreeBSD__)
++	return fbsd_describe_pid(pid, json);
++#else
++	if (kill(pid, 0) != 0) bb_perror_msg_and_die("pid %ld", (long)pid);
++	if (json) printf("{\"schema\":1,\"platform\":\"bsd\",\"pid\":%ld,\"alive\":true}\n", (long)pid);
++	else printf("pid: %ld (alive)\n", (long)pid);
++	return 0;
++#endif
++}
++
++static int bsd_describe_box(const char *box_dir, const bb_box_spec *spec, int json)
++{
++	pid_t *pids = NULL;
++	unsigned nlive = bb_box_list_live_pids(box_dir, &pids, NULL);
++	unsigned i;
++	if (json) {
++		fputs("{\"schema\":1,\"platform\":", stdout);
++		bb_json_write_str(stdout, bb_box_platform_ops()->platform_name);
++		fputs(",\"backend\":", stdout);
++		bb_json_write_str(stdout, bb_box_platform_ops()->backend_name);
++		fputs(",\"live_pids\":[", stdout);
++		for (i = 0; i < nlive; i++) printf("%s%ld", i ? "," : "", (long)pids[i]);
++		fputs("],\"spec\":", stdout);
++		bb_box_emit_spec_json(stdout, spec);
++		fputs("}\n", stdout);
++	} else {
++		printf("box:        %s  (%s/%s)\n", spec->name,
++			bb_box_platform_ops()->platform_name, bb_box_platform_ops()->backend_name);
++		printf("net:        %s  jid=%d  holder=%ld  live_pids=%u\n",
++			bb_box_net_mode_str(spec->net_mode), spec->jid, (long)spec->holder_pid, nlive);
++		if (spec->root) printf("root:       %s\n", spec->root);
++		for (i = 0; i < spec->n_paths; i++)
++			printf("  path[%u]:  %-5s %s\n", i, bb_box_path_kind_str(spec->paths[i].kind), spec->paths[i].src);
++	}
++	free(pids);
++	return 0;
++}
++
++static int bsd_list_host_extra(int json, int *first_item)
++{
++#if defined(__FreeBSD__)
++	return fbsd_list_host_extra(json, first_item);
++#else
++	(void)json; (void)first_item;
++	return 0;
++#endif
++}
++
++static int bsd_create_box(const char *box_dir, bb_box_spec *spec, const char **applied_out)
++{
++#if defined(__FreeBSD__)
++	if (geteuid() == 0 && !spec->rootless) {
++		if (fbsd_jail_apply(spec, JAIL_CREATE) != 0)
++			return 1;
++		*applied_out = "live_jail";
++		return 0;
++	}
++#endif
++	if (spec->persist) {
++		bsd_spawn_holder(box_dir, spec);
++		*applied_out = "live_holder";
++	} else {
++		*applied_out = "ready";
++	}
++	return 0;
++}
++
++static int bsd_update_box(const char *box_dir UNUSED_PARAM, bb_box_spec *spec, const char **applied_out)
++{
++#if defined(__FreeBSD__)
++	if (spec->jid >= 0 && geteuid() == 0) {
++		if (fbsd_jail_apply(spec, JAIL_UPDATE) != 0)
++			return 1;
++		*applied_out = "live";
++		return 0;
++	}
++#endif
++	*applied_out = "next_exec";
++	return 0;
++}
++
++static int bsd_exec_box(const char *box_dir, const bb_box_spec *spec,
++		const char *cwd_ov, char **extra_env, unsigned n_extra_env,
++		char **cmd_argv)
++{
++	pid_t pid;
++	int status = 0;
++
++	fflush_all();
++	pid = fork();
++	if (pid < 0) bb_simple_perror_msg_and_die("fork");
++	if (pid == 0) {
++		setpgid(0, 0);
++#if defined(__FreeBSD__)
++		if (spec->jid >= 0) {
++			if (jail_attach(spec->jid) != 0)
++				bb_perror_msg_and_die("jail_attach(%d)", spec->jid);
++			if (chdir("/") != 0)
++				bb_simple_perror_msg_and_die("chdir /");
++		}
++#elif defined(__OpenBSD__)
++		{
++			unsigned i;
++			/* Allow runtime executables/libs read-only + explicit paths */
++			unveil("/usr", "rx");
++			unveil("/bin", "rx");
++			unveil("/sbin", "rx");
++			unveil("/dev", "rw");
++			if (spec->root && spec->root[0]) unveil(spec->root, "rwxc");
++			for (i = 0; i < spec->n_paths; i++) {
++				if (spec->paths[i].kind == BOX_PATH_RW) unveil(spec->paths[i].src, "rwxc");
++				else if (spec->paths[i].kind == BOX_PATH_RO) unveil(spec->paths[i].src, "rx");
++			}
++			unveil(NULL, NULL);
++			if (spec->net_mode == BOX_NET_NONE)
++				pledge("stdio rpath wpath cpath fattr proc exec", "stdio rpath wpath cpath fattr proc exec");
++		}
++#else
++		if (spec->root && spec->root[0] && geteuid() == 0) {
++			if (chroot(spec->root) != 0 || chdir("/") != 0)
++				bb_perror_msg_and_die("chroot '%s'", spec->root);
++		}
++#endif
++		bb_box_apply_rlimits(spec);
++		bb_box_apply_env_and_cwd(spec, cwd_ov, extra_env, n_extra_env);
++		BB_EXECVP(cmd_argv[0], cmd_argv);
++		bb_perror_msg("exec '%s'", cmd_argv[0]);
++		_exit(errno == ENOENT ? 127 : 126);
++	}
++	setpgid(pid, pid);
++	bb_box_record_pid(box_dir, pid, pid);
++	while (waitpid(pid, &status, 0) < 0 && errno == EINTR) continue;
++	bb_box_unrecord_pid(box_dir, pid);
++	if (WIFEXITED(status)) return WEXITSTATUS(status);
++	if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
++	return 1;
++}
++
++static int bsd_run_ephemeral(const char *box_dir, bb_box_spec *spec, char **cmd_argv)
++{
++	const char *applied = NULL;
++	if (bsd_create_box(box_dir, spec, &applied) != 0)
++		return 1;
++	return bsd_exec_box(box_dir, spec, NULL, NULL, 0, cmd_argv);
++}
++
++static int bsd_stop_box(const char *box_dir, const bb_box_spec *spec, int sig)
++{
++	return bb_box_kill_tracked(box_dir, spec->holder_pid, sig, 1);
++}
++
++static int bsd_destroy_box(const char *box_dir, const bb_box_spec *spec, int force UNUSED_PARAM)
++{
++#if defined(__FreeBSD__)
++	if (spec->jid >= 0 && geteuid() == 0)
++		jail_remove(spec->jid);
++#endif
++	return bb_box_kill_tracked(box_dir, spec->holder_pid, SIGTERM, 1);
++}
++
++static int bsd_ps_box(const char *box_dir, const bb_box_spec *spec UNUSED_PARAM, int json)
++{
++	pid_t *pids = NULL, *pgids = NULL;
++	unsigned n = bb_box_list_live_pids(box_dir, &pids, &pgids);
++	unsigned i;
++	if (json) {
++		fputs("{\"schema\":1,\"pids\":[", stdout);
++		for (i = 0; i < n; i++)
++			printf("%s{\"pid\":%ld,\"pgid\":%ld}", i ? "," : "", (long)pids[i], (long)pgids[i]);
++		fputs("]}\n", stdout);
++	} else {
++		for (i = 0; i < n; i++)
++			printf("%ld\tpgid=%ld\n", (long)pids[i], (long)pgids[i]);
++	}
++	free(pids);
++	free(pgids);
++	return 0;
++}
++
++static const bb_box_ops bsd_ops = {
++#if defined(__FreeBSD__)
++	.platform_name   = "freebsd",
++	.backend_name    = "freebsd-jail",
++#elif defined(__OpenBSD__)
++	.platform_name   = "openbsd",
++	.backend_name    = "openbsd-unveil-pledge",
++#else
++	.platform_name   = "netbsd",
++	.backend_name    = "netbsd-chroot",
++#endif
++	.describe_host   = bsd_describe_host,
++	.describe_pid    = bsd_describe_pid,
++	.describe_box    = bsd_describe_box,
++	.list_host_extra = bsd_list_host_extra,
++	.create_box      = bsd_create_box,
++	.update_box      = bsd_update_box,
++	.exec_box        = bsd_exec_box,
++	.run_ephemeral   = bsd_run_ephemeral,
++	.stop_box        = bsd_stop_box,
++	.destroy_box     = bsd_destroy_box,
++	.ps_box          = bsd_ps_box,
++};
++
++const bb_box_ops * FAST_FUNC bb_box_platform_ops(void)
++{
++	return &bsd_ops;
++}
++
++#endif /* __FreeBSD__ || __OpenBSD__ || __NetBSD__ */

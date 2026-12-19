@@ -1,0 +1,728 @@
+--- a/shell/ash.c
++++ b/shell/ash.c
+@@ -995,7 +995,8 @@
+ #define NHERE    25
+ #define NXHERE   26
+ #define NNOT     27
+-#define N_NUMBER 28
++#define NCFOR    28
++#define N_NUMBER 29
+ 
+ union node;
+ 
+@@ -8344,6 +8345,17 @@
+ 	return 0;
+ }
+ 
++#if ENABLE_ASH_BASH_COMPAT
++static smallint ash_shopt_nullglob;
++static smallint ash_shopt_dotglob;
++static smallint ash_shopt_nocaseglob;
++static smallint ash_shopt_globstar;
++static smallint ash_shopt_extglob;
++static void ash_arr_set_elem(const char *aname, const char *key, const char *val);
++#endif
++static int skiploop(void);
++static int goodname(const char *p);
++
+ /* If we want to use glob() from libc... */
+ #if !ENABLE_ASH_INTERNAL_GLOB
+ 
+@@ -8410,6 +8422,10 @@
+  //nometa2:
+ 			globfree(&pglob);
+ 			INTON;
++#if ENABLE_ASH_BASH_COMPAT
++			if (ash_shopt_nullglob)
++				break;
++#endif
+  nometa:
+ 			*exparg.lastp = str;
+ 			rmescapes(str->text, 0, NULL);
+@@ -8526,9 +8542,18 @@
+ 	if (*p == '.')
+ 		matchdot++;
+ 	while (!pending_int && (dp = readdir(dirp)) != NULL) {
+-		if (dp->d_name[0] == '.' && !matchdot)
++		if (dp->d_name[0] == '.' && !matchdot
++#if ENABLE_ASH_BASH_COMPAT
++		 && !(ash_shopt_dotglob && dp->d_name[1] != '\0' && !(dp->d_name[1] == '.' && dp->d_name[2] == '\0'))
++#endif
++		)
+ 			continue;
+-		if (pmatch(start, dp->d_name)) {
++		if (
++#if ENABLE_ASH_BASH_COMPAT
++		    ash_shopt_nocaseglob ? (fnmatch(start, dp->d_name, FNM_CASEFOLD) == 0) :
++#endif
++		    pmatch(start, dp->d_name)
++		) {
+ 			if (atend) {
+ 				strcpy(enddir, dp->d_name);
+ 				addfname(expdir);
+@@ -8656,6 +8681,12 @@
+ 			/*
+ 			 * no matches
+ 			 */
++#if ENABLE_ASH_BASH_COMPAT
++			if (ash_shopt_nullglob) {
++				str = str->next;
++				continue;
++			}
++#endif
+  nometa:
+ 			*exparg.lastp = str;
+ 			rmescapes(str->text, 0, NULL);
+@@ -9922,6 +9953,7 @@
+ 	[NHERE    ] = SHELL_ALIGN(sizeof(struct nhere)),
+ 	[NXHERE   ] = SHELL_ALIGN(sizeof(struct nhere)),
+ 	[NNOT     ] = SHELL_ALIGN(sizeof(struct nnot)),
++	[NCFOR    ] = SHELL_ALIGN(sizeof(struct nif)),
+ };
+ 
+ static int calcsize(int funcblocksize, union node *n);
+@@ -9967,6 +9999,7 @@
+ 		funcblocksize = calcsize(funcblocksize, n->nbinary.ch1);
+ 		break;
+ 	case NIF:
++	case NCFOR:
+ 		funcblocksize = calcsize(funcblocksize, n->nif.elsepart);
+ 		funcblocksize = calcsize(funcblocksize, n->nif.ifpart);
+ 		funcblocksize = calcsize(funcblocksize, n->nif.test);
+@@ -10087,6 +10120,7 @@
+ 		new->nbinary.ch1 = copynode(n->nbinary.ch1);
+ 		break;
+ 	case NIF:
++	case NCFOR:
+ 		new->nif.elsepart = copynode(n->nif.elsepart);
+ 		new->nif.ifpart = copynode(n->nif.ifpart);
+ 		new->nif.test = copynode(n->nif.test);
+@@ -10326,6 +10360,31 @@
+ 	case NUNTIL:
+ 		evalfn = evalloop;
+ 		goto calleval;
++	case NCFOR: {
++		int skip;
++		loopnest++;
++		status = 0;
++		for (;;) {
++			if (n->nif.test) {
++				int ci = evaltree(n->nif.test, EV_TESTED);
++				skip = skiploop();
++				if (skip == SKIPFUNC)
++					status = ci;
++				if (skip)
++					continue;
++				if (ci != 0)
++					break;
++			}
++			status = evaltree(n->nif.ifpart, flags & EV_TESTED);
++			skip = skiploop();
++			if (skip & ~SKIPCONT)
++				break;
++			if (n->nif.elsepart)
++				evaltree(n->nif.elsepart, EV_TESTED);
++		}
++		loopnest--;
++		break;
++	}
+ 	case NSUBSHELL:
+ 	case NBACKGND:
+ 		evalfn = evalsubshell;
+@@ -11053,6 +11112,12 @@
+ 		ash_msg_and_raise_error("not in a function");
+ 
+ 	argv = argptr;
++#if ENABLE_ASH_BASH_COMPAT
++	while (*argv && argv[0][0] == '-' && argv[0][1] != '\0' && strcmp(argv[0], "--") != 0)
++		argv++;
++	if (*argv && strcmp(*argv, "--") == 0)
++		argv++;
++#endif
+ 	while ((name = *argv++) != NULL) {
+ 		mklocal(name, 0);
+ 	}
+@@ -11322,6 +11387,7 @@
+ #if ENABLE_ASH_BASH_COMPAT
+ static int declarecmd(int, char **) FAST_FUNC;
+ static int mapfilecmd(int, char **) FAST_FUNC;
++static int shoptcmd(int, char **) FAST_FUNC;
+ #endif
+ static int setcmd(int, char **) FAST_FUNC;
+ static int shiftcmd(int, char **) FAST_FUNC;
+@@ -11345,7 +11411,48 @@
+ static int FAST_FUNC echocmd(int argc, char **argv)   { return echo_main(argc, argv); }
+ #endif
+ #if ENABLE_ASH_PRINTF
+-static int FAST_FUNC printfcmd(int argc, char **argv) { return printf_main(argc, argv); }
++static int FAST_FUNC printfcmd(int argc, char **argv)
++{
++# if ENABLE_ASH_BASH_COMPAT
++	if (argc >= 3 && strcmp(argv[1], "-v") == 0 && argv[2] && goodname(argv[2])) {
++		const char *varname = argv[2];
++		FILE *tf = tmpfile();
++		int saved_fd, r;
++		char *saved_arg;
++		if (!tf)
++			return 1;
++		fflush_all();
++		saved_fd = dup(STDOUT_FILENO);
++		if (saved_fd < 0) {
++			fclose(tf);
++			return 1;
++		}
++		dup2(fileno(tf), STDOUT_FILENO);
++		saved_arg = argv[2];
++		argv[2] = argv[0];
++		r = printf_main(argc - 2, argv + 2);
++		argv[2] = saved_arg;
++		fflush_all();
++		dup2(saved_fd, STDOUT_FILENO);
++		close(saved_fd);
++		fseek(tf, 0, SEEK_END);
++		{
++			long sz = ftell(tf);
++			char *buf = xmalloc((size_t)(sz > 0 ? sz : 0) + 1);
++			if (sz > 0) {
++				fseek(tf, 0, SEEK_SET);
++				sz = (long)fread(buf, 1, (size_t)sz, tf);
++			}
++			buf[sz > 0 ? sz : 0] = '\0';
++			setvar(varname, buf, 0);
++			free(buf);
++		}
++		fclose(tf);
++		return r;
++	}
++# endif
++	return printf_main(argc, argv);
++}
+ #endif
+ #if ENABLE_ASH_TEST || BASH_TEST2
+ static int FAST_FUNC testcmd(int argc, char **argv)
+@@ -11445,7 +11552,7 @@
+ #endif
+ 	{ BUILTIN_SPEC_REG_ASSG "local"   +1, localcmd   },
+ #if ENABLE_ASH_BASH_COMPAT
+-	{ BUILTIN_REGULAR       "mapfile" +1, mapfilecmd },
++	{ BUILTIN_SPEC_REG      "mapfile" +1, mapfilecmd },
+ #endif
+ #if ENABLE_ASH_PRINTF
+ 	{ BUILTIN_REGULAR       "printf"  +1, printfcmd  },
+@@ -11459,6 +11566,9 @@
+ 	{ BUILTIN_SPEC_REG      "return"  +1, returncmd  },
+ 	{ BUILTIN_SPEC_REG      "set"     +1, setcmd     },
+ 	{ BUILTIN_SPEC_REG      "shift"   +1, shiftcmd   },
++#if ENABLE_ASH_BASH_COMPAT
++	{ BUILTIN_REGULAR       "shopt"   +1, shoptcmd   },
++#endif
+ #if ENABLE_ASH_SLEEP
+ 	{ BUILTIN_REGULAR       "sleep"   +1, sleepcmd   },
+ #endif
+@@ -11727,11 +11837,21 @@
+ 				break;
+ 		}
+ 
+-		for (; argp; argp = argp->narg.next)
+-			expandarg(argp, &arglist,
+-					pseudovarflag &&
+-					isassignment(argp->narg.text) ?
+-					EXP_VARTILDE : EXP_FULL | EXP_TILDE);
++		{
++#if BASH_TEST2
++			int is_dbl_bracket = (arglist.list->text[0] == '['
++					&& arglist.list->text[1] == '['
++					&& arglist.list->text[2] == '\0');
++#endif
++			for (; argp; argp = argp->narg.next)
++				expandarg(argp, &arglist,
++#if BASH_TEST2
++						is_dbl_bracket ? EXP_TILDE :
++#endif
++						(pseudovarflag &&
++						isassignment(argp->narg.text) ?
++						EXP_VARTILDE : EXP_FULL | EXP_TILDE));
++		}
+ 
+ 		for (sp = arglist.list; sp; sp = sp->next)
+ 			argc++;
+@@ -13533,6 +13653,40 @@
+ 			}
+ #endif
+ #if ENABLE_ASH_BASH_COMPAT
++			if (!vars && args && n && n->type == NARG) {
++				/* declare/local [-a|-A] name=(...) */
++				const char *cmd0 = args->narg.text;
++				size_t tlen = strlen(n->narg.text);
++				if ((strcmp(cmd0, "declare") == 0 || strcmp(cmd0, "local") == 0 || strcmp(cmd0, "typeset") == 0)
++				 && tlen >= 2 && n->narg.text[tlen - 1] == '='
++				 && n != args
++				) {
++					char *aname = stalloc(tlen);
++					memcpy(aname, n->narg.text, tlen - 1);
++					aname[tlen - 1] = '\0';
++					int is_loc = (strcmp(cmd0, "local") == 0);
++					args->narg.text = (char *)"mapfile";
++					union node *f1 = stzalloc(sizeof(struct narg));
++					f1->type = NARG; f1->narg.text = (char *)(is_loc ? "--init-local" : "--init");
++					union node *f2 = stzalloc(sizeof(struct narg));
++					f2->type = NARG; f2->narg.text = aname;
++					args->narg.next = f1;
++					f1->narg.next = f2;
++					app = &f2->narg.next;
++					for (;;) {
++						int at = readtoken();
++						if (at == TRP || at == TEOF) break;
++						if (at == TNL) continue;
++						if (at != TWORD) raise_error_unexpected_syntax(at);
++						union node *en = stzalloc(sizeof(struct narg));
++						en->type = NARG;
++						en->narg.text = wordtext;
++						en->narg.backquote = backquotelist;
++						*app = en; app = &en->narg.next;
++					}
++					break;
++				}
++			}
+ 			if (!vars && args && app == &args->narg.next && n && n->type == NARG) {
+ 				/* Array append literal: arr+=(a b c) */
+ 				size_t tlen = strlen(n->narg.text);
+@@ -13655,9 +13809,81 @@
+ 	n->ncmd.assign = vars;
+ 	n->ncmd.redirect = redir;
+ 	return n;
++}
++
++#if ENABLE_ASH_BASH_COMPAT && ENABLE_FEATURE_SH_MATH
++static char *
++parse_arith_parens(void)
++{
++	char *buf;
++	size_t cap = 64, len = 0;
++	int depth = 0, sq = 0, dq = 0;
++	buf = ckmalloc(cap);
++	for (;;) {
++		int c = pgetc();
++		if (c == PEOF) {
++			free(buf);
++			raise_error_syntax("unterminated (( ))");
++		}
++		if (!sq && c == '\\') {
++			int nc = pgetc();
++			if (nc == PEOF) { free(buf); raise_error_syntax("unterminated (( ))"); }
++			if (nc == '\n') continue;
++			if (len + 3 >= cap) { cap *= 2; buf = ckrealloc(buf, cap); }
++			buf[len++] = (char)c;
++			buf[len++] = (char)nc;
++			continue;
++		}
++		if (!dq && c == '\'') sq = !sq;
++		else if (!sq && c == '"') dq = !dq;
++		else if (!sq && !dq) {
++			if (c == '(') {
++				depth++;
++			} else if (c == ')') {
++				if (depth == 0) {
++					int c2 = pgetc();
++					if (c2 == ')')
++						break;
++					pungetc();
++				} else {
++					depth--;
++				}
++			}
++		}
++		if (len + 2 >= cap) { cap *= 2; buf = ckrealloc(buf, cap); }
++		buf[len++] = (char)c;
++	}
++	buf[len] = '\0';
++	{
++		char *res = stalloc(len + 1);
++		memcpy(res, buf, len + 1);
++		free(buf);
++		return res;
++	}
+ }
+ 
+ static union node *
++make_arith_node(const char *expr, int linno_val)
++{
++	const char *p = expr;
++	union node *cmd, *a0, *a1, *a2;
++	while (*p == ' ' || *p == '\t' || *p == '\n') p++;
++	if (*p == '\0')
++		return NULL;
++	cmd = stzalloc(sizeof(struct ncmd));
++	cmd->type = NCMD;
++	cmd->ncmd.linno = linno_val;
++	a0 = stzalloc(sizeof(struct narg)); a0->type = NARG; a0->narg.text = (char *)"let";
++	a1 = stzalloc(sizeof(struct narg)); a1->type = NARG; a1->narg.text = (char *)"--eval";
++	a2 = stzalloc(sizeof(struct narg)); a2->type = NARG; a2->narg.text = (char *)expr;
++	a0->narg.next = a1;
++	a1->narg.next = a2;
++	cmd->ncmd.args = a0;
++	return cmd;
++}
++#endif
++
++static union node *
+ parse_command(void)
+ {
+ 	union node *n1, *n2;
+@@ -13719,7 +13945,64 @@
+ 		break;
+ 	}
+ 	case TFOR:
+-		if (readtoken() != TWORD || quoteflag || !goodname(wordtext))
++		t = readtoken();
++#if ENABLE_ASH_BASH_COMPAT && ENABLE_FEATURE_SH_MATH
++		if (t == TLP) {
++			int c = pgetc();
++			if (c != '(') {
++				pungetc();
++				raise_error_syntax("bad for loop variable");
++			}
++			{
++				char *hdr = parse_arith_parens();
++				char *parts[3] = { hdr, NULL, NULL };
++				int pi = 0, depth = 0, sq = 0, dq = 0;
++				for (char *p = hdr; *p && pi < 2; p++) {
++					if (!sq && *p == '\\' && p[1]) { p++; continue; }
++					if (!dq && *p == '\'') sq = !sq;
++					else if (!sq && *p == '"') dq = !dq;
++					else if (!sq && !dq) {
++						if (*p == '(') depth++;
++						else if (*p == ')' && depth > 0) depth--;
++						else if (*p == ';' && depth == 0) {
++							*p = '\0';
++							parts[++pi] = p + 1;
++						}
++					}
++				}
++				if (pi != 2)
++					raise_error_syntax("bad for (( )) loop");
++				checkkwd = CHKNL | CHKKWD | CHKALIAS;
++				t = readtoken();
++				if (t != TSEMI && t != TNL)
++					tokpushback = 1;
++				checkkwd = CHKNL | CHKKWD | CHKALIAS;
++				if (readtoken() != TDO)
++					raise_error_unexpected_syntax(TDO);
++				{
++					union node *init_n = make_arith_node(parts[0], savelinno);
++					union node *cond_n = make_arith_node(parts[1], savelinno);
++					union node *step_n = make_arith_node(parts[2], savelinno);
++					union node *cfor = stzalloc(sizeof(struct nif));
++					cfor->type = NCFOR;
++					cfor->nif.test = cond_n;
++					cfor->nif.ifpart = list(0);
++					cfor->nif.elsepart = step_n;
++					if (init_n) {
++						n1 = stzalloc(sizeof(struct nbinary));
++						n1->type = NSEMI;
++						n1->nbinary.ch1 = init_n;
++						n1->nbinary.ch2 = cfor;
++					} else {
++						n1 = cfor;
++					}
++				}
++				t = TDONE;
++				break;
++			}
++		}
++#endif
++		if (t != TWORD || quoteflag || !goodname(wordtext))
+ 			raise_error_syntax("bad for loop variable");
+ 		n1 = stzalloc(sizeof(struct nfor));
+ 		n1->type = NFOR;
+@@ -13814,6 +14097,20 @@
+ 		*cpp = NULL;
+ 		goto redir;
+ 	case TLP:
++#if ENABLE_ASH_BASH_COMPAT && ENABLE_FEATURE_SH_MATH
++		{
++			int c = pgetc();
++			if (c == '(') {
++				char *expr = parse_arith_parens();
++				n1 = make_arith_node(expr, savelinno);
++				if (!n1) {
++					n1 = make_arith_node("0", savelinno);
++				}
++				goto redir;
++			}
++			pungetc();
++		}
++#endif
+ 		n1 = stzalloc(sizeof(struct nredir));
+ 		n1->type = NSUBSHELL;
+ 		n1->nredir.linno = savelinno;
+@@ -15269,6 +15566,9 @@
+ 	 */
+ 	setinputfile(fullname, INPUT_PUSH_FILE);
+ 	commandname = fullname;
++#if ENABLE_ASH_BASH_COMPAT
++	ash_arr_set_elem("BASH_SOURCE", "0", fullname);
++#endif
+ 	status = cmdloop(0);
+ 	popfile();
+ 
+@@ -15568,13 +15868,73 @@
+ static int FAST_FUNC
+ letcmd(int argc UNUSED_PARAM, char **argv)
+ {
+-	arith_t i;
++	arith_t i = 0;
++	int do_eval = 0;
+ 
+ 	argv++;
++	if (*argv && strcmp(*argv, "--eval") == 0) {
++		do_eval = 1;
++		argv++;
++	}
+ 	if (!*argv)
+ 		ash_msg_and_raise_error("expression expected");
+ 	do {
+-		i = ash_arith(*argv);
++		if (do_eval && strchr(*argv, '$')) {
++			/* Expand $var, ${var}, $#, $?, $1..$9 inside (( ... )) */
++			const char *s = *argv;
++			size_t cap = strlen(s) + 64, len = 0;
++			char *out = ckmalloc(cap);
++			while (*s) {
++				if (*s == '$') {
++					const char *val = NULL;
++					char numbuf[32];
++					s++;
++					if (*s == '{') {
++						const char *e = strchr(s + 1, '}');
++						if (e) {
++							char *nm = xstrndup(s + 1, (size_t)(e - (s + 1)));
++							val = lookupvar(nm);
++							free(nm);
++							s = e + 1;
++						}
++					} else if (*s == '#') {
++						snprintf(numbuf, sizeof(numbuf), "%d", shellparam.nparam);
++						val = numbuf; s++;
++					} else if (*s == '?') {
++						snprintf(numbuf, sizeof(numbuf), "%d", exitstatus);
++						val = numbuf; s++;
++					} else if (*s >= '1' && *s <= '9') {
++						int idx = *s - '1';
++						val = (idx < shellparam.nparam) ? shellparam.p[idx] : "";
++						s++;
++					} else if (is_name(*s)) {
++						const char *e = s;
++						while (is_in_name(*e)) e++;
++						char *nm = xstrndup(s, (size_t)(e - s));
++						val = lookupvar(nm);
++						free(nm);
++						s = e;
++					} else {
++						val = "$";
++					}
++					if (!val) val = "0";
++					{
++						size_t vl = strlen(val);
++						if (len + vl + 2 >= cap) { cap = (len + vl + 64) * 2; out = ckrealloc(out, cap); }
++						memcpy(out + len, val, vl);
++						len += vl;
++					}
++				} else {
++					if (len + 2 >= cap) { cap *= 2; out = ckrealloc(out, cap); }
++					out[len++] = *s++;
++				}
++			}
++			out[len] = '\0';
++			i = ash_arith(out);
++			free(out);
++		} else {
++			i = ash_arith(*argv);
++		}
+ 	} while (*++argv);
+ 
+ 	return !i;
+@@ -15664,6 +16024,39 @@
+ static int FAST_FUNC
+ mapfilecmd(int argc UNUSED_PARAM, char **argv)
+ {
++	if (argv[1] && (strcmp(argv[1], "--init") == 0 || strcmp(argv[1], "--init-local") == 0) && argv[2]) {
++		int is_loc = (argv[1][6] == '-' && localvar_stack != NULL);
++		const char *aname = argv[2];
++		int idx = 0;
++		char *kl = xasprintf("%s__LEN", aname);
++		char *ka = xasprintf("%s__ALL", aname);
++		char *kk = xasprintf("%s__KEYS", aname);
++		if (is_loc) {
++			mklocal(xstrdup(kl), 0);
++			mklocal(xstrdup(ka), 0);
++			mklocal(xstrdup(kk), 0);
++		}
++		setvar(kl, "0", 0);
++		setvar(ka, "", 0);
++		setvar(kk, "", 0);
++		free(kl); free(ka); free(kk);
++		for (int a = 3; argv[a]; a++) {
++			const char *w = argv[a];
++			const char *rb = (w[0] == '[') ? strchr(w + 1, ']') : NULL;
++			if (rb && rb[1] == '=') {
++				char *k = xstrndup(w + 1, (size_t)(rb - (w + 1)));
++				if (is_loc) mklocal(xasprintf("%s_%s", aname, k), 0);
++				ash_arr_set_elem(aname, k, rb + 2);
++				free(k);
++			} else {
++				char ib[16];
++				snprintf(ib, sizeof(ib), "%d", idx++);
++				if (is_loc) mklocal(xasprintf("%s_%s", aname, ib), 0);
++				ash_arr_set_elem(aname, ib, w);
++			}
++		}
++		return 0;
++	}
+ 	if (argv[1] && strcmp(argv[1], "--set") == 0 && argv[2] && argv[3]) {
+ 		ash_arr_set_elem(argv[2], argv[3], argv[4] ? argv[4] : "");
+ 		return 0;
+@@ -15718,6 +16111,49 @@
+ 	setvar(kk, keys, 0);
+ 	free(kk); free(keys);
+ 	return 0;
++}
++
++static int FAST_FUNC
++shoptcmd(int argc UNUSED_PARAM, char **argv)
++{
++	int flag_s = 0, flag_u = 0, flag_q = 0;
++	int i = 1, rc = 0;
++	for (; argv[i] && argv[i][0] == '-'; i++) {
++		if (strcmp(argv[i], "--") == 0) { i++; break; }
++		for (const char *f = argv[i] + 1; *f; f++) {
++			if (*f == 's') flag_s = 1;
++			else if (*f == 'u') flag_u = 1;
++			else if (*f == 'q') flag_q = 1;
++			else if (*f == 'p' || *f == 'o') { /* accept */ }
++		}
++	}
++	for (; argv[i]; i++) {
++		smallint *slot = NULL;
++		if (strcmp(argv[i], "nullglob") == 0) slot = &ash_shopt_nullglob;
++		else if (strcmp(argv[i], "dotglob") == 0) slot = &ash_shopt_dotglob;
++		else if (strcmp(argv[i], "nocaseglob") == 0) slot = &ash_shopt_nocaseglob;
++		else if (strcmp(argv[i], "globstar") == 0) slot = &ash_shopt_globstar;
++		else if (strcmp(argv[i], "extglob") == 0) slot = &ash_shopt_extglob;
++		else if (strcmp(argv[i], "pipefail") == 0) {
++#if ENABLE_ASH_BASH_COMPAT
++			if (flag_s) pipefail = 1;
++			else if (flag_u) pipefail = 0;
++			else if (!pipefail) rc = 1;
++#endif
++			continue;
++		} else {
++			if (!flag_q) bb_error_msg("shopt: %s: invalid shell option name", argv[i]);
++			rc = 1;
++			continue;
++		}
++		if (flag_s) *slot = 1;
++		else if (flag_u) *slot = 0;
++		else {
++			if (!*slot) rc = 1;
++			if (!flag_q) printf("%-15s\t%s\n", argv[i], *slot ? "on" : "off");
++		}
++	}
++	return rc;
+ }
+ #endif
+ 
+@@ -15727,10 +16163,13 @@
+ 	struct builtin_read_params params;
+ 	const char *r;
+ 	int i;
++#if ENABLE_ASH_BASH_COMPAT
++	const char *opt_a = NULL;
++#endif
+ 
+ 	memset(&params, 0, sizeof(params));
+ 
+-	while ((i = nextopt("p:u:rt:n:sd:")) != '\0') {
++	while ((i = nextopt("p:u:rt:n:sd:" IF_ASH_BASH_COMPAT("a:"))) != '\0') {
+ 		switch (i) {
+ 		case 'p':
+ 			params.opt_p = optionarg;
+@@ -15755,6 +16194,11 @@
+ 			params.opt_d = optionarg;
+ 			break;
+ #endif
++#if ENABLE_ASH_BASH_COMPAT
++		case 'a':
++			opt_a = optionarg;
++			break;
++#endif
+ 		default:
+ 			break;
+ 		}
+@@ -15764,9 +16208,20 @@
+ 		bb_simple_error_msg("read: need variable name");
+ 		return 1;
+ 	}
++#if ENABLE_ASH_BASH_COMPAT
++	char *arr_argv[2] = { (char *)"_ASH_READ_ARR_TMP", NULL };
++	if (opt_a) {
++		params.argv = arr_argv;
++		params.ifs = "";
++	} else {
++		params.argv = argptr;
++		params.ifs = bltinlookup("IFS"); /* can be NULL */
++	}
++#else
+ 	params.argv = argptr;
+-	params.setvar = setvar0;
+ 	params.ifs = bltinlookup("IFS"); /* can be NULL */
++#endif
++	params.setvar = setvar0;
+ 
+ 	/* "read -s" needs to save/restore termios, can't allow ^C
+ 	 * to jump out of it.
+@@ -15791,6 +16246,44 @@
+ 
+ 	if ((uintptr_t)r > 1)
+ 		ash_msg_and_raise_error(r);
++
++#if ENABLE_ASH_BASH_COMPAT
++	if (opt_a) {
++		const char *line = lookupvar("_ASH_READ_ARR_TMP");
++		const char *ifs = bltinlookup("IFS");
++		char *kl = xasprintf("%s__LEN", opt_a);
++		char *ka = xasprintf("%s__ALL", opt_a);
++		char *kk = xasprintf("%s__KEYS", opt_a);
++		setvar(kl, "0", 0); setvar(ka, "", 0); setvar(kk, "", 0);
++		free(kl); free(ka); free(kk);
++		if (!ifs) ifs = " \t\n";
++		if (line && *line) {
++			if (!*ifs) {
++				ash_arr_set_elem(opt_a, "0", line);
++			} else {
++				const char *p = line;
++				int idx = 0;
++				while (*p) {
++					while (*p && (*p == ' ' || *p == '\t' || *p == '\n') && strchr(ifs, *p))
++						p++;
++					if (!*p) break;
++					const char *st = p;
++					while (*p && !strchr(ifs, *p)) p++;
++					char *tok = xstrndup(st, (size_t)(p - st));
++					char ib[16];
++					snprintf(ib, sizeof(ib), "%d", idx++);
++					ash_arr_set_elem(opt_a, ib, tok);
++					free(tok);
++					while (*p && (*p == ' ' || *p == '\t' || *p == '\n') && strchr(ifs, *p))
++						p++;
++					if (*p && strchr(ifs, *p))
++						p++;
++				}
++			}
++		}
++		unsetvar("_ASH_READ_ARR_TMP");
++	}
++#endif
+ 
+ 	return (uintptr_t)r;
+ }

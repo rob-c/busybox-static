@@ -39,7 +39,7 @@ Every tool in Tier 1 is either a thin CLI alias over an applet we **already ship
 
 ### 2.3 `bat` (`CONFIG_BAT`) — saves 6.6 MB, ~450 LOC
 - **LLM usage reality:** Agents never page interactively — they call `bat --paging=never`, `-p`/`--plain`, `-n`/`--number`, `-r A:B` / `--line-range`, `-A`/`--show-all`, `--style=plain|numbers|grid|header`, `-H LINE` (`--highlight-line`), `-l LANG`, `--color=never|always|auto`.
-- **Already in tree:** `block_io.c` (256 KB buffered I/O), `peek.c` line-range slicing & binary detection, `cat` visible-char rendering (`-A`), and **tree-sitter 0.25.3 (14 languages)** if `--color=always` ANSI syntax highlighting is requested!
+- **Already in tree:** `block_io.c` (256 KB buffered I/O), `peek.c` line-range slicing & binary detection, `cat` visible-char rendering (`-A`), and **tree-sitter 0.25.3 (14 languages; 53 since patch `0074`)** if `--color=always` ANSI syntax highlighting is requested!
 - **What to add:** `miscutils/bat_applet.c` supporting all non-interactive `bat` flags with zero theme-cache breakage (eliminates the recurring `bat cache --build` compatibility failures!) and optional lightweight tree-sitter token coloring when `--color=always` or TTY.
 
 ### 2.4 `fzf` (`CONFIG_FZF`, non-interactive filter mode) — saves 5.1 MB, ~350 LOC

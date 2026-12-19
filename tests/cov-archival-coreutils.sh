@@ -657,6 +657,29 @@ x "$BB hexdump -n4 -e '4/1 \"%02x\"' f1.txt"
 x "$BB xxd -b f1.txt"
 x "$BB xxd -i f1.txt"
 
+# ---- gunzip -l / gzip -l: the ISIZE field of the trailer -------------------
+# Listing must not decompress, and the number it prints must equal the real
+# decompressed length. A multi-member file reports its LAST member, as gzip
+# does; that is asserted so the caveat cannot silently change. Absolute paths
+# because earlier sections of this suite cd around.
+LT="${TMPDIR:-/tmp}/bb-ltest.$$"
+mkdir -p "$LT"
+printf 'listing fixture line one\nsecond line\n' > "$LT/src.txt"
+"$BB" gzip -c "$LT/src.txt" > "$LT/L1.gz"
+real_u="$("$BB" gunzip -c "$LT/L1.gz" | wc -c | tr -d ' ')"
+ck "gunzip -l uncompressed size"  "$real_u" "$("$BB" gunzip -l "$LT/L1.gz" | tail -1 | awk '{print $2}')"
+ck "gunzip -l compressed size"    "$(wc -c < "$LT/L1.gz" | tr -d ' ')" "$("$BB" gunzip -l "$LT/L1.gz" | tail -1 | awk '{print $1}')"
+ck "gunzip -l header"             "1" "$("$BB" gunzip -l "$LT/L1.gz" | grep -c uncompressed_name)"
+ck "gunzip -l strips .gz"         "$LT/L1" "$("$BB" gunzip -l "$LT/L1.gz" | tail -1 | awk '{print $4}')"
+ck "gzip -l accepts -l"           "1" "$("$BB" gzip -l "$LT/L1.gz" | grep -c uncompressed_name)"
+"$BB" gzip -c "$LT/src.txt" > "$LT/L2.gz"
+ck "gunzip -l totals row"         "(totals)" "$("$BB" gunzip -l "$LT/L1.gz" "$LT/L2.gz" | tail -1 | awk '{print $4}')"
+ck "gunzip -l totals sum"         "$(( real_u * 2 ))" "$("$BB" gunzip -l "$LT/L1.gz" "$LT/L2.gz" | tail -1 | awk '{print $2}')"
+cat "$LT/L1.gz" "$LT/L1.gz" > "$LT/L3.gz"
+ck "multi-member lists last member" "$real_u" "$("$BB" gunzip -l "$LT/L3.gz" | tail -1 | awk '{print $2}')"
+ck "gunzip -l on a missing file"  "1" "$("$BB" gunzip -l "$LT/nope.gz" >/dev/null 2>&1; echo $?)"
+rm -rf "$LT"
+
 echo
 echo "cov-archival-coreutils: $PASS passed, $FAIL failed, $SNIPS snippets, $SIGNALS signal deaths"
 [[ $FAIL -eq 0 && $SIGNALS -eq 0 ]]

@@ -42,7 +42,7 @@ sec "A. capabilities"
 cap="$("$BB" --caps --format json)"
 ck "caps.schema"      "1" "$(printf '%s' "$cap" | "$BB" grep -c '"schema":1')"
 ck "caps.version"     "1" "$(printf '%s' "$cap" | "$BB" grep -c '"version":"1\.')"
-ck "caps.platform"    "1" "$(printf '%s' "$cap" | "$BB" grep -cE '"platform":"(darwin|linux)"')"
+ck "caps.platform"    "1" "$(printf '%s' "$cap" | "$BB" grep -cE '"platform":"(darwin|linux|freebsd)"')"
 ck "caps.count"       "1" "$(printf '%s' "$cap" | "$BB" grep -c '"count":[0-9][0-9][0-9]')"
 for f in gnu-long-opts peek replace waitfor run log doctor json; do
 	ck "caps.feature.$f" "1" "$(printf '%s' "$cap" | "$BB" grep -c "\"$f\"")"
@@ -141,6 +141,10 @@ for name in "with space.txt" "quote'name.txt" "dash-name.txt" "dot.name.txt" \
 	"tab	name.txt" "üñïçødé.txt" "日本語.txt" "emoji😀.txt" "a+b.txt" \
 	"semi;colon.txt" "star*.txt" "branch{b,c}.txt"; do
 	i=$((i + 1))
+	# Windows refuses * ? " < > | and control characters in file names
+	case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*|Windows*)
+		case "$name" in *[\*\?\"\<\>\|]*|*"	"*) continue ;; esac ;;
+	esac
 	printf 'needle line\nsecond\n' > "$name"
 	ck "name.$i.peek.lines"   "1" "$("$BB" peek --lines 1:1 "$name" | body_nums)"
 	ck "name.$i.peek.around"  "1" "$("$BB" peek --around needle "$name" | body_nums | head -1)"

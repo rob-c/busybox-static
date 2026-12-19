@@ -1,0 +1,1554 @@
+diff --git a/archival/cpio.c b/archival/cpio.c
+index c8d72df..5496f52 100644
+--- a/archival/cpio.c
++++ b/archival/cpio.c
+@@ -493,6 +493,30 @@ int cpio_main(int argc UNUSED_PARAM, char **argv)
+ //The first file (fails to) be copied, and then the -d logic
+ //triggers and creates all necessary directories.
+ //IOW: bare "cpio -d -p DIR" + ^C shouldn't create anything.
++#ifdef _WIN32
++		{
++			char *av[8];
++			int ai = 0;
++			xpiped_pair(pp);
++			av[ai++] = (char *)"cpio";
++			av[ai++] = (char *)"-o";
++			av[ai++] = (char *)"-H";
++			av[ai++] = (char *)"newc";
++			if (opt & OPT_NUL_TERMINATED)
++				av[ai++] = (char *)"-0";
++			if (opt & OPT_DEREF)
++				av[ai++] = (char *)"-L";
++			av[ai] = NULL;
++			fflush_all();
++			if (bb_win32_spawn_argv("cpio", av, NULL, STDIN_FILENO, pp.wr, -1, 0, &pid) != 0)
++				bb_simple_perror_msg_and_die("spawn");
++			xchdir(*argv++);
++			close(pp.wr);
++			xmove_fd(pp.rd, STDIN_FILENO);
++			opt |= OPT_EXTRACT;
++			goto skip;
++		}
++#endif
+ #if !BB_MMU
+ 		pp.rd = 3;
+ 		pp.wr = 4;
+diff --git a/archival/libarchive/data_extract_to_command.c b/archival/libarchive/data_extract_to_command.c
+index f8b2ff8..73c32a7 100644
+--- a/archival/libarchive/data_extract_to_command.c
++++ b/archival/libarchive/data_extract_to_command.c
+@@ -81,6 +81,29 @@ void FAST_FUNC data_extract_to_command(archive_handle_t *archive_handle)
+ 		memset(tar_env, 0, sizeof(tar_env));
+ 
+ 		xpipe(p);
++#ifdef _WIN32
++		{
++			char *av[4];
++			oct2env(tar_env, TAR_MODE, file_header->mode);
++			str2env(tar_env, TAR_FILENAME, file_header->name);
++			str2env(tar_env, TAR_REALNAME, file_header->name);
++#if ENABLE_FEATURE_TAR_UNAME_GNAME
++			str2env(tar_env, TAR_UNAME, file_header->tar__uname);
++			str2env(tar_env, TAR_GNAME, file_header->tar__gname);
++#endif
++			dec2env(tar_env, TAR_SIZE, file_header->size);
++			dec2env(tar_env, TAR_UID, file_header->uid);
++			dec2env(tar_env, TAR_GID, file_header->gid);
++			av[0] = (char *)"sh";
++			av[1] = (char *)"-c";
++			av[2] = archive_handle->tar__to_command;
++			av[3] = NULL;
++			fflush_all();
++			if (bb_win32_spawn_argv(archive_handle->tar__to_command_shell, av, NULL,
++					p[0], -1, -1, 0, &pid) != 0)
++				bb_perror_msg_and_die("can't execute '%s'", archive_handle->tar__to_command_shell);
++		}
++#else
+ 		pid = BB_MMU ? xfork() : xvfork();
+ 		if (pid == 0) {
+ 			/* Child */
+@@ -105,6 +128,7 @@ void FAST_FUNC data_extract_to_command(archive_handle_t *archive_handle)
+ 				(char *)0);
+ 			bb_perror_msg_and_die("can't execute '%s'", archive_handle->tar__to_command_shell);
+ 		}
++#endif
+ 		close(p[0]);
+ 		/* Our caller is expected to do signal(SIGPIPE, SIG_IGN)
+ 		 * so that we don't die if child don't read all the input: */
+diff --git a/archival/libarchive/seek_by_jump.c b/archival/libarchive/seek_by_jump.c
+index dddaa37..cb2eee8 100644
+--- a/archival/libarchive/seek_by_jump.c
++++ b/archival/libarchive/seek_by_jump.c
+@@ -10,7 +10,11 @@ void FAST_FUNC seek_by_jump(int fd, off_t amount)
+ 	if (amount
+ 	 && lseek(fd, amount, SEEK_CUR) == (off_t) -1
+ 	) {
+-		if (errno == ESPIPE)
++		if (errno == ESPIPE
++#ifdef _WIN32
++		 || errno == EINVAL || errno == EBADF
++#endif
++		)
+ 			seek_by_read(fd, amount);
+ 		else
+ 			bb_simple_perror_msg_and_die("seek failure");
+diff --git a/debianutils/start_stop_daemon.c b/debianutils/start_stop_daemon.c
+index 271bc4e..606c789 100644
+--- a/debianutils/start_stop_daemon.c
++++ b/debianutils/start_stop_daemon.c
+@@ -156,6 +156,16 @@ Misc options:
+ #define WANT_PIDFILE 1
+ #include "libbb.h"
+ #include "common_bufsiz.h"
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#include <tlhelp32.h>
++#undef ERROR
++#undef DELETE
++#undef IN
++#undef OUT
++#undef OPTIONAL
++#endif
+ 
+ struct pid_list {
+ 	struct pid_list *next;
+@@ -212,6 +222,82 @@ struct globals {
+ 	signal_nr = 15; \
+ } while (0)
+ 
++#ifdef _WIN32
++static int win32_pid_alive(pid_t pid)
++{
++	HANDLE h;
++	DWORD code = 0;
++	int alive;
++
++	if (pid <= 0)
++		return 0;
++	h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, (DWORD)pid);
++	if (!h)
++		return 0;
++	alive = (GetExitCodeProcess(h, &code) && code == STILL_ACTIVE);
++	CloseHandle(h);
++	return alive;
++}
++
++static int win32_get_exe(pid_t pid, char *out, DWORD outsz)
++{
++	HANDLE h;
++	DWORD sz = outsz;
++	int ok;
++
++	if (pid <= 0)
++		return 0;
++	h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, (DWORD)pid);
++	if (!h)
++		return 0;
++	ok = QueryFullProcessImageNameA(h, 0, out, &sz) ? 1 : 0;
++	CloseHandle(h);
++	return ok;
++}
++
++static const char *win32_basename(const char *p)
++{
++	const char *s1 = strrchr(p, '/');
++	const char *s2 = strrchr(p, '\\');
++	const char *s = s1 > s2 ? s1 : s2;
++	return s ? s + 1 : p;
++}
++
++static int win32_name_eq(const char *a, const char *b)
++{
++	size_t la = strlen(a), lb = strlen(b);
++	if (strcasecmp(a, b) == 0)
++		return 1;
++	if (la > 4 && strcasecmp(a + la - 4, ".exe") == 0 && lb == la - 4 && strncasecmp(a, b, lb) == 0)
++		return 1;
++	if (lb > 4 && strcasecmp(b + lb - 4, ".exe") == 0 && la == lb - 4 && strncasecmp(a, b, la) == 0)
++		return 1;
++	return 0;
++}
++
++static int pid_is_exec(pid_t pid)
++{
++	char exe[MAX_PATH * 2];
++	if (!win32_get_exe(pid, exe, sizeof(exe)))
++		return 0;
++	if (strcasecmp(exe, execname) == 0)
++		return 1;
++	return win32_name_eq(win32_basename(exe), win32_basename(execname));
++}
++
++static int pid_is_name(pid_t pid)
++{
++	char exe[MAX_PATH * 2];
++	if (!win32_get_exe(pid, exe, sizeof(exe)))
++		return 0;
++	return win32_name_eq(win32_basename(exe), win32_basename(cmdname));
++}
++
++static int pid_is_user(int pid)
++{
++	return win32_pid_alive((pid_t)pid);
++}
++#else
+ #ifdef OLDER_VERSION_OF_X
+ /* -x,--exec EXECUTABLE
+  * Look for processes with matching /proc/$PID/exe.
+@@ -291,11 +377,16 @@ static int pid_is_user(int pid)
+ 		return 0;
+ 	return (sb.st_uid == (uid_t)user_id);
+ }
++#endif
+ 
+ static void check(int pid)
+ {
+ 	struct pid_list *p;
+ 
++#ifdef _WIN32
++	if (!win32_pid_alive((pid_t)pid))
++		return;
++#endif
+ 	if (execname && !pid_is_exec(pid)) {
+ 		return;
+ 	}
+@@ -327,6 +418,27 @@ static void do_pidfile(void)
+ 
+ static void do_procinit(void)
+ {
++#ifdef _WIN32
++	HANDLE snap;
++	PROCESSENTRY32 pe;
++	DWORD self = GetCurrentProcessId();
++
++	if (pidfile) {
++		do_pidfile();
++		return;
++	}
++	snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
++	if (snap == INVALID_HANDLE_VALUE)
++		return;
++	pe.dwSize = sizeof(pe);
++	if (Process32First(snap, &pe)) {
++		do {
++			if (pe.th32ProcessID != 0 && pe.th32ProcessID != self)
++				check((int)pe.th32ProcessID);
++		} while (Process32Next(snap, &pe));
++	}
++	CloseHandle(snap);
++#else
+ 	DIR *procdir;
+ 	struct dirent *entry;
+ 	int pid;
+@@ -356,6 +468,7 @@ static void do_procinit(void)
+ 	closedir(procdir);
+ 	if (!pid)
+ 		bb_simple_error_msg_and_die("nothing in /proc - not mounted?");
++#endif
+ }
+ 
+ static int do_stop(void)
+@@ -554,6 +667,41 @@ int start_stop_daemon_main(int argc UNUSED_PARAM, char **argv)
+ 		xstat(execname, &G.execstat);
+ #endif
+ 
++#ifdef _WIN32
++	{
++		int infd = -1, outfd = -1, errfd = -1;
++		pid_t cpid = -1;
++		int status = 0;
++
++		if (opt & OPT_d)
++			xchdir(chdir);
++		if (opt & OPT_BACKGROUND) {
++			infd = xopen(bb_dev_null, O_RDONLY);
++			outfd = xopen(output ? output : bb_dev_null, O_WRONLY | O_CREAT | O_APPEND);
++			errfd = outfd;
++		} else if (output) {
++			outfd = xopen(output, O_WRONLY | O_CREAT | O_APPEND);
++			errfd = outfd;
++		}
++		if (bb_win32_spawn_argv(execname, argv, NULL, infd, outfd, errfd, 0, &cpid) != 0) {
++			if (infd >= 0) close(infd);
++			if (outfd >= 0) close(outfd);
++			bb_perror_msg_and_die("can't execute '%s'", startas);
++		}
++		if (infd >= 0) close(infd);
++		if (outfd >= 0) close(outfd);
++		if (opt & OPT_MAKEPID) {
++			FILE *pf = xfopen_for_write(pidfile);
++			fprintf(pf, "%u\n", (unsigned)cpid);
++			fclose(pf);
++		}
++		if (opt & OPT_BACKGROUND)
++			return 0;
++		if (waitpid(cpid, &status, 0) < 0)
++			return 1;
++		return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
++	}
++#else
+ 	if (opt & OPT_BACKGROUND) {
+ 		/* Daemons usually call bb_daemonize_or_rexec(), but SSD can do
+ 		 * without: SSD is not itself a daemon, it _execs_ a daemon.
+@@ -631,4 +779,5 @@ int start_stop_daemon_main(int argc UNUSED_PARAM, char **argv)
+ 	 */
+ 	execvp(execname, argv);
+ 	bb_perror_msg_and_die("can't execute '%s'", startas);
++#endif
+ }
+diff --git a/debianutils/which.c b/debianutils/which.c
+index a7d55a2..cac8600 100644
+--- a/debianutils/which.c
++++ b/debianutils/which.c
+@@ -45,11 +45,25 @@ int which_main(int argc UNUSED_PARAM, char **argv)
+ 		int missing = 1;
+ 
+ 		/* If file contains a slash don't use PATH */
+-		if (strchr(*argv, '/')) {
++		if (strchr(*argv, '/')
++#ifdef _WIN32
++		 || strchr(*argv, '\\')
++#endif
++		) {
+ 			if (file_is_executable(*argv)) {
+ 				missing = 0;
+ 				puts(*argv);
+ 			}
++#ifdef _WIN32
++			else {
++				char *pe = xasprintf("%s.exe", *argv);
++				if (file_is_executable(pe)) {
++					missing = 0;
++					puts(pe);
++				}
++				free(pe);
++			}
++#endif
+ 		} else {
+ 			const char *path;
+ 			char *p;
+diff --git a/e2fsprogs/chattr.c b/e2fsprogs/chattr.c
+index 5dec325..4be80f6 100644
+--- a/e2fsprogs/chattr.c
++++ b/e2fsprogs/chattr.c
+@@ -53,6 +53,15 @@
+ 
+ #include "libbb.h"
+ #include "e2fs_lib.h"
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#undef ERROR
++#undef DELETE
++#undef IN
++#undef OUT
++#undef OPTIONAL
++#endif
+ 
+ #define OPT_ADD      (1 << 0)
+ #define OPT_REM      (1 << 1)
+@@ -155,8 +164,47 @@ static int FAST_FUNC chattr_dir_proc(const char *dir_name, struct dirent *de, vo
+ static void change_attributes(const char *name, struct globals *gp)
+ {
+ 	unsigned fsflags;
+-	int fd;
+ 	struct stat st;
++#ifdef _WIN32
++	DWORD attr, new_attr;
++
++	if (lstat(name, &st) != 0) {
++		bb_perror_msg("can't stat '%s'", name);
++		return;
++	}
++	if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode) && !S_ISDIR(st.st_mode))
++		return;
++	attr = GetFileAttributesA(name);
++	if (attr == INVALID_FILE_ATTRIBUTES) {
++		bb_perror_msg("getting %s on %s", "flags", name);
++		return;
++	}
++	if (gp->flags & OPT_SET) {
++		fsflags = gp->af;
++	} else {
++		fsflags = 0;
++		if (attr & FILE_ATTRIBUTE_READONLY)
++			fsflags |= EXT2_IMMUTABLE_FL;
++		if (attr & FILE_ATTRIBUTE_SYSTEM)
++			fsflags |= EXT2_APPEND_FL;
++		if (attr & FILE_ATTRIBUTE_HIDDEN)
++			fsflags |= EXT2_NODUMP_FL;
++		fsflags &= ~gp->rf;
++		fsflags |= gp->af;
++	}
++	new_attr = attr & ~(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_HIDDEN);
++	if (fsflags & EXT2_IMMUTABLE_FL)
++		new_attr |= FILE_ATTRIBUTE_READONLY;
++	if (fsflags & EXT2_APPEND_FL)
++		new_attr |= FILE_ATTRIBUTE_SYSTEM;
++	if (fsflags & EXT2_NODUMP_FL)
++		new_attr |= FILE_ATTRIBUTE_HIDDEN;
++	if (new_attr == 0)
++		new_attr = FILE_ATTRIBUTE_NORMAL;
++	if (!SetFileAttributesA(name, new_attr))
++		bb_perror_msg("setting %s on %s", "flags", name);
++#else
++	int fd;
+ 
+ 	if (lstat(name, &st) != 0) {
+ 		bb_perror_msg("can't stat '%s'", name);
+@@ -221,6 +269,7 @@ static void change_attributes(const char *name, struct globals *gp)
+  skip_setflags:
+ 		close(fd);
+ 	}
++#endif
+ 
+ 	if (gp->recursive && S_ISDIR(st.st_mode))
+ 		iterate_on_dir(name, chattr_dir_proc, gp);
+diff --git a/e2fsprogs/lsattr.c b/e2fsprogs/lsattr.c
+index f678f72..16fd527 100644
+--- a/e2fsprogs/lsattr.c
++++ b/e2fsprogs/lsattr.c
+@@ -34,6 +34,15 @@
+ 
+ #include "libbb.h"
+ #include "e2fs_lib.h"
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#undef ERROR
++#undef DELETE
++#undef IN
++#undef OUT
++#undef OPTIONAL
++#endif
+ 
+ enum {
+ 	OPT_RECUR      = 1 << 0,
+@@ -47,6 +56,28 @@ enum {
+ static void list_attributes(const char *name)
+ {
+ 	unsigned fsflags;
++#ifdef _WIN32
++	DWORD attr = GetFileAttributesA(name);
++	if (attr == INVALID_FILE_ATTRIBUTES) {
++		bb_perror_msg("reading %s", name);
++		return;
++	}
++	if (option_mask32 & OPT_PROJID)
++		printf("%5u ", 0u);
++	if (option_mask32 & OPT_GENERATION)
++		printf("%-10u ", 0u);
++	fsflags = 0;
++	if (attr & FILE_ATTRIBUTE_READONLY)
++		fsflags |= EXT2_IMMUTABLE_FL;
++	if (attr & FILE_ATTRIBUTE_SYSTEM)
++		fsflags |= EXT2_APPEND_FL;
++	if (attr & FILE_ATTRIBUTE_HIDDEN)
++		fsflags |= EXT2_NODUMP_FL;
++	if (attr & FILE_ATTRIBUTE_COMPRESSED)
++		fsflags |= EXT2_COMPR_FL;
++	if (attr & FILE_ATTRIBUTE_ENCRYPTED)
++		fsflags |= EXT2_ECOMPR_FL;
++#else
+ 	int fd, r;
+ 
+ 	/* There is no way to run needed ioctls on a symlink.
+@@ -80,6 +111,7 @@ static void list_attributes(const char *name)
+ 		goto read_err;
+ 
+ 	close(fd);
++#endif
+ 
+ 	if (option_mask32 & OPT_PF_LONG) {
+ 		printf("%-28s ", name);
+@@ -91,9 +123,11 @@ static void list_attributes(const char *name)
+ 	}
+ 
+ 	return;
++#ifndef _WIN32
+  read_err:
+ 	bb_perror_msg("reading %s", name);
+ 	close(fd);
++#endif
+ }
+ 
+ static int FAST_FUNC lsattr_dir_proc(const char *dir_name,
+diff --git a/libbb/executable.c b/libbb/executable.c
+index e8703a4..52f650c 100644
+--- a/libbb/executable.c
++++ b/libbb/executable.c
+@@ -36,11 +36,23 @@ char* FAST_FUNC find_executable(const char *name, const char **PATHp)
+ 	 * following the rest of the list.
+ 	 */
+ 	char *p = (char*) *PATHp;
++#ifdef _WIN32
++	char sep = ';';
++	if (p && !strchr(p, ';')) {
++		/* Support POSIX-style colon PATH if no semicolons and no drive letter */
++		if (!(isalpha((unsigned char)p[0]) && p[1] == ':'))
++			sep = ':';
++	}
++#endif
+ 
+ 	if (!p)
+ 		return NULL;
+ 	while (1) {
++#ifdef _WIN32
++		const char *end = strchrnul(p, sep);
++#else
+ 		const char *end = strchrnul(p, ':');
++#endif
+ 		int sz = end - p;
+ 
+ 		if (sz != 0) {
+@@ -59,6 +71,21 @@ char* FAST_FUNC find_executable(const char *name, const char **PATHp)
+ 			*PATHp = (*end ? end+1 : NULL);
+ 			return p;
+ 		}
++#ifdef _WIN32
++		{
++			static const char *const exts[] = { ".exe", ".com", ".cmd", ".bat" };
++			size_t ei;
++			for (ei = 0; ei < ARRAY_SIZE(exts); ei++) {
++				char *pe = xasprintf("%s%s", p, exts[ei]);
++				if (file_is_executable(pe)) {
++					free(p);
++					*PATHp = (*end ? end+1 : NULL);
++					return pe;
++				}
++				free(pe);
++			}
++		}
++#endif
+ 		free(p);
+ 		if (*end == '\0')
+ 			return NULL;
+diff --git a/libbb/win32_compat.c b/libbb/win32_compat.c
+index 58b860f..402fa31 100644
+--- a/libbb/win32_compat.c
++++ b/libbb/win32_compat.c
+@@ -86,6 +86,21 @@
+ /* =========================================================================
+  * Early startup: binary I/O mode, UTF-8 console + ANSI VT, Winsock2 init
+  * ========================================================================= */
++static SOCKET win32_stdio_sock[3] = { INVALID_SOCKET, INVALID_SOCKET, INVALID_SOCKET };
++
++static void bb_win32_probe_stdio_socks(void)
++{
++	int i;
++	for (i = 0; i < 3; i++) {
++		HANDLE h = (HANDLE)_get_osfhandle(i);
++		if (h != INVALID_HANDLE_VALUE) {
++			int st = 0, sl = sizeof(st);
++			if (getsockopt((SOCKET)h, SOL_SOCKET, SO_TYPE, (char *)&st, &sl) == 0)
++				win32_stdio_sock[i] = (SOCKET)h;
++		}
++	}
++}
++
+ static void __attribute__((constructor)) bb_win32_init(void)
+ {
+ 	WSADATA wsa;
+@@ -108,6 +123,7 @@ static void __attribute__((constructor)) bb_win32_init(void)
+ 		SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+ 
+ 	WSAStartup(MAKEWORD(2, 2), &wsa);
++	bb_win32_probe_stdio_socks();
+ }
+ 
+ static int winerr_to_errno(DWORD e)
+@@ -855,10 +871,30 @@ pid_t BUG_fork_is_unavailable_on_nommu(void) { errno = ENOSYS; return -1; }
+ pid_t bb_win32_vfork(void) { errno = ENOSYS; return -1; }
+ int daemon(int nochdir, int noclose) { (void)nochdir; (void)noclose; errno = ENOSYS; return -1; }
+ 
++static void (*win32_sigalrm_handler)(int) = SIG_DFL;
++
++void (*bb_win32_signal(int signum, void (*handler)(int)))(int)
++{
++	if (signum == SIGALRM) {
++		void (*prev)(int) = win32_sigalrm_handler;
++		win32_sigalrm_handler = handler;
++		return prev;
++	}
++	if (signum == SIGINT || signum == SIGTERM || signum == SIGABRT ||
++	    signum == SIGFPE || signum == SIGILL || signum == SIGSEGV) {
++		return signal(signum, handler);
++	}
++	return SIG_DFL;
++}
++
+ int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact)
+ {
+ 	void (*prev)(int) = SIG_DFL;
+-	if (signum == SIGINT || signum == SIGTERM || signum == SIGABRT ||
++	if (signum == SIGALRM) {
++		prev = win32_sigalrm_handler;
++		if (act)
++			win32_sigalrm_handler = act->sa_handler;
++	} else if (signum == SIGINT || signum == SIGTERM || signum == SIGABRT ||
+ 	    signum == SIGFPE || signum == SIGILL || signum == SIGSEGV) {
+ 		if (act)
+ 			prev = signal(signum, act->sa_handler);
+@@ -917,7 +953,44 @@ int kill(pid_t pid, int sig)
+ }
+ 
+ int killpg(int pgrp, int sig) { return kill((pid_t)pgrp, sig); }
+-unsigned int alarm(unsigned int seconds) { (void)seconds; return 0; }
++
++static HANDLE win32_alarm_timer;
++static ULONGLONG win32_alarm_deadline_ms;
++
++static void CALLBACK win32_alarm_cb(void *lpParam, BOOLEAN TimerOrWaitFired)
++{
++	void (*h)(int) = win32_sigalrm_handler;
++	(void)lpParam; (void)TimerOrWaitFired;
++	win32_alarm_deadline_ms = 0;
++	if (h == SIG_IGN)
++		return;
++	if (h == SIG_DFL || !h)
++		ExitProcess(128 + SIGALRM);
++	h(SIGALRM);
++}
++
++unsigned int alarm(unsigned int seconds)
++{
++	unsigned int rem = 0;
++	ULONGLONG now = GetTickCount64();
++	if (win32_alarm_timer) {
++		DeleteTimerQueueTimer(NULL, win32_alarm_timer, NULL);
++		win32_alarm_timer = NULL;
++	}
++	if (win32_alarm_deadline_ms > now) {
++		rem = (unsigned int)((win32_alarm_deadline_ms - now + 999ULL) / 1000ULL);
++	}
++	win32_alarm_deadline_ms = 0;
++	if (seconds > 0) {
++		DWORD ms = (seconds > 4294966U) ? 4294966000UL : (DWORD)seconds * 1000UL;
++		if (CreateTimerQueueTimer(&win32_alarm_timer, NULL, win32_alarm_cb, NULL,
++				ms, 0, WT_EXECUTEONLYONCE)) {
++			win32_alarm_deadline_ms = now + (ULONGLONG)ms;
++		}
++	}
++	return rem;
++}
++
+ int pause(void) { Sleep(INFINITE); return -1; }
+ 
+ /* =========================================================================
+@@ -1548,11 +1621,18 @@ int bb_win32_socket(int domain, int type, int protocol)
+ {
+ 	SOCKET s;
+ 	int real_type = type & ~(SOCK_CLOEXEC | SOCK_NONBLOCK);
+-	s = socket(domain, real_type, protocol);
++	/* Non-overlapped socket (flags=0) so inherited handles work with CRT ReadFile/WriteFile */
++	s = WSASocketA(domain, real_type, protocol, NULL, 0, 0);
+ 	if (s == INVALID_SOCKET) {
+ 		errno = bb_win32_wsa_errno();
+ 		return -1;
+ 	}
++#ifdef IPV6_V6ONLY
++	if (domain == AF_INET6) {
++		int off = 0;
++		setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&off, sizeof(off));
++	}
++#endif
+ 	if (type & SOCK_NONBLOCK) {
+ 		u_long nb = 1;
+ 		ioctlsocket(s, FIONBIO, &nb);
+@@ -1576,8 +1656,13 @@ int bb_win32_accept(int s, struct sockaddr *addr, socklen_t *len)
+ 
+ ssize_t bb_win32_read(int fd, void *buf, size_t count)
+ {
+-	if (bb_win32_is_sock(fd)) {
+-		int r = recv((SOCKET)(intptr_t)fd, (char *)buf,
++	SOCKET s = INVALID_SOCKET;
++	if (bb_win32_is_sock(fd))
++		s = (SOCKET)(intptr_t)fd;
++	else if (fd >= 0 && fd < 3 && win32_stdio_sock[fd] != INVALID_SOCKET)
++		s = win32_stdio_sock[fd];
++	if (s != INVALID_SOCKET) {
++		int r = recv(s, (char *)buf,
+ 			(int)(count > 0x7fffffffU ? 0x7fffffffU : count), 0);
+ 		if (r == SOCKET_ERROR) {
+ 			errno = bb_win32_wsa_errno();
+@@ -1590,8 +1675,13 @@ ssize_t bb_win32_read(int fd, void *buf, size_t count)
+ 
+ ssize_t bb_win32_write(int fd, const void *buf, size_t count)
+ {
+-	if (bb_win32_is_sock(fd)) {
+-		int r = send((SOCKET)(intptr_t)fd, (const char *)buf,
++	SOCKET s = INVALID_SOCKET;
++	if (bb_win32_is_sock(fd))
++		s = (SOCKET)(intptr_t)fd;
++	else if (fd >= 0 && fd < 3 && win32_stdio_sock[fd] != INVALID_SOCKET)
++		s = win32_stdio_sock[fd];
++	if (s != INVALID_SOCKET) {
++		int r = send(s, (const char *)buf,
+ 			(int)(count > 0x7fffffffU ? 0x7fffffffU : count), 0);
+ 		if (r == SOCKET_ERROR) {
+ 			errno = bb_win32_wsa_errno();
+@@ -1611,6 +1701,8 @@ int bb_win32_close(int fd)
+ 		}
+ 		return 0;
+ 	}
++	if (fd >= 0 && fd < 3 && win32_stdio_sock[fd] != INVALID_SOCKET)
++		win32_stdio_sock[fd] = INVALID_SOCKET;
+ 	return _close(fd);
+ }
+ 
+@@ -1711,7 +1803,7 @@ int socketpair(int d, int t, int p, int sv[2])
+ 		errno = EOPNOTSUPP;
+ 		return -1;
+ 	}
+-	lst = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
++	lst = WSASocketA(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, 0);
+ 	if (lst == INVALID_SOCKET) goto fail;
+ 	memset(&addr, 0, sizeof(addr));
+ 	addr.sin_family = AF_INET;
+@@ -1720,7 +1812,7 @@ int socketpair(int d, int t, int p, int sv[2])
+ 	if (bind(lst, (struct sockaddr *)&addr, sizeof(addr)) == SOCKET_ERROR) goto fail;
+ 	if (listen(lst, 1) == SOCKET_ERROR) goto fail;
+ 	if (getsockname(lst, (struct sockaddr *)&addr, &alen) == SOCKET_ERROR) goto fail;
+-	c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
++	c = WSASocketA(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, 0);
+ 	if (c == INVALID_SOCKET) goto fail;
+ 	if (connect(c, (struct sockaddr *)&addr, sizeof(addr)) == SOCKET_ERROR) goto fail;
+ 	a = accept(lst, NULL, NULL);
+@@ -1774,16 +1866,25 @@ ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
+ 
+ int poll(struct pollfd *fds, nfds_t nfds, int timeout)
+ {
+-	int r;
++	int all_socks = 1;
++	nfds_t i;
+ 	if (!fds || nfds == 0) {
+ 		if (timeout > 0) Sleep((DWORD)timeout);
+ 		return 0;
+ 	}
+-	/* Try WSAPoll first (works for Winsock sockets) */
+-	r = WSAPoll(fds, (ULONG)nfds, timeout);
+-	if (r >= 0)
+-		return r;
+-	/* Fallback for pipe/file/console fds: check PeekNamedPipe / readiness with deadline */
++	for (i = 0; i < nfds; i++) {
++		if ((int)fds[i].fd >= 0 && !bb_win32_is_sock((int)fds[i].fd)) {
++			all_socks = 0;
++			break;
++		}
++	}
++	/* Fast path: only use WSAPoll directly when every active fd is a tracked Winsock socket */
++	if (all_socks) {
++		int r = WSAPoll(fds, (ULONG)nfds, timeout);
++		if (r >= 0)
++			return r;
++	}
++	/* Fallback for pipe/file/console/inherited-stdio-socket fds */
+ 	{
+ 		ULONGLONG start_ms = GetTickCount64();
+ 		for (;;) {
+@@ -1805,12 +1906,38 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout)
+ 					}
+ 					continue;
+ 				}
++				if ((int)fds[i].fd >= 0 && (int)fds[i].fd < 3
++				 && win32_stdio_sock[(int)fds[i].fd] != INVALID_SOCKET) {
++					WSAPOLLFD spfd;
++					spfd.fd = win32_stdio_sock[(int)fds[i].fd];
++					spfd.events = fds[i].events;
++					spfd.revents = 0;
++					if (WSAPoll(&spfd, 1, 0) > 0) {
++						fds[i].revents = spfd.revents;
++						ready++;
++					}
++					continue;
++				}
+ 				h = (HANDLE)_get_osfhandle((int)fds[i].fd);
+ 				if (h == INVALID_HANDLE_VALUE) {
+ 					fds[i].revents = POLLNVAL;
+ 					ready++;
+ 					continue;
+ 				}
++				{
++					int st = 0, sl = sizeof(st);
++					if (getsockopt((SOCKET)h, SOL_SOCKET, SO_TYPE, (char *)&st, &sl) == 0) {
++						WSAPOLLFD spfd;
++						spfd.fd = (SOCKET)h;
++						spfd.events = fds[i].events;
++						spfd.revents = 0;
++						if (WSAPoll(&spfd, 1, 0) > 0) {
++							fds[i].revents = spfd.revents;
++							ready++;
++						}
++						continue;
++					}
++				}
+ 				if (fds[i].events & POLLOUT) {
+ 					fds[i].revents |= POLLOUT;
+ 					ready++;
+@@ -2290,8 +2417,10 @@ int bb_win32_spawn_argv(const char *prog, char *const argv[], char *const envp[]
+ 		|| strcmp(prog ? prog : "", "/usr/bin/sh") == 0
+ 		|| strcmp(prog ? prog : "", "/bin/bash") == 0
+ 		|| strcmp(prog ? prog : "", "/bin/ash") == 0
+-		|| strcmp(base, "sh") == 0
+-		|| strcmp(base, "busybox") == 0);
++		|| strcasecmp(base, "sh") == 0
++		|| strcasecmp(base, "sh.exe") == 0
++		|| strcasecmp(base, "busybox") == 0
++		|| strcasecmp(base, "busybox.exe") == 0);
+ 
+ 	memset(&si, 0, sizeof(si));
+ 	memset(&pi, 0, sizeof(pi));
+@@ -2597,6 +2726,30 @@ int grantpt(int fd)  { (void)fd; errno = ENOSYS; return -1; }
+ int unlockpt(int fd) { (void)fd; errno = ENOSYS; return -1; }
+ char *ptsname(int fd) { (void)fd; errno = ENOSYS; return NULL; }
+ 
++int ttyname_r(int fd, char *buf, size_t buflen)
++{
++	const char *name;
++	size_t len;
++	if (!_isatty(fd)) {
++		errno = ENOTTY;
++		return ENOTTY;
++	}
++	name = "CON";
++	len = strlen(name) + 1;
++	if (!buf || buflen < len) {
++		errno = ERANGE;
++		return ERANGE;
++	}
++	memcpy(buf, name, len);
++	return 0;
++}
++
++char *ttyname(int fd)
++{
++	static char tbuf[16];
++	return ttyname_r(fd, tbuf, sizeof(tbuf)) == 0 ? tbuf : NULL;
++}
++
+ int ppoll(struct pollfd *fds, unsigned long nfds, const struct timespec *tmo_p, const sigset_t *sigmask)
+ {
+ 	int ms = -1;
+diff --git a/networking/dial.c b/networking/dial.c
+index 40ab8e0..ca08806 100644
+--- a/networking/dial.c
++++ b/networking/dial.c
+@@ -131,6 +131,11 @@ static pid_t dial_spawn_pipe(char **prog_argv, int *in_out, int *out_out)
+ 
+ 	xpiped_pair(to_prog);
+ 	xpiped_pair(from_prog);
++#ifdef _WIN32
++	fflush_all();
++	if (bb_win32_spawn_argv(prog_argv[0], prog_argv, NULL, to_prog.rd, from_prog.wr, -1, 0, &pid) != 0)
++		bb_perror_msg_and_die("can't execute '%s'", prog_argv[0]);
++#else
+ 	pid = xfork();
+ 	if (pid == 0) {
+ 		close(to_prog.wr);
+@@ -139,6 +144,7 @@ static pid_t dial_spawn_pipe(char **prog_argv, int *in_out, int *out_out)
+ 		xmove_fd(from_prog.wr, STDOUT_FILENO);
+ 		BB_EXECVP_or_die(prog_argv);
+ 	}
++#endif
+ 	close(to_prog.rd);
+ 	close(from_prog.wr);
+ 	*in_out = from_prog.rd;    /* read PROG stdout here */
+@@ -245,7 +251,7 @@ int dial_main(int argc UNUSED_PARAM, char **argv)
+ 		int fd, rc, master = -1, pin = -1, pout = -1;
+ 		int status;
+ 
+-		fd = rt_connect(host, port, proxy);
++		fd = rt_connect(host, port, proxy, (timeout_sec > 0) ? timeout_sec * 1000 : 30000);
+ 		if (fd >= 0 && keepalive_sec) {
+ 			/* A half-open link would otherwise hang a session with no output
+ 			 * and no error: probe it so the reconnect path (or a clean exit)
+@@ -278,7 +284,7 @@ int dial_main(int argc UNUSED_PARAM, char **argv)
+ 			topts.cert_file = cert;      /* optional client identity (mTLS) */
+ 			topts.key_file = tls_key;
+ 			topts.ca_file = cacert;      /* required here: verifies the operator */
+-			topts.host = sni;
++			topts.host = sni ? sni : host;
+ 			topts.insecure = 0;          /* always verify the operator's cert */
+ 		}
+ 
+@@ -297,7 +303,11 @@ int dial_main(int argc UNUSED_PARAM, char **argv)
+ 		if (opt & OPT_v)
+ 			bb_error_msg("connected: %s %s", bb_tls_version_str(conn), bb_tls_ciphersuite(conn));
+ 
++#ifdef _WIN32
++		if (1) {
++#else
+ 		if (opt & OPT_T) {
++#endif
+ 			child = dial_spawn_pipe(prog_argv, &pin, &pout);
+ 			rc = rt_bridge(conn, pin, pout, -1, 0, -1);
+ 		} else {
+@@ -326,7 +336,10 @@ int dial_main(int argc UNUSED_PARAM, char **argv)
+ 	}
+ 
+ 	free(host);
+-	if (secret) free(secret);
++	if (secret) {
++		mbedtls_platform_zeroize(secret, strlen(secret));
++		free(secret);
++	}
+ 	return EXIT_SUCCESS;
+ }
+ 
+diff --git a/networking/httpd.c b/networking/httpd.c
+index 884997e..edd5c87 100644
+--- a/networking/httpd.c
++++ b/networking/httpd.c
+@@ -1761,6 +1761,58 @@ static void send_cgi_and_exit(
+ 	xpiped_pair(fromCgi);
+ 	xpiped_pair(toCgi);
+ 
++#ifdef _WIN32
++	{
++		char saved_cwd[PATH_MAX];
++		int have_cwd = (getcwd(saved_cwd, sizeof(saved_cwd)) != NULL);
++		char *argv[4];
++		int is_script = 0;
++		FILE *sf;
++
++		script = last_slash;
++		if (script != url) {
++			*script = '\0';
++			if (chdir_or_warn(url + 1) != 0) {
++				if (have_cwd) (void)chdir(saved_cwd);
++				log_and_exit();
++			}
++		}
++		script++;
++		argv[0] = script;
++		argv[1] = NULL;
++# if ENABLE_FEATURE_HTTPD_CONFIG_WITH_SCRIPT_INTERPR
++		if (script_i != NULL) {
++			argv[0] = script_i->after_colon;
++			argv[1] = script;
++			argv[2] = NULL;
++		} else
++# endif
++		{
++			sf = fopen(script, "rb");
++			if (sf) {
++				char sig[2] = { 0, 0 };
++				if (fread(sig, 1, 2, sf) == 2 && sig[0] == '#' && sig[1] == '!')
++					is_script = 1;
++				fclose(sf);
++			}
++			if (is_script) {
++				argv[0] = (char *)"sh";
++				argv[1] = script;
++				argv[2] = NULL;
++			}
++		}
++		fflush_all();
++		if (bb_win32_spawn_argv(is_script ? "/bin/sh" : argv[0], argv, NULL,
++				toCgi.rd, fromCgi.wr, -1, 0, &G.cgi_pid) != 0)
++			G.cgi_pid = -1;
++		if (have_cwd) (void)chdir(saved_cwd);
++		if (G.cgi_pid < 0) {
++			if (VERBOSE_1)
++				bb_simple_perror_msg("spawn");
++			log_and_exit();
++		}
++	}
++#else
+ 	G.cgi_pid = vfork();
+ 	if (G.cgi_pid < 0) {
+ 		if (VERBOSE_1)
+@@ -1834,6 +1886,7 @@ static void send_cgi_and_exit(
+ 		send_headers(HTTP_NOT_FOUND);
+ 		_exit_FAILURE();
+ 	} /* end child */
++#endif
+ 
+ 	/* Parent process */
+ 
+@@ -2925,6 +2978,45 @@ static void mini_httpd_nommu(int server_socket, int argc, char **argv)
+ 	argv_copy[1] = (char*)"-i";
+ 	memcpy(&argv_copy[2], &argv[1], argc * sizeof(argv[0]));
+ 
++#ifdef _WIN32
++	{
++		char *win_argv[argc + 4];
++		int wi = 0, ai;
++		win_argv[wi++] = (char *)"httpd";
++		win_argv[wi++] = (char *)"-i";
++		for (ai = 1; ai < argc && argv[ai]; ai++) {
++			/* Skip -h DIR (already chdir'd), -p PORT, and -f (inetd child) */
++			if ((strcmp(argv[ai], "-h") == 0 || strcmp(argv[ai], "-p") == 0) && ai + 1 < argc) {
++				ai++;
++				continue;
++			}
++			if ((strncmp(argv[ai], "-h", 2) == 0 || strncmp(argv[ai], "-p", 2) == 0) && argv[ai][2] != '\0')
++				continue;
++			if (strcmp(argv[ai], "-f") == 0)
++				continue;
++			win_argv[wi++] = argv[ai];
++		}
++		win_argv[wi] = NULL;
++		while (1) {
++			int n, cfd;
++			pid_t pid = -1;
++			while (waitpid(-1, NULL, WNOHANG) > 0) {}
++			n = accept(server_socket, NULL, NULL);
++			if (n < 0)
++				continue;
++			setsockopt_keepalive(n);
++			cfd = bb_win32_sock_to_crt(n);
++			if (cfd >= 0) {
++				fflush_all();
++				bb_win32_spawn_argv("httpd", win_argv, NULL, cfd, cfd, -1, 0, &pid);
++				close(cfd);
++			} else {
++				close(n);
++			}
++		}
++	}
++#endif
++
+ 	/*signal(SIGALRM, sigalrm_handler);*/
+ 	/* ^^^ WRONG. mini_httpd_inetd() does this */
+ 
+@@ -2982,7 +3074,15 @@ static void mini_httpd_inetd(void)
+ 	memset(&fromAddr, 0, sizeof(fromAddr));
+ 	fromAddr.len = LSA_SIZEOF_SA;
+ 	/* NB: can fail if user runs it by hand and types in http cmds */
++#ifdef _WIN32
++	{
++		intptr_t h = _get_osfhandle(0);
++		if (h != -1)
++			getpeername((int)h, &fromAddr.u.sa, &fromAddr.len);
++	}
++#else
+ 	getpeername(0, &fromAddr.u.sa, &fromAddr.len);
++#endif
+ 	handle_incoming_and_exit(&fromAddr);
+ }
+ 
+@@ -3098,7 +3198,7 @@ int httpd_main(int argc UNUSED_PARAM, char **argv)
+ 	}
+ #endif
+ 
+-#if !BB_MMU
++#if !BB_MMU && !defined(_WIN32)
+ 	if (!(opt & OPT_FOREGROUND)) {
+ 		bb_daemonize_or_rexec(0, argv); /* don't change current directory */
+ 		re_execed = 0; /* for the following chdir to work */
+diff --git a/networking/nc.c b/networking/nc.c
+index 55541e6..9cbf7b5 100644
+--- a/networking/nc.c
++++ b/networking/nc.c
+@@ -239,6 +239,24 @@ int nc_main(int argc, char **argv)
+ 
+ 	/* -e given? */
+ 	if (execparam) {
++#ifdef _WIN32
++		int sfd = bb_win32_sock_to_crt(cfd);
++		pid_t pid = -1;
++		if (sfd < 0)
++			bb_simple_perror_msg_and_die("socket");
++		fflush_all();
++		if (bb_win32_spawn_argv(execparam[0], execparam, NULL, sfd, sfd, -1,
++				(do_listen <= 1), &pid) < 0) {
++			close(sfd);
++			bb_perror_msg_and_die("can't execute '%s'", execparam[0]);
++		}
++		close(sfd);
++		if (do_listen > 1) {
++			while (waitpid(-1, NULL, WNOHANG) > 0) {}
++			goto accept_again;
++		}
++		return EXIT_SUCCESS;
++#else
+ 		pid_t pid;
+ 		/* With more than one -l, repeatedly act as server */
+ 		if (do_listen > 1 && (pid = xvfork()) != 0) {
+@@ -254,6 +272,7 @@ int nc_main(int argc, char **argv)
+ 		/*xdup2(0, 2); - original nc 1.10 does this, we don't */
+ 		IF_NC_EXEC(BB_EXECVP(execparam[0], execparam);)
+ 		IF_NC_EXEC(bb_perror_msg_and_die("can't execute '%s'", execparam[0]);)
++#endif
+ 	}
+ 
+ 	/* loop copying stdin to cfd, and cfd to stdout */
+diff --git a/networking/nc_bloaty.c b/networking/nc_bloaty.c
+index 5e1377c..918f046 100644
+--- a/networking/nc_bloaty.c
++++ b/networking/nc_bloaty.c
+@@ -110,7 +110,9 @@ enum {
+ 	SLEAZE_PORT = 31337,               /* for UDP-scan RTT trick, change if ya want */
+ 	BIGSIZ = 8192,                     /* big buffers */
+ 
++#ifndef _WIN32
+ 	netfd = 3,
++#endif
+ 	ofd = 4,
+ };
+ 
+@@ -122,7 +124,9 @@ struct globals {
+ 	unsigned o_interval;
+ #endif
+ 
+-	/*int netfd;*/
++#ifdef _WIN32
++	int netfd;
++#endif
+ 	/*int ofd;*/                     /* hexdump output fd */
+ #if ENABLE_LFS
+ #define SENT_N_RECV_M "sent %llu, rcvd %llu\n"
+@@ -153,6 +157,9 @@ struct globals {
+ };
+ 
+ #define G (*ptr_to_globals)
++#ifdef _WIN32
++#define netfd      (G.netfd     )
++#endif
+ #define wrote_out  (G.wrote_out )
+ #define wrote_net  (G.wrote_net )
+ #define ouraddr    (G.ouraddr   )
+@@ -279,11 +286,26 @@ static int doexec(char **proggie)
+ {
+ 	if (G.proggie0saved)
+ 		proggie[0] = G.proggie0saved;
++#ifdef _WIN32
++	{
++		int cfd = bb_win32_sock_to_crt(netfd);
++		int rc;
++		if (cfd < 0)
++			bb_simple_perror_msg_and_die("socket");
++		fflush_all();
++		rc = bb_win32_spawn_argv(proggie[0], proggie, NULL, cfd, cfd, -1, 1, NULL);
++		close(cfd);
++		if (rc < 0)
++			bb_perror_msg_and_die("can't execute '%s'", proggie[0]);
++		exit(rc);
++	}
++#else
+ 	xmove_fd(netfd, 0);
+ 	dup2(0, 1);
+ 	/* dup2(0, 2); - do we *really* want this? NO!
+ 	 * exec'ed prog can do it yourself, if needed */
+ 	BB_EXECVP_or_die(proggie);
++#endif
+ }
+ #endif
+ 
+@@ -427,6 +449,21 @@ create new one, and bind() it. TODO */
+ 
+ #if ENABLE_NC_EXEC
+ 		if (is_persistent && proggie) {
++#ifdef _WIN32
++			int cfd = bb_win32_sock_to_crt(rr);
++			pid_t cpid = -1;
++			while (waitpid(-1, NULL, WNOHANG) > 0) {}
++			if (G.proggie0saved)
++				proggie[0] = G.proggie0saved;
++			if (cfd >= 0) {
++				fflush_all();
++				bb_win32_spawn_argv(proggie[0], proggie, NULL, cfd, cfd, -1, 0, &cpid);
++				close(cfd);
++			} else {
++				close(rr);
++			}
++			goto another;
++#else
+ 			/* -l -k -e PROG */
+ 			signal(SIGCHLD, SIG_IGN); /* no zombies please */
+ 			if (xvfork() != 0) {
+@@ -436,10 +473,16 @@ create new one, and bind() it. TODO */
+ 			}
+ 			/* child */
+ 			signal(SIGCHLD, SIG_DFL);
++#endif
+ 		}
+ #endif
+ 
++#ifdef _WIN32
++		close(netfd);
++		netfd = rr;
++#else
+ 		xmove_fd(rr, netfd); /* dump the old socket, here's our new one */
++#endif
+ 		/* find out what address the connection was *to* on our end, in case we're
+ 		 doing a listen-on-any on a multihomed machine.  This allows one to
+ 		 offer different services via different alias addresses, such as the
+@@ -891,7 +934,11 @@ int nc_main(int argc UNUSED_PARAM, char **argv)
+ 		if (o_lport)
+ 			set_nport(&ouraddr->u.sa, htons(o_lport));
+ 	}
++#ifdef _WIN32
++	netfd = x;
++#else
+ 	xmove_fd(x, netfd);
++#endif
+ 	setsockopt_reuseaddr(netfd);
+ 	if (o_udpmode) {
+ 		if (o_bcmode)
+diff --git a/networking/ssl_client.c b/networking/ssl_client.c
+index 3f87355..1463712 100644
+--- a/networking/ssl_client.c
++++ b/networking/ssl_client.c
+@@ -33,32 +33,30 @@
+ #include "bb_tls.h"
+ 
+ #ifdef _WIN32
+-struct sslc_bridge_arg {
++struct sslc_pump_arg {
+ 	int rfd;
+-	int sfd;
+-	int sp1;
++	int wfd;
++	int shutdown_w;
++	int close_r;
++	int close_w;
+ };
+-static int sslc_bridge_fn(void *p)
++static int sslc_pump_fn(void *p)
+ {
+-	struct sslc_bridge_arg *a = (struct sslc_bridge_arg *)p;
+-	struct pollfd pf[2];
++	struct sslc_pump_arg *a = (struct sslc_pump_arg *)p;
+ 	unsigned char buf[16384];
+ 	for (;;) {
+-		pf[0].fd = a->rfd; pf[0].events = POLLIN; pf[0].revents = 0;
+-		pf[1].fd = a->sp1; pf[1].events = POLLIN; pf[1].revents = 0;
+-		if (poll(pf, 2, 1000) < 0) { if (errno == EINTR) continue; break; }
+-		if (pf[0].revents & (POLLIN | POLLHUP)) {
+-			ssize_t n = read(a->rfd, buf, sizeof(buf));
+-			if (n <= 0 || full_write(a->sp1, buf, (size_t)n) != n) break;
+-		}
+-		if (pf[1].revents & (POLLIN | POLLHUP)) {
+-			ssize_t n = read(a->sp1, buf, sizeof(buf));
+-			if (n <= 0 || full_write(a->sfd, buf, (size_t)n) != n) break;
+-		}
++		ssize_t n = read(a->rfd, buf, sizeof(buf));
++		if (n <= 0)
++			break;
++		if (full_write(a->wfd, buf, (size_t)n) != n)
++			break;
+ 	}
+-	close(a->sp1);
+-	close(a->sfd);
+-	close(a->rfd);
++	if (a->shutdown_w)
++		shutdown(a->wfd, SHUT_WR);
++	if (a->close_r)
++		close(a->rfd);
++	if (a->close_w)
++		close(a->wfd);
+ 	free(a);
+ 	return 0;
+ }
+@@ -158,15 +156,19 @@ int ssl_client_main(int argc UNUSED_PARAM, char **argv)
+ 				bb_simple_perror_msg_and_die("socketpair");
+ #ifdef _WIN32
+ 			{
+-				struct sslc_bridge_arg *ba = xmalloc(sizeof(*ba));
+-				void *thr;
+-				ba->rfd = rfd;
+-				ba->sfd = sfd;
+-				ba->sp1 = sp[1];
+-				thr = bb_win32_thread_start(sslc_bridge_fn, ba);
+-				if (!thr)
++				struct sslc_pump_arg *pa_in = xmalloc(sizeof(*pa_in));
++				struct sslc_pump_arg *pa_out = xmalloc(sizeof(*pa_out));
++				void *t1, *t2;
++				pa_in->rfd = rfd; pa_in->wfd = sp[1];
++				pa_in->shutdown_w = 1; pa_in->close_r = 1; pa_in->close_w = 0;
++				pa_out->rfd = sp[1]; pa_out->wfd = sfd;
++				pa_out->shutdown_w = 0; pa_out->close_r = 0; pa_out->close_w = 1;
++				t1 = bb_win32_thread_start(sslc_pump_fn, pa_in);
++				t2 = bb_win32_thread_start(sslc_pump_fn, pa_out);
++				if (!t1 || !t2)
+ 					bb_simple_perror_msg_and_die("thread");
+-				bb_win32_thread_detach(thr);
++				bb_win32_thread_detach(t1);
++				bb_win32_thread_detach(t2);
+ 				sfd = sp[0];
+ 			}
+ #else
+diff --git a/networking/ssl_server.c b/networking/ssl_server.c
+index 7464c8c..dfd89fe 100644
+--- a/networking/ssl_server.c
++++ b/networking/ssl_server.c
+@@ -28,6 +28,30 @@
+ #include "libbb.h"
+ #include "bb_tls.h"
+ 
++#ifdef _WIN32
++struct ssls_pump_arg {
++	int rfd;
++	int wfd;
++	int shutdown_w;
++};
++static int ssls_pump_fn(void *p)
++{
++	struct ssls_pump_arg *a = (struct ssls_pump_arg *)p;
++	unsigned char buf[16384];
++	for (;;) {
++		ssize_t n = read(a->rfd, buf, sizeof(buf));
++		if (n <= 0)
++			break;
++		if (full_write(a->wfd, buf, (size_t)n) != n)
++			break;
++	}
++	if (a->shutdown_w)
++		shutdown(a->wfd, SHUT_WR);
++	free(a);
++	return 0;
++}
++#endif
++
+ int ssl_server_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int ssl_server_main(int argc UNUSED_PARAM, char **argv)
+ {
+@@ -36,6 +60,10 @@ int ssl_server_main(int argc UNUSED_PARAM, char **argv)
+ 	const char *pem_file = NULL, *cert_file = NULL, *key_file = NULL, *client_ca = NULL;
+ 	unsigned opt;
+ 	int net_fd;
++#ifdef _WIN32
++	void *out_pump_thr = NULL;
++	int bridge_sp1 = -1;
++#endif
+ 
+ 	opt = getopt32(argv, "+" "vf:c:K:C:", &pem_file, &cert_file, &key_file, &client_ca);
+ 	argv += optind;
+@@ -43,8 +71,39 @@ int ssl_server_main(int argc UNUSED_PARAM, char **argv)
+ 		bb_show_usage();
+ 
+ 	/* Stdin/stdout are the accepted TCP socket in inetd/tcpsvd mode */
++#ifdef _WIN32
++	{
++		/* Always bridge STDIN/STDOUT <-> loopback socketpair via two blocking
++		 * pump threads: works uniformly for inherited TCP sockets (tcpsvd/inetd)
++		 * AND separate stdin/stdout pipes (ssl_client -e) without poll/Winsock quirks. */
++		int sp[2];
++		struct ssls_pump_arg *pa_in, *pa_out;
++		void *in_thr;
++		if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0)
++			bb_simple_perror_msg_and_die("socketpair");
++		pa_in = xmalloc(sizeof(*pa_in));
++		pa_in->rfd = STDIN_FILENO;
++		pa_in->wfd = sp[1];
++		pa_in->shutdown_w = 1;
++		in_thr = bb_win32_thread_start(ssls_pump_fn, pa_in);
++		if (!in_thr)
++			bb_simple_perror_msg_and_die("thread");
++		bb_win32_thread_detach(in_thr);
++
++		pa_out = xmalloc(sizeof(*pa_out));
++		pa_out->rfd = sp[1];
++		pa_out->wfd = STDOUT_FILENO;
++		pa_out->shutdown_w = 0;
++		out_pump_thr = bb_win32_thread_start(ssls_pump_fn, pa_out);
++		if (!out_pump_thr)
++			bb_simple_perror_msg_and_die("thread");
++		bridge_sp1 = sp[1];
++		net_fd = sp[0];
++	}
++#else
+ 	net_fd = dup(STDIN_FILENO);
+ 	if (net_fd < 0) bb_simple_perror_msg_and_die("dup");
++#endif
+ 
+ #ifdef BB_VENDOR_MBEDTLS
+ 	{
+@@ -71,6 +130,11 @@ int ssl_server_main(int argc UNUSED_PARAM, char **argv)
+ 
+ 		xpiped_pair(to_prog);
+ 		xpiped_pair(from_prog);
++#ifdef _WIN32
++		fflush_all();
++		if (bb_win32_spawn_argv(argv[0], argv, NULL, to_prog.rd, from_prog.wr, -1, 0, &pid) != 0)
++			bb_perror_msg_and_die("can't execute '%s'", argv[0]);
++#else
+ 		pid = xvfork();
+ 		if (pid == 0) {
+ 			close(net_fd);
+@@ -80,6 +144,7 @@ int ssl_server_main(int argc UNUSED_PARAM, char **argv)
+ 			xmove_fd(from_prog.wr, STDOUT_FILENO);
+ 			BB_EXECVP_or_die(argv);
+ 		}
++#endif
+ 		close(to_prog.rd);
+ 		close(from_prog.wr);
+ 
+@@ -88,6 +153,12 @@ int ssl_server_main(int argc UNUSED_PARAM, char **argv)
+ 		close(from_prog.rd);
+ 		close(to_prog.wr);
+ 		close(net_fd);
++#ifdef _WIN32
++		if (out_pump_thr)
++			bb_win32_thread_join(out_pump_thr, 2000, NULL);
++		if (bridge_sp1 >= 0)
++			close(bridge_sp1);
++#endif
+ 		return EXIT_SUCCESS;
+ 	}
+ #else
+diff --git a/networking/tcpudp.c b/networking/tcpudp.c
+index 708e05c..ad96186 100644
+--- a/networking/tcpudp.c
++++ b/networking/tcpudp.c
+@@ -430,6 +430,26 @@ int tcpudpsvd_main(int argc UNUSED_PARAM, char **argv)
+ 			bb_simple_perror_msg(tcp ? "accept" : "recv");
+ 		goto again2;
+ 	}
++#ifdef _WIN32
++	if (tcp) {
++		int cfd = bb_win32_sock_to_crt(conn);
++		pid_t cpid = -1;
++		while (waitpid(-1, NULL, WNOHANG) > 0) {}
++		if (cfd >= 0) {
++			fflush_all();
++			if (bb_win32_spawn_argv(argv[0], argv, NULL, cfd, cfd, -1, 0, &cpid) == 0) {
++				cnum++;
++				if_verbose_print_connection_status();
++			} else {
++				bb_perror_msg("can't execute '%s'", argv[0]);
++			}
++			close(cfd);
++		} else {
++			close(conn);
++		}
++		goto again2;
++	}
++#endif
+ 	xmove_fd(tcp ? conn : sock, 0);
+ 
+ 	if (max_per_host) {
+diff --git a/util-linux/blkid.c b/util-linux/blkid.c
+index 4a82077..fe5c0e6 100644
+--- a/util-linux/blkid.c
++++ b/util-linux/blkid.c
+@@ -32,9 +32,95 @@
+ #include "libbb.h"
+ #include "volume_id.h"
+ 
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#undef ERROR
++#undef DELETE
++#undef IN
++#undef OUT
++#undef OPTIONAL
++
++static int win32_print_drive(const char *root)
++{
++	char label[MAX_PATH + 1];
++	char fstype[64];
++	char guid[128];
++	DWORD serial = 0;
++
++	label[0] = '\0';
++	fstype[0] = '\0';
++	if (!GetVolumeInformationA(root, label, sizeof(label), &serial, NULL, NULL, fstype, sizeof(fstype)))
++		return 0;
++
++	printf("%s:", root);
++	if (label[0])
++		printf(" LABEL=\"%s\"", label);
++
++	if (GetVolumeNameForVolumeMountPointA(root, guid, sizeof(guid))) {
++		char *lb = strchr(guid, '{');
++		char *rb = lb ? strchr(lb + 1, '}') : NULL;
++		if (lb && rb) {
++			*rb = '\0';
++			printf(" UUID=\"%s\"", lb + 1);
++		} else {
++			printf(" UUID=\"%04X-%04X\"", (unsigned)(serial >> 16), (unsigned)(serial & 0xffff));
++		}
++	} else {
++		printf(" UUID=\"%04X-%04X\"", (unsigned)(serial >> 16), (unsigned)(serial & 0xffff));
++	}
++# if ENABLE_FEATURE_BLKID_TYPE
++	if (fstype[0])
++		printf(" TYPE=\"%s\"", fstype);
++# endif
++	bb_putchar('\n');
++	return 1;
++}
++#endif
++
+ int blkid_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int blkid_main(int argc UNUSED_PARAM, char **argv)
+ {
++#ifdef _WIN32
++	int had_arg = 0;
++	int fallback_probe = 0;
++
++	while (*++argv) {
++		char root[8];
++		const char *a = *argv;
++		had_arg = 1;
++		if (((a[0] >= 'A' && a[0] <= 'Z') || (a[0] >= 'a' && a[0] <= 'z'))
++		 && (a[1] == '\0' || (a[1] == ':' && (a[2] == '\0' || ((a[2] == '\\' || a[2] == '/') && a[3] == '\0'))))) {
++			root[0] = a[0];
++			root[1] = ':';
++			root[2] = '\\';
++			root[3] = '\0';
++			if (win32_print_drive(root))
++				continue;
++		} else if (win32_print_drive(a)) {
++			continue;
++		}
++		add_to_uuid_cache(a);
++		fallback_probe = 1;
++	}
++	if (fallback_probe)
++		display_uuid_cache(0);
++	if (!had_arg) {
++		DWORD mask = GetLogicalDrives();
++		int i;
++		for (i = 0; i < 26; i++) {
++			if (mask & (1u << i)) {
++				char root[4];
++				root[0] = (char)('A' + i);
++				root[1] = ':';
++				root[2] = '\\';
++				root[3] = '\0';
++				win32_print_drive(root);
++			}
++		}
++	}
++	return 0;
++#else
+ 	int scan_devices = 1;
+ 
+ 	while (*++argv) {
+@@ -45,4 +131,5 @@ int blkid_main(int argc UNUSED_PARAM, char **argv)
+ 
+ 	display_uuid_cache(scan_devices);
+ 	return 0;
++#endif
+ }
+diff --git a/win32/include/win32_compat.h b/win32/include/win32_compat.h
+index 50477dc..d2baf9f 100644
+--- a/win32/include/win32_compat.h
++++ b/win32/include/win32_compat.h
+@@ -515,6 +515,11 @@ typedef jmp_buf sigjmp_buf;
+ #define siglongjmp(env, val)     longjmp(env, val)
+ 
+ int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact);
++void (*bb_win32_signal(int signum, void (*handler)(int)))(int);
++#ifndef BB_WIN32_COMPAT_IMPL
++# undef signal
++# define signal(s, h) bb_win32_signal((s), (h))
++#endif
+ int sigprocmask(int how, const sigset_t *set, sigset_t *oldset);
+ int kill(pid_t pid, int sig);
+ int killpg(int pgrp, int sig);
+@@ -536,6 +541,8 @@ pid_t wait4(pid_t pid, int *status, int options, struct rusage *rusage);
+ int grantpt(int fd);
+ int unlockpt(int fd);
+ char *ptsname(int fd);
++int ttyname_r(int fd, char *buf, size_t buflen);
++char *ttyname(int fd);
+ struct pollfd;
+ int ppoll(struct pollfd *fds, unsigned long nfds, const struct timespec *tmo_p, const sigset_t *sigmask);
+ int sigsuspend(const sigset_t *mask);

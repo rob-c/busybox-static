@@ -75,7 +75,8 @@ JST2="$("$BB" job -D "$JROOT" status "$JID" -F json)"
 ck "job stop ended process" "false" "$(printf '%s\n' "$JST2" | "$BB" json -g .running)"
 
 echo "== Tier B: ast, outline C++/Java, lua bb.*, sqlite --import, index =="
-ck "ast langs >= 14" "14" "$("$BB" ast langs | "$BB" wc -l | "$BB" tr -d ' ')"
+# floor, not a fixed count: 0.10.0 ships 53 grammars
+ck "ast langs >= 14" "1" "$("$BB" ast langs | "$BB" wc -l | "$BB" awk '{print ($1 >= 14)}')"
 
 cat > v1.py <<'EOF'
 def keep(x):

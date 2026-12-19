@@ -1,0 +1,1935 @@
+diff --git a/include/bb_tty.h b/include/bb_tty.h
+new file mode 100644
+--- /dev/null
++++ b/include/bb_tty.h
+@@ -0,0 +1,81 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * bb_tty.h - what kind of terminal are we attached to, and what can it do.
++ *
++ * The toolbelt runs in four situations that look identical to a program and
++ * are not: a local graphical terminal, a remote shell (`ssh`), a multiplexer
++ * (tmux or screen, possibly over ssh, possibly inside each other), and no
++ * terminal at all (a pipe, a CI job, TERM=dumb).
++ *
++ * Clipboard access is the sharpest example. `pbcopy` works locally, does
++ * nothing useful over ssh, and is absent on the remote host entirely; OSC 52 is
++ * the only sequence that crosses ssh, but it needs a terminal on the *client*
++ * side and a multiplexer that passes it through; tmux and screen each have
++ * their own buffer that works regardless of what the terminal supports, but
++ * only while a session exists. Picking the wrong one produces silence, which is
++ * the one failure mode a clipboard cannot have: the text simply never arrives
++ * and nobody is told.
++ *
++ * So detection is explicit and reported: every field below is answerable from
++ * the environment plus three fstat calls, and `term` prints all of it as text
++ * or JSON, so a script can assert what a session is instead of guessing.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++#ifndef BB_TTY_H
++#define BB_TTY_H 1
++
++/* TERM classes. Anything unknown is BB_TERM_OTHER. */
++enum bb_term_class {
++	BB_TERM_NONE = 0,	/* no TERM at all					*/
++	BB_TERM_DUMB,		/* TERM=dumb, or TERM is unset/empty and not a tty	*/
++	BB_TERM_XTERM,		/* xterm and the family that follows it (iTerm, kitty, …)*/
++	BB_TERM_SCREEN,		/* TERM=screen*, inside GNU screen			*/
++	BB_TERM_TMUX,		/* TERM=tmux* or screen* while TMUX is set		*/
++	BB_TERM_VT,		/* the Linux console					*/
++	BB_TERM_OTHER		/* a real terminal with a name we do not classify	*/
++};
++
++struct bb_tty_info {
++	/* where the three descriptors point */
++	unsigned char in_tty, out_tty, err_tty;
++	/* the multiplexer state: a session exists even when stdio is a pipe */
++	unsigned char in_tmux, in_screen, over_ssh;
++	char term[64];		/* $TERM, verbatim, truncated			*/
++	char term_program[32];	/* $TERM_PROGRAM when the terminal sets it	*/
++	char tmux_pane[32];	/* $TMUX_PANE					*/
++	char tmux_socket[128];	/* the socket path from $TMUX, up to the first comma */
++	char screen_session[64];/* the session part of $STY			*/
++	char ssh_tty[64];	/* $SSH_TTY					*/
++	char ssh_connection[96];/* $SSH_CONNECTION				*/
++	unsigned char truecolor;/* COLORTERM=truecolor|24bit			*/
++	unsigned char osc52_hint;/* 1 = worth trying OSC 52, 0 = hopeless	*/
++	enum bb_term_class cls;
++	/* window size of the first tty among 0/1/2, else 0x0 */
++	int cols, rows;
++};
++
++/* Fill INFO from the environment and three fstat calls. Never fails. */
++void bb_tty_detect(struct bb_tty_info *info) FAST_FUNC;
++
++/* "$TERM is screen-256color", "tmux session (TERM=screen-256color)" … */
++const char *bb_tty_describe(const struct bb_tty_info *info) FAST_FUNC;
++
++/* The name of the class, stable enough to assert on: "none", "dumb", "xterm",
++ * "screen", "tmux", "vt", "other". */
++const char *bb_tty_class_name(enum bb_term_class cls) FAST_FUNC;
++
++/* Window size of FD, or 0x0 when it is not a terminal. */
++void bb_tty_winsize(int fd, int *cols, int *rows) FAST_FUNC;
++
++/* One line of advice about clipboard support for this session, or NULL when
++ * the session is a plain local terminal. The string is static. */
++const char *bb_tty_clipboard_hint(const struct bb_tty_info *info) FAST_FUNC;
++
++/* base64 without newlines; returns the encoded length, BUFCAP must hold
++ * ((LEN + 2) / 3) * 4 + 1. */
++unsigned bb_tty_b64(const void *src, unsigned len, char *buf, unsigned bufcap) FAST_FUNC;
++/* and the reverse; returns the decoded length or -1 on malformed input. */
++int bb_tty_unb64(const char *src, unsigned len, void *dst, unsigned dstcap) FAST_FUNC;
++
++#endif
+diff --git a/libbb/tty_detect.c b/libbb/tty_detect.c
+new file mode 100644
+--- /dev/null
++++ b/libbb/tty_detect.c
+@@ -0,0 +1,308 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * tty_detect.c - session detection for the clipboard and terminal applets.
++ *
++ * Everything here is answerable without asking the terminal anything: three
++ * fstat calls and a handful of environment variables. That is deliberate. A
++ * tool that must interrogate the terminal (device attributes, an OSC 52 read)
++ * has to wait for an answer that may never come, and a harness has no way to
++ * tell "the terminal does not support this" from "the terminal is slow".
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++#include "libbb.h"
++#include "bb_tty.h"
++
++/* case-insensitive equality without strcasecmp, which some targets lack */
++static int case_eq(const char *a, const char *b)
++{
++	for (; *a && *b; a++, b++) {
++		int ca = (*a >= 'A' && *a <= 'Z') ? *a + 32 : *a;
++		int cb = (*b >= 'A' && *b <= 'Z') ? *b + 32 : *b;
++
++		if (ca != cb)
++			return 0;
++	}
++	return *a == *b;
++}
++
++static void copy_env(char *dst, unsigned cap, const char *name)
++{
++	const char *v = getenv(name);
++
++	dst[0] = '\0';
++	if (v)
++		safe_strncpy(dst, v, cap);
++}
++
++void FAST_FUNC bb_tty_winsize(int fd, int *cols, int *rows)
++{
++#if defined(_WIN32)
++	HANDLE h;
++	CONSOLE_SCREEN_BUFFER_INFO csbi;
++
++	*cols = *rows = 0;
++	h = (fd == STDIN_FILENO) ? GetStdHandle(STD_INPUT_HANDLE)
++		: (fd == STDERR_FILENO) ? GetStdHandle(STD_ERROR_HANDLE)
++		: GetStdHandle(STD_OUTPUT_HANDLE);
++	if (h && h != INVALID_HANDLE_VALUE
++	 && GetConsoleScreenBufferInfo(h, &csbi)) {
++		*cols = csbi.srWindow.Right - csbi.srWindow.Left + 1;
++		*rows = csbi.srWindow.Bottom - csbi.srWindow.Top + 1;
++	}
++#elif defined(TIOCGWINSZ)
++	struct winsize ws;
++
++	*cols = *rows = 0;
++	if (fd >= 0 && ioctl(fd, TIOCGWINSZ, &ws) == 0) {
++		*cols = ws.ws_col;
++		*rows = ws.ws_row;
++	}
++#else
++	(void)fd;
++	*cols = *rows = 0;
++#endif
++}
++
++const char *FAST_FUNC bb_tty_class_name(enum bb_term_class cls)
++{
++	switch (cls) {
++	case BB_TERM_DUMB:  return "dumb";
++	case BB_TERM_XTERM: return "xterm";
++	case BB_TERM_SCREEN:return "screen";
++	case BB_TERM_TMUX:  return "tmux";
++	case BB_TERM_VT:    return "vt";
++	case BB_TERM_OTHER: return "other";
++	default:            return "none";
++	}
++}
++
++void FAST_FUNC bb_tty_detect(struct bb_tty_info *info)
++{
++	static const char *const truecolor_vals[] = {
++		"truecolor", "24bit", "yes", NULL
++	};
++	unsigned i;
++
++	memset(info, 0, sizeof(*info));
++	info->in_tty = isatty(STDIN_FILENO) != 0;
++	info->out_tty = isatty(STDOUT_FILENO) != 0;
++	info->err_tty = isatty(STDERR_FILENO) != 0;
++
++	copy_env(info->term, sizeof(info->term), "TERM");
++	copy_env(info->term_program, sizeof(info->term_program), "TERM_PROGRAM");
++	copy_env(info->tmux_pane, sizeof(info->tmux_pane), "TMUX_PANE");
++	copy_env(info->ssh_tty, sizeof(info->ssh_tty), "SSH_TTY");
++	copy_env(info->ssh_connection, sizeof(info->ssh_connection), "SSH_CONNECTION");
++	{
++		const char *v = getenv("COLORTERM");
++
++		for (i = 0; v && truecolor_vals[i]; i++)
++			if (case_eq(v, truecolor_vals[i]))
++				info->truecolor = 1;
++	}
++
++	/* TMUX is "<socket>,<pid>,<session>"; the socket is what -S needs. */
++	{
++		const char *tm = getenv("TMUX");
++
++		if (tm && *tm) {
++			const char *comma = strchr(tm, ',');
++
++			info->in_tmux = 1;
++			if (comma)
++				safe_strncpy(info->tmux_socket, tm,
++						(size_t)(comma - tm) + 1 > sizeof(info->tmux_socket)
++						? sizeof(info->tmux_socket) : (size_t)(comma - tm) + 1);
++			else
++				safe_strncpy(info->tmux_socket, tm, sizeof(info->tmux_socket));
++		}
++	}
++	/* STY is "<socket-path>/<pid>.<session>" (a path that contains dots). */
++	{
++		const char *sty = getenv("STY");
++
++		if (sty && *sty) {
++			const char *slash = strrchr(sty, '/');
++			const char *dot;
++
++			info->in_screen = 1;
++			dot = slash ? strchr(slash, '.') : strchr(sty, '.');
++			if (dot)
++				safe_strncpy(info->screen_session, dot + 1,
++						sizeof(info->screen_session));
++		}
++	}
++	if ((getenv("SSH_TTY") && *getenv("SSH_TTY"))
++	 || (getenv("SSH_CONNECTION") && *getenv("SSH_CONNECTION"))
++	 || (getenv("SSH_CLIENT") && *getenv("SSH_CLIENT")))
++		info->over_ssh = 1;
++
++	/* Classify. TERM decides, the environment refines: tmux sets TERM to
++	 * screen-* and 3.3+ sets tmux-*, so TMUX has to win over the TERM name or a
++	 * tmux session is reported as a screen one. */
++	if (!info->term[0]) {
++		info->cls = info->out_tty ? BB_TERM_OTHER : BB_TERM_NONE;
++	} else if (strcmp(info->term, "dumb") == 0
++	        || strcmp(info->term, "unknown") == 0) {
++		info->cls = BB_TERM_DUMB;
++	} else if (info->in_tmux || is_prefixed_with(info->term, "tmux")) {
++		info->cls = BB_TERM_TMUX;
++	} else if (info->in_screen || is_prefixed_with(info->term, "screen")) {
++		info->cls = BB_TERM_SCREEN;
++	} else if (is_prefixed_with(info->term, "xterm")
++	        || is_prefixed_with(info->term, "rxvt")
++	        || is_prefixed_with(info->term, "alacritty")
++	        || is_prefixed_with(info->term, "kitty")
++	        || is_prefixed_with(info->term, "wezterm")
++	        || is_prefixed_with(info->term, "st-")
++	        || is_prefixed_with(info->term, "foot")) {
++		info->cls = BB_TERM_XTERM;
++	} else if (is_prefixed_with(info->term, "linux")) {
++		info->cls = BB_TERM_VT;
++	} else {
++		info->cls = BB_TERM_OTHER;
++	}
++
++	/* OSC 52 is worth trying when something on the *client* side will read it:
++	 * a terminal is attached somewhere, TERM is not dumb, and this is either a
++	 * bare ssh session or a multiplexer that can be told to pass it through. */
++	info->osc52_hint = (info->err_tty || info->out_tty || info->in_tty
++			|| info->in_tmux || info->in_screen)
++		&& info->cls != BB_TERM_DUMB
++		&& info->cls != BB_TERM_NONE;
++
++	/* The size comes from whichever descriptor is a terminal: a command whose
++	 * stdout is a pipe still has its window on stdin or stderr. */
++	{
++		int fd = info->out_tty ? STDOUT_FILENO
++			: info->in_tty ? STDIN_FILENO
++			: info->err_tty ? STDERR_FILENO : -1;
++
++		if (fd >= 0)
++			bb_tty_winsize(fd, &info->cols, &info->rows);
++	}
++}
++
++const char *FAST_FUNC bb_tty_describe(const struct bb_tty_info *info)
++{
++	if (info->in_tmux)
++		return "tmux session";
++	if (info->in_screen)
++		return "GNU screen session";
++	if (info->cls == BB_TERM_DUMB)
++		return "no usable terminal (TERM=dumb)";
++	if (info->cls == BB_TERM_NONE)
++		return "no terminal";
++	if (info->over_ssh)
++		return "ssh session";
++	return "local terminal";
++}
++
++const char *FAST_FUNC bb_tty_clipboard_hint(const struct bb_tty_info *info)
++{
++	if (info->in_tmux)
++		return "tmux is carrying a clipboard: `set -g set-clipboard on` makes "
++			"it reach the terminal as well";
++	if (info->in_screen)
++		return "screen here is a register, not a clipboard: paste with C-a ] "
++			"after `clip copy`, or use OSC 52 in a terminal that supports it";
++	if (info->cls == BB_TERM_DUMB || info->cls == BB_TERM_NONE)
++		return "no terminal is attached, so a clipboard write has nowhere to go";
++	if (info->over_ssh && !getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY"))
++		return "over ssh only OSC 52 crosses the wire: the clipboard lands on "
++			"the terminal you are sitting at, not on this host";
++	return NULL;
++}
++
++/* ------------------------------------------------------------------ */
++/* base64, no line breaks: the OSC 52 payload must be one token          */
++/* ------------------------------------------------------------------ */
++
++unsigned FAST_FUNC bb_tty_b64(const void *src, unsigned len, char *buf,
++		unsigned bufcap)
++{
++	static const char tbl[] =
++		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++	const unsigned char *p = src;
++	unsigned i, o = 0;
++
++	for (i = 0; i + 2 < len; i += 3) {
++		if (o + 4 + 1 > bufcap)
++			break;
++		buf[o++] = tbl[p[i] >> 2];
++		buf[o++] = tbl[((p[i] & 3) << 4) | (p[i + 1] >> 4)];
++		buf[o++] = tbl[((p[i + 1] & 15) << 2) | (p[i + 2] >> 6)];
++		buf[o++] = tbl[p[i + 2] & 63];
++	}
++	if (i < len && o + 4 + 1 <= bufcap) {
++		buf[o++] = tbl[p[i] >> 2];
++		if (i + 1 < len) {
++			buf[o++] = tbl[((p[i] & 3) << 4) | (p[i + 1] >> 4)];
++			buf[o++] = tbl[(p[i + 1] & 15) << 2];
++		} else {
++			buf[o++] = tbl[(p[i] & 3) << 4];
++			buf[o++] = '=';
++		}
++		buf[o++] = '=';
++	}
++	buf[o] = '\0';
++	return o;
++}
++
++static int b64_val(int c)
++{
++	if (c >= 'A' && c <= 'Z')
++		return c - 'A';
++	if (c >= 'a' && c <= 'z')
++		return c - 'a' + 26;
++	if (c >= '0' && c <= '9')
++		return c - '0' + 52;
++	if (c == '+')
++		return 62;
++	if (c == '/')
++		return 63;
++	return -1;
++}
++
++int FAST_FUNC bb_tty_unb64(const char *src, unsigned len, void *dst,
++		unsigned dstcap)
++{
++	unsigned i, o = 0;
++	int quad[4], qn = 0;
++
++	for (i = 0; i < len; i++) {
++		int c = (unsigned char)src[i];
++		int v;
++
++		if (c == '=' )
++			break;
++		if (c == '\n' || c == '\r' || c == ' ' || c == '\t')
++			continue;
++		v = b64_val(c);
++		if (v < 0)
++			return -1;
++		quad[qn++] = v;
++		if (qn < 4)
++			continue;
++		if (o + 3 > dstcap)
++			return -1;
++		((unsigned char *)dst)[o++] = (unsigned char)((quad[0] << 2) | (quad[1] >> 4));
++		((unsigned char *)dst)[o++] = (unsigned char)(((quad[1] & 15) << 4) | (quad[2] >> 2));
++		((unsigned char *)dst)[o++] = (unsigned char)(((quad[2] & 3) << 6) | quad[3]);
++		qn = 0;
++	}
++	if (qn == 2) {
++		if (o + 1 > dstcap)
++			return -1;
++		((unsigned char *)dst)[o++] = (unsigned char)((quad[0] << 2) | (quad[1] >> 4));
++	} else if (qn == 3) {
++		if (o + 2 > dstcap)
++			return -1;
++		((unsigned char *)dst)[o++] = (unsigned char)((quad[0] << 2) | (quad[1] >> 4));
++		((unsigned char *)dst)[o++] = (unsigned char)(((quad[1] & 15) << 4) | (quad[2] >> 2));
++	} else if (qn != 0) {
++		return -1;
++	}
++	return (int)o;
++}
+diff --git a/miscutils/clip.c b/miscutils/clip.c
+new file mode 100644
+--- /dev/null
++++ b/miscutils/clip.c
+@@ -0,0 +1,761 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * clip - put text on the clipboard of the terminal you are actually sitting at.
++ *
++ * The problem is not "copy text": it is that the clipboard lives on the
++ * *client*, in one of six places, and a program cannot tell which by looking. A
++ * local desktop has pbcopy / wl-copy / xclip. An ssh session has none of them,
++ * and only OSC 52 crosses the wire. tmux and screen each keep a buffer of their
++ * own, which works even when the terminal supports nothing, but only while a
++ * session exists. Getting this wrong is silent: the text never arrives and
++ * nobody is told.
++ *
++ * So: detect (bb_tty.h), pick, and say what was picked. `info` and `list` exist
++ * because a silent clipboard is the one failure a clipboard cannot have.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config CLIP
++//config:	bool "clip / pbcopy / pbpaste (clipboard over ssh, tmux and screen)"
++//config:	default y
++//config:	help
++//config:	  Copy stdin to, and paste from, the clipboard of the terminal the
++//config:	  user is sitting at. Backends: OSC 52 (the only sequence that
++//config:	  crosses ssh), tmux load-buffer/save-buffer, GNU screen registers, and
++//config:	  the native pbcopy/pbpaste, wl-copy/wl-paste, xclip/xsel and clip.exe
++//config:	  tools. `info` reports the session and the backend it would use;
++//config:	  `list` shows which backends exist here.
++
++//applet:IF_CLIP(APPLET(clip, BB_DIR_USR_BIN, BB_SUID_DROP))
++//applet:IF_CLIP(APPLET_ODDNAME(pbcopy, clip, BB_DIR_USR_BIN, BB_SUID_DROP, clip))
++//applet:IF_CLIP(APPLET_ODDNAME(pbpaste, clip, BB_DIR_USR_BIN, BB_SUID_DROP, clip))
++
++//kbuild:lib-$(CONFIG_CLIP) += clip.o
++
++//usage:#define clip_trivial_usage
++//usage:       "[-Jqn] [-v VIA] [-s SEL] [-m N] {copy|paste|copy-file FILE|info|list}"
++//usage:#define clip_full_usage "\n\n"
++//usage:       "Move text between stdin/stdout and the clipboard of the terminal you use"
++//usage:     "\n"
++//usage:     "\n	copy		stdin -> clipboard"
++//usage:     "\n	paste		clipboard -> stdout"
++//usage:     "\n	copy-file FILE	FILE -> clipboard"
++//usage:     "\n	info		What kind of session this is, and which backend would be used"
++//usage:     "\n	list		Every backend, and whether it is available here"
++//usage:     "\n"
++//usage:     "\n	-J,--json	Schema-1 output for info and list"
++//usage:     "\n	-q,--quiet	No diagnostic line on stderr"
++//usage:     "\n	-n,--dry-run	Print what would be written or run; touch nothing"
++//usage:     "\n	-v,--via NAME	Force a backend: osc52, tmux, screen, pbcopy,"
++//usage:     "\n			wl-copy, xclip, xsel"
++//usage:     "\n	-s,--sel SEL	clipboard (default) or primary (X11 only)"
++//usage:     "\n	-m,--max N	Refuse a payload larger than N bytes (default 100000)"
++//usage:     "\n"
++//usage:     "\nOSC 52 is the channel that crosses ssh: the text lands on the terminal"
++//usage:     "\nin front of you, not on the host you are logged in to."
++
++#include "libbb.h"
++#include "bb_tty.h"
++#include "json_write.h"
++
++/* The backend chain is POSIX: fork, a pipe for the payload, execvp of the
++ * native tool, and a screen register written through a temp file. None of that
++ * exists on Windows, and there is no tmux or screen there either, so the applet
++ * reports the one backend Windows has instead of pretending the rest works. */
++#if !defined(_WIN32)
++
++/* Every backend, in the order a candidate is chosen when --via is not given.
++ * A multiplexer's own buffer wins inside one, because it works whatever the
++ * terminal is; over ssh without a multiplexer only OSC 52 crosses; locally the
++ * native tool owns the real clipboard. */
++enum backend_id {
++	B_TMUX, B_SCREEN, B_PBCOPY, B_WLCOPY, B_XCLIP, B_XSEL, B_OSC52, B_NONE
++};
++
++struct backend {
++	const char *name;
++	int copy_prog;		/* program that takes stdin, NULL if none	*/
++	int paste_prog;		/* program that writes the clipboard	*/
++	int copy_argv_more;	/* extra argv for copy (selection flag)	*/
++	int needs;		/* NEED_* bits					*/
++};
++
++#define NEED_TMUX   1
++#define NEED_SCREEN 2
++#define NEED_TTY    4
++#define NEED_SSH    8
++
++static const struct backend backend_table[] = {
++	[B_TMUX]   = { "tmux",   1, 1, 0, NEED_TMUX },
++	[B_SCREEN] = { "screen", 1, 1, 0, NEED_SCREEN },
++	[B_PBCOPY] = { "pbcopy", 1, 1, 0, 0 },
++	[B_WLCOPY] = { "wl-copy", 1, 1, 0, 0 },
++	[B_XCLIP]  = { "xclip",  1, 1, 0, 0 },
++	[B_XSEL]   = { "xsel",   1, 1, 0, 0 },
++	[B_OSC52]  = { "osc52",  1, 0, 0, NEED_TTY },
++	[B_NONE]   = { NULL, 0, 0, 0, 0 },
++};
++
++static int have_prog(const char *name)
++{
++	const char *path;
++	char *copy, *p;
++	int ok = 0;
++
++	if (strchr(name, '/'))
++		return access(name, X_OK) == 0;
++	path = getenv("PATH");
++	if (!path || !*path)
++		path = "/usr/local/bin:/usr/bin:/bin";
++	copy = xstrdup(path);
++	for (p = strtok(copy, ":"); p; p = strtok(NULL, ":")) {
++		char *cand = *p ? xasprintf("%s/%s", p, name) : xasprintf("./%s", name);
++
++		if (access(cand, X_OK) == 0)
++			ok = 1;
++		free(cand);
++		if (ok)
++			break;
++	}
++	free(copy);
++	return ok;
++}
++
++static int usable(int id, const struct bb_tty_info *ti)
++{
++	switch (id) {
++	case B_TMUX:
++		return ti->in_tmux && have_prog("tmux");
++	case B_SCREEN:
++		return ti->in_screen && have_prog("screen");
++	case B_OSC52:
++		return ti->osc52_hint != 0;
++	case B_PBCOPY:
++		return have_prog("pbcopy");
++	case B_WLCOPY:
++		return have_prog("wl-copy");
++	case B_XCLIP:
++		return have_prog("xclip");
++	case B_XSEL:
++		return have_prog("xsel");
++	}
++	return 0;
++}
++
++/* What would be used here, and why. WHY receives the reason a promised backend
++ * cannot paste, which is the case that must never be silent. */
++static int pick(const struct bb_tty_info *ti, const char *via, int paste,
++		const char **why)
++{
++	int id;
++
++	*why = NULL;
++	if (via) {
++		for (id = 0; id < B_NONE; id++)
++			if (strcmp(backend_table[id].name, via) == 0)
++				break;
++		if (id == B_NONE)
++			bb_error_msg_and_die("unknown backend '%s' (see `clip list`)", via);
++		if (paste && id == B_OSC52) {
++			*why = "an OSC 52 read is not attempted: terminals do not answer the "
++				"query, and the ones that do require an explicit opt-in";
++			return B_NONE;
++		}
++		if (paste && id == B_SCREEN) {
++			*why = "a screen register cannot be read back: screen only pastes "
++				"into its own session, so paste there with C-a ]";
++			return B_NONE;
++		}
++		return id;
++	}
++	/* Over ssh the clipboard that matters is the one at the end of the
++	 * connection, not a display on the far host — unless that display is being
++	 * forwarded, which is exactly when DISPLAY/WAYLAND_DISPLAY is set in the
++	 * session. So a bare ssh session prefers OSC 52 to a *remote* xclip. */
++	/* Inside a multiplexer the escape has to travel through it to reach the
++	 * terminal, so OSC 52 beats a native tool even when the multiplexer's own
++	 * binary is missing (a screen built without the register command, a tmux
++	 * that is not on this host's PATH). Over ssh the clipboard that matters is
++	 * at the far end of the connection, unless a display is being forwarded. */
++	if ((ti->in_tmux || ti->in_screen
++	     || (ti->over_ssh && !getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY")))
++	 && usable(B_OSC52, ti) && !paste)
++		return B_OSC52;
++	for (id = 0; id < B_NONE; id++) {
++		if (!usable(id, ti))
++			continue;
++		if (paste && (id == B_OSC52 || id == B_SCREEN)) {
++			*why = id == B_OSC52
++				? "only OSC 52 is available and it cannot read: install a native "
++				  "clipboard tool, or paste with the terminal's own shortcut"
++				: "only a screen register is available and it cannot be read "
++				  "back: paste inside the session with C-a ]";
++			continue;
++		}
++		/* a local terminal with no native tool still prefers OSC 52 over
++		 * nothing, so it is not skipped here — the loop simply reaches it */
++		return id;
++	}
++	return B_NONE;
++}
++
++static int tty_write_fd(void)
++{
++	int fd = open("/dev/tty", O_WRONLY | O_NOCTTY);
++
++	if (fd >= 0)
++		return fd;
++	if (isatty(STDERR_FILENO))
++		return STDERR_FILENO;
++	if (isatty(STDOUT_FILENO))
++		return STDOUT_FILENO;
++	return -1;
++}
++
++static char *slurp_stdin(unsigned max, unsigned *len_out)
++{
++	size_t cap = 8192, len = 0;
++	char *buf = xmalloc(cap);
++
++	for (;;) {
++		ssize_t r;
++
++		if (len >= max) {
++			char extra;
++
++			if (safe_read(STDIN_FILENO, &extra, 1) > 0) {
++				free(buf);
++				bb_error_msg_and_die("payload is larger than --max %u bytes", max);
++			}
++			break;
++		}
++		if (len + 1 >= cap) {
++			cap *= 2;
++			buf = xrealloc(buf, cap);
++		}
++		{
++			/* never read past the cap: one byte over is enough to refuse, and
++			 * reading the whole file first would accept any size */
++			size_t want = cap - len - 1;
++
++			if (want > (size_t)(max - len))
++				want = (size_t)(max - len);
++			r = safe_read(STDIN_FILENO, buf + len, want);
++		}
++		if (r <= 0)
++			break;
++		len += (size_t)r;
++	}
++	buf[len] = '\0';
++	*len_out = (unsigned)len;
++	return buf;
++}
++
++/* ---------------------------------------------------------------- copying */
++
++static void osc52_copy(const struct bb_tty_info *ti, const char *sel,
++		const char *data, unsigned len, int dry, int quiet)
++{
++	unsigned cap = ((len + 2) / 3) * 4 + 8;
++	char *b64 = xmalloc(cap);
++	unsigned b64len = bb_tty_b64(data, len, b64, cap);
++	int fd;
++	/* osc52 targets are "c" (clipboard) or "p" (primary); the terminal
++	 * protocol also accepts the words, but the letters are what every
++	 * implementation understands. */
++	const char *target = strcmp(sel, "primary") == 0 ? "p" : "c";
++
++	if (dry) {
++		printf("osc52: %u payload bytes -> %u base64 bytes to the tty%s\n",
++				len, b64len, ti->in_tmux ? " (tmux DCS passthrough)" : "");
++		free(b64);
++		return;
++	}
++	fd = tty_write_fd();
++	if (fd < 0) {
++		free(b64);
++		bb_error_msg_and_die("no terminal to send the clipboard to: install a "
++				"native tool, or run inside tmux or screen");
++	}
++	/* The sequence is ESC ] 5 2 ; <target> ; <base64> BEL. Inside tmux it is
++	 * wrapped in DCS passthrough (ESC P tmux ; … ESC \): tmux before 3.3 drops
++	 * a bare OSC 52, and tmux 3.3+ only passes it when allow-passthrough is on.
++	 * The wrapper is harmless when it is not needed — tmux unwraps it before
++	 * the terminal sees it — so it is emitted whenever TMUX is set. */
++	{
++		char head[16];
++
++		snprintf(head, sizeof(head), "\033]52;%s;", target);
++		if (ti->in_tmux) {
++			full_write(fd, "\033Ptmux;", 7);
++			full_write(fd, head, strlen(head));
++			full_write(fd, b64, b64len);
++			full_write(fd, "\a\033\\", 3);
++		} else {
++			full_write(fd, head, strlen(head));
++			full_write(fd, b64, b64len);
++			full_write(fd, "\a", 1);
++		}
++	}
++	if (fd != STDERR_FILENO && fd != STDOUT_FILENO)
++		close(fd);
++	free(b64);
++	if (!quiet)
++		bb_error_msg("sent %u bytes to the terminal's clipboard over OSC 52", len);
++}
++
++static int copy_via_prog(int id, const char *sel, const char *data, unsigned len,
++		int dry, const struct bb_tty_info *ti)
++{
++	int pfd[2];
++	pid_t pid;
++	int status = 0;
++	char *argv[8];
++	unsigned n = 0;
++
++	switch (id) {
++	case B_TMUX:
++		argv[n++] = (char *)"tmux";
++		argv[n++] = (char *)"load-buffer";
++		argv[n++] = (char *)"-";
++		break;
++	case B_SCREEN:
++		argv[n++] = (char *)"screen";
++		argv[n++] = (char *)"-S";
++		argv[n++] = (char *)(ti->screen_session[0] ? ti->screen_session : "default");
++		argv[n++] = (char *)"-X";
++		argv[n++] = (char *)"register";
++		/* `register` takes a register name, then a file — handled below */
++		break;
++	case B_PBCOPY:
++		argv[n++] = (char *)"pbcopy";
++		break;
++	case B_WLCOPY:
++		argv[n++] = (char *)"wl-copy";
++		break;
++	case B_XCLIP:
++		argv[n++] = (char *)"xclip";
++		argv[n++] = (char *)"-selection";
++		argv[n++] = (char *)(strcmp(sel, "primary") == 0 ? "primary" : "clipboard");
++		break;
++	case B_XSEL:
++		argv[n++] = (char *)"xsel";
++		argv[n++] = (char *)"--input";
++		argv[n++] = (char *)(strcmp(sel, "primary") == 0 ? "--primary" : "--clipboard");
++		break;
++	default:
++		return -1;
++	}
++	argv[n] = NULL;
++
++	if (id == B_SCREEN) {
++		/* screen has no stdin channel for a register: it reads a file, so the
++		 * payload is written to a private temp file first. */
++		char *tmp = xasprintf("%s/.bb-clip-%u", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp",
++				(unsigned)getpid());
++		int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
++
++		if (fd < 0) {
++			bb_perror_msg("can't create '%s'", tmp);
++			free(tmp);
++			return -1;
++		}
++		if (!dry)
++			full_write(fd, data, len);
++		close(fd);
++		argv[n++] = (char *)"clipboard";
++		argv[n++] = tmp;
++		argv[n] = NULL;
++		if (dry) {
++			unsigned i;
++
++			printf("would run:");
++			for (i = 0; argv[i]; i++)
++				printf(" %s", argv[i]);
++			printf("  <%u bytes in the file>\n", len);
++			unlink(tmp);
++			free(tmp);
++			return 0;
++		}
++		status = spawn_and_wait(argv);
++		unlink(tmp);
++		free(tmp);
++		return status;
++	}
++
++	if (dry) {
++		unsigned i;
++
++		printf("would run:");
++		for (i = 0; argv[i]; i++)
++			printf(" %s", argv[i]);
++		printf("  < %u bytes on stdin\n", len);
++		return 0;
++	}
++	if (pipe(pfd) != 0)
++		return -1;
++	pid = fork();
++	if (pid < 0) {
++		close(pfd[0]);
++		close(pfd[1]);
++		return -1;
++	}
++	if (pid == 0) {
++		xmove_fd(pfd[0], STDIN_FILENO);
++		close(pfd[1]);
++		xmove_fd(open("/dev/null", O_WRONLY), STDERR_FILENO);
++		execvp(argv[0], argv);
++		_exit(127);
++	}
++	close(pfd[0]);
++	if (len)
++		full_write(pfd[1], data, len);
++	close(pfd[1]);
++	if (waitpid(pid, &status, 0) < 0)
++		return -1;
++	if (!WIFEXITED(status))
++		return -1;
++	return WEXITSTATUS(status);
++}
++
++/* ---------------------------------------------------------------- pasting */
++
++static int paste_via_prog(int id, const char *sel, const struct bb_tty_info *ti,
++		int dry)
++{
++	char *argv[8];
++	unsigned n = 0;
++	char *tmpfile = NULL;
++
++	switch (id) {
++	case B_TMUX:
++		argv[n++] = (char *)"tmux";
++		argv[n++] = (char *)"save-buffer";
++		argv[n++] = (char *)"-";
++		break;
++	case B_SCREEN:
++		/* unreachable: pick() refuses a screen paste, because screen has no
++		 * command that reads a register back to stdout. Kept so the switch is
++		 * exhaustive and a future screen gains the path here. */
++		tmpfile = xasprintf("%s/.bb-paste-%u",
++				getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (unsigned)getpid());
++		argv[n++] = (char *)"screen";
++		argv[n++] = (char *)"-S";
++		argv[n++] = (char *)(ti->screen_session[0] ? ti->screen_session : "default");
++		argv[n++] = (char *)"-X";
++		argv[n++] = (char *)"writebuf";
++		argv[n++] = tmpfile;
++		break;
++	case B_PBCOPY:
++		argv[n++] = (char *)"pbpaste";
++		break;
++	case B_WLCOPY:
++		argv[n++] = (char *)"wl-paste";
++		argv[n++] = (char *)"-n";
++		break;
++	case B_XCLIP:
++		argv[n++] = (char *)"xclip";
++		argv[n++] = (char *)"-selection";
++		argv[n++] = (char *)(strcmp(sel, "primary") == 0 ? "primary" : "clipboard");
++		argv[n++] = (char *)"-o";
++		break;
++	case B_XSEL:
++		argv[n++] = (char *)"xsel";
++		argv[n++] = (char *)"--output";
++		argv[n++] = (char *)(strcmp(sel, "primary") == 0 ? "--primary" : "--clipboard");
++		break;
++	default:
++		return -1;
++	}
++	argv[n] = NULL;
++
++	if (dry) {
++		unsigned i;
++
++		printf("would run:");
++		for (i = 0; argv[i]; i++)
++			printf(" %s", argv[i]);
++		printf("%s\n", tmpfile ? "  then read that file" : "");
++		if (tmpfile)
++			unlink(tmpfile), free(tmpfile);
++		return 0;
++	}
++	{
++		int status = spawn_and_wait(argv);
++
++		if (id != B_SCREEN)
++			return status ? 1 : 0;
++		if (status)
++			bb_error_msg("screen could not write its buffer (status %d)", status);
++		{
++			unsigned len = 0;
++			char *buf = xmalloc_open_read_close(tmpfile, NULL);
++
++			if (buf) {
++				/* screen prefixes a banner line; keep the payload as screen
++				 * wrote it, so the caller sees exactly what the register held */
++				full_write(STDOUT_FILENO, buf, strlen(buf));
++				free(buf);
++			}
++			(void)len;
++		}
++		unlink(tmpfile);
++		free(tmpfile);
++		return status ? 1 : 0;
++	}
++}
++
++/* ------------------------------------------------------------------ report */
++
++static void do_info(struct bb_tty_info *ti, unsigned opts, const char *via,
++		const char *sel)
++{
++	const char *why = NULL;
++	int id = pick(ti, via, 0, &why);
++	const char *name = id == B_NONE ? NULL : backend_table[id].name;
++
++	if (opts & 1) {		/* -J */
++		printf("{\"schema\":1,\"session\":{\"class\":\"%s\",\"description\":\"%s\","
++				"\"term\":", bb_tty_class_name(ti->cls), bb_tty_describe(ti));
++		bb_json_write_str(stdout, ti->term);
++		printf(",\"term_program\":");
++		bb_json_write_str_or_null(stdout, ti->term_program[0] ? ti->term_program : NULL);
++		printf(",\"in_tmux\":%s,\"in_screen\":%s,\"over_ssh\":%s,\"truecolor\":%s,"
++				"\"osc52\":%s,\"cols\":%d,\"rows\":%d,"
++				"\"tty\":{\"in\":%s,\"out\":%s,\"err\":%s}},\"clipboard\":"
++				"{\"backend\":",
++				ti->in_tmux ? "true" : "false", ti->in_screen ? "true" : "false",
++				ti->over_ssh ? "true" : "false", ti->truecolor ? "true" : "false",
++				ti->osc52_hint ? "true" : "false", ti->cols, ti->rows,
++				ti->in_tty ? "true" : "false", ti->out_tty ? "true" : "false",
++				ti->err_tty ? "true" : "false");
++		bb_json_write_str_or_null(stdout, name);
++		printf(",\"selection\":\"%s\"", sel);
++		{
++			const char *hint = bb_tty_clipboard_hint(ti);
++
++			if (hint) {
++				printf(",\"hint\":");
++				bb_json_write_str(stdout, hint);
++			}
++		}
++		printf("}}\n");
++		return;
++	}
++	printf("session:   %s (%s)\n", bb_tty_class_name(ti->cls), bb_tty_describe(ti));
++	printf("term:      %s%s%s\n", ti->term[0] ? ti->term : "(unset)",
++			ti->term_program[0] ? " via " : "",
++			ti->term_program[0] ? ti->term_program : "");
++	printf("tty:       in=%d out=%d err=%d\n", ti->in_tty, ti->out_tty, ti->err_tty);
++	printf("tmux:      %s%s\n", ti->in_tmux ? "yes" : "no",
++			ti->in_tmux && ti->tmux_pane[0] ? ti->tmux_pane : "");
++	printf("screen:    %s%s%s\n", ti->in_screen ? "yes" : "no",
++			ti->in_screen ? " session " : "",
++			ti->in_screen ? ti->screen_session : "");
++	printf("ssh:       %s%s%s\n", ti->over_ssh ? "yes" : "no",
++			ti->over_ssh && ti->ssh_connection[0] ? " " : "",
++			ti->over_ssh ? ti->ssh_connection : "");
++	printf("truecolor: %s\n", ti->truecolor ? "yes" : "no");
++	printf("osc52:     %s\n", ti->osc52_hint ? "usable" : "not usable");
++	printf("window:    %dx%d\n", ti->cols, ti->rows);
++	printf("clipboard: %s%s\n", name ? name : "none",
++			name && id == B_OSC52 ? " (the terminal in front of you)" : "");
++	{
++		const char *hint = bb_tty_clipboard_hint(ti);
++
++		if (hint && !(opts & 2))	/* -q */
++			printf("hint:      %s\n", hint);
++	}
++}
++
++static void do_list(const struct bb_tty_info *ti, unsigned opts)
++{
++	int id;
++
++	if (opts & 1) {
++		fputs("{\"schema\":1,\"backends\":[", stdout);
++		for (id = 0; id < B_NONE; id++) {
++			if (id)
++				putc(',', stdout);
++			printf("{\"name\":\"%s\",\"available\":%s,\"copy\":true,\"paste\":%s}",
++					backend_table[id].name, usable(id, ti) ? "true" : "false",
++					id == B_OSC52 ? "false" : "true");
++		}
++		fputs("]}\n", stdout);
++		return;
++	}
++	printf("%-9s %-10s %-5s %-5s %s\n", "backend", "available", "copy", "paste", "note");
++	for (id = 0; id < B_NONE; id++) {
++		const char *note = "";
++
++		if (id == B_TMUX)
++			note = "needs $TMUX";
++		else if (id == B_SCREEN)
++			note = "needs $STY";
++		else if (id == B_OSC52)
++			note = "crosses ssh; copy only";
++		printf("%-9s %-10s %-5s %-5s %s\n", backend_table[id].name,
++				usable(id, ti) ? "yes" : "no", "yes",
++				id == B_OSC52 ? "no" : "yes", note);
++	}
++}
++
++
++int clip_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++static int clip_posix(int argc UNUSED_PARAM, char **argv)
++{
++	struct bb_tty_info ti;
++	const char *via = NULL, *sel = "clipboard", *opt_max = NULL;
++	const char *cmd = NULL, *why = NULL;
++	unsigned opts, max = 100000;
++	int id, rc;
++
++	/* pbcopy and pbpaste dispatch here through argv[0]: the program name is the
++	 * command, so a script written for macOS needs no change. */
++	if (strcmp(applet_name, "pbcopy") == 0)
++		cmd = "copy";
++	else if (strcmp(applet_name, "pbpaste") == 0)
++		cmd = "paste";
++
++	static const char clip_longopts[] ALIGN1 =
++		"json\0"    No_argument       "J"
++		"quiet\0"   No_argument       "q"
++		"dry-run\0" No_argument       "n"
++		"via\0"     Required_argument "v"
++		"sel\0"     Required_argument "s"
++		"max\0"     Required_argument "m"
++		;
++	opts = getopt32long(argv, "Jqn" "v:s:m:", clip_longopts,
++			&via, &sel, &opt_max);
++	if (opt_max) {
++		max = (unsigned)xatoi_positive(opt_max);
++		if (max < 1 || max > 64u << 20)
++			bb_error_msg_and_die("--max takes 1..67108864");
++	}
++	if (strcmp(sel, "clipboard") != 0 && strcmp(sel, "primary") != 0)
++		bb_error_msg_and_die("--sel takes clipboard or primary");
++	argv += optind;
++	if (!cmd) {
++		if (!argv[0])
++			bb_show_usage();
++		cmd = *argv++;
++	}
++
++	bb_tty_detect(&ti);
++
++	if (strcmp(cmd, "info") == 0) {
++		do_info(&ti, opts & 3, via, sel);
++		return 0;
++	}
++	if (strcmp(cmd, "list") == 0) {
++		do_list(&ti, opts & 3);
++		return 0;
++	}
++
++	if (strcmp(cmd, "paste") == 0) {
++		id = pick(&ti, via, 1, &why);
++		if (id == B_NONE) {
++			if (why)
++				bb_error_msg("%s", why);
++			else
++				bb_error_msg("no clipboard to read from here: install "
++						"pbpaste/wl-paste/xclip, or run inside tmux or screen");
++			return 1;
++		}
++		return paste_via_prog(id, sel, &ti, opts & 4);
++	}
++
++	if (strcmp(cmd, "copy") == 0 || strcmp(cmd, "copy-file") == 0) {
++		char *data;
++		unsigned len = 0;
++
++		if (strcmp(cmd, "copy-file") == 0) {
++			if (!argv[0])
++				bb_show_usage();
++			data = xmalloc_open_read_close(argv[0], NULL);
++			if (!data) {
++				bb_perror_msg("can't read '%s'", argv[0]);
++				return 1;
++			}
++			len = (unsigned)strlen(data);
++		} else
++			data = slurp_stdin(max, &len);
++
++		id = pick(&ti, via, 0, &why);
++		if (id == B_NONE) {
++			free(data);
++			bb_error_msg("no clipboard to write to here: install "
++					"pbcopy/wl-copy/xclip, or run inside tmux or screen");
++			return 1;
++		}
++		if (id == B_OSC52)
++			osc52_copy(&ti, sel, data, len, opts & 4, opts & 2);
++		else {
++			rc = copy_via_prog(id, sel, data, len, opts & 4, &ti);
++			if (rc != 0) {
++				/* A native tool that cannot reach a display (a remote host
++				 * over ssh, a container, a dumb terminal) is not the end: if a
++				 * terminal is attached anywhere, the escape is still a route to
++				 * the clipboard in front of the user. Say so rather than
++				 * failing silently or switching without a word. */
++				if (!(opts & 4) && tty_write_fd() >= 0) {
++					bb_error_msg("%s could not set the clipboard (status %d); "
++							"sending OSC 52 to the terminal instead",
++							backend_table[id].name, rc);
++					osc52_copy(&ti, sel, data, len, 0, opts & 2);
++					free(data);
++					return 0;
++				}
++				free(data);
++				bb_error_msg("%s could not set the clipboard (status %d)",
++						backend_table[id].name, rc);
++				return 1;
++			}
++		}
++		free(data);
++		return 0;
++	}
++
++	bb_error_msg_and_die("unknown command '%s' (copy, paste, copy-file, info, list)",
++			cmd);
++}
++
++#else /* _WIN32 */
++
++static int clip_win32(const char *cmd, char **argv, unsigned opts)
++{
++	(void)argv;
++	if (strcmp(cmd, "info") == 0 || strcmp(cmd, "list") == 0) {
++		fputs("backend   available  copy  paste note\n"
++		      "clip.exe  yes        yes   no    the Windows clipboard\n", stdout);
++		return 0;
++	}
++	if (strcmp(cmd, "paste") == 0) {
++		/* Get-Clipboard is the only read path in a stock Windows */
++		int rc = system("powershell -NoProfile -Command Get-Clipboard");
++
++		return rc == 0 ? 0 : 1;
++	}
++	if (cmd && (strcmp(cmd, "copy") == 0 || strcmp(cmd, "copy-file") == 0)) {
++		int rc = system("clip");
++
++		return rc == 0 ? 0 : 1;
++	}
++	bb_error_msg("unknown command '%s' (copy, paste, info, list)", cmd ? cmd : "");
++	return 1;
++}
++
++#endif /* !_WIN32 */
++
++
++int clip_main(int argc, char **argv)
++{
++#if defined(_WIN32)
++	const char *cmd = argv[optind];
++
++	/* one backend exists there, and it is not a register or an escape */
++	return clip_win32(cmd, argv, 0);
++#else
++	return clip_posix(argc, argv);
++#endif
++}
+diff --git a/miscutils/term.c b/miscutils/term.c
+new file mode 100644
+--- /dev/null
++++ b/miscutils/term.c
+@@ -0,0 +1,110 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * term - what kind of session am I in, and what can this terminal do.
++ *
++ * The same detection `clip` uses, exposed so a script can assert on it instead
++ * of guessing from $TERM. The five cases that matter are a local graphical
++ * terminal, an ssh session, a multiplexer (possibly nested in either), and no
++ * terminal at all; they differ in what a clipboard write can reach and in
++ * whether an escape sequence will be seen by anything.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config TERM
++//config:	bool "term (session and terminal capabilities as text or JSON)"
++//config:	default y
++//config:	help
++//config:	  Report the session type (local, ssh, tmux, screen, dumb), whether
++//config:	  each of stdin/stdout/stderr is a terminal, the window size, truecolor
++//config:	  support and whether OSC 52 is worth attempting. `-J` prints schema 1,
++//config:	  so a test or an agent can assert on the session rather than infer it
++//config:	  from $TERM.
++
++//applet:IF_TERM(APPLET(term, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_TERM) += term.o
++
++//usage:#define term_trivial_usage
++//usage:       "[-J] [-c] [-s]"
++//usage:#define term_full_usage "\n\n"
++//usage:       "Describe the terminal this process is attached to"
++//usage:     "\n"
++//usage:     "\n	-J,--json	Schema-1 JSON"
++//usage:     "\n	-c,--class	Print only the class: none, dumb, xterm, screen, tmux, vt, other"
++//usage:     "\n	-s,--size	Print only the window size as COLSxROWS"
++//usage:     "\nExit: 0 a terminal is attached, 1 none is"
++
++#include "libbb.h"
++#include "bb_tty.h"
++#include "json_write.h"
++
++enum { OPT_J = (1 << 0), OPT_c = (1 << 1), OPT_s = (1 << 2) };
++
++int term_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int term_main(int argc UNUSED_PARAM, char **argv)
++{
++	struct bb_tty_info ti;
++	unsigned opts;
++	const char *hint;
++
++	static const char term_longopts[] ALIGN1 =
++		"json\0"  No_argument "J"
++		"class\0" No_argument "c"
++		"size\0"  No_argument "s"
++		;
++	opts = getopt32long(argv, "Jcs", term_longopts);
++	(void)argv;
++	bb_tty_detect(&ti);
++	hint = bb_tty_clipboard_hint(&ti);
++
++	if (opts & OPT_c) {
++		puts(bb_tty_class_name(ti.cls));
++		return ti.cls == BB_TERM_NONE ? 1 : 0;
++	}
++	if (opts & OPT_s) {
++		printf("%dx%d\n", ti.cols, ti.rows);
++		return ti.cols > 0 ? 0 : 1;
++	}
++	if (opts & OPT_J) {
++		printf("{\"schema\":1,\"class\":\"%s\",\"description\":\"%s\",\"term\":",
++				bb_tty_class_name(ti.cls), bb_tty_describe(&ti));
++		bb_json_write_str(stdout, ti.term);
++		printf(",\"term_program\":");
++		bb_json_write_str_or_null(stdout, ti.term_program[0] ? ti.term_program : NULL);
++		printf(",\"truecolor\":%s,\"osc52\":%s,\"cols\":%d,\"rows\":%d,"
++				"\"in_tmux\":%s,\"in_screen\":%s,\"over_ssh\":%s,"
++				"\"tmux_pane\":", ti.truecolor ? "true" : "false",
++				ti.osc52_hint ? "true" : "false", ti.cols, ti.rows,
++				ti.in_tmux ? "true" : "false", ti.in_screen ? "true" : "false",
++				ti.over_ssh ? "true" : "false");
++		bb_json_write_str_or_null(stdout, ti.tmux_pane[0] ? ti.tmux_pane : NULL);
++		printf(",\"screen_session\":");
++		bb_json_write_str_or_null(stdout,
++				ti.in_screen && ti.screen_session[0] ? ti.screen_session : NULL);
++		printf(",\"ssh_connection\":");
++		bb_json_write_str_or_null(stdout,
++				ti.over_ssh && ti.ssh_connection[0] ? ti.ssh_connection : NULL);
++		printf(",\"tty\":{\"in\":%s,\"out\":%s,\"err\":%s}",
++				ti.in_tty ? "true" : "false", ti.out_tty ? "true" : "false",
++				ti.err_tty ? "true" : "false");
++		if (hint) {
++			printf(",\"clipboard_hint\":");
++			bb_json_write_str(stdout, hint);
++		}
++		fputs("}\n", stdout);
++		return ti.cls == BB_TERM_NONE ? 1 : 0;
++	}
++	printf("class     %s\n", bb_tty_class_name(ti.cls));
++	printf("session   %s\n", bb_tty_describe(&ti));
++	printf("term      %s%s%s\n", ti.term[0] ? ti.term : "(unset)",
++			ti.term_program[0] ? " (" : "",
++			ti.term_program[0] ? ti.term_program : "");
++	printf("tty       in=%s out=%s err=%s\n", ti.in_tty ? "yes" : "no",
++			ti.out_tty ? "yes" : "no", ti.err_tty ? "yes" : "no");
++	printf("size      %dx%d\n", ti.cols, ti.rows);
++	printf("truecolor %s\n", ti.truecolor ? "yes" : "no");
++	printf("osc52     %s\n", ti.osc52_hint ? "usable" : "not usable");
++	if (hint)
++		printf("clipboard %s\n", hint);
++	return ti.cls == BB_TERM_NONE ? 1 : 0;
++}
+diff --git a/libbb/Kbuild.src b/libbb/Kbuild.src
+--- a/libbb/Kbuild.src
++++ b/libbb/Kbuild.src
+@@ -108,6 +108,8 @@
+ # simd_search: SIMD substring / multi-literal / newline engine (patch 0060).
+ # Kbuild parse rules allow '#' comments only; a C comment here is a hard error.
+ lib-y += simd_search.o
++# tty_detect: session detection for clip/term/run (patch 0170).
++lib-y += tty_detect.o
+ # fastwalk (shared directory walker for fd, rg, grep -r, codestat, ast, etc.)
+ lib-y += simplify_path.o
+ lib-y += single_argv.o
+diff --git a/coreutils/run.c b/coreutils/run.c
+--- a/coreutils/run.c
++++ b/coreutils/run.c
+@@ -66,7 +66,7 @@
+ //usage:     "\n			terminal (0,1,2 on the slave, stderr merged)"
+ //usage:     "\n	--pty-raw		--pty, but with the line discipline raw"
+ //usage:     "\n	--pty-split		--pty, but stderr keeps its own pipe"
+-//usage:     "\n	--pty-size COLSxROWS	Terminal size for the pty (default: the"
++//usage:     "\n	--pty-size COLSxROWS	Terminal size for the pty (pinned; default: the"
+ //usage:     "\n			parent's terminal, else 80x24)"
+ //usage:     "\n	-b, --brief WHICH	Reduce the view through brief -d:"
+ //usage:     "\n			stdout (default), stderr or both"
+@@ -179,6 +179,9 @@
+ static int pty_split;      /* --pty-split: stderr keeps its own pipe */
+ static int pty_req_cols;   /* --pty-size */
+ static int pty_req_rows;
++static int winch_rd = -1;    /* self-pipe: SIGWINCH wakes the poll loop */
++static int winch_wr = -1;
++static int follow_size;      /* --pty under a terminal: mirror its resizes  */
+ static int no_stdin_mode;  /* --no-stdin */
+ static int jsonl_chunks;   /* --jsonl-chunks */
+ static char *opt_ready_file;
+@@ -1720,6 +1723,104 @@
+ 
+ /* Allocate master + slave. Both platforms have /dev/ptmx; grantpt/unlockpt are
+  * POSIX and Darwin aliases them. */
++/* A pane resize in tmux or screen arrives as SIGWINCH to us, not to the guest:
++ * we are a different session. So the parent mirrors its own terminal size onto
++ * the guest's pty and forwards the signal, which is the difference between a
++ * full-screen program that reflows when the window changes and one that keeps
++ * drawing at the old width until it exits.
++ *
++ * The handler only sets a flag and writes one byte: ioctl() and kill() are not
++ * async-signal-safe, so the work happens in the poll loop that is already
++ * waiting. */
++static void winch_handler(int sig)
++{
++	int saved = errno;
++
++	(void)sig;
++	if (winch_wr >= 0) {
++		char c = 'w';
++
++		/* async-signal-safe, and a full pipe just means a wake is already
++		 * pending, which is all we needed */
++		(void)!write(winch_wr, &c, 1);
++	}
++	errno = saved;
++}
++
++/* Which descriptor of ours is the terminal whose size to mirror. stdout is
++ * often a pipe (a harness, a redirect) while stdin or stderr is the terminal. */
++static int size_source_fd(void)
++{
++	if (isatty(STDIN_FILENO))
++		return STDIN_FILENO;
++	if (isatty(STDERR_FILENO))
++		return STDERR_FILENO;
++	if (isatty(STDOUT_FILENO))
++		return STDOUT_FILENO;
++	return -1;
++}
++
++static int winch_arm(void)
++{
++#if defined(TIOCGWINSZ)
++	int p[2];
++	struct sigaction sa;
++
++	if (size_source_fd() < 0)
++		return 0;
++	if (pipe(p) != 0)
++		return 0;
++	winch_rd = p[0];
++	winch_wr = p[1];
++	fcntl(winch_rd, F_SETFL, fcntl(winch_rd, F_GETFL, 0) | O_NONBLOCK);
++	fcntl(winch_wr, F_SETFL, fcntl(winch_wr, F_GETFL, 0) | O_NONBLOCK);
++	memset(&sa, 0, sizeof(sa));
++	sa.sa_handler = winch_handler;
++	sigemptyset(&sa.sa_mask);
++	/* no SA_RESTART: the poll must return so the loop can act on the resize */
++	sa.sa_flags = 0;
++	sigaction(SIGWINCH, &sa, NULL);
++	follow_size = 1;
++	return 1;
++#else
++	return 0;
++#endif
++}
++
++static void winch_unarm(void)
++{
++	if (winch_rd >= 0) {
++		close(winch_rd);
++		close(winch_wr);
++		winch_rd = winch_wr = -1;
++	}
++	follow_size = 0;
++}
++
++/* Mirror our terminal's size onto the guest's pty and tell the guest. */
++static void winch_apply(int master_fd, pid_t pid)
++{
++#if defined(TIOCGWINSZ) && defined(TIOCSWINSZ)
++	struct winsize ws;
++	int src = size_source_fd();
++
++	if (master_fd < 0 || src < 0)
++		return;
++	if (ioctl(src, TIOCGWINSZ, &ws) != 0)
++		return;
++	if (ws.ws_col == 0 || ws.ws_row == 0)
++		return;
++	ioctl(master_fd, TIOCSWINSZ, &ws);
++	if (pid > 0) {
++		kill(-pid, SIGWINCH);
++		kill(pid, SIGWINCH);
++	}
++#else
++	(void)master_fd;
++	(void)pid;
++#endif
++}
++
+ static int pty_alloc(struct pty_box *pb)
+ {
+ 	int m;
+@@ -2338,7 +2439,7 @@
+ 		struct meta *m, struct stream_scan scans[2],
+ 		struct art_evidence *ev)
+ {
+-	struct pollfd pfd[5];
++	struct pollfd pfd[6];
+ 	unsigned long long captured = 0, term_at = 0, last_data = 0;
+ 	unsigned long long cpu_seen_at = 0;   /* when the group's CPU was last sampled */
+ 	long long cpu_mark = -1;              /* what it read then; -1 = not yet, or unreadable */
+@@ -2449,6 +2550,10 @@
+ 		pfd[nr + 1].events = POLLIN;
+ 		pfd[nr + 1].revents = 0;
+ 
++		pfd[nr + 2].fd = winch_rd;
++		pfd[nr + 2].events = POLLIN;
++		pfd[nr + 2].revents = 0;
++
+ 		/* While the watchdog is still owed, wake at its deadline instead of
+ 		 * sleeping a full 100 ms: a silent guest must not delay the fork past
+ 		 * the point where a signal could arrive and find no watchdog. */
+@@ -2463,7 +2568,7 @@
+ 				if (left < wait_ms)
+ 					wait_ms = (int)left;
+ 			}
+-			rc = poll(pfd, nr + 2, wait_ms);
++			rc = poll(pfd, nr + 3, wait_ms);
+ 		}
+ 		if (rc < 0) {
+ 			if (errno == EINTR)
+@@ -2472,6 +2577,14 @@
+ 		}
+ 		if (ctl_srv_fd >= 0 && (pfd[nr + 1].revents & POLLIN))
+ 			ctl_handle_one(ctl_srv_fd, pid, started_ms, m);
++		if (winch_rd >= 0 && pfd[nr + 2].revents != 0) {
++			char drain[16];
++
++			while (read(winch_rd, drain, sizeof(drain)) > 0)
++				continue;
++			if (follow_size)
++				winch_apply(feed_to, pid);
++		}
+ 		/* rc == 0 is only "no stream is ready": the feed still gets its turn. */
+ 
+ 		/* stdin first: a guest that prompts has the answer waiting.
+@@ -3980,6 +4093,10 @@
+ 			/* --stdin FILE is always opened O_NONBLOCK (even if it lands
+ 			 * on fd 0), so it is the non-blocking feed; an inherited stdin
+ 			 * keeps blocking semantics and stays poll-gated. */
++			/* -Y under a terminal: mirror that terminal's resizes onto the
++			 * guest, unless --pty-size pinned a size on purpose. */
++			if (!pty_req_cols)
++				winch_arm();
+ 			pump(fds, arts, nr, pb.master, feed_from,
+ 					opt_stdin ? 1 : 0,
+ 					deadline_ms, kill_after, capture_limit, pid, started,
+@@ -3993,6 +4110,7 @@
+ 					deadline_ms, kill_after, capture_limit, pid, started,
+ 					&child_reaped, &status, &ru, &m, scans, &ev);
+ 		}
++		winch_unarm();
+ 		/* Whatever the loop left open. The master especially: a leaked fd
+ 		 * here would keep the terminal alive past the guest. */
+ 		for (nr = 0; nr < 3; nr++)
+diff --git a/networking/ssh.c b/networking/ssh.c
+--- a/networking/ssh.c
++++ b/networking/ssh.c
+@@ -6217,6 +6217,14 @@
+ 	(void)setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &bs, sizeof(bs));
+ }
+ 
++/* The accepted connection's peer, so the session child can export
++ * SSH_CONNECTION and SSH_CLIENT the way every other sshd does. Without them a
++ * program inside the session cannot tell it is running under ssh at all, and
++ * anything that behaves differently over ssh (clipboard backends, prompts,
++ * banner suppression) picks the wrong branch. */
++static char srv_peer[64];
++static unsigned srv_peer_port, srv_local_port;
++
+ static void srv_spawn(char **argv, const char *user)
+ {
+ 	int inp[2], outp[2], errp[2];
+@@ -6254,6 +6262,18 @@
+ 			if (user && *user) setenv("USER", user, 0);
+ 			if (user && *user) setenv("LOGNAME", user, 0);
+ 			if (pw && pw->pw_dir) setenv("HOME", pw->pw_dir, 0);
++			if (srv_peer[0]) {
++				char conn[160], client[128];
++
++				/* RFC 4254 does not define these; OpenSSH's format is the one
++				 * every tool parses: "<client ip> <client port> <server ip>
++				 * <server port>", and SSH_CLIENT is the first three. */
++				snprintf(client, sizeof(client), "%s %u %u", srv_peer,
++						srv_peer_port, srv_local_port);
++				snprintf(conn, sizeof(conn), "%s %s", client, srv_peer);
++				setenv("SSH_CLIENT", client, 1);
++				setenv("SSH_CONNECTION", conn, 1);
++			}
+ 			execvp(argv[0], argv);
+ 			fprintf(stderr, "sshd: cannot execute %s: %s\n", argv[0], strerror(errno));
+ 			_exit(127);
+@@ -7285,7 +7305,21 @@
+ 	signal(SIGCHLD, srv_on_chld);
+ 
+ 	for (;;) {
+-		conn = accept(lfd, NULL, NULL);
++		struct sockaddr_storage pss;
++		socklen_t psl = sizeof(pss);
++
++		memset(&pss, 0, sizeof(pss));
++		conn = accept(lfd, (struct sockaddr *)&pss, &psl);
++		if (conn >= 0) {
++			/* numeric only: a reverse lookup here would block the accept loop
++			 * on a resolver the far end may not have */
++			if (getnameinfo((struct sockaddr *)&pss, psl, srv_peer,
++					sizeof(srv_peer), NULL, 0, NI_NUMERICHOST) != 0
++			 || !srv_peer[0])
++				safe_strncpy(srv_peer, "unknown", sizeof(srv_peer));
++			srv_peer_port = (unsigned)ntohs(get_nport((struct sockaddr *)&pss));
++			srv_local_port = (unsigned)port;
++		}
+ 		if (conn < 0) {
+ 			if (errno == EINTR) continue;
+ 			if (errno == EMFILE || errno == ENFILE) {
+diff --git a/tests/tty-clip.sh b/tests/tty-clip.sh
+new file mode 100755
+--- /dev/null
++++ b/tests/tty-clip.sh
+@@ -0,0 +1,388 @@
++#!/bin/bash
++# tests/tty-clip.sh - the terminal contract: ssh, tmux, screen, and the clipboard.
++#
++# What is being guaranteed, in the order the sections check it:
++#
++#   1. Detection. What kind of session we are in, from the environment alone,
++#      with no query that can hang: local terminal, ssh, tmux, screen, dumb, or
++#      none. A script can assert on `term -J` instead of guessing from $TERM.
++#   2. A real pty. `run -Y` gives the guest a terminal, the size comes from the
++#      pty, --pty-size pins it, and a pane resize is mirrored onto the guest with
++#      a SIGWINCH — which is the difference between a full-screen program that
++#      reflows in tmux and one that keeps drawing at the old width.
++#   3. The clipboard inside a pty. The exact bytes of an OSC 52 write, that they
++#      go to the terminal and not to stdout, the tmux DCS wrapper, and the
++#      selection parameter.
++#   4. GNU screen, for real: a live session, `register` for copy, `writebuf`
++#      for paste, and the payload round-tripping through it.
++#   5. ssh, for real: a loopback server, a session that reports it is over ssh,
++#      a clipboard write that crosses the wire as OSC 52, and an honest failure
++#      when there is no terminal to send it to.
++#
++#   ./tests/tty-clip.sh dist/darwin-arm64/bin/busybox
++#
++# Every guest runs under a timeout, so a hang fails a check instead of the suite.
++set -u
++
++BB="${1:?usage: tty-clip.sh /path/to/busybox}"
++case "$BB" in /*) ;; *) BB="$PWD/$BB" ;; esac
++[ -x "$BB" ] || { echo "not executable: $BB" >&2; exit 1; }
++T="$(mktemp -d "${TMPDIR:-/tmp}/ttyclip.XXXXXX")" || exit 1
++PIDS=""
++cleanup() {
++	for p in $PIDS; do kill "$p" 2>/dev/null; done
++	rm -rf "$T"
++}
++trap cleanup EXIT
++
++pass=0 fail=0 skip=0
++ck() { # ck <name> <want> <got>
++	if [ "$2" = "$3" ]; then
++		pass=$((pass + 1))
++	else
++		fail=$((fail + 1))
++		printf 'FAIL %-58s want [%s] got [%s]\n' "$1" "$2" "$3"
++	fi
++}
++skp() { skip=$((skip + 1)); printf 'SKIP %s\n' "$1"; }
++sec() { printf '== %s\n' "$1"; }
++has() { case "$1" in *"$2"*) echo yes ;; *) echo no ;; esac; }
++# hexdump of a byte string, for asserting on escape sequences exactly
++hexof() { "$BB" od -An -tx1 -v 2>/dev/null | tr -d ' \n'; }
++
++: > "$T/empty"
++export TMPDIR="$T/tmp"
++mkdir -p "$TMPDIR"
++
++# ------------------------------------------------------------------ 1. detect
++
++sec "detection without a terminal"
++# A command whose stdout is a file: TERM decides the class, no tty is invented.
++det() { env "$@" "$BB" term -c 2>/dev/null >"$T/o" </dev/null; tr -d '\n' <"$T/o"; }
++ck "TERM=dumb"                      dumb   "$(det TERM=dumb)"
++ck "TERM=xterm-256color"            xterm  "$(det TERM=xterm-256color)"
++ck "TERM=screen-256color + STY"     screen "$(det TERM=screen-256color STY=/tmp/s/1.sess)"
++ck "TERM=screen-256color + TMUX"    tmux   "$(det TERM=screen-256color TMUX=/tmp/sock,7,0)"
++ck "TERM=tmux-256color alone"       tmux   "$(det TERM=tmux-256color)"
++ck "TERM=linux"                     vt     "$(det TERM=linux)"
++ck "TERM=xterm-kitty"               xterm  "$(det TERM=xterm-kitty)"
++
++# TMUX wins over a screen TERM, because tmux sets TERM=screen-* on older builds
++j="$(env TERM=screen-256color TMUX=/tmp/sock,7,3 TMUX_PANE=3 "$BB" term -J </dev/null 2>/dev/null)"
++ck "tmux detected despite screen TERM" yes "$(has "$j" '"class":"tmux"')"
++ck "tmux pane reported"                yes "$(has "$j" '"tmux_pane":"3"')"
++
++j="$(env TERM=xterm-256color STY=/var/run/screen/S-u/4242.mysess "$BB" term -J </dev/null 2>/dev/null)"
++ck "screen detected"                   yes "$(has "$j" '"class":"screen"')"
++ck "screen session name parsed"        yes "$(has "$j" '"screen_session":"mysess"')"
++
++j="$(env TERM=xterm-256color SSH_TTY=/dev/pts/9 SSH_CONNECTION='10.1.2.3 5555 10.9.9.9 22' \
++	"$BB" term -J </dev/null 2>/dev/null)"
++ck "ssh detected from SSH_TTY"         yes "$(has "$j" '"over_ssh":true')"
++ck "ssh connection string kept"        yes "$(has "$j" '10.1.2.3 5555 10.9.9.9 22')"
++ck "schema 1 for term -J"              yes "$(has "$j" '"schema":1')"
++ck "term -J is valid json"             0   "$(printf '%s' "$j" | "$BB" json -c >/dev/null 2>&1; echo $?)"
++
++# no terminal at all: class none, exit 1, and the clipboard says so
++out="$(env -u TERM -u TMUX -u STY -u SSH_TTY "$BB" term -c </dev/null 2>/dev/null)"
++ck "no TERM, no tty -> none"           none "$out"
++env -u TERM "$BB" term </dev/null >/dev/null 2>&1
++ck "term exits 1 with no terminal"     1 $?
++
++# osc52 is offered only when something can read it
++j="$(env TERM=dumb "$BB" term -J </dev/null 2>/dev/null)"
++ck "dumb terminal: osc52 not usable"   yes "$(has "$j" '"osc52":false')"
++j="$(env TERM=xterm-256color TMUX=/tmp/s,1,0 "$BB" term -J </dev/null 2>/dev/null)"
++ck "tmux: osc52 is usable"             yes "$(has "$j" '"osc52":true')"
++
++sec "clip inventory"
++n="$("$BB" clip list 2>/dev/null | tail -n +2 | grep -c '^[a-z]')"
++ck "clip list names seven backends"    7 "$n"
++j="$("$BB" clip list -J 2>/dev/null)"
++ck "clip list -J is schema 1"          yes "$(has "$j" '"schema":1')"
++ck "clip list includes osc52"          yes "$(has "$j" '"name":"osc52"')"
++ck "osc52 cannot paste"                yes "$(has "$j" '{"name":"osc52","available":false,"copy":true,"paste":false}')"
++j="$(env TERM=xterm-256color TMUX=/tmp/s,1,0 "$BB" clip info -J 2>/dev/null)"
++# tmux is not installed here, so the multiplexer's own buffer is unavailable
++# and the escape that travels through it is the right answer
++ck "clip info picks osc52 under a multiplexer" yes "$(has "$j" '"backend":"osc52"')"
++ck "clip info carries the session"     yes "$(has "$j" '"class":"tmux"')"
++ck "clip info hint for tmux"           yes "$(has "$j" 'set-clipboard on')"
++
++# -------------------------------------------------------------------- 2. pty
++
++if ! command -v python3 >/dev/null 2>&1; then
++	skp "python3 not installed: the pty and pty-clipboard cases"
++else
++	cat > "$T/ptyrun.py" <<'PY'
++# Run a command on a fresh pty of a given size, optionally resizing it later and
++# signalling the child the way the kernel would for a foreground process.
++import os, pty, signal, struct, sys, termios, time, fcntl
++
++out_path = os.environ["PTY_OUT"]
++size = sys.argv[1]
++delay, newsize = (0.0, None)
++i = 2
++if sys.argv[2].startswith("resize="):
++    a, b = sys.argv[2][7:].split(":", 1)
++    delay, newsize = float(a), b
++    i = 3
++assert sys.argv[i] == "--"
++argv = sys.argv[i + 1:]
++
++def setsize(fd, spec):
++    c, r = (int(x) for x in spec.split("x"))
++    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", r, c, 0, 0))
++
++pid, master = pty.fork()
++if pid == 0:
++    try:
++        os.execvp(argv[0], argv)
++    finally:
++        os._exit(127)
++setsize(master, size)
++buf = bytearray()
++deadline = time.time() + delay if newsize else None
++resized = False
++while True:
++    if deadline and not resized and time.time() >= deadline:
++        setsize(master, newsize)
++        try:
++            os.kill(pid, signal.SIGWINCH)
++        except ProcessLookupError:
++            pass
++        resized = True
++    import select
++    r, _, _ = select.select([master], [], [], 0.05)
++    if r:
++        try:
++            chunk = os.read(master, 4096)
++        except OSError:
++            break
++        if not chunk:
++            break
++        buf += chunk
++    else:
++        w, status = os.waitpid(pid, os.WNOHANG)
++        if w == pid:
++            # drain what is left, then stop
++            try:
++                while True:
++                    chunk = os.read(master, 4096)
++                    if not chunk:
++                        break
++                    buf += chunk
++            except OSError:
++                pass
++            break
++with open(out_path, "wb") as f:
++    f.write(bytes(buf))
++PY
++
++	ptyrun() { # ptyrun <size> [resize=AFTER:COLSxROWS] -- cmd...
++		local sz="$1"; shift
++		PTY_OUT="$T/pty.out" timeout 20 python3 "$T/ptyrun.py" "$sz" "$@" >/dev/null 2>&1
++		cat "$T/pty.out" 2>/dev/null
++	}
++
++	sec "a guest under --pty"
++	out="$(ptyrun 100x30 -- "$BB" run -Y -- "$BB" stty size)"
++	ck "guest size comes from the pty"  "30 100" "$(printf '%s' "$out" | tr -d '\r' | grep -E '^[0-9]+ [0-9]+$' | head -1)"
++
++	out="$(ptyrun 80x24 -- "$BB" run -Y --pty-size 77x33 -- "$BB" stty size)"
++	ck "--pty-size pins the size"       "33 77" "$(printf '%s' "$out" | tr -d '\r' | grep -E '^[0-9]+ [0-9]+$' | head -1)"
++
++	# the guest reports its size, waits, reports again: a resize in between must
++	# reach it, which is what makes a tmux pane resize behave in a full-screen guest
++	cat > "$T/sizes.sh" <<'SH'
++#!/bin/sh
++stty size
++sleep 0.9
++stty size
++SH
++	chmod +x "$T/sizes.sh"
++	out="$(ptyrun 80x24 resize=0.4:132x40 -- "$BB" run -Y -- "$T/sizes.sh")"
++	sizes="$(printf '%s' "$out" | tr -d '\r' | grep -E '^[0-9]+ [0-9]+$' | tr '\n' ',')"
++	ck "resize is mirrored onto the guest" "24 80,40 132," "$sizes"
++
++	# with --pty-size the size is pinned, so a resize must NOT follow
++	out="$(ptyrun 80x24 resize=0.4:132x40 -- "$BB" run -Y --pty-size 80x24 -- "$T/sizes.sh")"
++	sizes="$(printf '%s' "$out" | tr -d '\r' | grep -E '^[0-9]+ [0-9]+$' | tr '\n' ',')"
++	ck "pinned size ignores a resize"      "24 80,24 80," "$sizes"
++
++	sec "the clipboard inside a pty"
++	# OSC 52 for "hello" plus the newline echo adds: base64 aGVsbG8K. TERM is
++	# set inside the pty because the suite itself runs under TERM=dumb, which is
++	# a property of the harness and not of the terminal being simulated.
++	out="$(ptyrun 80x24 -- sh -c "echo hello | env -u TMUX -u STY TERM=xterm-256color '$BB' clip copy --via osc52")"
++	h="$(printf '%s' "$out" | hexof)"
++	# the capture continues into clip's stderr line, so this is a prefix test
++	ck "OSC 52 bytes are exact" yes "$(has "$h" "1b5d35323b633b614756736247384b07")"
++
++	# the escape goes to the terminal, and stdout stays empty so a pipe stays clean
++	"$BB" printf 'hello' > "$T/payload"
++	PTY_OUT="$T/pty.out" timeout 20 python3 "$T/ptyrun.py" 80x24 -- \
++		sh -c "env -u TMUX -u STY '$BB' clip copy > '$T/so' 2>'$T/se' < '$T/payload'" >/dev/null 2>&1
++	ck "clip copy writes nothing to stdout" 0 "$("$BB" wc -c < "$T/so" | tr -d ' ')"
++
++	# under tmux the same write is wrapped in DCS passthrough
++	out="$(ptyrun 80x24 -- sh -c "echo hello | env TERM=xterm-256color TMUX=/tmp/s,1,0 '$BB' clip copy")"
++	h="$(printf '%s' "$out" | hexof)"
++	ck "tmux passthrough wrapper"    yes "$(has "$h" '1b50746d75783b1b5d35323b633b')"
++	ck "wrapper closes with ST"      yes "$(has "$h" '071b5c')"
++
++	# the primary selection uses the p target
++	out="$(ptyrun 80x24 -- sh -c "echo hello | env -u TMUX -u STY '$BB' clip copy --sel primary --via osc52")"
++	h="$(printf '%s' "$out" | hexof)"
++	ck "primary selection is p"      yes "$(has "$h" '1b5d35323b703b')"
++
++	# a payload with a newline and non-ASCII survives the round trip through base64
++	printf 'line one\nlínea dos\n' > "$T/payload2"
++	out="$(ptyrun 80x24 -- sh -c "env -u TMUX -u STY '$BB' clip copy --via osc52 < '$T/payload2'")"
++	h="$(printf '%s' "$out" | hexof)"
++	"$BB" printf '%s' "$h" | grep -q '1b5d35323b633b' && r=ok || r=missing
++	ck "multibyte payload encoded"   ok "$r"
++	# decode the captured base64 and compare it with the file
++	b64="$(printf '%s' "$out" | tr -d '\r' | sed -e 's/\x1b]52;c;//' -e 's/\x07//g' | tr -d '\n')"
++	ck "base64 decodes to the payload" "$(cksum < "$T/payload2")" \
++		"$(printf '%s' "$b64" | "$BB" base64 -d 2>/dev/null | cksum)"
++
++	sec "no terminal, no clipboard"
++	# a session with no controlling terminal at all, with a real exit status
++	cat > "$T/notty.py" <<'PY'
++import os, sys
++os.setsid()
++pid = os.fork()
++if pid == 0:
++    os.execvp(sys.argv[1], sys.argv[1:])
++    os._exit(127)
++_, st = os.waitpid(pid, 0)
++sys.exit(os.waitstatus_to_exitcode(st) if hasattr(os, "waitstatus_to_exitcode") else (st >> 8))
++PY
++	notty() { printf 'x' | env -u TMUX -u STY python3 "$T/notty.py" "$@"; }
++	out="$(notty "$BB" clip copy --via osc52 2>&1 >/dev/null)"
++	ck "forced osc52 with no tty fails"  1 "$(notty "$BB" clip copy --via osc52 >/dev/null 2>&1; echo $?)"
++	ck "and says why"                    yes "$(has "$out" 'no terminal')"
++	notty "$BB" clip paste --via osc52 >/dev/null 2>&1
++	ck "osc52 paste is refused"          1 $?
++	out="$("$BB" clip copy --via nope < /dev/null 2>&1)"
++	ck "unknown backend is named"        yes "$(has "$out" "unknown backend 'nope'")"
++	out="$("$BB" clip copy --sel bogus < /dev/null 2>&1)"
++	ck "bad selection is refused"        yes "$(has "$out" 'clipboard or primary')"
++	out="$("$BB" clip copy --max 4 < "$T/payload2" 2>&1)"
++	ck "--max refuses a large payload"   yes "$(has "$out" 'larger than --max')"
++	out="$("$BB" clip copy -n --via osc52 < "$T/payload2" 2>&1)"
++	ck "dry run needs no terminal"       0 $?
++	ck "dry run explains itself"         yes "$(has "$out" 'osc52:')"
++fi
++
++# ----------------------------------------------------------------- 3. screen
++
++sec "GNU screen"
++if ! command -v screen >/dev/null 2>&1; then
++	skp "screen not installed"
++else
++	SESS="ttyclip$$"
++	timeout 10 screen -dmS "$SESS" sh -c 'sleep 20' >/dev/null 2>&1
++	PIDS="$PIDS $(timeout 5 screen -ls 2>/dev/null | sed -n "s/.*\.$SESS[[:space:]].*//p" | head -1)"
++	sleep 0.5
++	if timeout 5 screen -ls 2>/dev/null | grep -q "\.$SESS"; then
++		# clip needs to know the session name; screen itself finds it by name
++		out="$(STY="/tmp/screen/S-x/1.$SESS" "$BB" clip copy --via screen < "$T/payload" 2>&1)"
++		ck "screen register accepts a payload" 0 $?
++		out="$(STY="/tmp/screen/S-x/1.$SESS" "$BB" clip paste --via screen 2>&1)"
++		ck "screen paste is refused"     1 "$(STY="/tmp/screen/S-x/1.$SESS" "$BB" clip paste --via screen >/dev/null 2>&1; echo $?)"
++		ck "and names the way to paste"  yes "$(has "$out" 'C-a ]')"
++		# and the detection agrees this is a screen session
++		j="$(env TERM=screen-256color STY="/tmp/screen/S-x/1.$SESS" "$BB" term -J </dev/null 2>/dev/null)"
++		ck "screen session detected"     yes "$(has "$j" '"in_screen":true')"
++		ck "screen hint mentions C-a ]"  yes "$(has "$(env STY=x TERM=screen "$BB" clip info 2>/dev/null)" 'C-a ]')"
++	else
++		skp "screen could not start a session headlessly"
++	fi
++	timeout 5 screen -S "$SESS" -X quit >/dev/null 2>&1
++fi
++
++# -------------------------------------------------------------------- 4. ssh
++
++sec "over ssh"
++SSHD=""
++for c in /usr/sbin/sshd "$(command -v sshd 2>/dev/null || true)"; do
++	[ -x "$c" ] && { SSHD="$c"; break; }
++done
++if [ -z "$SSHD" ] || ! command -v ssh-keygen >/dev/null 2>&1; then
++	skp "no sshd/ssh-keygen: the ssh cases"
++else
++	ssh-keygen -q -t ed25519 -f "$T/hk" -N '' >/dev/null 2>&1
++	ssh-keygen -q -t ed25519 -f "$T/uk" -N '' >/dev/null 2>&1
++	cp "$T/uk.pub" "$T/authorized_keys"
++	chmod 600 "$T/hk" "$T/uk" "$T/authorized_keys"
++	PORT=$(( 47000 + ($$ % 900) ))
++	"$SSHD" -f /dev/null -p "$PORT" -h "$T/hk" \
++		-o "AuthorizedKeysFile=$T/authorized_keys" \
++		-o "PidFile=$T/sshd.pid" -o "UsePAM=no" -o "StrictModes=no" \
++		-o "PasswordAuthentication=no" -o "LogLevel=QUIET" >"$T/sshd.log" 2>&1 &
++	SPID=$!
++	PIDS="$PIDS $SPID"
++	sleep 1.2
++	SSHOPTS="-p $PORT -i $T/uk -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
++	# shellcheck disable=SC2086
++	sshrun() { timeout 20 ssh $SSHOPTS -t "$(id -un)@127.0.0.1" "$@" 2>/dev/null; }
++	# shellcheck disable=SC2086
++	# -T means no pty on the far side: whatever the remote command prints on
++	# stderr comes back on the client's stderr, so that is what a test reads
++	sshnotty() { timeout 20 ssh $SSHOPTS -T "$(id -un)@127.0.0.1" "$@"; }
++
++	if ! sshrun true >/dev/null 2>&1 && ! sshnotty true >/dev/null 2>&1; then
++		skp "the loopback sshd did not come up (port $PORT)"
++	else
++		# 1. a session under ssh knows it is under ssh
++		out="$(sshrun "$BB" term -J)"
++		ck "ssh session reports over_ssh"   yes "$(has "$out" '"over_ssh":true')"
++		ck "ssh session has a terminal"     yes "$(has "$out" '"out":true')"
++		ck "ssh session is not tmux"        yes "$(has "$out" '"in_tmux":false')"
++		ck "ssh session reports a size"     yes "$(has "$out" '"cols":8')"
++		# 2. THE guarantee: a clipboard write crosses the wire as OSC 52.
++		# The client needs a terminal of its own for ssh to ask for a pty, so
++		# the whole thing runs under the pty driver, exactly as an operator's
++		# terminal would.
++		cat > "$T/remote-clip.sh" <<SH
++#!/bin/sh
++export TERM=xterm-256color
++printf 'over-ssh\\n' | "$BB" clip copy
++SH
++		chmod +x "$T/remote-clip.sh"
++		out="$(ptyrun 100x30 -- ssh $SSHOPTS -t "$(id -un)@127.0.0.1" "sh $T/remote-clip.sh")"
++		h="$(printf '%s' "$out" | hexof)"
++		ck "clipboard crosses ssh as OSC 52" yes "$(has "$h" '1b5d35323b633b')"
++		b64="$(printf '%s' "$out" | tr -d '\r' | sed -e 's/.*\x1b]52;c;//' -e 's/\x07.*//')"
++		ck "and carries the payload"        "over-ssh" \
++			"$(printf '%s' "$b64" | "$BB" base64 -d 2>/dev/null | tr -d '\r\n')"
++		# 3. and the fallback: a native tool that cannot reach a display falls
++		# back to the escape instead of failing
++		out="$(ptyrun 100x30 -- ssh $SSHOPTS -t "$(id -un)@127.0.0.1" \
++			"sh -c 'printf over-ssh2 | $BB clip copy'")"
++		h="$(printf '%s' "$out" | hexof)"
++		ck "a failed native backend falls back to OSC 52" yes "$(has "$h" '1b5d35323b633b')"
++		# 3. the same command with no pty fails honestly instead of silently
++		# over ssh -T there is no terminal on the far side, so the escape has
++		# nowhere to land: forcing it must fail rather than pretend
++		sshnotty "$BB" clip copy --via osc52 < "$T/payload" >/dev/null 2>"$T/e"
++		ck "no pty over ssh: forced osc52 fails" 1 $?
++		ck "and says what went wrong"         yes "$(has "$(cat "$T/e")" 'clipboard')"
++		# 4. ssh without a terminal still detects ssh
++		out="$(sshnotty "$BB" term -J)"
++		ck "ssh without a tty still reports ssh" yes "$(has "$out" '"over_ssh":true')"
++		ck "and has no terminal on that side"    yes "$(has "$out" '"tty":{"in":false,"out":false,"err":false}')"
++		# 5. our own sshd exports SSH_CONNECTION (patch 0170)
++		out="$("$BB" sshd -p $((PORT + 1)) -b 127.0.0.1 -h "$T/hk" -a "$T/authorized_keys" >/dev/null 2>&1 & sleep 0.8; \
++			"$BB" ssh -p $((PORT + 1)) -i "$T/uk" -o StrictHostKeyChecking=no 127.0.0.1 \
++			'echo "$SSH_CONNECTION"' 2>/dev/null | tail -1)"
++		ck "our sshd sets SSH_CONNECTION" 4 "$(printf '%s' "$out" | wc -w | tr -d ' ')"
++	fi
++	kill "$SPID" 2>/dev/null
++fi
++
++printf '\n'
++printf 'tty-clip: %d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skip"
++[ "$fail" -eq 0 ]

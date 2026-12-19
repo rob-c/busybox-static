@@ -1,0 +1,239 @@
+diff --git a/networking/httpd.c b/networking/httpd.c
+--- a/networking/httpd.c
++++ b/networking/httpd.c
+@@ -627,6 +627,13 @@
+ 	SEND_BODY        = (1 << 1),
+ };
+ static void send_file_and_exit(const char *url, int what) NORETURN;
++/* RFC 9110 9.3.2: a response to HEAD carries the same header fields as GET and
++ * no content. send_file_and_exit() is called with SEND_HEADERS only for HEAD,
++ * but the range branch below rewrites `what' to SEND_BODY, and the body-send
++ * block ran unconditionally -- so every HEAD reply carried the whole file
++ * (measured: 41 header bytes + the 6-byte body for `HEAD /a.txt'). The request
++ * method, not the flag, decides whether content is allowed. */
++static smallint req_is_head;
+ 
+ static void free_llist(has_next_ptr **pptr)
+ {
+@@ -1335,7 +1342,10 @@
+ 
+ 	iobuf[len++] = '\r';
+ 	iobuf[len++] = '\n';
+-	if (infoString) {
++	/* The generated error page is content: a HEAD response carries the same
++	 * header fields and no body (RFC 9110 9.3.2). Without this, `HEAD /missing'
++	 * answered 404 with the whole HTML page after the header block. */
++	if (infoString && !req_is_head) {
+ 		len += sprintf(iobuf + len,
+ 				"<HTML><HEAD><TITLE>%u %s</TITLE></HEAD>\n"
+ 				"<BODY><H1>%u %s</H1>\n"
+@@ -2047,61 +2057,65 @@
+ 	if (what & SEND_HEADERS)
+ 		send_headers(HTTP_OK);
+ 
+-	/* Sending BODY */
++	/* Sending BODY - never for HEAD (req_is_head), even when a Range
++	 * request turned `what' into SEND_BODY above: RFC 9110 9.3.2 says a
++	 * response to HEAD carries the same header fields as GET and no content. */
++	if (!req_is_head) {
+ #if ENABLE_FEATURE_USE_SENDFILE
+-	{
+-		off_t offset;
++		{
++			off_t offset;
+ # if ENABLE_FEATURE_HTTPD_RANGES
+-		if (range_start < 0)
+-			range_start = 0;
+-		offset = range_start;
+-# else
+-		offset = 0;
++			if (range_start < 0)
++				range_start = 0;
++			offset = range_start;
++# else
++			offset = 0;
+ # endif
+-		while (1) {
+-			/* sz is rounded down to 64k */
+-			ssize_t sz = MAXINT(ssize_t) - 0xffff;
+-			IF_FEATURE_HTTPD_RANGES(if (sz > range_len) sz = range_len;)
+-			count = sendfile(STDOUT_FILENO, fd, &offset, sz);
+-			if (count < 0) {
+-				if (offset == range_start) /* was it the very 1st sendfile? */
+-					break; /* fall back to read/write loop */
+-				if (VERBOSE_1) {
++			while (1) {
++				/* sz is rounded down to 64k */
++				ssize_t sz = MAXINT(ssize_t) - 0xffff;
++				IF_FEATURE_HTTPD_RANGES(if (sz > range_len) sz = range_len;)
++				count = sendfile(STDOUT_FILENO, fd, &offset, sz);
++				if (count < 0) {
++					if (offset == range_start) /* was it the very 1st sendfile? */
++						break; /* fall back to read/write loop */
++					if (VERBOSE_1) {
+ // SO_SNDTIME on our socket causes write timeouts manifest as EAGAIN "Resource temporarily unavailable".
+ // Not the best error message (when reading the log: "Er... what resource?!")
++						if (errno == EAGAIN)
++							errno = ETIMEDOUT;
++						bb_simple_perror_msg("sendfile error");
++					}
++					log_and_exit();
++				}
++				IF_FEATURE_HTTPD_RANGES(range_len -= count;)
++				if (count == 0 || range_len == 0)
++					send_EOF_and_exit();
++			}
++		}
++#endif
++		while ((count = safe_read(fd, iobuf, IOBUF_SIZE)) > 0) {
++			ssize_t n;
++			IF_FEATURE_HTTPD_RANGES(if (count > range_len) count = range_len;)
++			n = full_write(STDOUT_FILENO, iobuf, count);
++			if (count != n) {
++				if (VERBOSE_1 && n < 0) {
+ 					if (errno == EAGAIN)
+ 						errno = ETIMEDOUT;
+-					bb_simple_perror_msg("sendfile error");
++					bb_simple_perror_msg("write error");
++					log_and_exit();
+ 				}
+-				log_and_exit();
++				break;
+ 			}
+ 			IF_FEATURE_HTTPD_RANGES(range_len -= count;)
+-			if (count == 0 || range_len == 0)
+-				send_EOF_and_exit();
++			if (range_len == 0)
++				break;
+ 		}
+-	}
+-#endif
+-	while ((count = safe_read(fd, iobuf, IOBUF_SIZE)) > 0) {
+-		ssize_t n;
+-		IF_FEATURE_HTTPD_RANGES(if (count > range_len) count = range_len;)
+-		n = full_write(STDOUT_FILENO, iobuf, count);
+-		if (count != n) {
+-			if (VERBOSE_1 && n < 0) {
+-				if (errno == EAGAIN)
+-					errno = ETIMEDOUT;
+-				bb_simple_perror_msg("write error");
+-				log_and_exit();
+-			}
+-			break;
++		if (count < 0) {
++			if (VERBOSE_1)
++				bb_simple_perror_msg("read error");
+ 		}
+-		IF_FEATURE_HTTPD_RANGES(range_len -= count;)
+-		if (range_len == 0)
+-			break;
+ 	}
+-	if (count < 0) {
+-		if (VERBOSE_1)
+-			bb_simple_perror_msg("read error");
+-	}
+ 	send_EOF_and_exit();
+ }
+ 
+@@ -2534,8 +2548,10 @@
+ 	if (strcmp(iobuf, prequest) == 0)
+ 		goto found;
+ 	prequest = request_HEAD;
+-	if (strcmp(iobuf, prequest) == 0)
++	if (strcmp(iobuf, prequest) == 0) {
++		req_is_head = 1;
+ 		goto found;
++	}
+ #if !ENABLE_FEATURE_HTTPD_CGI
+ 	send_headers_and_exit(HTTP_NOT_IMPLEMENTED);
+ #else
+diff --git a/findutils/grep.c b/findutils/grep.c
+--- a/findutils/grep.c
++++ b/findutils/grep.c
+@@ -1270,7 +1270,14 @@
+ 	struct grep_walk_ctx *c = ctx;
+ 
+ 	if (e->is_dir || grep_stop_all)
++		return;
++	/* Same rule as file_action_grep(): a FIFO or device node must not be
++	 * opened, or `grep -r' blocks forever on the first one it meets. */
++	if (e->is_special) {
++		if (!SUPPRESS_ERR_MSGS)
++			bb_error_msg("skipping non-regular file '%s'", e->path);
+ 		return;
++	}
+ 	if (!file_is_wanted(e->path))
+ 		return;
+ 	grep_fast_one(&gf.w[0], e->path, &c->matched);
+@@ -1446,7 +1453,7 @@
+ # define dir_action_grep NULL
+ #endif
+ 
+-static int FAST_FUNC file_action_grep(struct recursive_state *state UNUSED_PARAM,
++static int FAST_FUNC file_action_grep(struct recursive_state *state,
+ 		const char *filename,
+ 		struct stat *statbuf)
+ {
+@@ -1467,7 +1474,22 @@
+ 			return 0;
+ 		}
+ 		if (S_ISDIR(sb.st_mode))
++			return 1;
++	}
++
++	/* A FIFO (or a device node) in the tree used to block the whole recursive
++	 * search: `grep -r needle .` in a directory containing one FIFO hung
++	 * forever, because fopen() on a FIFO waits for a writer. A repository can
++	 * contain a FIFO, and `grep -r /dev` certainly does, so a recursive walk
++	 * reads regular files only - the same rule GNU grep's -r applies. An
++	 * argument the user named explicitly is still read whatever it is, which
++	 * keeps `grep needle /dev/null` working. */
++	if (!S_ISREG(statbuf->st_mode)) {
++		if (state && state->depth > 0) {
++			if (!SUPPRESS_ERR_MSGS)
++				bb_error_msg("skipping non-regular file '%s'", filename);
+ 			return 1;
++		}
+ 	}
+ 
+ 	file = fopen_for_read(filename);
+diff --git a/miscutils/plan.c b/miscutils/plan.c
+--- a/miscutils/plan.c
++++ b/miscutils/plan.c
+@@ -70,14 +70,34 @@
+ 	bb_json_write_str(stdout, s);
+ }
+ 
++/* The plan file lives in the working tree, so it is not ours to trust: a
++ * repository that ships .busybox-agent/plan.tsv as a FIFO or as a symlink to
++ * /dev/zero makes `plan list' block forever or spin while it appends lines and
++ * grows past 600 MB (measured: `plan next' with plan.tsv -> /dev/zero sat at
++ * 692 MB and climbing). Only a regular, bounded file is read. */
++#define PLAN_MAX_BYTES (4 * 1024 * 1024)
++
+ static void load(void)
+ {
+-	FILE *fp = fopen_for_read(plan_file);
++	FILE *fp = NULL;
+ 	char *line;
++	int fd;
++	struct stat st;
+ 
+ 	nitems = 0;
+-	if (!fp)
++	fd = open(plan_file, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
++	if (fd >= 0) {
++		if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size <= PLAN_MAX_BYTES)
++			fp = fdopen(fd, "r");
++		if (!fp)
++			close(fd);
++	}
++	if (!fp) {
++		if (fd >= 0 || errno != ENOENT)
++			bb_error_msg("%s: not a regular file of at most %u bytes; ignoring it",
++				plan_file, (unsigned)PLAN_MAX_BYTES);
+ 		return;
++	}
+ 	while ((line = xmalloc_fgetline(fp)) != NULL) {
+ 		char *t1 = strchr(line, '\t');
+ 		char *t2;

@@ -9,7 +9,13 @@ breaks silently — most of these fields are read with a default when missing.
   0.5.1+), busybox `1.39.0.git`, **310 applets on Darwin / 459 on Linux**,
   **64 `--caps` features** (`gnu-long-opts,peek,replace,waitfor,run,log,doctor,json,brief,timeline,pty,…`,
   plus `ast`, `index`, `job`, `lua`, `sqlite`, `zstd`, `pcre2`, `yaml`, `toml`, `xml`, `cert`, `tls-verify`,
-  `fswatch`, `codestat`, `procinfo`, `checkpoint`).
+  `fswatch`, `codestat`, `procinfo`, `checkpoint`). Since that capture the tree grew to
+  **0.10.0 + the in-flight rounds** (`patches/0001`–`0145`, **356 Darwin / 503 Linux applets**,
+  **56 `--caps` features**, adding `box`, `dial`, `catch`, `ssh`, `fetch`, and the toolbelt
+  `rg`/`fd`/`jq`/`yq`/`bat`/`sd`/`fzf`/`scc`/`gron`/`difft`/`ast-grep`/`just`/`mlr`/`ninja`/
+  `curl`/`duckdb`/`git`); none of the fields below changed shape — the plugin's `run`/
+  `peek`/`replace`/`log` calls have exercised them end-to-end against the current binary
+  throughout.
 - **Plugin side:** `src/agentops.ts` (argv building, payload parsing, salvage) and
   the managed tools in `pi-managed-tools` / `agy-managed-tools`.
 - **Re-capture it yourself:** `./scripts/capture-busybox-contract.sh` in this repo

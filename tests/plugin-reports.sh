@@ -91,7 +91,7 @@ ck "timeline.marker_between" "1" \
 ck "timeline.shown_counts_both" "1" \
 	"$("$BB" awk '/^timeline_lines=/{split($2,b,"="); print (b[2]+0 > 2) ? 1 : 0}' tl.txt)"
 ck "timeline.evidence_complete" "40" \
-	"$("$BB" grep -Ec '^\[ *[0-9]+\.[0-9]{6} out\] row[0-9]+$' "$TMPDIR"/busybox-run/R*/timeline | tail -1)"
+	"$("$BB" grep -Ec '^\[ *[0-9]+\.[0-9]{6} out\] row[0-9]+$' "$TMPDIR"/busybox-run*/R*/timeline | tail -1)"
 
 # ------------------------------------------------- R5: one id per diagnostic
 sec "R5. --error-ids: a usage error is exactly one id"

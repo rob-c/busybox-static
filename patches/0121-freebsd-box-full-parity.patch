@@ -1,0 +1,695 @@
+--- a/miscutils/box_bsd.c
++++ b/miscutils/box_bsd.c
+@@ -4,8 +4,11 @@
+  *
+  * Supports:
+  *   - FreeBSD: native jail_set(2) / jail_get(2) / jail_attach(2) / jail_remove(2)
+- *              direct syscalls in libc (no -ljail), live JAIL_UPDATE, jls-style
+- *              host enumeration, and rootless holder fallback when non-root.
++ *              direct syscalls in libc (no -ljail), nmount(2)/unmount(2) nullfs +
++ *              MNT_RDONLY + tmpfs + devfs + masked --deny staging root, vnet,
++ *              rctl_add_rule(2)/rctl_remove_rule(2) when racct is enabled,
++ *              KERN_PROC_PROC jail-wide ps/stop, live JAIL_UPDATE & mount updates,
++ *              jls-style host enumeration, and rootless holder fallback when non-root.
+  *   - OpenBSD: native rootless unveil(2) + pledge(2) + tracked holder/PGID.
+  *   - NetBSD:  chroot(2) (when root) + setrlimit(2) + tracked holder/PGID.
+  *
+@@ -17,13 +20,17 @@
+ #include "json_write.h"
+ #include <sys/param.h>
+ #include <sys/sysctl.h>
++#include <dirent.h>
+ 
+ #if defined(__FreeBSD__)
+ # include <sys/jail.h>
++# include <sys/mount.h>
+ # include <sys/uio.h>
+ # include <sys/user.h>
++# include <sys/rctl.h>
+ # include <netinet/in.h>
+ # include <arpa/inet.h>
++# include <pwd.h>
+ 
+ static void bsd_iov_add(struct iovec *iov, int *niov, const char *key, void *val, size_t vlen)
+ {
+@@ -33,8 +40,336 @@
+ 	iov[*niov].iov_base = val;
+ 	iov[*niov].iov_len  = vlen;
+ 	(*niov)++;
++}
++
++static void bsd_iov_str(struct iovec *iov, int *niov, const char *key, const char *val)
++{
++	bsd_iov_add(iov, niov, key, (void *)(uintptr_t)val, strlen(val) + 1);
++}
++
++static int fbsd_mkdir_p(const char *path, mode_t mode)
++{
++	char *dup = xstrdup(path);
++	char *p;
++	for (p = dup + 1; *p; p++) {
++		if (*p == '/') {
++			*p = '\0';
++			mkdir(dup, mode);
++			*p = '/';
++		}
++	}
++	if (mkdir(dup, mode) != 0 && errno != EEXIST) {
++		free(dup);
++		return -1;
++	}
++	free(dup);
++	return 0;
++}
++
++static int fbsd_mount_nullfs(const char *src, const char *dst, int rdonly)
++{
++	struct iovec iov[10];
++	int niov = 0;
++	char errmsg[256] = "";
++	int flags = rdonly ? MNT_RDONLY : 0;
++
++	fbsd_mkdir_p(dst, 0755);
++	bsd_iov_str(iov, &niov, "fstype", "nullfs");
++	bsd_iov_str(iov, &niov, "fspath", dst);
++	bsd_iov_str(iov, &niov, "target", src);
++	bsd_iov_add(iov, &niov, "errmsg", errmsg, sizeof(errmsg));
++	if (nmount(iov, (unsigned)niov, flags) != 0)
++		return -1;
++	return 0;
++}
++
++static int fbsd_mount_tmpfs(const char *dst, const char *size_opt, const char *mode_opt, int rdonly)
++{
++	struct iovec iov[12];
++	int niov = 0;
++	char errmsg[256] = "";
++	int flags = MNT_NOSUID | (rdonly ? MNT_RDONLY : 0);
++
++	fbsd_mkdir_p(dst, 0755);
++	bsd_iov_str(iov, &niov, "fstype", "tmpfs");
++	bsd_iov_str(iov, &niov, "fspath", dst);
++	if (size_opt) bsd_iov_str(iov, &niov, "size", size_opt);
++	if (mode_opt) bsd_iov_str(iov, &niov, "mode", mode_opt);
++	bsd_iov_add(iov, &niov, "errmsg", errmsg, sizeof(errmsg));
++	if (nmount(iov, (unsigned)niov, flags) != 0)
++		return -1;
++	return 0;
++}
++
++static int fbsd_mount_devfs(const char *dst)
++{
++	struct iovec iov[8];
++	int niov = 0;
++	char errmsg[256] = "";
++
++	fbsd_mkdir_p(dst, 0755);
++	bsd_iov_str(iov, &niov, "fstype", "devfs");
++	bsd_iov_str(iov, &niov, "fspath", dst);
++	bsd_iov_add(iov, &niov, "errmsg", errmsg, sizeof(errmsg));
++	if (nmount(iov, (unsigned)niov, 0) != 0)
++		return -1;
++	return 0;
++}
++
++static void fbsd_record_mount(const char *box_dir, const char *mp)
++{
++	char *mfile = xasprintf("%s/mounts.list", box_dir);
++	int fd = open(mfile, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
++	if (fd >= 0) {
++		char *line = xasprintf("%s\n", mp);
++		full_write(fd, line, strlen(line));
++		free(line);
++		close(fd);
++	}
++	free(mfile);
++}
++
++static void fbsd_unmount_all(const char *box_dir, int force)
++{
++	char *mfile = xasprintf("%s/mounts.list", box_dir);
++	size_t len = 0;
++	char *data = bb_box_read_file(mfile, 262144, &len);
++	if (data) {
++		char **mps = NULL;
++		unsigned n = 0;
++		char *p = data;
++		while (*p) {
++			char *nl = strchr(p, '\n');
++			if (nl) *nl = '\0';
++			if (*p) {
++				mps = xrealloc(mps, (n + 1) * sizeof(char *));
++				mps[n++] = p;
++			}
++			if (!nl) break;
++			p = nl + 1;
++		}
++		/* Unmount in reverse order so child mounts detach before parents */
++		while (n > 0) {
++			const char *mp = mps[--n];
++			if (unmount(mp, force ? MNT_FORCE : 0) != 0 && !force)
++				unmount(mp, MNT_FORCE);
++		}
++		free(mps);
++		free(data);
++	}
++	unlink(mfile);
++	free(mfile);
++}
++
++static void fbsd_rmdir_tree(const char *path)
++{
++	DIR *dp = opendir(path);
++	struct dirent *de;
++	if (!dp) {
++		unlink(path);
++		return;
++	}
++	while ((de = readdir(dp)) != NULL) {
++		char *sub;
++		struct stat st;
++		if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
++			continue;
++		sub = xasprintf("%s/%s", path, de->d_name);
++		if (lstat(sub, &st) == 0 && S_ISDIR(st.st_mode))
++			fbsd_rmdir_tree(sub);
++		else
++			unlink(sub);
++		free(sub);
++	}
++	closedir(dp);
++	rmdir(path);
++}
++
++static int fbsd_needs_staged_root(const bb_box_spec *spec)
++{
++	if (spec->root && spec->root[0] && strcmp(spec->root, "/") != 0)
++		return 0;
++	return (spec->n_paths > 0 || spec->strict_fs);
++}
++
++static char *fbsd_effective_root(const char *box_dir, const bb_box_spec *spec)
++{
++	if (spec->root && spec->root[0] && strcmp(spec->root, "/") != 0)
++		return xstrdup(spec->root);
++	if (fbsd_needs_staged_root(spec))
++		return xasprintf("%s/rootfs", box_dir);
++	return xstrdup("/");
++}
++
++static void fbsd_mount_one_rule(const char *box_dir, const char *root, const bb_box_path_rule *r)
++{
++	const char *rel = r->dst ? r->dst : r->src;
++	char *target;
++	struct stat st;
++
++	if (!rel || !rel[0]) return;
++	while (*rel == '/') rel++;
++	target = xasprintf("%s/%s", root, rel);
++
++	if (r->kind == BOX_PATH_TMPFS) {
++		if (fbsd_mount_tmpfs(target, "64m", "1777", 0) == 0)
++			fbsd_record_mount(box_dir, target);
++	} else if (r->kind == BOX_PATH_RW || r->kind == BOX_PATH_RO) {
++		int ro = (r->kind == BOX_PATH_RO);
++		if (stat(r->src, &st) == 0 && S_ISDIR(st.st_mode)) {
++			if (fbsd_mount_nullfs(r->src, target, ro) == 0)
++				fbsd_record_mount(box_dir, target);
++		}
++	} else if (r->kind == BOX_PATH_DENY) {
++		if (stat(r->src, &st) == 0 && S_ISDIR(st.st_mode)) {
++			/* Mask directory with empty 0000-mode read-only tmpfs */
++			if (fbsd_mount_tmpfs(target, "4k", "0000", 1) == 0)
++				fbsd_record_mount(box_dir, target);
++		}
++		/* For denied files inside a staged rootfs, simply omitting or unlinking
++		 * target prevents any read of host file content (ENOENT, 0 leakage). */
++		else {
++			unlink(target);
++		}
++	}
++	free(target);
++}
++
++static void fbsd_setup_mounts(const char *box_dir, const bb_box_spec *spec)
++{
++	char *root = fbsd_effective_root(box_dir, spec);
++	unsigned i;
++
++	if (strcmp(root, "/") == 0) {
++		free(root);
++		return;
++	}
++	if (fbsd_needs_staged_root(spec)) {
++		static const char *const sys_ro_dirs[] = {
++			"/bin", "/sbin", "/lib", "/libexec", "/usr", "/etc"
++		};
++		char self_path[PATH_MAX];
++		size_t slen = sizeof(self_path);
++		int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1 };
++
++		fbsd_mkdir_p(root, 0755);
++		for (i = 0; i < ARRAY_SIZE(sys_ro_dirs); i++) {
++			struct stat st;
++			if (stat(sys_ro_dirs[i], &st) == 0 && S_ISDIR(st.st_mode)) {
++				char *mp = xasprintf("%s%s", root, sys_ro_dirs[i]);
++				if (fbsd_mount_nullfs(sys_ro_dirs[i], mp, 1) == 0)
++					fbsd_record_mount(box_dir, mp);
++				free(mp);
++			}
++		}
++		{
++			char *devmp = xasprintf("%s/dev", root);
++			if (fbsd_mount_devfs(devmp) == 0)
++				fbsd_record_mount(box_dir, devmp);
++			free(devmp);
++		}
++		/* If busybox itself lives outside /bin|/sbin|/usr (e.g. /tmp/...),
++		 * bind its directory read-only so commands using $BB work inside jail. */
++		if (sysctl(mib, 4, self_path, &slen, NULL, 0) == 0 && self_path[0] == '/') {
++			char *slash = strrchr(self_path, '/');
++			if (slash && slash > self_path) {
++				*slash = '\0';
++				if (strncmp(self_path, "/bin", 4) != 0 &&
++				    strncmp(self_path, "/sbin", 5) != 0 &&
++				    strncmp(self_path, "/usr", 4) != 0) {
++					char *mp = xasprintf("%s%s", root, self_path);
++					if (fbsd_mount_nullfs(self_path, mp, 1) == 0)
++						fbsd_record_mount(box_dir, mp);
++					free(mp);
++				}
++			}
++		}
++		/* Mount a scratch /var/tmp so utilities needing temp space don't fail */
++		{
++			char *vtmp = xasprintf("%s/var/tmp", root);
++			if (fbsd_mount_tmpfs(vtmp, "16m", "1777", 0) == 0)
++				fbsd_record_mount(box_dir, vtmp);
++			free(vtmp);
++		}
++	}
++
++	for (i = 0; i < spec->n_paths; i++)
++		fbsd_mount_one_rule(box_dir, root, &spec->paths[i]);
++
++	free(root);
++}
++
++static int fbsd_racct_enabled(void)
++{
++	int racct = 0;
++	size_t sz = sizeof(racct);
++	sysctlbyname("kern.racct.enable", &racct, &sz, NULL, 0);
++	return racct != 0;
+ }
+ 
++static void fbsd_rctl_clear(const char *jname)
++{
++	char rule[256];
++	char out[16];
++	if (!fbsd_racct_enabled() || geteuid() != 0) return;
++	snprintf(rule, sizeof(rule), "jail:%s:", jname);
++	(void)rctl_remove_rule(rule, strlen(rule) + 1, out, sizeof(out));
++}
++
++static void fbsd_rctl_apply(const bb_box_spec *spec)
++{
++	char rule[256];
++	char out[16];
++	if (!fbsd_racct_enabled() || geteuid() != 0) return;
++	fbsd_rctl_clear(spec->name);
++	if (spec->mem_bytes > 0) {
++		snprintf(rule, sizeof(rule), "jail:%s:memoryuse:deny=%llu",
++			spec->name, (unsigned long long)spec->mem_bytes);
++		(void)rctl_add_rule(rule, strlen(rule) + 1, out, sizeof(out));
++	}
++	if (spec->pids_max > 0) {
++		snprintf(rule, sizeof(rule), "jail:%s:maxproc:deny=%u",
++			spec->name, spec->pids_max);
++		(void)rctl_add_rule(rule, strlen(rule) + 1, out, sizeof(out));
++	}
++	if (spec->cpus > 0) {
++		snprintf(rule, sizeof(rule), "jail:%s:pcpu:deny=%u",
++			spec->name, spec->cpus * 100U);
++		(void)rctl_add_rule(rule, strlen(rule) + 1, out, sizeof(out));
++	}
++}
++
++static unsigned fbsd_list_jail_pids(int jid, pid_t **out_pids, pid_t **out_pgids)
++{
++	int mib[3] = { CTL_KERN, KERN_PROC, KERN_PROC_PROC };
++	size_t sz = 0;
++	struct kinfo_proc *kp;
++	unsigned n, i, cnt = 0;
++	pid_t *pids = NULL, *pgids = NULL;
++
++	if (jid <= 0) return 0;
++	if (sysctl(mib, 3, NULL, &sz, NULL, 0) != 0 || sz == 0) return 0;
++	sz += sz / 4 + sizeof(struct kinfo_proc) * 16;
++	kp = xmalloc(sz);
++	if (sysctl(mib, 3, kp, &sz, NULL, 0) != 0) {
++		free(kp);
++		return 0;
++	}
++	n = (unsigned)(sz / sizeof(struct kinfo_proc));
++	for (i = 0; i < n; i++) {
++		if (kp[i].ki_jid != jid) continue;
++		pids = xrealloc(pids, (cnt + 1) * sizeof(pid_t));
++		pgids = xrealloc(pgids, (cnt + 1) * sizeof(pid_t));
++		pids[cnt] = kp[i].ki_pid;
++		pgids[cnt] = kp[i].ki_pgid;
++		cnt++;
++	}
++	free(kp);
++	if (out_pids) *out_pids = pids; else free(pids);
++	if (out_pgids) *out_pgids = pgids; else free(pgids);
++	return cnt;
++}
++
+ static int fbsd_count_jails(void)
+ {
+ 	int lastjid = 0, cnt = 0;
+@@ -52,27 +387,35 @@
+ 
+ static int fbsd_describe_host(int json)
+ {
+-	int jailed = 0, racct = 0;
++	int jailed = 0, racct = fbsd_racct_enabled();
+ 	size_t sz = sizeof(int);
+ 	int njails = fbsd_count_jails();
++	int is_root = (geteuid() == 0);
+ 	sysctlbyname("security.jail.jailed", &jailed, &sz, NULL, 0);
+-	sz = sizeof(int);
+-	sysctlbyname("kern.racct.enable", &racct, &sz, NULL, 0);
+ 
+ 	if (json) {
+ 		printf("{\"schema\":1,\"platform\":\"freebsd\",\"backend\":\"freebsd-jail\","
+-			"\"euid\":%u,\"inside_jail\":%s,\"live_jails\":%d,\"racct_enabled\":%s,"
+-			"\"enforcement\":{\"fs\":\"jail-root\",\"net\":\"jail-ip|vnet\","
+-			"\"pid\":\"jail\",\"uts\":\"jail-hostname\",\"limits\":\"%s\"}}\n",
++			"\"rootless_supported\":true,\"euid\":%u,\"inside_jail\":%s,\"live_jails\":%d,\"racct_enabled\":%s,"
++			"\"enforcement\":{\"fs\":\"%s\",\"net\":\"%s\","
++			"\"pid\":\"%s\",\"uts\":\"%s\",\"limits\":\"%s\"}}\n",
+ 			(unsigned)geteuid(), jailed ? "true" : "false", njails,
+-			racct ? "true" : "false", racct ? "rctl+rlimit" : "rlimit");
++			racct ? "true" : "false",
++			is_root ? "jail-root+nullfs+tmpfs" : "rlimit-only",
++			is_root ? "jail-ip|vnet" : "host",
++			is_root ? "jail" : "pgid-only",
++			is_root ? "jail-hostname" : "unsupported",
++			(is_root && racct) ? "rctl+rlimit" : "rlimit");
+ 	} else {
+ 		printf("platform:          freebsd\n");
+-		printf("backend:           freebsd-jail (jail_set/jail_get/jail_attach/jail_remove)\n");
++		printf("backend:           freebsd-jail (jail_set/jail_get/jail_attach/jail_remove + nmount)\n");
+ 		printf("euid:              %u  inside_jail=%s  live_jails=%d  racct=%s\n",
+ 			(unsigned)geteuid(), jailed ? "yes" : "no", njails, racct ? "yes" : "no");
+-		printf("enforcement:       fs=jail-root net=jail-ip|vnet pid=jail uts=jail-hostname limits=%s\n",
+-			racct ? "rctl+rlimit" : "rlimit");
++		printf("enforcement:       fs=%s net=%s pid=%s uts=%s limits=%s\n",
++			is_root ? "jail-root+nullfs+tmpfs" : "rlimit-only",
++			is_root ? "jail-ip|vnet" : "host",
++			is_root ? "jail" : "pgid-only",
++			is_root ? "jail-hostname" : "unsupported",
++			(is_root && racct) ? "rctl+rlimit" : "rlimit");
+ 	}
+ 	return 0;
+ }
+@@ -145,27 +488,28 @@
+ 	return 0;
+ }
+ 
+-static int fbsd_jail_apply(bb_box_spec *spec, int flags)
++static int fbsd_jail_apply(const char *box_dir, bb_box_spec *spec, int flags)
+ {
+-	struct iovec iov[20];
++	struct iovec iov[22];
+ 	int niov = 0;
+ 	int persist = 1;
+ 	int ip4_disable = 0;
+ 	int ip4_inherit = 1;
++	int vnet_new = 2; /* JAIL_SYS_NEW */
+ 	struct in_addr lo_addr;
+ 	char errmsg[256] = "";
+-	const char *path = (spec->root && spec->root[0]) ? spec->root : "/";
++	char *eff_root = fbsd_effective_root(box_dir, spec);
+ 	const char *host = (spec->hostname && spec->hostname[0]) ? spec->hostname : spec->name;
+ 	int jid;
+ 
+ 	if (flags & JAIL_UPDATE) {
+ 		bsd_iov_add(iov, &niov, "jid", &spec->jid, sizeof(spec->jid));
+-		bsd_iov_add(iov, &niov, "host.hostname", (void *)(uintptr_t)host, strlen(host) + 1);
++		bsd_iov_str(iov, &niov, "host.hostname", host);
+ 	} else {
+-		bsd_iov_add(iov, &niov, "name", (void *)(uintptr_t)spec->name, strlen(spec->name) + 1);
+-		bsd_iov_add(iov, &niov, "path", (void *)(uintptr_t)path, strlen(path) + 1);
++		bsd_iov_str(iov, &niov, "name", spec->name);
++		bsd_iov_str(iov, &niov, "path", eff_root);
+ 		bsd_iov_add(iov, &niov, "persist", &persist, sizeof(persist));
+-		bsd_iov_add(iov, &niov, "host.hostname", (void *)(uintptr_t)host, strlen(host) + 1);
++		bsd_iov_str(iov, &niov, "host.hostname", host);
+ 		if (spec->net_mode == BOX_NET_NONE) {
+ 			bsd_iov_add(iov, &niov, "ip4", &ip4_disable, sizeof(ip4_disable));
+ 			bsd_iov_add(iov, &niov, "ip6", &ip4_disable, sizeof(ip4_disable));
+@@ -175,17 +519,41 @@
+ 		} else if (spec->net_mode == BOX_NET_HOST) {
+ 			bsd_iov_add(iov, &niov, "ip4", &ip4_inherit, sizeof(ip4_inherit));
+ 			bsd_iov_add(iov, &niov, "ip6", &ip4_inherit, sizeof(ip4_inherit));
++		} else if (spec->net_mode == BOX_NET_VNET) {
++			bsd_iov_add(iov, &niov, "vnet", &vnet_new, sizeof(vnet_new));
+ 		}
+ 	}
+ 	bsd_iov_add(iov, &niov, "errmsg", errmsg, sizeof(errmsg));
+ 
+ 	jid = jail_set(iov, (unsigned)niov, flags);
++	free(eff_root);
+ 	if (jid < 0) {
+ 		bb_error_msg("jail_set failed: %s (%s)", errmsg[0] ? errmsg : strerror(errno), spec->name);
+ 		return -1;
+ 	}
+ 	spec->jid = jid;
++	{
++		char *nf = xasprintf("%s/jail_net", box_dir);
++		const char *nm = bb_box_net_mode_str(spec->net_mode);
++		bb_box_write_atomic(nf, nm, strlen(nm), 0600);
++		free(nf);
++	}
++	fbsd_rctl_apply(spec);
+ 	return 0;
++}
++
++static int fbsd_net_changed(const char *box_dir, const bb_box_spec *spec)
++{
++	char *nf = xasprintf("%s/jail_net", box_dir);
++	size_t len = 0;
++	char *old = bb_box_read_file(nf, 64, &len);
++	int changed = 0;
++	free(nf);
++	if (old) {
++		changed = (strcmp(old, bb_box_net_mode_str(spec->net_mode)) != 0);
++		free(old);
++	}
++	return changed;
+ }
+ #endif /* __FreeBSD__ */
+ 
+@@ -247,8 +615,15 @@
+ static int bsd_describe_box(const char *box_dir, const bb_box_spec *spec, int json)
+ {
+ 	pid_t *pids = NULL;
+-	unsigned nlive = bb_box_list_live_pids(box_dir, &pids, NULL);
++	unsigned nlive = 0;
+ 	unsigned i;
++#if defined(__FreeBSD__)
++	if (spec->jid > 0)
++		nlive = fbsd_list_jail_pids(spec->jid, &pids, NULL);
++	else
++#endif
++		nlive = bb_box_list_live_pids(box_dir, &pids, NULL);
++
+ 	if (json) {
+ 		fputs("{\"schema\":1,\"platform\":", stdout);
+ 		bb_json_write_str(stdout, bb_box_platform_ops()->platform_name);
+@@ -286,8 +661,13 @@
+ {
+ #if defined(__FreeBSD__)
+ 	if (geteuid() == 0 && !spec->rootless) {
+-		if (fbsd_jail_apply(spec, JAIL_CREATE) != 0)
++		fbsd_setup_mounts(box_dir, spec);
++		if (fbsd_jail_apply(box_dir, spec, JAIL_CREATE) != 0) {
++			fbsd_unmount_all(box_dir, 1);
+ 			return 1;
++		}
++		if (spec->persist)
++			bsd_spawn_holder(box_dir, spec);
+ 		*applied_out = "live_jail";
+ 		return 0;
+ 	}
+@@ -301,20 +681,69 @@
+ 	return 0;
+ }
+ 
+-static int bsd_update_box(const char *box_dir UNUSED_PARAM, bb_box_spec *spec, const char **applied_out)
++static int bsd_update_box(const char *box_dir, bb_box_spec *spec, const char **applied_out)
+ {
+ #if defined(__FreeBSD__)
+ 	if (spec->jid >= 0 && geteuid() == 0) {
+-		if (fbsd_jail_apply(spec, JAIL_UPDATE) != 0)
++		int recreate = fbsd_net_changed(box_dir, spec);
++		char *staged = xasprintf("%s/rootfs", box_dir);
++		int had_staged = (access(staged, F_OK) == 0);
++		int want_staged = fbsd_needs_staged_root(spec);
++		if (had_staged != want_staged) recreate = 1;
++		/* Refresh mounts on staged rootfs or explicit root */
++		if (had_staged || want_staged || (spec->root && strcmp(spec->root, "/") != 0)) {
++			fbsd_unmount_all(box_dir, 1);
++			if (had_staged) fbsd_rmdir_tree(staged);
++			fbsd_setup_mounts(box_dir, spec);
++		}
++		free(staged);
++		if (recreate) {
++			jail_remove(spec->jid);
++			spec->jid = -1;
++			if (fbsd_jail_apply(box_dir, spec, JAIL_CREATE) != 0)
++				return 1;
++			*applied_out = "recreated";
++			return 0;
++		}
++		if (fbsd_jail_apply(box_dir, spec, JAIL_UPDATE) != 0)
+ 			return 1;
+ 		*applied_out = "live";
+ 		return 0;
+ 	}
++#else
++	(void)box_dir;
+ #endif
+ 	*applied_out = "next_exec";
+ 	return 0;
+ }
+ 
++static void bsd_apply_user(const char *user_spec)
++{
++	uid_t uid;
++	gid_t gid = (gid_t)-1;
++	const char *colon;
++	if (!user_spec || !user_spec[0] || geteuid() != 0) return;
++	colon = strchr(user_spec, ':');
++	if (isdigit((unsigned char)user_spec[0])) {
++		uid = (uid_t)strtoul(user_spec, NULL, 10);
++		if (colon && colon[1])
++			gid = (gid_t)strtoul(colon + 1, NULL, 10);
++	} else {
++		char *u = colon ? xstrndup(user_spec, (size_t)(colon - user_spec)) : xstrdup(user_spec);
++		struct passwd *pw = getpwnam(u);
++		free(u);
++		if (!pw) bb_error_msg_and_die("unknown user '%s'", user_spec);
++		uid = pw->pw_uid;
++		gid = pw->pw_gid;
++		if (colon && colon[1] && isdigit((unsigned char)colon[1]))
++			gid = (gid_t)strtoul(colon + 1, NULL, 10);
++	}
++	if (gid != (gid_t)-1 && setgid(gid) != 0)
++		bb_perror_msg_and_die("setgid");
++	if (setuid(uid) != 0)
++		bb_perror_msg_and_die("setuid");
++}
++
+ static int bsd_exec_box(const char *box_dir, const bb_box_spec *spec,
+ 		const char *cwd_ov, char **extra_env, unsigned n_extra_env,
+ 		char **cmd_argv)
+@@ -337,7 +766,6 @@
+ #elif defined(__OpenBSD__)
+ 		{
+ 			unsigned i;
+-			/* Allow runtime executables/libs read-only + explicit paths */
+ 			unveil("/usr", "rx");
+ 			unveil("/bin", "rx");
+ 			unveil("/sbin", "rx");
+@@ -357,6 +785,7 @@
+ 				bb_perror_msg_and_die("chroot '%s'", spec->root);
+ 		}
+ #endif
++		bsd_apply_user(spec->user);
+ 		bb_box_apply_rlimits(spec);
+ 		bb_box_apply_env_and_cwd(spec, cwd_ov, extra_env, n_extra_env);
+ 		BB_EXECVP(cmd_argv[0], cmd_argv);
+@@ -375,30 +804,73 @@
+ static int bsd_run_ephemeral(const char *box_dir, bb_box_spec *spec, char **cmd_argv)
+ {
+ 	const char *applied = NULL;
++	int rc;
+ 	if (bsd_create_box(box_dir, spec, &applied) != 0)
+ 		return 1;
+-	return bsd_exec_box(box_dir, spec, NULL, NULL, 0, cmd_argv);
++	rc = bsd_exec_box(box_dir, spec, NULL, NULL, 0, cmd_argv);
++	return rc;
+ }
+ 
+ static int bsd_stop_box(const char *box_dir, const bb_box_spec *spec, int sig)
+ {
++#if defined(__FreeBSD__)
++	if (spec->jid > 0 && geteuid() == 0) {
++		pid_t *jpids = NULL;
++		unsigned n = fbsd_list_jail_pids(spec->jid, &jpids, NULL);
++		unsigned i;
++		for (i = 0; i < n; i++)
++			if (jpids[i] > 1) kill(jpids[i], sig);
++		free(jpids);
++	}
++#endif
+ 	return bb_box_kill_tracked(box_dir, spec->holder_pid, sig, 1);
+ }
+ 
+-static int bsd_destroy_box(const char *box_dir, const bb_box_spec *spec, int force UNUSED_PARAM)
++static int bsd_destroy_box(const char *box_dir, const bb_box_spec *spec, int force)
+ {
++	int rc = bb_box_kill_tracked(box_dir, spec->holder_pid, SIGTERM, 1);
+ #if defined(__FreeBSD__)
+-	if (spec->jid >= 0 && geteuid() == 0)
++	if (spec->jid >= 0 && geteuid() == 0) {
+ 		jail_remove(spec->jid);
++		fbsd_rctl_clear(spec->name);
++	}
++	if (geteuid() == 0) {
++		char *staged = xasprintf("%s/rootfs", box_dir);
++		char *nf = xasprintf("%s/jail_net", box_dir);
++		fbsd_unmount_all(box_dir, force);
++		fbsd_rmdir_tree(staged);
++		unlink(nf);
++		free(staged);
++		free(nf);
++	}
++#else
++	(void)force;
+ #endif
+-	return bb_box_kill_tracked(box_dir, spec->holder_pid, SIGTERM, 1);
++	return rc;
+ }
+ 
+-static int bsd_ps_box(const char *box_dir, const bb_box_spec *spec UNUSED_PARAM, int json)
++static int bsd_ps_box(const char *box_dir, const bb_box_spec *spec, int json)
+ {
+ 	pid_t *pids = NULL, *pgids = NULL;
+-	unsigned n = bb_box_list_live_pids(box_dir, &pids, &pgids);
++	unsigned n = 0;
+ 	unsigned i;
++#if defined(__FreeBSD__)
++	if (spec->jid > 0) {
++		n = fbsd_list_jail_pids(spec->jid, &pids, &pgids);
++		/* Also include holder_pid if alive outside jail */
++		if (spec->holder_pid > 1 && kill(spec->holder_pid, 0) == 0) {
++			pids = xrealloc(pids, (n + 1) * sizeof(pid_t));
++			pgids = xrealloc(pgids, (n + 1) * sizeof(pid_t));
++			pids[n] = spec->holder_pid;
++			pgids[n] = spec->holder_pid;
++			n++;
++		}
++	} else
++#else
++	(void)spec;
++#endif
++		n = bb_box_list_live_pids(box_dir, &pids, &pgids);
++
+ 	if (json) {
+ 		fputs("{\"schema\":1,\"pids\":[", stdout);
+ 		for (i = 0; i < n; i++)

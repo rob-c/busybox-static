@@ -862,7 +862,10 @@ ck "ip neigh bogus verb errors" "1" "$("$BB" ip neigh bogus >/dev/null 2>&1; ech
 ck "ip help documents neigh" "1" \
 	"$([ "$("$BB" ip --help 2>&1 | "$BB" grep -c 'ip neigh show|flush')" -ge 1 ] && echo 1)"
 if "$BB" ip neigh 2>/dev/null | "$BB" grep -q ' dev '; then
-	ck "ip neigh row has lladdr" "1" "$("$BB" ip neigh | "$BB" grep -c ' lladdr ')"
+	# at least one row: a host can have several neighbours (the FreeBSD VM
+	# sees its gateway and DNS host), so do not demand exactly one
+	ck "ip neigh row has lladdr" "1" \
+		"$([ "$("$BB" ip neigh | "$BB" grep -c ' lladdr ')" -ge 1 ] && echo 1)"
 else
 	echo "skip ip neigh row shape: no IPv4 neighbours on this host"
 fi

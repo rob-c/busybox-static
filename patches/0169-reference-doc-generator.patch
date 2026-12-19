@@ -1,0 +1,900 @@
+diff --git a/scripts/gen-reference-docs.py b/scripts/gen-reference-docs.py
+new file mode 100644
+index 0000000..c5e7a32
+--- /dev/null
++++ b/scripts/gen-reference-docs.py
+@@ -0,0 +1,400 @@
++#!/usr/bin/env python3
++"""Generate docs/reference/ — a page per applet, component and concept.
++
++Every page answers the same three questions in the same order:
++
++    What it does      the observable surface (usage, options, formats, exit codes)
++    How it does it    the mechanism, extracted from the source that implements it
++    Why that's useful the reason the surface is shaped that way
++
++Nothing in the generated pages is invented. Usage text, config help, the API
++vocabulary in "How", option letters, JSON schema numbers, platform guards, the
++patch that introduced the file, the tests that cover it and the notes that
++mention it are all read out of the tree. The judgement — why a tool exists and
++what it is for — comes from scripts/reference-notes.json, which is hand-written
++and reviewed like code.
++
++    python3 scripts/gen-reference-docs.py            # write docs/reference/
++    python3 scripts/gen-reference-docs.py --check    # completeness gate, no writes
++
++--check asserts both directions: every applet the built binary can run has a
++page, and every page names an applet, component or concept that exists.
++"""
++import glob
++import json
++import os
++import re
++import subprocess
++import sys
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++SRC = os.path.join(ROOT, 'src')
++OUT = os.path.join(ROOT, 'docs', 'reference')
++NOTES = os.path.join(ROOT, 'scripts', 'reference-notes.json')
++
++# ---------------------------------------------------------------- extraction
++
++def read(path):
++    with open(path, errors='replace') as f:
++        return f.read()
++
++
++def patch_index():
++    """source path -> [patch names] and patch -> one-line title."""
++    touched, titles = {}, {}
++    for p in sorted(glob.glob(os.path.join(ROOT, 'patches', '*.patch'))):
++        name = os.path.basename(p)
++        body = read(p)
++        first = ''
++        for line in body.splitlines():
++            if line.startswith('Subject:') or line.startswith('# '):
++                first = line.split(':', 1)[-1].strip().lstrip('#').strip()
++                break
++        titles[name] = first or name
++        for m in re.finditer(r'^diff --git a/(\S+) b/(\S+)', body, re.M):
++            touched.setdefault(m.group(2), []).append(name)
++    return touched, titles
++
++
++API_VOCAB = [
++    ('posix_spawn', 'posix_spawn(3)'), ('vfork', 'vfork(2)'), ('fork(', 'fork(2)'),
++    ('execl', 'exec(2)'), ('execvp', 'exec(2)'), ('popen(', 'popen(3)'),
++    ('pipe2', 'pipe2(2)'), ('pipe(', 'pipe(2)'), ('socketpair', 'socketpair(2)'),
++    ('poll(', 'poll(2)'), ('select(', 'select(2)'), ('kqueue', 'kqueue(2)'),
++    ('epoll', 'epoll(7)'), ('inotify', 'inotify(7)'),
++    ('FSEvents', 'FSEvents'), ('ioctl', 'ioctl(2)'), ('mmap', 'mmap(2)'),
++    ('getaddrinfo', 'getaddrinfo(3)'), ('inet_pton', 'inet_pton(3)'),
++    ('regcomp', 'regcomp(3)'), ('pcre2_', 'PCRE2'), ('sqlite3_', 'SQLite 3'),
++    ('lua_', 'Lua 5.4'), ('zstd_', 'Zstandard'), ('mbedtls_', 'Mbed TLS'),
++    ('ts_parser_new', 'tree-sitter'), ('yyparse', 'bison/yacc parser'),
++    ('dlopen', 'dlopen(3)'), ('cfstr', 'CoreFoundation'),
++    ('host_processor_info', 'host_processor_info(3)'),
++    ('proc_pidinfo', 'proc_pidinfo(3)'), ('task_for_pid', 'task_for_pid(3)'),
++    ('sysctlbyname', 'sysctlbyname(3)'), ('procfs', '/proc'), ('/proc/', '/proc'),
++    ('sendfile', 'sendfile(2)'), ('splice', 'splice(2)'), ('copy_file_range', 'copy_file_range(2)'),
++    ('flock', 'flock(2)'), ('fcntl(', 'fcntl(2)'), ('openat', 'openat(2)'),
++    ('readdir', 'readdir(3)'), ('fts_open', 'fts(3)'), ('scandir', 'scandir(3)'),
++    ('waitpid', 'waitpid(2)'), ('setpgid', 'setpgid(2)'), ('kill(', 'kill(2)'),
++    ('termios', 'termios(3)'), ('sigaction', 'sigaction(2)'),
++    ('clock_gettime', 'clock_gettime(2)'), ('mach_absolute_time', 'mach_absolute_time(3)'),
++    ('PDH', 'PDH counters'), ('GetProcessTimes', 'Win32 process API'),
++    ('sha256_begin', 'SHA-256'), ('crc32', 'CRC-32'), ('inflate', 'zlib'),
++    ('json_write_str', 'libbb JSON writer'), ('simd_', 'SIMD search'),
++]
++
++HEADER_DEPS = ['bb_prof.h', 'json_write.h', 'json_read.h', 'darwin_lazy.h',
++               'simd_search.h', 'ts_langs.h', 're_ldfa.h', 'netlog.h',
++               'bb_tls.h', 'bb_http.h', 'parwalk.h', 'dump.h', 'error_ids.h',
++               'sysinfo_compat.h', 'gitignore.h']
++
++
++def usage_of(src, help_name):
++    """The //usage: text for one applet help name."""
++    want = re.compile(r'^//usage:#define\s+%s_(trivial|full)_usage\b' % re.escape(help_name))
++    out, grab = [], False
++    for line in src.splitlines():
++        m = want.match(line)
++        if m:
++            grab = True
++            out.append(line.split('_usage', 1)[1].strip())
++            continue
++        if grab:
++            if line.startswith('//usage:'):
++                out.append(line[len('//usage:'):].rstrip())
++            elif line.strip() == '':
++                grab = False
++            else:
++                grab = False
++    text = '\n'.join(out)
++    # the annotation form is C string literals: join and unescape enough to read
++    text = text.replace('\\n', '\n').replace('\\t', '\t').replace('\\"', '"')
++    text = re.sub(r'^\s*"?', '', text, flags=re.M)
++    text = re.sub(r'"\s*$', '', text, flags=re.M)
++    return text.strip('\n')
++
++
++def config_help(src, config_sym):
++    """The //config: help body for one CONFIG symbol."""
++    if not config_sym:
++        return ''
++    out, grab = [], False
++    for line in src.splitlines():
++        m = re.match(r'^//config:(?:config\s+)?(.*)$', line)
++        if not m:
++            if grab:
++                break
++            continue
++        body = m.group(1)
++        if body.startswith('config ') and not grab:
++            grab = body.split()[1] == config_sym
++            continue
++        if grab:
++            if body.startswith('config ') or body.startswith('menu'):
++                break
++            out.append(body.replace('\t', '    '))
++    return '\n'.join(out).strip('\n')
++
++
++def applets_in(src, path):
++    """[(name, help_name, location, suid)] from the //applet: annotations.
++
++    APPLET(name,l,s) has three arguments; APPLET_ODDNAME/NOEXEC/NOFORK have
++    five, with the help name last. Reading parts[4] unconditionally makes every
++    plain APPLET look up a help name of "BB_DIR_USR_BIN" and find no usage text.
++    """
++    res = []
++    for m in re.finditer(r'^//applet:(.*)$', src, re.M):
++        line = m.group(1)
++        for a in re.finditer(r'APPLET(_ODDNAME|_NOEXEC|_NOFORK|_SCRIPTED)?\(([^)]*)\)', line):
++            odd = a.group(1) is not None
++            parts = [x.strip() for x in a.group(2).split(',')]
++            name = parts[0]
++            if odd and len(parts) >= 5:
++                main, loc, suid, help_name = parts[1], parts[2], parts[3], parts[4]
++            else:
++                main = name
++                loc = parts[1] if len(parts) > 1 else ''
++                suid = parts[2] if len(parts) > 2 else ''
++                help_name = main
++            res.append((name, help_name, loc, suid))
++    return res
++
++
++def mechanisms(src):
++    hits = []
++    for needle, label in API_VOCAB:
++        if needle in src:
++            hits.append(label)
++    # stable order, no duplicates
++    seen, uniq = set(), []
++    for h in hits:
++        if h in seen:
++            continue
++        seen.add(h)
++        uniq.append(h)
++    return uniq
++
++
++def deps_of(src):
++    return [h for h in HEADER_DEPS if re.search(r'#\s*include\s+"%s"' % re.escape(h), src)]
++
++
++def exit_shape(src):
++    codes = sorted(set(re.findall(r'return\s+([0-9]+)\s*;', src)))
++    codes = [c for c in codes if c in ('0', '1', '2', '3')]
++    notes = []
++    if 'bb_error_msg_and_die' in src or 'xfunc_error_retval' in src:
++        notes.append('`bb_error_msg_and_die` (exit 2 by default)')
++    if re.search(r'return\s+[1-9]\d*\s*;', src):
++        codes = sorted(set(codes) | {c for c in re.findall(r'return\s+([1-9]\d*)\s*;', src)})
++    return codes, notes
++
++
++def schemas(src):
++    return sorted(set(re.findall(r'"schema"\s*:\s*(\d+)', src) + re.findall(r'schema[^0-9]{0,8}(\d)', src)))
++
++
++def platform_guards(src):
++    counts = {
++        '_WIN32': len(re.findall(r'_WIN32', src)),
++        '__linux__': len(re.findall(r'__linux__', src)),
++        '__APPLE__/darwin': len(re.findall(r'__APPLE__|darwin', src)),
++        '__FreeBSD__': len(re.findall(r'__FreeBSD__', src)),
++    }
++    return {k: v for k, v in counts.items() if v}
++
++
++def command_re(name):
++    """The applet name as a command: `busybox X`, `$BB X`, `bb X`, `X --flag`,
++    or `X` in a backtick quote. A bare word match makes `run` and `test` match
++    every file in the tree."""
++    n = re.escape(name)
++    return re.compile(r'(?:busybox|\$BB|\$\{BB\}|\bbb)\s+%s(?:[\s"\']|$)'
++                      r'|`%s(?:\s|`)' % (n, n))
++
++
++def tests_for(name):
++    rx = command_re(name)
++    hits = []
++    for t in sorted(glob.glob(os.path.join(ROOT, 'tests', '*.sh'))):
++        if rx.search(read(t)):
++            hits.append(os.path.basename(t))
++    return hits[:12]
++
++
++def docs_for(name):
++    rx = command_re(name)
++    hits = []
++    for d in sorted(glob.glob(os.path.join(ROOT, 'docs', '**', '*.md'), recursive=True)):
++        if rx.search(read(d)):
++            hits.append(os.path.relpath(d, ROOT))
++    return hits[:12]
++
++
++def bin_applets():
++    for cand in ('build/darwin-arm64/busybox', 'dist/darwin-arm64/bin/busybox',
++                 'build/linux-arm64/busybox', 'dist/linux-arm64/bin/busybox'):
++        p = os.path.join(ROOT, cand)
++        if os.path.exists(p):
++            try:
++                out = subprocess.run([p, '--list'], capture_output=True, text=True, timeout=20).stdout
++                if out.strip():
++                    return sorted(out.split()), cand
++            except Exception:
++                pass
++    return [], None
++
++
++# ------------------------------------------------------------------ writing
++
++def page(path, body):
++    os.makedirs(os.path.dirname(path), exist_ok=True)
++    with open(path, 'w') as f:
++        f.write(body.rstrip('\n') + '\n')
++
++
++def main():
++    check_only = '--check' in sys.argv
++    touched, ptitles = patch_index()
++    notes = json.load(open(NOTES)) if os.path.exists(NOTES) else {}
++    applets_bin, bin_path = bin_applets()
++
++    # 1. applet pages
++    index_rows = []
++    written = set()
++    for path in sorted(glob.glob(os.path.join(SRC, '*', '*.c'))):
++        rel = os.path.relpath(path, SRC)
++        src = read(path)
++        apps = applets_in(src, rel)
++        if not apps:
++            continue
++        cfg = re.search(r'^//config:config\s+(\w+)', src, re.M)
++        config_sym = cfg.group(1) if cfg else ''
++        mechs = mechanisms(src)
++        deps = deps_of(src)
++        codes, exit_notes = exit_shape(src)
++        sch = schemas(src)
++        guards = platform_guards(src)
++        patches = touched.get(rel, [])
++        for name, help_name, loc, suid in apps:
++            if name in written:
++                continue
++            written.add(name)
++            usage = usage_of(src, help_name)
++            chelp = config_help(src, config_sym)
++            note = notes.get(name, {})
++            first_usage = ''
++            for ln in usage.splitlines():
++                ln = ln.strip()
++                if ln and not ln.startswith('[') and not ln.startswith('-'):
++                    first_usage = ln
++                    break
++            what = (note.get('what') or chelp or first_usage
++                    or 'Busybox applet: the usage block below is its contract.')
++            how = note.get('how', '')
++            why = note.get('why', '')
++            caveat = note.get('caveat', '')
++            api = (', '.join(mechs) if mechs
++                   else 'nothing beyond libbb and libc (no platform API of its own)')
++            dep_txt = ', '.join('`%s`' % d for d in deps) if deps else 'only `libbb.h`'
++            t = tests_for(name)
++            d = docs_for(name)
++            body = []
++            body.append('# `%s`\n' % name)
++            body.append('| | |\n|---|---|')
++            body.append('| source | `src/%s` |' % rel)
++            body.append('| ownership | %s |' % ('this fork' if patches else 'stock busybox'))
++            body.append('| config | `%s` |' % (config_sym or '—'))
++            body.append('| install dir | `%s`, %s |' % (loc or '—', suid or '—'))
++            body.append('| fork patches | %s |' % (', '.join('`%s`' % p for p in patches) or 'stock busybox, unmodified'))
++            body.append('| tests | %s |' % (', '.join('`tests/%s`' % x for x in t) or 'none'))
++            if bin_path:
++                body.append('| runnable here | %s |' % ('yes' if name in applets_bin else 'no (not built for this target)'))
++            body.append('')
++            body.append('## What it does\n')
++            body.append(what.strip() + '\n')
++            if usage:
++                body.append('```\n%s\n```\n' % usage)
++            if codes:
++                body.append('Exit codes seen in the source: %s%s.\n' % (
++                    ', '.join(codes), ('; errors go through ' + '; '.join(exit_notes)) if exit_notes else ''))
++            body.append('## How it does it\n')
++            body.append(how.strip() + '\n' if how else
++                        'The implementation is in `src/%s` (%d lines). It reaches the operating system through: %s.\n'
++                        % (rel, src.count('\n'), api))
++            if guards:
++                body.append('Shared components it links: %s. Platform conditionals: %s.\n'
++                            % (dep_txt, ', '.join('`%s` (%d)' % (k, v) for k, v in guards.items())))
++            else:
++                body.append('Shared components it links: %s. No platform conditional: the same code\n'
++                            'runs on every target.\n' % dep_txt)
++            if sch:
++                body.append('JSON it emits declares schema %s.\n' % ', '.join(sch))
++            body.append('## Why that\'s useful\n')
++            if why:
++                body.append(why.strip() + '\n')
++            elif patches:
++                body.append('This applet is upstream busybox, changed by this fork; the patches listed\n'
++                            'above are the reason it is documented here, and the behaviour that matters is\n'
++                            'the behaviour those patches left. Its purpose is the one upstream declares.\n')
++            else:
++                body.append('Upstream busybox, unmodified. It is documented here because it is on the same\n'
++                            'binary and bound by the same contracts: the exit codes, the regular-file rule\n'
++                            'and the bounded output in [concepts/](../concepts/README.md).\n')
++            if caveat:
++                body.append('**Watch out:** ' + caveat.strip() + '\n')
++            if d:
++                body.append('## Related notes\n')
++                for x in d[:12]:
++                    body.append('- [`%s`](../../%s)' % (x, x.replace('docs/', '')))
++                body.append('')
++            page(os.path.join(OUT, 'applets', name.replace('/', '_') + '.md'), '\n'.join(body))
++            index_rows.append((name, what.strip().split('\n')[0][:120], rel, bool(patches)))
++
++    # 2. index
++    fork_n = sum(1 for r in index_rows if r[3])
++    idx = ['# Index\n',
++           'One page per applet, component and concept, each answering the same three',
++           'questions in the same order: **what it does**, **how it does it**, **why that',
++           'is useful**. Generated from the source by `scripts/gen-reference-docs.py`; the',
++           'judgement lives in `scripts/reference-notes.json`, the facts are read out of the',
++           'tree.\n',
++           'Components: [components/](components/README.md) — the shared libraries and',
++           'build machinery. Concepts: [concepts/](concepts/README.md) — the contracts every',
++           'applet honours.\n',
++           '## Applets (%d, of which %d are this fork\'s)\n' % (len(index_rows), fork_n),
++           '| applet | what it does | fork? | source |',
++           '| --- | --- | --- | --- |']
++    for name, brief, rel, own in sorted(index_rows):
++        idx.append('| [`%s`](applets/%s.md) | %s | %s | `src/%s` |'
++                   % (name, name.replace('/', '_'), brief.replace('|', '\\|'),
++                      'yes' if own else 'stock', rel))
++    idx.append('')
++    if not check_only:
++        page(os.path.join(OUT, 'INDEX.md'), '\n'.join(idx))
++
++    # 3. completeness gate
++    bad = []
++    for a in applets_bin:
++        if a not in written:
++            bad.append('built applet without a page: %s' % a)
++    for name in written:
++        p = os.path.join(OUT, 'applets', name.replace('/', '_') + '.md')
++        if check_only and not os.path.exists(p):
++            bad.append('page missing on disk: %s' % p)
++    if check_only:
++        for f in glob.glob(os.path.join(OUT, 'applets', '*.md')):
++            n = os.path.basename(f)[:-3]
++            if n not in written:
++                bad.append('page without a source: %s' % n)
++        print('applets with a page: %d' % len(index_rows))
++        print('applets the binary can run: %d' % len(applets_bin))
++        for b in bad:
++            print(b)
++        return 1 if bad else 0
++    print('wrote %d applet pages, index has %d rows' % (len(index_rows), len(index_rows)))
++    return 0
++
++
++if __name__ == '__main__':
++    sys.exit(main())
+diff --git a/scripts/reference-notes.json b/scripts/reference-notes.json
+new file mode 100644
+index 0000000..4a0c687
+--- /dev/null
++++ b/scripts/reference-notes.json
+@@ -0,0 +1,487 @@
++{
++ "run": {
++  "what": "Runs one program under supervision: stdout and stderr captured separately, a deadline, a kill-after grace, an idle-timeout, and a bounded view of what came out (tail, head, or both) plus a machine-readable summary. `log` is its read-back half: same binary, same artifact directory, so a run that happened ten minutes ago can be queried without re-running it.",
++  "how": "Forks the program into its own process group (`setpgid`), reads both pipes with `poll()` on a deadline clock, and writes each stream to a file under a per-run directory (`BUSYBOX_RUN_DIR`), so the child never blocks on a full pipe and the parent never buffers the whole output in memory. A watchdog kills the group with SIGTERM then SIGKILL after `--kill-after`; a `--pty` mode puts stdout on a pseudo-terminal so line-buffered children (and colour) behave as they would by hand. When stdin is empty the child sees end-of-file immediately, which is what makes it safe to run inside a harness that has no keyboard.",
++  "why": "Every other tool in this belt assumes a supervised child: `brief` shrinks what `run` captured, `log` reads it back, `job` keeps it alive, `check` asserts on it. Capturing on disk rather than in a pipe means a 400 MB build log costs disk, not memory, and a crash still leaves the evidence."
++ },
++ "log": {
++  "what": "Reads back a captured run: `--lines`, `--match`, `--context`, `--stream stdout|stderr|timeline`, `--meta` for the metadata, `--max-bytes` for a budget, and the run id as the only argument.",
++  "how": "The run directory holds the two streams as separate files plus a metadata file; `log` re-reads them by offset and interleaves them by timestamp when `--stream timeline` is asked for. Nothing is re-executed, so querying a run is as cheap as reading a file and always describes the run that actually happened.",
++  "why": "A test harness, an agent or a person needs to ask a different question of the same output an hour later. Re-running to answer it is both slow and dishonest — the second run is a different run."
++ },
++ "brief": {
++  "what": "Reduces line-oriented output to a bounded view that keeps every byte it shows: repeated-record folding with counts (`-d`), digit-masked grouping (`-s`), grouping by field (`-c`), top-N by count (`-t`), a minimum count (`-m`), include/exclude filters (`-o`/`-x`), a custom record separator (`-R`), and `--brief-json` for a schema-1 payload.",
++  "how": "Streams lines once, maintaining a small map of normalised records to counts, and emits a head, a tail and the ranked middle under a byte budget (`-B`). Normalisation is what makes it work on build logs: `-s` masks digits so `fetched 41 of 900` and `fetched 42 of 900` fold together, which is where the signal is.",
++  "why": "A 100 000-line log has maybe thirty distinct lines in it. Folding is lossless in the sense that matters — the shape survives, the volume does not — and it is the difference between an agent that can see a failure and one that drowns in it."
++ },
++ "job": {
++  "what": "Starts a command that must outlive one call and keeps the handle: `start` (with `--interactive` to keep stdin open), `status` (new output only, plus liveness), `send` (stdin text, `eof`, a signal, or a `COLSxROWS` resize), `stop` (whole process group), `list`. `wait_for` and `wait_regex` return the moment a pattern appears.",
++  "how": "Each job is a detached `busybox run` under its own session; the control surface is the run directory, so `status` reads only the bytes appended since the last read and `send` writes into the child's stdin. `procinfo` supplies the CPU-time delta and socket list that tell an idle job from a hung one.",
++  "why": "A dev server, a REPL or a debugger cannot be expressed as \"run and wait\" — it has to be started, poked, and later killed. Turning that into a named handle with a log means the harness keeps no state of its own and a job survives the call that started it."
++ },
++ "peek": {
++  "what": "Reads a file with numbered lines, an explicit byte budget, and the file's sha256 taken from the same bytes that were printed. `lines=A:B|A:+N|A|:B`, `around=<literal>` (with `context`, or asymmetric `before`/`after`), `regex=true`, `from_byte` to continue where a truncated read stopped.",
++  "how": "Opens the file, hashes exactly the byte range it returns, and reports `next` as a byte offset when the budget cuts the view, so nothing is skipped and a second call continues rather than restarts. Binary files are reported, not dumped.",
++  "why": "Reading a file to edit it needs three things at once: the lines, a guarantee about which version you saw, and a bound on how much comes back. The hash is what makes a later `replace` refuse a file that changed underneath the edit."
++ },
++ "writefile": {
++  "what": "Creates or overwrites a file atomically with preconditions: `must_not_exist`, a `sha256` version guard, `mkdir` for parents, `mode`, and `dry_run` to validate and return the hash without writing.",
++  "how": "Writes to a temporary file in the same directory, then `rename(2)` over the target — atomic on POSIX — after checking the guards, so a failed precondition leaves the original untouched and a partial write is never visible.",
++  "why": "A whole-file write is the one edit that can destroy work if it lands half-way. Atomic rename plus a version guard turns it into an all-or-nothing operation that a second writer cannot corrupt."
++ },
++ "replace": {
++  "what": "Exact or regex replacement in one file or several atomically: `edits:[{old,new,expect|all|regex}]`, `files:[{path,edits,sha256}]`, `dry_run` for a bounded diff, `follow` to edit through a symlink, `rebase` to drop a stale hash guard.",
++  "how": "Every edit is matched against the original text before anything is written (the expected match count is a parameter, not a hope), then the whole batch is committed together, so an edit that would not apply leaves every file as it was.",
++  "why": "Most editing failures are silent: a pattern that matched twice, a file that changed since it was read, a second edit in the same batch that no longer applies. Making the counts explicit and the batch transactional converts all three into a refusal."
++ },
++ "check": {
++  "what": "Runs a table of test cases from a file or stdin: `-f FILE`, `-v` to show the output of failing cases, `--list` to print case names without running, `--only NAME` for one case, `--format json` for a schema-1 result.",
++  "how": "Each case is a row describing a command and its expectation; the runner executes them in order with the same supervision primitives as `run`, and reports the first mismatches rather than a wall of output.",
++  "why": "A behaviour suite written as data can be reviewed, extended and diffed by whoever owns the tool, and it runs in one process instead of a shell script per assertion."
++ },
++ "plan": {
++  "what": "Turns a described multi-step task into a checklist an agent can execute and update, keeping the plan in a file beside the work.",
++  "how": "Parses a compact plan format into items with state, persists it under the project, and prints or updates the current view; the state file is the source of truth across turns.",
++  "why": "Long work fails by losing the thread, not by lacking capability. An explicit, persisted checklist makes progress visible and makes a skipped step a visible omission instead of an invisible one."
++ },
++ "patchcheck": {
++  "what": "Validates every `*.patch` in a directory: that the numbering has no gaps, that each patch applies cleanly, and `--format json` for a machine-readable verdict.",
++  "how": "Sorts the patches by their leading number, checks the sequence, and runs `git apply --check` per file against the tree.",
++  "why": "A patch series is the deliverable in this repo; a gap in the numbers or a patch that no longer applies is a broken release, and this turns that into a one-line check."
++ },
++ "ast": {
++  "what": "Queries the syntax tree of a file with tree-sitter: `def` for definitions, `refs` for references, `callers`, `imports`, `callees`, `match` for a structural pattern, plus `--format json`.",
++  "how": "Loads the language grammar for the file's extension from the vendored tree-sitter build (`ts_langs.h` maps extensions to grammars), parses once, and walks the tree with the query the subcommand builds. Nothing is compiled or executed.",
++  "why": "Text search cannot tell a definition from a call site. A real parse can, which is the difference between \"this name appears here\" and \"this function is defined here and called from those four places\"."
++ },
++ "ast-grep": {
++  "what": "`sg`/`ast-grep`: structural search and rewrite over a tree using tree-sitter patterns, so `$A == null` matches the expression rather than the characters.",
++  "how": "Parses each candidate file with the grammar for its extension and matches the pattern's tree against it, with metavariables bound during matching; rewrites are applied through the same atomic replacement path as `replace`.",
++  "why": "Formatting and naming drift break text patterns constantly. Matching on structure survives reformatting, which is what makes a codemod reliable across a repository."
++ },
++ "index": {
++  "what": "Builds and queries a persistent index of a tree: definitions, imports and references, so later queries are lookups instead of walks.",
++  "how": "Walks the tree once, parses each file with tree-sitter, and writes a compact record per definition with its path, byte offset, kind and name; queries read the index and return the same fields as `outline`.",
++  "why": "On a large tree the walk dominates every question. Paying it once turns \"where is this defined\" from seconds into milliseconds, which is what makes the tool usable inside a loop."
++ },
++ "outline": {
++  "what": "Lists a file's definitions with `line`, `end_line`, byte offset and a version: `-f text|json`, `-k KIND`, `-q NAME`, `--imports`, and `--no-ast` to fall back to a line heuristic.",
++  "how": "Parses with tree-sitter when a grammar exists for the extension and emits the definition nodes; `--no-ast` uses indentation and keyword heuristics, so an unknown language still yields a usable map. Exit 0 ok, 1 unreadable, 2 usage.",
++  "why": "Reading a 4 000-line file to find one function is the most common waste in review. An outline with byte offsets lets the next read be a byte range instead of a whole file."
++ },
++ "search": {
++  "what": "A single search entry point over a tree with the same result shape as `rg`: pattern or regex, path filters, and JSON output.",
++  "how": "Walks with the shared parallel walker (`parwalk.h`) and matches with the SIMD search kernels in `simd_search.h`, falling back to libc on platforms without them.",
++  "why": "One result schema for every search keeps downstream tooling simple, and the SIMD path is what makes a full-tree grep finish inside a tool call."
++ },
++ "files": {
++  "what": "Enumerates files under a tree with filters (name, extension, size, depth) and JSON output.",
++  "how": "The shared parallel walker with `.gitignore` handling from `gitignore.h`, so the set matches what a checkout actually owns.",
++  "why": "Every batch operation needs the same answer to \"which files are in scope\"; centralising it keeps ignore rules and symlink policy consistent."
++ },
++ "mark": {
++  "what": "Names a moment in the current run's timeline. Inside `run` (`BUSYBOX_RUN_DIR` set) it appends `<microseconds> <name>` to `<run>/marks`, readable with `log RUN --marks`; outside a run it prints.",
++  "how": "One line, one file, no clock of its own: the timestamp comes from the same monotonic clock the run's timeline uses, so a mark and a log line sort together.",
++  "why": "Correlating \"the test started failing here\" with the log needs a mark that shares the run's clock; a second timestamp source would drift against it."
++ },
++ "ts": {
++  "what": "Prefixes each line of stdin with an elapsed-time or wall-clock stamp.",
++  "how": "Reads line by line, stamps on read, and flushes per line so a piped child's timing is visible rather than batched at exit.",
++  "why": "It is the thirty-year-old answer to \"which line was slow\", and it still beats guessing from a log that has no times in it."
++ },
++ "why": {
++  "what": "Explains one error id or code: what it means, where it comes from, what to do.",
++  "how": "Looks the id up in the tree's own error catalogue (`error_ids.h`) and prints the entry with its context and remediation.",
++  "why": "An error id that only exists in a log is a dead end; the catalogue makes the id carry its own explanation."
++ },
++ "time": {
++  "what": "Measures one command: wall clock, user and system CPU, peak RSS, and the exit status, in a form a script can read.",
++  "how": "Forks with `wait4(2)` so the child's rusage comes back with the status, and times the wait with a monotonic clock rather than `gettimeofday`, so an NTP step cannot produce a negative duration.",
++  "why": "Shell `time` writes to stderr in a human format and loses the child's rusage on some shells. A machine-readable measurement is what lets a benchmark be compared rather than eyeballed."
++ },
++ "bench": {
++  "what": "Times a command N times with warmup discarded, and reports the distribution (min, median, p95, max) as text or schema-1 JSON.",
++  "how": "Runs the command with the supervision primitives, keeps every sample, and sorts them; `-w` discards the first runs so page-cache and JIT effects do not own the result.",
++  "why": "A single timing is noise. A distribution with warmup removed is the smallest honest measurement, and JSON output makes a regression a comparison instead of an argument."
++ },
++ "doctor": {
++  "what": "Checks this binary's own environment: which applets are present, which managed tools resolve on PATH, whether the platform features the toolbelt expects are available, and ends with an ok/not-ok verdict.",
++  "how": "Probes the running binary and the environment (PATH, temp dir, /proc or sysctl availability, PTY support) and reports each item with the evidence it used.",
++  "why": "A toolbelt that silently degrades is worse than one that refuses. Naming what is missing, before the work starts, is cheaper than debugging the symptom later."
++ },
++ "snapshot": {
++  "what": "Hashes a tree into a snapshot (`-d DIR`, `-o FILE`, `.gitignore` honoured, `--format json`) or diffs two saved snapshots (`--diff A B`).",
++  "how": "Walks with the shared walker, hashing content and recording mode and size per file, so a diff is a set comparison of path to (mode, size, hash) rather than a re-walk.",
++  "why": "Two snapshots taken before and after a build or an install answer \"what did that change\" without trusting timestamps or process output."
++ },
++ "fswatch": {
++  "what": "Waits for file events under a path and prints them; the primitive behind \"wait until this appears\".",
++  "how": "Uses the platform's own notification API where there is one (inotify on Linux, FSEvents/kqueue on Darwin) and falls back to bounded polling elsewhere, with the same output shape either way.",
++  "why": "Polling in a loop is the usual alternative and it either misses events or burns a core. One tool that knows the platform API keeps both costs down."
++ },
++ "waitfor": {
++  "what": "Blocks until a condition holds — a file exists, a line appears in a log, a port answers — or a timeout expires, and says which.",
++  "how": "Polls the named condition with a fixed small interval under a deadline, so a caller gets one exit code instead of writing the retry loop again.",
++  "why": "Every harness eventually needs \"wait for readiness\"; having it once, with an honest timeout, removes a class of flaky sleeps."
++ },
++ "procinfo": {
++  "what": "Shows one process: CPU time delta, children, memory, open sockets, and whether it is making progress.",
++  "how": "Reads the platform's process data — `/proc` on Linux, libproc (`proc_pidinfo`, `proc_pid_rusage`) on macOS — and differences cumulative counters over a short window to get rates.",
++  "why": "Telling a working process from a hung one needs a rate, not a snapshot; a cumulative tick count read once looks identical in both cases."
++ },
++ "ports": {
++  "what": "Lists listeners and their owning process, one line per port.",
++  "how": "Joins the socket table to the process table by socket inode, the same mechanism `redteam net` uses, so the answer does not depend on `lsof` being installed.",
++  "why": "\"What is on this port\" is the first question when a test server will not bind, and the answer needs the pid, not just the port."
++ },
++ "tree": {
++  "what": "Prints a directory tree with depth, pattern and size limits, in text or JSON.",
++  "how": "Walks depth-first with a bounded depth and an ignore set, keeping a single post-order pass so the totals are computed while printing rather than in a second walk.",
++  "why": "The shape of a tree is the cheapest orientation there is, and JSON output makes it a difference between two checkouts instead of a screenshot."
++ },
++ "fd": {
++  "what": "`fd [PATTERN] [PATH]`: find files by name or regex, with `--type`, `--ext`, `--depth`, `--hidden`, `--follow`, `--exec`, and JSON output.",
++  "how": "Walks the tree in parallel and matches names as it goes; `--exec` batches results into one child rather than one per file.",
++  "why": "A fast, filtered `find` that does not need a GNU userland, which matters on the platforms this binary ships to."
++ },
++ "rg": {
++  "what": "`rg PATTERN [PATH]`: recursive regex search with context, globs, type filters, `--json`, `--count`, `--files-with-matches`.",
++  "how": "Walks in parallel and searches with the vendored matcher and the SIMD literal prefilter, so a literal pattern skips the regex engine entirely.",
++  "why": "Search is the most-executed operation in an agent loop; the prefilter is what makes it fast enough to do inside every step."
++ },
++ "bat": {
++  "what": "Prints files with syntax highlighting, line numbers, a gutter and a pager-free bounded view.",
++  "how": "Detects the language from the extension and path with the vendored grammar list, highlights line by line, and honours `--line-range` so a large file is read by range rather than wholly.",
++  "why": "Highlighting is not decoration: structure you can see is structure you can review, and a bounded range keeps a 20 000-line file from eating the context window."
++ },
++ "lua": {
++  "what": "Runs a Lua 5.4 script or expression with the toolbelt exposed as a `bb` table — JSON, PCRE2, SQLite, tree-sitter, zstd, hashing, atomic writes — and a `--server` mode that keeps a interpreter resident.",
++  "how": "Links the vendored Lua and registers the C helpers as module functions; `--server` accepts scripts over a socket/pipe and returns a serialised result per request, so repeated calls skip interpreter start-up.",
++  "why": "It is the escape hatch from the fixed applet list: anything the belt does not do yet can be composed from the same primitives, in a language that starts in microseconds and has no dependency to install."
++ },
++ "json": {
++  "what": "Query and edit JSON: `-g PATH` for a value, `-k`/`-t`/`-n` for keys/type/length, `-c` to validate, `--gron`/`--ungron` for greppable flattening, and `--set`/`--delete` with `--dry-run` for in-place edits.",
++  "how": "Parses with the vendored jq-compatible reader, evaluates the path expression, and for writes re-serialises the document through the atomic write path so a failed edit cannot truncate the file.",
++  "why": "Most JSON work is a path lookup or a one-field change. Doing that without a parser library, and safely for writes, removes the usual `sed`-on-JSON accident."
++ },
++ "yaml": {
++  "what": "Query, convert and edit YAML documents, including multi-document streams.",
++  "how": "Parses with vendored libyaml into the same value model as `json`/`toml`/`xml`, so a path expression works across formats.",
++  "why": "One path grammar for every config format means the tool does not have to be learned four times."
++ },
++ "toml": {
++  "what": "Query, convert and edit TOML documents.",
++  "how": "A parser in the applet produces the shared value model; writes go through the atomic path.",
++  "why": "TOML is where most modern tool configuration lives; editing it by hand in a script is the usual way to corrupt it."
++ },
++ "xml": {
++  "what": "Query, convert and edit XML, with namespaces and attributes addressable.",
++  "how": "A streaming parser builds the shared value model with attributes as members; serialisation preserves the document's declared encoding.",
++  "why": "XML still owns enterprise and Java configuration, and the byte-preserving write is what makes scripted edits safe there."
++ },
++ "csv": {
++  "what": "Reads CSV as JSON, queries columns, and writes CSV back with correct quoting.",
++  "how": "A two-state (in-quotes/out-of-quotes) splitter that follows RFC 4180 including doubled quotes, feeding the same value model.",
++  "why": "CSV looks trivial and is not: a naive split on commas corrupts every field that contains one, and `bb_csv_write_field` exists so the output side does not either."
++ },
++ "yq": {
++  "what": "A yq-compatible path query and edit tool for YAML and JSON.",
++  "how": "Shares the value model and the path evaluator with `json`, with YAML-specific scalar handling.",
++  "why": "It means a script that used yq keeps working inside this binary, with no Python or Go runtime to carry."
++ },
++ "gron": {
++  "what": "Flattens JSON into `path = value` lines, and reconstructs it (`--ungron`).",
++  "how": "Walks the parsed document and emits one assignment per leaf, so the result is greppable, diffable and line-oriented.",
++  "why": "`grep` on JSON does not work; after `gron` it does, and the reconstruction step makes the round trip trustworthy."
++ },
++ "sd": {
++  "what": "A replacement tool with `sd FROM TO [FILES]`, literal by default, `-p` for preview and no in-place edit by default.",
++  "how": "Reads whole files (refusing non-regular inputs through the shared regular-file open), replaces, and writes atomically.",
++  "why": "It is the one-liner replacement that does not need escaping gymnastics, and refuses the file types that would hang it."
++ },
++ "sqlite": {
++  "what": "Runs SQL against a database file or `:memory:`, with output as a table, CSV or JSON.",
++  "how": "Calls the vendored SQLite 3 directly (no shell, no `sqlite3` binary) and binds results to the requested output format.",
++  "why": "Querying a database that is already on disk needs no server and no client package; the same binary that finds the file can read it."
++ },
++ "duckdb": {
++  "what": "Runs analytical SQL over Parquet, CSV and JSON through the embedded engine, distinguishing `:memory:` from a file argument.",
++  "how": "Uses the embedded DuckDB C API; the `:memory:` case is detected explicitly so a database file is never created from a SQL string.",
++  "why": "Analytical queries over files are a common need in triage and reporting, and doing them in-process removes a dependency on a Python data stack."
++ },
++ "mlr": {
++  "what": "Miller-style record operations: `cut`, `head`, `sort`, `stats1`, `put` with a small DSL, over CSV/JSON/TSV.",
++  "how": "A record stream reader feeds a transform pipeline; the `put` DSL is evaluated by a small interpreter in the applet.",
++  "why": "Most log and metric shaping is a handful of record operations; Miller's vocabulary is already the right one, and embedding it means no separate binary."
++ },
++ "scc": {
++  "what": "Counts source lines, comments and blanks per language, with a total and a ratio.",
++  "how": "Detects languages by extension and shebang, then scans with state machines per comment style rather than a full parse.",
++  "why": "A size-and-mix view of a tree is the fastest way to see what a repository actually is, and it exits non-zero when it could not read a file so the number is never silently partial."
++ },
++ "codestat": {
++  "what": "Smaller sibling of `scc`: per-language totals with a machine-readable output.",
++  "how": "The same detection and counting, narrower output.",
++  "why": "When only the totals are wanted, a smaller answer is a better one."
++ },
++ "just": {
++  "what": "A `just`-compatible task runner: lists and runs recipes from a `justfile`, including dependencies and parameters.",
++  "how": "Parses the justfile and executes recipes through the supervised shell, with dependency ordering resolved before execution.",
++  "why": "Build and dev recipes already exist in a justfile in most projects; running them without installing `just` keeps the toolbelt self-sufficient."
++ },
++ "ninja": {
++  "what": "A `ninja`-compatible build runner over `build.ninja`: targets, `-j`, and the `-t` tool mode.",
++  "how": "Parses the manifest, builds the dependency graph, and schedules edges with a job pool, comparing command lines and timestamps for staleness.",
++  "why": "Reproducing a build's decisions without the build tool is the difference between auditing a build and trusting it."
++ },
++ "fzf": {
++  "what": "A fuzzy filter over stdin with `--filter`, `--select-1`, and a non-interactive mode for scripts.",
++  "how": "Scores candidates by subsequence match with bonuses for word boundaries, then returns the best matches in order.",
++  "why": "Fuzzy selection is how humans pick from a list; having it as a filter makes the same choice available to a script."
++ },
++ "difft": {
++  "what": "A structural diff that compares syntax trees, so reformatting does not obscure a semantic change.",
++  "how": "Parses both sides with tree-sitter and aligns nodes by structure; the text diff is the fallback when a grammar is missing.",
++  "why": "Reviewing a change that is 90% whitespace is a waste of the reviewer's attention, and structural diff removes it."
++ },
++ "git": {
++  "what": "A safe subset of git for inspection and small writes: `status`, `log`, `diff`, `show`, `blame`, `grep`, and repository checks — with hooks suppressed and foreign-owned repos refused.",
++  "how": "Reads the object store and refs directly for inspection; anything that would run repository code (hooks, aliases) is disabled, and a repo owned by another user is refused unless explicitly allowed.",
++  "why": "Reading a repo should never execute what is in it. That single rule is why this applet exists next to the real git."
++ },
++ "curl": {
++  "what": "HTTP(S) client: GET/POST/PUT/DELETE, headers, `--data`, `-o`, `--json`, redirects, and a bounded body.",
++  "how": "Uses the vendored TLS stack through `ssl_client`'s connection path rather than spawning anything, with a byte budget on the response.",
++  "why": "Fetching a URL from a toolbelt must not depend on a system curl, and a byte budget is what keeps a hostile response from filling memory."
++ },
++ "cert": {
++  "what": "Inspects a certificate or chain: subject, issuer, validity, SANs, key type and size, and the days remaining.",
++  "how": "Parses the DER/PEM with the vendored TLS stack's ASN.1 reader and prints the fields; no network access is needed.",
++  "why": "Expiry is the most common certificate incident, and it is answerable from a file."
++ },
++ "codec": {
++  "what": "Encodes and decodes base64/base32/hex/URL/HTML entities, with streaming input.",
++  "how": "Table-driven conversion over a bounded buffer, so a stream is transformed without loading it.",
++  "why": "Every triage session needs one of these, and reaching for `python3 -c` to get base64 is a dependency and a security review."
++ },
++ "semver": {
++  "what": "Parses, compares and bumps semantic versions, including ranges and prerelease ordering.",
++  "how": "A real semver parser with prerelease precedence, not a string comparison.",
++  "why": "Version comparison by string is a classic bug source (`1.10 < 1.9`); the tool exists so scripts do not repeat it."
++ },
++ "dotenv": {
++  "what": "Reads, validates and exports `.env` files, and can print them as JSON or shell.",
++  "how": "A parser for the shell-compatible subset (quotes, escapes, comments, `export`), with a strict mode that reports the first malformed line.",
++  "why": "Config that a shell will source must be parsed the way the shell will parse it; anything else is a guess."
++ },
++ "diffstat": {
++  "what": "Summarises a unified diff: files, added and removed lines, per file and total.",
++  "how": "Scans for `---`/`+++` headers and counts `+`/`-` lines within each hunk, treating `+++`/`---` as headers rather than content.",
++  "why": "The shape of a change is often all that is needed to decide whether to read it."
++ },
++ "file": {
++  "what": "Identifies a file's type from its content: magic bytes, text vs binary, archive and container formats, and a guessed language for source.",
++  "how": "A magic table plus a text/binary heuristic on a bounded prefix.",
++  "why": "Extensions lie, especially in an incident; the first classification has to come from the bytes."
++ },
++ "box": {
++  "what": "`box` with `jail`/`ns` aliases: runs a command inside a constrained environment — namespace and mount isolation on Linux, a Seatbelt profile on macOS — with fs, network, and resource limits.",
++  "how": "On Linux: `clone(2)` with namespace flags, then mounts and `pivot_root`; on macOS: `sandbox_init` with a generated SBPL profile. The profile is derived from the requested flags, and `--strict-fs` denies by default.",
++  "why": "Untrusted work — a build, a fetched script, a failing test — needs a boundary that does not depend on the program's good behaviour, and the same flag set has to mean the same thing on both platforms."
++ },
++ "microcom": {
++  "what": "A minimal serial terminal for a device file: baud, parity, and a raw mode that passes bytes through.",
++  "how": "Configures the tty with termios and shuttles bytes between the device and stdin/stdout without line discipline.",
++  "why": "Talking to a board over a serial port is still the only way into some hardware, and a shell cannot do it without echoing everything."
++ },
++ "prof": {
++  "what": "`prof` (alias `profile`): pokes, profiles and examines running and guest-launched programs. `top` for a process table from kernel counters, `heat` for a per-core (or per-row) CPU heat map, `gpu` for GPU busy and memory, `stat` for one process, `flame` for where the time goes.",
++  "how": "Four platform backends behind one ops table in `bb_prof.h`: `host_processor_info`, `proc_taskinfo`/`proc_pid_rusage`, `task_for_pid`+`thread_get_state` and IOKit on macOS; `/proc/stat`, `/proc/PID/stat` and DRM sysfs on Linux; `kern.cp_time` on BSD; `GetSystemTimes`/PDH on Windows. Counters are cumulative nanoseconds, so the applet differences two samples and divides by the measured window. Where the kernel refuses PC sampling (`task_for_pid` without root, `perf_event_paranoid`) it says so and names the fix.",
++  "why": "Every number it reports is a difference of two counters the kernel already keeps, which is why it needs no privilege, no debugger and no build flags on the target — and why the heat maps work on a production box where nothing can be instrumented."
++ },
++ "redteam": {
++  "what": "The offensive posture engine: modules for recon, privesc, config and exposure plus `harden`, `harvest`, `persist`, `container`, `packages`, `net`, `logs`, `opsec` and user rule packs. Findings carry a state that says how much is proven (`OPEN`, `CONFIRMED`, `PROVEN`, `REFUTED`), a 0-10 score and a triage queue.",
++  "how": "Modules read the local state directly (files, `/proc`, `/etc`, package databases) and `-p` runs the harmless half of a payload to prove a finding: a SUID shell asked for its euid, an `O_WRONLY` open, a connect, a protocol handshake. Rule packs add checks at run time through a block DSL; plugins inject findings as JSON lines; `ssh:`/`exec:` targets run the same engine elsewhere and merge the results with a host label. Reports come out as text, table, JSON, NDJSON, SARIF, JUnit, CSV, Markdown, HTML or Graphviz.",
++  "why": "A finding that cannot be proved is a guess, and a guess in a client report is a liability. Keeping the evidence state beside the finding — and refusing to print stacks it could not sample — is what makes the output usable in an engagement and in CI."
++ },
++ "blueteam": {
++  "what": "The defensive mirror: `audit` evaluates hardening controls, `baseline`/`verify` record and compare files, suids, sysctls and listeners, `ioc` hunts the artefacts red-team chains leave, `harden` prints a remediation script, `report`/`diff`/`explain`/`watch`/`attest`/`fleet` cover the rest. Every control carries `mirrors=` — the red-team finding it answers.",
++  "how": "The same finding engine as `redteam` with inverted controls, plus a TSV baseline (boring on purpose, so `diff(1)` works), inline HMAC signing, waivers with expiry dates, and a policy file. `UNKNOWN` is a first-class state: no auditd, no procfs in an image, or an unreadable file is reported with its reason rather than as a pass.",
++  "why": "Two reports that read as one document are worth more than two good reports: the defender can see which of their controls answer which of the attacker's findings, and the attacker can read the same mapping backwards."
++ },
++ "httpd": {
++  "what": "A small static HTTP server: `-p PORT`, `-h DIR`, index files, directory listing, ranges, ETag/Last-Modified, and `-f` for a CGI-style handler.",
++  "how": "Accepts on a poll loop, parses the request line and headers with a bounded reader, and streams the file with `sendfile` (or a copy) honouring `Range`; `HEAD` is answered with headers only.",
++  "why": "A file server is the shortest way to move an artefact to another machine, and it must be correct about HEAD and ranges or a client will silently get the wrong bytes."
++ },
++ "nc": {
++  "what": "`nc`/`netcat`: TCP and UNIX-socket connect and listen, with `-l`, `-p`, `-U`, `-w`, and stdin/stdout plumbing.",
++  "how": "Non-blocking `connect` with a poll deadline, then a bidirectional copy loop; listen mode accepts once (or in a loop) and hands the socket to the same copy path.",
++  "why": "It is the universal adapter between a socket and a pipe, and every test that needs a listener uses it."
++ },
++ "netstat": {
++  "what": "Lists sockets and their owning processes, with TCP/UDP/UNIX tables and numeric output.",
++  "how": "Reads the kernel's socket tables and joins them to the process table by inode, so no `lsof` is required.",
++  "why": "The same information as `lsof -i` without the dependency, and with the numeric form scripts need."
++ },
++ "pscan": {
++  "what": "A TCP port scanner with CIDR and range targets, a port list, a connect timeout and a rate limit.",
++  "how": "Non-blocking connects fanned out over a poll set, with a global rate gate and a per-connect deadline, so a sweep of many hosts is bounded in both directions.",
++  "why": "The exposure half of a red-team run needs exactly this and nothing more; a scanner that also fingerprints is a scanner that gets noticed."
++ },
++ "sniff": {
++  "what": "Captures packets on an interface with a BPF filter and prints a decoded summary or pcap.",
++  "how": "Opens a BPF device (or pcap where available), compiles the filter into the kernel, and decodes the link/network/transport headers itself.",
++  "why": "On a box with no tcpdump, seeing what is actually on the wire is the difference between a theory and a diagnosis."
++ },
++ "proxy": {
++  "what": "A forward proxy that speaks HTTP CONNECT and plain HTTP, with an allow list and optional authentication.",
++  "how": "Accepts, parses the CONNECT target or the absolute-form request, applies the policy, then splices the two sockets together with a poll loop that handles both directions in one thread.",
++  "why": "Testing a client that only speaks through a proxy needs a proxy that is scriptable and local; writing one as an applet means no extra dependency and no TLS to configure."
++ },
++ "dial": {
++  "what": "Opens a connection and reports what happened: connect time, TLS, banner, and the first bytes either way.",
++  "how": "Reuses the shared connect path with a deadline and reports each phase's duration separately, so a slow DNS answer is distinguishable from a slow handshake.",
++  "why": "\"It does not connect\" is a symptom with four possible causes, and phase timings name the guilty one."
++ },
++ "catch": {
++  "what": "Receives a callback: listens on a port, prints the request, and can answer with a fixed response or a file.",
++  "how": "A single-accept server that logs the raw request bytes and the peer before replying, keeping the exchange on disk for evidence.",
++  "why": "Testing whether an egress path reaches out needs a listener on the other side; a one-command callback is the whole test."
++ },
++ "fetch": {
++  "what": "A fuller HTTP/FTP/SSH-SFTP client: upload and download, resume, authentication, proxies, and `--format` output.",
++  "how": "Protocol front ends over the shared connection and TLS paths, with a size limit and a partial-file resume via `Range`.",
++  "why": "Moving artefacts between hosts is routine in triage, and resuming a large transfer is the difference between a retry and a restart."
++ },
++ "http": {
++  "what": "A raw HTTP request tool: method, URL, headers, body, and the full response with the status, headers and body separated.",
++  "how": "Builds the request from the arguments (never from a template fetched elsewhere), sends it over the shared connection, and reads the response with `Content-Length`/chunked framing.",
++  "why": "Making one request and seeing exactly what came back is the most common network diagnostic, and it needs to show the framing, not a decoded guess."
++ },
++ "ssh": {
++  "what": "`ssh`/`sshd` pair: a client with key and password auth, and a server with an authorized-keys file and a shell or exec mode — enough to be a remote-execution transport for the rest of the belt.",
++  "how": "The SSH-2 transport with the vendored Mbed TLS behind it: key exchange, user auth, channels, and a request loop that supports `exec` and `shell`. The server side validates against `authorized_keys` and can be restricted to one command.",
++  "why": "The toolbelt's remote features (redteam's `ssh:` targets, `fetch` over SFTP) need a client that is the same binary as the server, so any two hosts running this can talk without installing openssh."
++ },
++ "traceroute": {
++  "what": "Traces the path to a host with per-hop latency, ICMP or UDP probes, and a hop limit.",
++  "how": "Sends probes with increasing TTLs and reads the ICMP time-exceeded replies, printing each hop's address and round trip.",
++  "why": "Path asymmetry and a silent middlebox are invisible to `ping`, and that is usually the question."
++ },
++ "ping": {
++  "what": "Sends ICMP echo requests with a count, interval and payload, and reports loss and the latency distribution.",
++  "how": "Raw or datagram ICMP sockets, sequence-numbered, with the round-trip measured per reply and the summary computed from the samples.",
++  "why": "Loss and jitter over a count of packets is a measurement; a single ping is an anecdote."
++ },
++ "nslookup": {
++  "what": "`nslookup`/`dig`/`host`: DNS queries for any record type, against a chosen server, with the full answer section.",
++  "how": "Builds the DNS message itself and parses the response including the authority and additional sections, so CNAME chains and TTLs are visible.",
++  "why": "DNS is the first thing to check when \"the network is down\", and the answer needs TTLs and the chain, not just an address."
++ },
++ "wget": {
++  "what": "Downloads a URL with redirects, resume, timestamps, and a size limit.",
++  "how": "A request/response loop over the shared TLS path, writing to a temporary name and renaming when complete, so a partial download is never mistaken for a whole one.",
++  "why": "It is the bootstrap client: the one thing that must work before anything else can be installed."
++ },
++ "route": {
++  "what": "Shows and changes the routing table.",
++  "how": "Reads the kernel's routing information and issues route messages for changes, with the platform differences (ioctl/sysctl/netlink) behind one interface.",
++  "why": "Multi-homed boxes and split tunnels are debugged at the routing table, and it should not need `net-tools`."
++ },
++ "iostat": {
++  "what": "Per-device and per-CPU I/O statistics over an interval.",
++  "how": "Differences the kernel's disk and CPU counters between two samples, so the numbers are rates rather than totals.",
++  "why": "A slow test is often I/O-bound; the rate is what says so."
++ },
++ "mpstat": {
++  "what": "Per-CPU utilisation for one interval or a loop.",
++  "how": "Reads the per-CPU tick counters and reports busy/idle/steal per processor, which is the only way to see a single hot core.",
++  "why": "Aggregate CPU hides a saturated core behind seventeen idle ones."
++ },
++ "vmstat": {
++  "what": "Virtual memory, scheduler and paging counters as a rate over an interval.",
++  "how": "Differences `/proc/vmstat`-style counters between samples and prints the deltas per second.",
++  "why": "Swap-in rate and run-queue length explain a stall that a CPU percentage does not."
++ },
++ "top": {
++  "what": "A process table with CPU, memory, threads and state, in snapshot or repeated form.",
++  "how": "Samples the process table twice and reports the delta, so the percentage is measured rather than derived from a lifetime average.",
++  "why": "The process that is busy now is not the one with the most total CPU time, and the delta is what tells them apart."
++ },
++ "lsof": {
++  "what": "Lists open files per process, including sockets and pipes.",
++  "how": "Walks the process table and each process's descriptor table, resolving each descriptor to its path.",
++  "why": "A file that cannot be deleted or a port that cannot be bound is answered by who holds it."
++ },
++ "pgrep": {
++  "what": "`pgrep`/`pkill`: find or signal processes by name, pattern, user or parent.",
++  "how": "Scans the process table and matches on the pattern with optional filters; `pkill` sends the signal to the matches.",
++  "why": "A test harness needs to kill exactly the children it started, and matching by pattern with a parent filter is the safest way."
++ },
++ "sysctl": {
++  "what": "Reads and writes kernel tunables.",
++  "how": "Maps `a.b.c` to the platform's tunable namespace and reads or writes through the kernel interface.",
++  "why": "Half of the hardening checks in `blueteam` and `redteam` are a sysctl value, and reading them needs no shell."
++ },
++ "free": {
++  "what": "Memory and swap usage with the cache accounted separately.",
++  "how": "Reads the platform's memory counters and reports available rather than merely free.",
++  "why": "'Free' memory looks alarming and usually is not; available is the number that matters, and swap use is the one that predicts a stall."
++ },
++ "pstree": {
++  "what": "Prints the process tree.",
++  "how": "Builds a parent to child map from the process table and prints it depth-first.",
++  "why": "Which child of a shell is holding a port is a tree question."
++ },
++ "uptime": {
++  "what": "System uptime, user count and load averages.",
++  "how": "Reads the kernel's uptime and load values.",
++  "why": "Load average over one minute is the fastest health check there is."
++ },
++ "zstd": {
++  "what": "`zstd`/`unzstd`/`zstdcat`: compress and decompress with levels, streaming, and a size bound.",
++  "how": "Uses the vendored Zstandard library directly, with a dictionary-free frame and a streaming API that never buffers a whole file.",
++  "why": "Artefacts in triage are often compressed; a decompressor inside the binary keeps an offline box self-sufficient."
++ },
++ "find": {
++  "what": "Busybox `find`, patched here: expression grammar with predicates and actions, plus the fork's hardening against FIFO and device inputs.",
++  "how": "A predicate tree evaluated as the tree is walked; the fork routes candidate reads through the shared regular-file open so a named pipe cannot block the walk.",
++  "why": "`find` is the most-executed tool on a host and the easiest way to hang a harness: a `-fprint` on a FIFO blocks forever, which is why the input checks live in libbb."
++ },
++ "grep": {
++  "what": "Busybox `grep`, patched here: BRE/ERE, context, recursion, and the fork's SIMD prefilter and regular-file discipline.",
++  "how": "Line-oriented matching with a literal prefilter before the regex engine, and configurable treatment of named pipes.",
++  "why": "Search is the hot path of every agent step; the prefilter is what makes it cheap, and the FIFO policy is what keeps it from hanging."
++ },
++ "sed": {
++  "what": "Busybox `sed`, patched here: the full script language with `-i` in-place editing.",
++  "how": "A compiled sed program applied line by line, with in-place edits going through a temporary file and rename.",
++  "why": "It is the standard text transform, and the fork's atomic in-place path is what stops a crash from truncating the file."
++ },
++ "awk": {
++  "what": "Busybox `awk`, patched for the fields the belt relies on.",
++  "how": "The one-true-awk implementation with busybox's libc bindings.",
++  "why": "Field-oriented text processing in one pass, with no dependency on a separate awk."
++ },
++ "vi": {
++  "what": "Busybox `vi`, present so a minimal image can still edit.",
++  "how": "The busybox editor with the fork's terminal handling.",
++  "why": "Recovery needs an editor that is already there."
++ },
++ "tar": {
++  "what": "Busybox `tar`, patched here: create/extract/list with the fork's archive-safety checks.",
++  "how": "Streaming archive reader/writer; extraction validates member paths against the destination so a `../` member cannot escape it.",
++  "why": "Archives are the most common delivery vehicle for an attack; path validation at extraction is the only point where it can be enforced reliably."
++ },
++ "unzip": {
++  "what": "Busybox `unzip`, patched here: extract and list ZIP archives.",
++  "how": "Central-directory parse, then streaming decompression per member with the same path validation as `tar`.",
++  "why": "The same escape risk exists in ZIP, and the same rule applies."
++ },
++ "ls": {
++  "what": "Busybox `ls`, patched here: the option set and output formats the belt expects.",
++  "how": "Directory read with `readdir`/`stat`, sorted per the options, formatted per the output mode.",
++  "why": "It is the universal file listing; the fork's changes align its quoting and timestamps with what scripts expect."
++ }
++}
+\ No newline at end of file

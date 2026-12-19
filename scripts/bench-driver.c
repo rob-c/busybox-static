@@ -56,15 +56,15 @@ static double now_ms(void)
 static void usage(void)
 {
 	fprintf(stderr,
-		"usage: bench-driver [--json] [--stdout FILE] [--env K=V]... "
-		"RUNS WARMUP PROG [ARGS...]\n");
+		"usage: bench-driver [--json] [--stdout FILE] [--stdin FILE] "
+		"[--env K=V]... RUNS WARMUP PROG [ARGS...]\n");
 	exit(2);
 }
 
 int main(int argc, char **argv)
 {
 	int json = 0, i, argi = 1;
-	const char *outfile = NULL;
+	const char *outfile = NULL, *infile = NULL;
 	char *extra_env[32];
 	int nextra = 0;
 
@@ -73,6 +73,8 @@ int main(int argc, char **argv)
 			json = 1;
 		else if (strcmp(argv[argi], "--stdout") == 0 && argi + 1 < argc)
 			outfile = argv[++argi];
+		else if (strcmp(argv[argi], "--stdin") == 0 && argi + 1 < argc)
+			infile = argv[++argi];
 		else if (strcmp(argv[argi], "--env") == 0 && argi + 1 < argc && nextra < 31)
 			extra_env[nextra++] = argv[++argi];
 		else if (strcmp(argv[argi], "--help") == 0)
@@ -114,7 +116,8 @@ int main(int argc, char **argv)
 	for (i = 0; i < total; i++) {
 		posix_spawn_file_actions_t fa;
 		posix_spawn_file_actions_init(&fa);
-		posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+		posix_spawn_file_actions_addopen(&fa, 0,
+			infile ? infile : "/dev/null", O_RDONLY, 0);
 		if (outfile) {
 			posix_spawn_file_actions_addopen(&fa, 1, outfile,
 				O_WRONLY | O_CREAT | O_TRUNC, 0644);

@@ -1,0 +1,665 @@
+diff --git a/miscutils/redteam.c b/miscutils/redteam.c
+--- a/miscutils/redteam.c
++++ b/miscutils/redteam.c
+@@ -58,6 +58,7 @@
+ //usage:     "\n	expose		Network exposure (needs --hosts/--targets); unauth proofs"
+ //usage:     "\n	all		Every local module (default)"
+ //usage:     "\n	chains		Copy-paste escalation chains from confirmed findings"
++//usage:     "\n	engage		Everything, plus the chains and the engagement bundle"
+ //usage:     "\n	<module>	Any name from -L works as a mode: `redteam harden`"
+ //usage:     "\n"
+ //usage:     "\nOUTPUT"
+@@ -71,7 +72,8 @@
+ //usage:     "\n	-Q,--baseline FILE	A findings report (new/known/fixed) or a state snapshot"
+ //usage:     "\n			(schema 2: added, removed, mode and content drift)"
+ //usage:     "\n	-s,--severity SEV	info, low, med, high, crit (default info)"
+-//usage:     "\n	-f,--fail-on SEV|score:N	Exit 3 at or above SEV, or at or above score N"
++//usage:     "\n	-f,--fail-on SEV|score:N|now|new	Exit 3 on that severity, score, queue or"
++//usage:     "\n			baseline delta"
+ //usage:     "\n"
+ //usage:     "\nWHAT RUNS"
+ //usage:     "\n	-m,--only LIST	Module subset; an entry prefixed ! is excluded, see -L"
+@@ -199,7 +201,7 @@
+ /* ---- flexibility knobs: formats, selectors, packs, targets, profiles ---- */
+ enum {
+ 	FMT_TEXT = 0, FMT_JSON, FMT_NDJSON, FMT_SARIF, FMT_JUNIT, FMT_CSV, FMT_MD,
+-	FMT_TABLE, FMT_DOT
++	FMT_TABLE, FMT_DOT, FMT_HTML
+ };
+ 
+ static int g_fmt = FMT_TEXT;
+@@ -238,7 +240,12 @@
+ static const char *g_state_snap;	/* -Q with a state snapshot */
+ static char g_snap_sha[65];		/* sha256 of state.json, for the receipt */
+ static void rt_sha_file(const char *path, char out[65]);
++static void rt_print_html(void);
++static void rt_bundle_write(const char *dir);
++static void rt_engagement_write(const char *dir);
++static void rt_timeline_append(const char *dir);
+ static void rt_receipt_write(void);
++static int g_fail_bucket;		/* --fail-on <bucket>: gate on that queue or worse */
+ static int g_fail_new;			/* --fail-on new: only findings absent from the baseline */
+ 
+ /* defined further down; declared here because earlier code calls them */
+@@ -307,6 +314,39 @@
+ static unsigned rt_mode_bits(const char *mode);
+ static int rt_gid_member(gid_t gid);
+ static unsigned rt_score10(const struct finding *f);
++static const char *rt_bucket(const struct finding *f);
++static int rt_bucket_rank(const char *name);
++/* Which queue this belongs in. A report a client acts on orders its work by
++ * both severity and evidence: a proven CRIT is now, an unproven LOW is not. */
++/* Rank 0 is the front of the queue; "ignore" is never worth gating on. */
++static int rt_bucket_rank(const char *name)
++{
++	if (strcmp(name, "now") == 0)
++		return 1;
++	if (strcmp(name, "week") == 0)
++		return 2;
++	if (strcmp(name, "quarter") == 0)
++		return 3;
++	if (strcmp(name, "note") == 0)
++		return 4;
++	return 5;
++}
++
++static const char *rt_bucket(const struct finding *f)
++{
++	unsigned s = rt_score10(f);
++
++	if (f->state == ST_REFUTED)
++		return "ignore";
++	if (s >= 75)
++		return "now";
++	if (s >= 50)
++		return "week";
++	if (s >= 25)
++		return "quarter";
++	return "note";
++}
++
+ static unsigned rt_maxscore10(void);
+ static void rt_collect(const char *dir, unsigned long long max);
+ static void mod_harden(void);
+@@ -1002,6 +1042,8 @@
+ 		bb_json_write_str_or_null(g_out, f->cwe[0] ? f->cwe : NULL);
+ 		fputs(",\"attack\":", g_out);
+ 		bb_json_write_str_or_null(g_out, f->attack[0] ? f->attack : NULL);
++		fprintf(g_out, ",\"score\":%u.%u,\"bucket\":\"%s\"",
++				rt_score10(f) / 10, rt_score10(f) % 10, rt_bucket(f));
+ 		putc('}', g_out);
+ 	}
+ 	fprintf(g_out, "],\"counts\":{\"crit\":%u,\"high\":%u,\"med\":%u,\"low\":%u,\"info\":%u},"
+@@ -1036,7 +1078,8 @@
+ 		bb_json_write_str_or_null(g_out, f->cwe[0] ? f->cwe : NULL);
+ 		fputs(",\"attack\":", g_out);
+ 		bb_json_write_str_or_null(g_out, f->attack[0] ? f->attack : NULL);
+-		fprintf(g_out, ",\"score\":%u.%u}\n", rt_score10(f) / 10, rt_score10(f) % 10);
++		fprintf(g_out, ",\"score\":%u.%u,\"bucket\":\"%s\"}\n",
++				rt_score10(f) / 10, rt_score10(f) % 10, rt_bucket(f));
+ 	}
+ }
+ 
+@@ -1063,7 +1106,8 @@
+ 			fprintf(g_out, " cwe=%s", f->cwe);
+ 		if (f->attack[0])
+ 			fprintf(g_out, " attack=%s", f->attack);
+-		fprintf(g_out, " score=%u.%u", rt_score10(f) / 10, rt_score10(f) % 10);
++		fprintf(g_out, " score=%u.%u bucket=%s", rt_score10(f) / 10,
++				rt_score10(f) % 10, rt_bucket(f));
+ 		if (f->artifact[0])
+ 			fprintf(g_out, " artifact=%s", f->artifact);
+ 		putc('\n', g_out);
+@@ -1236,6 +1280,8 @@
+ 				fputs(",\"attack\":", g_out);
+ 				bb_json_write_str(g_out, f->attack);
+ 			}
++			fputs(",\"bucket\":", g_out);
++			bb_json_write_str(g_out, rt_bucket(f));
+ 			fputs("}}", g_out);
+ 		}
+ 		free(seen);
+@@ -1314,23 +1360,25 @@
+ {
+ 	unsigned i;
+ 
+-	fputs("severity,sev_num,state,category,id,artifact,title,cwe,attack,evidence,next,score\n", g_out);
++	fputs("severity,sev_num,state,bucket,category,id,artifact,title,cwe,attack,"
++			"evidence,next,score\n", g_out);
+ 	for (i = 0; i < g_nfindings; i++) {
+ 		const struct finding *f = &g_findings[i];
+-		const char *col[10];
++		const char *col[11];
+ 		unsigned c;
+ 
+ 		col[0] = sev_names[f->sev];
+ 		col[1] = NULL;
+ 		col[2] = state_names[f->state];
+-		col[3] = f->cat;
+-		col[4] = f->id;
+-		col[5] = f->artifact;
+-		col[6] = f->title;
+-		col[7] = f->cwe;
+-		col[8] = f->attack;
+-		col[9] = f->evidence;
+-		for (c = 0; c < 10; c++) {
++		col[3] = rt_bucket(f);
++		col[4] = f->cat;
++		col[5] = f->id;
++		col[6] = f->artifact;
++		col[7] = f->title;
++		col[8] = f->cwe;
++		col[9] = f->attack;
++		col[10] = f->evidence;
++		for (c = 0; c < 11; c++) {
+ 			if (c)
+ 				putc(',', g_out);
+ 			if (c == 1) {
+@@ -1360,24 +1408,25 @@
+ 		fputs("No findings at or above the reporting severity.\n", g_out);
+ 		return;
+ 	}
+-	fputs("| sev | score | state | id | artifact | title | next |\n"
+-			"| --- | --- | --- | --- | --- | --- | --- |\n", g_out);
++	fputs("| sev | score | bucket | state | id | artifact | title | next |\n"
++			"| --- | --- | --- | --- | --- | --- | --- | --- |\n", g_out);
+ 	for (i = 0; i < g_nfindings; i++) {
+ 		const struct finding *f = &g_findings[i];
+-		const char *cols[7];
++		const char *cols[8];
+ 		char score[8];
+ 		unsigned k;
+ 
+ 		snprintf(score, sizeof(score), "%u.%u", rt_score10(f) / 10, rt_score10(f) % 10);
+ 		cols[0] = sev_names[f->sev];
+ 		cols[1] = score;
+-		cols[2] = state_names[f->state];
+-		cols[3] = f->id;
+-		cols[4] = f->artifact;
+-		cols[5] = f->title;
+-		cols[6] = f->poc;
++		cols[2] = rt_bucket(f);
++		cols[3] = state_names[f->state];
++		cols[4] = f->id;
++		cols[5] = f->artifact;
++		cols[6] = f->title;
++		cols[7] = f->poc;
+ 		fputs("|", g_out);
+-		for (k = 0; k < 7; k++) {
++		for (k = 0; k < 8; k++) {
+ 			const char *p = cols[k];
+ 
+ 			putc(' ', g_out);
+@@ -1521,6 +1570,8 @@
+ 		return FMT_TABLE;
+ 	if (strcmp(s, "dot") == 0 || strcmp(s, "graphviz") == 0)
+ 		return FMT_DOT;
++	if (strcmp(s, "html") == 0)
++		return FMT_HTML;
+ 	if (strcmp(s, "json") == 0)
+ 		return FMT_JSON;
+ 	if (strcmp(s, "ndjson") == 0)
+@@ -1535,7 +1586,7 @@
+ 		return FMT_MD;
+ 	xfunc_error_retval = 2;
+ 	bb_error_msg_and_die("unknown format '%s' (text, table, json, ndjson, sarif, "
+-			"junit, csv, md, dot)", s);
++			"junit, csv, md, dot, html)", s);
+ }
+ 
+ /* ------------------------------------------------------------------ */
+@@ -7104,6 +7155,8 @@
+ 		}
+ 	}
+ 	rt_receipt_write();
++	rt_bundle_write(g_evidence);
++	rt_timeline_append(g_evidence);
+ 	manifest = xasprintf("%s/manifest.json", g_evidence);
+ 	mf = fopen(manifest, "w");
+ 	if (!mf) {
+@@ -7604,7 +7657,9 @@
+ 		char *evidence = NULL, *poc = NULL;
+ 		unsigned state = ST_CONFIRMED;
+ 
+-		if (!(h->plat & rt_my_plat_mask()))
++		/* a --root image can be a Linux filesystem read from a Mac: the
++		 * per-check mask describes the live host, not the file being read */
++		if (!g_root && !(h->plat & rt_my_plat_mask()))
+ 			continue;
+ 		if (h->kind == HK_SYSCTL_EQ || h->kind == HK_SYSCTL_LE) {
+ 			if (!live)
+@@ -8969,7 +9024,7 @@
+ 		const struct pcheck *p = &pchecks[i];
+ 		char *rp;
+ 
+-		if (!(p->plat & rt_my_plat_mask()))
++		if (!g_root && !(p->plat & rt_my_plat_mask()))
+ 			continue;
+ 		if (strcmp(p->id, "PERSIST-HOSTS-ENTRY") == 0) {
+ 			/* only a hosts line that is not localhost is interesting */
+@@ -10338,6 +10393,257 @@
+ 			ev[0] ? ev : rt_fmt("merged from %s", label), poc);
+ }
+ 
++/* ------------------------------------------------------------------ */
++/* the engagement bundle: one directory a client can open               */
++/* ------------------------------------------------------------------ */
++/*
++ * -k DIR writes the case, not just the evidence: every report format, the
++ * summary a human reads first, and an append-only timeline of the runs. The
++ * printers all write to g_out, so a format is produced by swapping it for a
++ * file and putting it back.
++ */
++static void rt_bundle_one(const char *dir, const char *name, int fmt)
++{
++	char *path = xasprintf("%s/%s", dir, name);
++	FILE *fp = fopen(path, "w");
++	FILE *save = g_out;
++
++	if (!fp) {
++		bb_perror_msg("can't write '%s'", path);
++		free(path);
++		return;
++	}
++	g_out = fp;
++	g_fmt = fmt;
++	g_json = (fmt == FMT_JSON);
++	g_ndjson = (fmt == FMT_NDJSON);
++	switch (fmt) {
++	case FMT_JSON:   rt_print_json();   break;
++	case FMT_NDJSON: rt_print_ndjson(); break;
++	case FMT_SARIF:  rt_print_sarif();  break;
++	case FMT_JUNIT:  rt_print_junit();  break;
++	case FMT_CSV:    rt_print_csv();    break;
++	case FMT_MD:     rt_print_md();     break;
++	case FMT_TABLE:  rt_print_table();  break;
++	case FMT_DOT:    rt_print_dot();    break;
++	case FMT_HTML:   rt_print_html();   break;
++	default:         rt_print_text();   break;
++	}
++	fflush(fp);
++	fclose(fp);
++	g_out = save;
++	free(path);
++}
++
++static void rt_bundle_write(const char *dir)
++{
++	unsigned save_fmt = (unsigned)g_fmt;
++
++	rt_bundle_one(dir, "report.json", FMT_JSON);
++	rt_bundle_one(dir, "report.sarif", FMT_SARIF);
++	rt_bundle_one(dir, "report.md", FMT_MD);
++	rt_bundle_one(dir, "report.csv", FMT_CSV);
++	rt_bundle_one(dir, "report.html", FMT_HTML);
++	rt_bundle_one(dir, "report.txt", FMT_TEXT);
++	rt_engagement_write(dir);
++	g_fmt = (int)save_fmt;
++	g_json = (g_fmt == FMT_JSON);
++	g_ndjson = (g_fmt == FMT_NDJSON);
++}
++
++/* engagement.md: the page a human reads before anything else. */
++static void rt_engagement_write(const char *dir)
++{
++	char *path = xasprintf("%s/engagement.md", dir);
++	FILE *fp = fopen(path, "w");
++	unsigned i, c[SEV_NUM] = { 0, 0, 0, 0, 0 };
++	unsigned b_now = 0, b_week = 0, b_q = 0, b_ignore = 0;
++
++	if (!fp) {
++		bb_perror_msg("can't write '%s'", path);
++		free(path);
++		return;
++	}
++	for (i = 0; i < g_nfindings; i++) {
++		c[g_findings[i].sev]++;
++		if (strcmp(rt_bucket(&g_findings[i]), "now") == 0)
++			b_now++;
++		else if (strcmp(rt_bucket(&g_findings[i]), "week") == 0)
++			b_week++;
++		else if (strcmp(rt_bucket(&g_findings[i]), "quarter") == 0)
++			b_q++;
++		else if (strcmp(rt_bucket(&g_findings[i]), "ignore") == 0)
++			b_ignore++;
++	}
++	fprintf(fp, "# Offensive posture — %s\n\n", rt_host());
++	fprintf(fp, "`%s` on %s, mode `%s`, euid %u, %s.\n\n", BB_VER, rt_platform(),
++			g_mode, rt_euid(), g_prove ? "payloads proved" : "read-only");
++	fprintf(fp, "**%u findings**: %u critical, %u high, %u medium, %u low, "
++			"%u info.\n\n", g_nfindings, c[SEV_CRIT], c[SEV_HIGH], c[SEV_MED],
++			c[SEV_LOW], c[SEV_INFO]);
++	fprintf(fp, "| queue | count | what it means |\n| --- | --- | --- |\n");
++	fprintf(fp, "| now | %u | fix before this report is filed |\n", b_now);
++	fprintf(fp, "| week | %u | schedule |\n", b_week);
++	fprintf(fp, "| quarter | %u | hardening backlog |\n", b_q);
++	fprintf(fp, "| ignore | %u | checked and refuted |\n", b_ignore);
++	fputs("\n", fp);
++
++	if (g_nfindings) {
++		fprintf(fp, "## Act now\n\n| score | id | artifact | next step |\n"
++				"| --- | --- | --- | --- |\n");
++		for (i = 0; i < g_nfindings; i++) {
++			const struct finding *f = &g_findings[i];
++
++			if (strcmp(rt_bucket(f), "now") != 0)
++				continue;
++			fprintf(fp, "| %u.%u | %s | %s | %s |\n", rt_score10(f) / 10,
++					rt_score10(f) % 10, f->id,
++					f->artifact[0] ? f->artifact : "-", f->poc);
++		}
++		fputs("\n", fp);
++	}
++	fputs("## Every finding\n\n"
++			"| `report.md` has all of them with evidence; `report.json`, "
++			"`report.sarif` and `report.csv` are the machine-readable copies. |\n", fp);
++	fputs("\n## How this was produced\n\n", fp);
++	fprintf(fp, "- engine `busybox redteam %s`, %s\n", BB_VER, rt_platform());
++	fprintf(fp, "- mode `%s`, %u module(s) ran, %u not run\n", g_mode,
++			rt_cover_ran(), rt_cover_skipped());
++	fprintf(fp, "- %u rule(s) from %u pack file(s)\n", g_nrules, g_rule_files);
++	fprintf(fp, "- artifacts and their sha256 are in `collected.json`, findings in "
++			"`manifest.json`\n");
++	fprintf(fp, "- each run appends to `receipt.json`, chained by the previous "
++			"run's hash\n");
++	fclose(fp);
++	free(path);
++}
++
++/* Append one line per run: the engagement timeline, nothing else. */
++static void rt_timeline_append(const char *dir)
++{
++	char *path = xasprintf("%s/timeline.jsonl", dir);
++	FILE *fp = fopen(path, "a");
++	unsigned i, crit = 0, high = 0, now = 0;
++
++	if (!fp) {
++		bb_perror_msg("can't write '%s'", path);
++		free(path);
++		return;
++	}
++	for (i = 0; i < g_nfindings; i++) {
++		if (g_findings[i].sev == SEV_CRIT)
++			crit++;
++		else if (g_findings[i].sev == SEV_HIGH)
++			high++;
++		if (strcmp(rt_bucket(&g_findings[i]), "now") == 0)
++			now++;
++	}
++	fprintf(fp, "{\"tool\":\"" BB_VER "\",\"mode\":\"%s\",\"platform\":\"%s\","
++			"\"host\":", g_mode, rt_platform());
++	bb_json_write_str(fp, rt_host());
++	fprintf(fp, ",\"findings\":%u,\"crit\":%u,\"high\":%u,\"act_now\":%u,"
++			"\"modules_run\":%u}\n", g_nfindings, crit, high, now, rt_cover_ran());
++	fclose(fp);
++	free(path);
++}
++
++/* Rendered HTML: no scripts, no external assets, one file. */
++static void rt_print_html(void)
++{
++	unsigned i, c[SEV_NUM] = { 0, 0, 0, 0, 0 };
++	for (i = 0; i < g_nfindings; i++)
++		c[g_findings[i].sev]++;
++	fputs("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\n"
++			"<title>redteam " BB_VER "</title>\n<style>\n"
++			"body{font:14px/1.5 -apple-system,Helvetica,Arial,sans-serif;margin:2rem auto;"
++			"max-width:60rem;color:#1a1a1a;padding:0 1rem}\n"
++			"h1{font-size:1.6rem;margin:0 0 .25rem}\n"
++			".meta{color:#666;margin-bottom:1.5rem}\n"
++			"table{border-collapse:collapse;width:100%;margin:1rem 0}\n"
++			"th,td{text-align:left;padding:.4rem .6rem;border-bottom:1px solid #e5e5e5;"
++			"vertical-align:top}\n"
++			"th{font-weight:600;background:#fafafa}\n"
++			"code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.85em}\n"
++			"tr.crit{background:#f8d7da}tr.high{background:#fde2c8}tr.med{background:#fff3cd}\n"
++			".num{text-align:right;white-space:nowrap}\n"
++			"</style></head><body>\n", g_out);
++	fputs("<h1>Offensive posture — ", g_out);
++	{
++		/* the only place this report is HTML-escaped is here */
++		const char *h = rt_host();
++
++		for (; *h; h++) {
++			if (*h == '<')
++				fputs("&lt;", g_out);
++			else if (*h == '&')
++				fputs("&amp;", g_out);
++			else
++				putc(*h, g_out);
++		}
++	}
++	fprintf(g_out, "</h1>\n<p class=\"meta\">%s · mode <code>%s</code> · euid %u · "
++			"%s · generated by <code>busybox redteam %s</code></p>\n",
++			rt_platform(), g_mode, rt_euid(),
++			g_prove ? "payloads proved" : "read-only",
++			BB_VER);
++	fprintf(g_out, "<p><strong>%u findings</strong>: %u critical, %u high, "
++			"%u medium, %u low.</p>\n", g_nfindings, c[SEV_CRIT], c[SEV_HIGH],
++			c[SEV_MED], c[SEV_LOW]);
++	if (!g_nfindings) {
++		fputs("<p>No findings at or above the reporting severity.</p>\n"
++				"</body></html>\n", g_out);
++		return;
++	}
++	fputs("<table>\n<thead><tr><th>sev</th><th class=\"num\">score</th>"
++			"<th>queue</th><th>state</th><th>id</th><th>artifact</th>"
++			"<th>what</th><th>next</th></tr></thead>\n<tbody>\n", g_out);
++	for (i = 0; i < g_nfindings; i++) {
++		const struct finding *f = &g_findings[i];
++		const char *cls = f->sev == SEV_CRIT ? "crit"
++			: f->sev == SEV_HIGH ? "high" : f->sev == SEV_MED ? "med" : "";
++		const char *cols[6];
++		unsigned k;
++
++		cols[0] = state_names[f->state];
++		cols[1] = f->id;
++		cols[2] = f->artifact[0] ? f->artifact : "-";
++		cols[3] = f->title;
++		cols[4] = f->poc;
++		cols[5] = f->evidence;
++		fprintf(g_out, "<tr class=\"%s\"><td>%s</td><td class=\"num\">%u.%u</td>"
++				"<td>%s</td>", cls, sev_names[f->sev], rt_score10(f) / 10,
++				rt_score10(f) % 10, rt_bucket(f));
++		for (k = 0; k < 6; k++) {
++			const char *p = cols[k];
++
++			if (k == 3) {
++				/* the title cell opens the row's detail */
++				fputs("<td><strong>", g_out);
++				rt_xml_esc(g_out, p);
++				fputs("</strong><br><small>", g_out);
++				rt_xml_esc(g_out, cols[5]);
++				fputs("</small></td>", g_out);
++				continue;
++			}
++			if (k == 5)
++				continue;	/* folded into the title cell */
++			if (k == 4) {
++				fputs("<td><code>", g_out);
++				rt_xml_esc(g_out, p);
++				fputs("</code></td>", g_out);
++				continue;
++			}
++			fputs("<td>", g_out);
++			rt_xml_esc(g_out, p);
++			fputs("</td>", g_out);
++		}
++		fputs("</tr>\n", g_out);
++	}
++	fputs("</tbody></table>\n", g_out);
++	rt_cover_md(g_out);
++	fputs("</body></html>\n", g_out);
++}
++
+ static const struct mod mods[] = {
+ 	{ "recon",    mod_recon,    M_RECON },
+ 	{ "users",    mod_users,    M_RECON | M_CONF },
+@@ -10450,7 +10756,8 @@
+ {
+ 	return strcmp(mode, "recon") == 0 || strcmp(mode, "privesc") == 0
+ 		|| strcmp(mode, "config") == 0 || strcmp(mode, "expose") == 0
+-		|| strcmp(mode, "all") == 0 || strcmp(mode, "chains") == 0;
++		|| strcmp(mode, "all") == 0 || strcmp(mode, "chains") == 0
++		|| strcmp(mode, "engage") == 0;
+ }
+ 
+ static unsigned rt_mode_bits_one(const char *mode)
+@@ -10463,10 +10770,11 @@
+ 		return M_CONF;
+ 	if (strcmp(mode, "expose") == 0)
+ 		return M_EXPOSE;
+-	if (strcmp(mode, "all") == 0 || strcmp(mode, "chains") == 0)
++	if (strcmp(mode, "all") == 0 || strcmp(mode, "chains") == 0
++	 || strcmp(mode, "engage") == 0)
+ 		return M_RECON | M_PRIV | M_CONF | M_EXPOSE;
+-	bb_error_msg_and_die("unknown mode '%s' (recon, privesc, config, expose, all, chains)",
+-			mode);
++	bb_error_msg_and_die("unknown mode '%s' (recon, privesc, config, expose, all, "
++			"chains, engage)", mode);
+ }
+ 
+ /* "privesc,config" runs both: a profile names several modes in one value. */
+@@ -10644,6 +10952,11 @@
+ 			g_fail_score = (unsigned)(v * 10.0 + 0.5);
+ 		} else if (strcmp(opt_failon, "new") == 0)
+ 			g_fail_new = 1;
++		else if (strcmp(opt_failon, "now") == 0
++		      || strcmp(opt_failon, "week") == 0
++		      || strcmp(opt_failon, "quarter") == 0
++		      || strcmp(opt_failon, "note") == 0)
++			g_fail_bucket = rt_bucket_rank(opt_failon);
+ 		else
+ 			g_failon = rt_sev_by_name(opt_failon);
+ 	}
+@@ -10843,7 +11156,7 @@
+ 	if (g_dryrun) {
+ 		static const char *const fmt_names[] = {
+ 			"text", "json", "ndjson", "sarif", "junit", "csv", "md", "table",
+-			"dot"
++			"dot", "html"
+ 		};
+ 
+ 		printf("plan: mode=%s format=%s severity=%s fail-on=%s prove=%s deep=%s\n",
+@@ -10887,7 +11200,8 @@
+ 		rt_state_diff(g_state_snap);
+ 	if (g_baseline_path && !g_state_snap)
+ 		rt_baseline_apply();
+-	if (strcmp(g_mode, "chains") == 0 || g_chain_fmt)
++	if (strcmp(g_mode, "chains") == 0 || strcmp(g_mode, "engage") == 0
++	 || g_chain_fmt)
+ 		rt_build_chains();
+ 
+ 	if (g_dryrun) {
+@@ -10911,6 +11225,7 @@
+ 	case FMT_MD:     rt_print_md();     break;
+ 	case FMT_TABLE:  rt_print_table();  break;
+ 	case FMT_DOT:    rt_print_dot();    break;
++	case FMT_HTML:   rt_print_html();   break;
+ 	default:         rt_print_text();   break;
+ 	}
+ 	fflush(g_out);
+@@ -10925,6 +11240,15 @@
+ 
+ 	if (g_fail_score)
+ 		return rt_maxscore10() >= g_fail_score ? 3 : 0;
++	if (g_fail_bucket) {
++		unsigned k;
++
++		for (k = 0; k < g_nfindings; k++)
++			if (rt_bucket_rank(rt_bucket(&g_findings[k])) <= g_fail_bucket
++			 && rt_bucket_rank(rt_bucket(&g_findings[k])) < 5)
++				return 3;
++		return 0;
++	}
+ 	if (g_fail_new) {
+ 		unsigned k, m = SEV_INFO;
+ 
+diff --git a/tests/redteam.sh b/tests/redteam.sh
+--- a/tests/redteam.sh
++++ b/tests/redteam.sh
+@@ -455,12 +455,12 @@
+ assert_has "$out" '<skipped' "a REFUTED rule is skipped, not failed, in junit"
+ 
+ out="$(run config --root "$FIX/root" --rules "$PACKS/local.rule" --ids 'TEST-COMMA' -F csv)"
+-assert_has "$out" 'severity,sev_num,state,category' "csv has a header"
++assert_has "$out" 'severity,sev_num,state,bucket,category' "csv has a header"
+ assert_has "$out" '"comma, inside a title"' "csv quotes a field that contains a comma"
+ 
+ out="$(run config --root "$FIX/root" --rules "$PACKS/local.rule" --ids 'TEST-HIT' -F md)"
+-assert_has "$out" '| sev | score | state | id |' "markdown has a table header"
+-assert_has "$out" '| HIGH | 8.0 | CONFIRMED | TEST-HIT |' "markdown rows carry severity, score and state"
++assert_has "$out" '| sev | score | bucket | state | id |' "markdown has a table header"
++assert_has "$out" '| HIGH | 8.0 | now | CONFIRMED | TEST-HIT |' "markdown rows carry severity, score, queue and state"
+ 
+ out="$(run config --root "$FIX/root" -F bogus)"
+ assert_rc "$?" 2 "an unknown format exits 2"
+@@ -553,7 +553,7 @@
+ rm -rf "$FIX/ev"
+ out="$(run config --root "$FIX/root" --rules "$PACKS/local.rule" --ids 'TEST-HIT' --only rules -q -k "$FIX/ev")"
+ if [ -f "$FIX/ev/manifest.json" ]; then pass "evidence writes a manifest"; else fail "no manifest.json"; fi
+-EVN=$(ls "$FIX/ev"/*.txt 2>/dev/null | wc -l | tr -d ' ')
++EVN=$(ls "$FIX/ev"/0*.txt 2>/dev/null | wc -l | tr -d ' ')
+ assert_eq "$EVN" "1" "evidence writes one file per finding"
+ assert_has "$(cat "$FIX/ev/manifest.json" 2>/dev/null)" '"findings":1' "the manifest counts findings"
+ assert_has "$(cat "$FIX/ev"/0*-TEST-HIT.txt 2>/dev/null)" "id:        TEST-HIT" "the evidence file names the rule"
+@@ -952,6 +952,59 @@
+ out="$(run config --root "$SF" --only harden,!harvest -q 2>/dev/null)"
+ assert_has "$out" "cat=config" "a mixed --only list still selects"
+ 
++echo "== triage buckets"
++BF="$FIX/broot"
++mkdir -p "$BF/etc/systemd/system" "$BF/etc"
++chmod 777 "$BF/etc/systemd/system"
++out="$(run config --root "$BF" --only harden -q)"
++assert_has "$out" "bucket=now" "a CRIT config finding lands in the now queue"
++assert_has "$out" "HARDEN-SYSTEMD-DIR" "a Linux-only check runs against a --root image on any host"
++out="$(run config --root "$BF" --only harden -F json)"
++assert_has "$out" '"bucket":"now"' "the bucket travels in the json report"
++out="$(run config --root "$BF" --only harden -F csv)"
++assert_has "$out" "severity,sev_num,state,bucket" "the csv report has a bucket column"
++out="$(run config --root "$BF" --only harden -F md)"
++assert_has "$out" "| sev | score | bucket |" "the markdown report has a bucket column"
++out="$(run config --root "$BF" --only harden -F sarif)"
++assert_has "$out" '"bucket":"now"' "the sarif report carries the bucket"
++run config --root "$BF" --only harden --fail-on now >/dev/null 2>&1
++assert_rc "$?" 3 "--fail-on now fails on a now finding"
++run config --root "$BF" --only harden --fail-on week >/dev/null 2>&1
++assert_rc "$?" 3 "--fail-on week also fails, it is a wider gate"
++CH="$FIX/hroot5"
++mkdir -p "$CH/etc"
++printf 'x\n' > "$CH/etc/hosts"; chmod 644 "$CH/etc/hosts"
++run config --root "$CH" --only harden --fail-on now >/dev/null 2>&1
++assert_rc "$?" 0 "--fail-on now passes on a clean tree"
++
++echo "== the engagement bundle"
++rm -rf "$FIX/case5"
++run engage --root "$BF" -q -k "$FIX/case5" >/dev/null 2>&1
++for f in report.json report.sarif report.md report.csv report.html report.txt engagement.md state.json receipt.json timeline.jsonl collected.json manifest.json; do
++    if [ -f "$FIX/case5/$f" ]; then pass "the case directory has $f"; else fail "no $f in the case directory"; fi
++done
++assert_has "$(cat "$FIX/case5/engagement.md" 2>/dev/null)" "# Offensive posture" "engagement.md opens with a title"
++assert_has "$(cat "$FIX/case5/engagement.md" 2>/dev/null)" "| now |" "engagement.md has the queue table"
++assert_has "$(cat "$FIX/case5/engagement.md" 2>/dev/null)" "## Act now" "engagement.md has the act-now section"
++assert_has "$(cat "$FIX/case5/engagement.md" 2>/dev/null)" "How this was produced" "engagement.md says how it was produced"
++assert_has "$(cat "$FIX/case5/timeline.jsonl" 2>/dev/null)" '"findings":' "the timeline records the run"
++N=$(wc -l < "$FIX/case5/timeline.jsonl" | tr -d ' ')
++run engage --root "$BF" -q -k "$FIX/case5" >/dev/null 2>&1
++N2=$(wc -l < "$FIX/case5/timeline.jsonl" | tr -d ' ')
++assert_eq "$N2" "$((N + 1))" "a second run appends to the timeline"
++
++echo "== html report"
++out="$(run config --root "$BF" --only harden -F html)"
++assert_has "$out" "<!DOCTYPE html>" "the html report is a document"
++assert_has "$out" "<table>" "the html report has a table"
++assert_has "$out" "<style>" "the html report carries its own style"
++assert_has "$out" "</html>" "the html report closes"
++out="$(run config --root "$BF" --only harden -F html -o "$FIX/case5/x.html")"
++if [ -s "$FIX/case5/x.html" ]; then pass "the html report writes to a file"; else fail "-o did not write html"; fi
++
++echo "== engage builds the chains"
++assert_has "$(cat "$FIX/case5/report.json" 2>/dev/null)" '"mode":"engage"' "engage reports its mode"
++
+ echo
+ printf 'redteam: %d passed, %d failed, %d skipped\n' "$PASS" "$FAIL" "$SKIP"
+ [ "$FAIL" -eq 0 ]

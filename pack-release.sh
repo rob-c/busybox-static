@@ -17,6 +17,22 @@ cd "$ROOT"
 SRC="$ROOT/src"
 [[ -d "$SRC" ]] || { echo "no src/ — clone busybox first (see RELEASING.md)" >&2; exit 1; }
 
+# Use the real system git, never busybox's `git` applet: when the freshly built
+# busybox is installed its applet symlinks can shadow git on PATH, and the
+# libgit2 applet is not a drop-in for plumbing like rev-parse/log/diff/archive.
+_sysgit() {
+	local d g oldifs=$IFS; IFS=:
+	for d in $PATH; do
+		g="$d/git"; [ -x "$g" ] || continue
+		case "$("$g" --version 2>/dev/null)" in
+			*[Bb]usy[Bb]ox*) continue ;;
+			"git version "*) IFS=$oldifs; printf '%s\n' "$g"; return 0 ;;
+		esac
+	done
+	IFS=$oldifs; return 1
+}
+GIT="$(_sysgit)" || { echo "no system git on PATH (only busybox's git applet)" >&2; exit 1; }
+
 # ---- identity of this release ------------------------------------------------
 # note the explicit newline: without it read() hits EOF and returns 1, which
 # under `set -e` silently kills the script
@@ -24,8 +40,8 @@ read -r V_MAJ V_MIN V_SUB < <(
 	awk '/^(VERSION|PATCHLEVEL|SUBLEVEL)[ \t]*=/ {printf "%s ", $3} END{printf "\n"}' "$SRC/Makefile"
 )
 BASEVER="${V_MAJ}.${V_MIN}.${V_SUB}"                       # e.g. 1.39.0
-SHA="$(git -C "$SRC" rev-parse --short=7 HEAD)"
-DATE="$(git -C "$SRC" log -1 --format=%ad --date=short)"     # upstream commit date
+SHA="$("$GIT" -C "$SRC" rev-parse --short=7 HEAD)"
+DATE="$("$GIT" -C "$SRC" log -1 --format=%ad --date=short)"     # upstream commit date
 TAG="v${BASEVER}-${SHA}"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 REL="$ROOT/release"
@@ -33,13 +49,25 @@ OUT="$REL/$TAG"
 
 # Refuse to package if the tree is not the patched state we expect: a release
 # whose binaries and source tarball disagree is worse than no release.
-if [[ -n "$(git -C "$SRC" diff --stat)" ]]; then
+if [[ -n "$("$GIT" -C "$SRC" diff --stat)" ]]; then
 	echo "src/ has uncommitted modifications (expected: the patch series)"
 else
 	echo "WARNING: src/ has no modifications — are the patches applied?" >&2
 fi
 
 TARGETS=(linux-amd64 linux-arm64 darwin-arm64 darwin-amd64 darwin-arm64-pure darwin-amd64-pure)
+BSD_TARGETS=()
+for bt in freebsd-amd64 freebsd-arm64; do
+	if [[ -f "dist/$bt/bin/busybox" ]]; then
+		BSD_TARGETS+=("$bt")
+	fi
+done
+WIN_TARGETS=()
+for wt in windows-amd64 windows-arm64; do
+	if [[ -f "dist/$wt/bin/busybox.exe" ]]; then
+		WIN_TARGETS+=("$wt")
+	fi
+done
 for t in "${TARGETS[@]}"; do
 	[[ -f "dist/$t/bin/busybox" ]] || { echo "missing dist/$t/bin/busybox — run ./build-all.sh" >&2; exit 1; }
 done
@@ -68,20 +96,37 @@ done
 
 # ---- config of every target (GPLv2 §3: scripts controlling compilation) -----
 (cd "$ROOT" && tar -czf "$OUT/${P}-configs.tar.gz" \
-	$(for t in "${TARGETS[@]}"; do echo "build/$t/.config"; done)) 2>/dev/null \
+	$(for t in "${TARGETS[@]}" ${BSD_TARGETS[@]+"${BSD_TARGETS[@]}"} ${WIN_TARGETS[@]+"${WIN_TARGETS[@]}"}; do echo "build/$t/.config"; done)) 2>/dev/null \
 	|| echo "    WARNING: could not collect .config files" >&2
 
 # ---- binaries ---------------------------------------------------------------
-for t in "${TARGETS[@]}"; do
+for t in "${TARGETS[@]}" ${BSD_TARGETS[@]+"${BSD_TARGETS[@]}"}; do
 	install -m 0755 "dist/$t/bin/busybox" "$OUT/${P}-${t}"
+	# TS_LAZY builds keep the 53 tree-sitter grammars in a dlopen()ed library; the
+	# binary is 6.4 MB instead of 62.8 MB but needs this file (BB_GRAMMARS, beside
+	# the binary, or ../lib/) for ast/outline/bat --diff/sg/difft/index.
+	for gf in "dist/$t/lib/libbb_grammars.dylib" "dist/$t/lib/libbb_grammars.so"; do
+		[[ -f "$gf" ]] || continue
+		install -m 0644 "$gf" "$OUT/${P}-${t}.grammars.${gf##*.}"
+	done
+done
+for wt in ${WIN_TARGETS[@]+"${WIN_TARGETS[@]}"}; do
+	install -m 0755 "dist/$wt/bin/busybox.exe" "$OUT/${P}-${wt}.exe"
+	if [[ -f "dist/$wt/lib/libbb_grammars.dll" ]]; then
+		install -m 0644 "dist/$wt/lib/libbb_grammars.dll" "$OUT/${P}-${wt}.grammars.dll"
+	fi
 done
 # universal2, if mklipo.sh has been run
 if [[ -f dist/darwin-universal/bin/busybox ]]; then
 	install -m 0755 dist/darwin-universal/bin/busybox "$OUT/${P}-darwin-universal"
+	if [[ -f dist/darwin-universal/lib/libbb_grammars.dylib ]]; then
+		install -m 0644 dist/darwin-universal/lib/libbb_grammars.dylib "$OUT/${P}-darwin-universal.grammars.dylib"
+	fi
 fi
 # keep the arm64 signature meaningful after copying into the bundle
 codesign -s - --force "$OUT/${P}-darwin-arm64" "$OUT/${P}-darwin-arm64-pure" 2>/dev/null || true
 [[ -f "$OUT/${P}-darwin-universal" ]] && codesign -s - --force "$OUT/${P}-darwin-universal" 2>/dev/null || true
+[[ -f "$OUT/${P}-darwin-universal.grammars.dylib" ]] && codesign -s - --force "$OUT/${P}-darwin-universal.grammars.dylib" 2>/dev/null || true
 
 # ---- checksums --------------------------------------------------------------
 # Two forms on purpose:
@@ -147,38 +192,63 @@ omit \`iostat\`/\`lsblk\`/\`nslookup\`).
 | asset | arch | notes |
 |---|---|---|
 EOF
-	for t in "${TARGETS[@]}"; do
+	for t in "${TARGETS[@]}" ${BSD_TARGETS[@]+"${BSD_TARGETS[@]}"}; do
 		f="dist/$t/bin/busybox"
 		kind="$(file -b "$f" | cut -c1-42)"
-		printf '| `%s-%s` | %s | %s |\n' "$P" "$t" "$(lipo -archs "$f" 2>/dev/null || echo '?')" "$kind"
+		arch="$(lipo -archs "$f" 2>/dev/null || true)"
+		if [[ -z "$arch" ]]; then
+			case "$t" in
+				*-arm64*) arch="aarch64" ;;
+				*-amd64*) arch="x86_64" ;;
+				*) arch="?" ;;
+			esac
+		fi
+		printf '| `%s-%s` | %s | %s |\n' "$P" "$t" "$arch" "$kind"
 	done
 	[[ -f dist/darwin-universal/bin/busybox ]] && \
 		printf '| `%s-darwin-universal` | x86_64 arm64 | Mach-O universal2, one file for every Mac |\n' "$P"
-	cat <<'EOF'
+	for wt in ${WIN_TARGETS[@]+"${WIN_TARGETS[@]}"}; do
+		f="dist/$wt/bin/busybox.exe"
+		kind="$(file -b "$f" | cut -c1-42)"
+		case "$wt" in
+			*-arm64*) arch="aarch64" ;;
+			*-amd64*) arch="x86_64" ;;
+			*) arch="?" ;;
+		esac
+		printf '| `%s-%s.exe` | %s | %s |\n' "$P" "$wt" "$arch" "$kind"
+	done
+	cat <<EOF
 
-Linux binaries are fully static (no DT_NEEDED) and run in a scratch container.
-Darwin binaries link `/usr/lib/libSystem.B.dylib` alone (5 dyld initializers;
-Apple ships no static libc); `-pure` builds drop `nslookup`, `iostat`, and
-`lsblk` so they never call `dlopen()`.
+Linux binaries are fully static (no DT_NEEDED) and run in a scratch container;
+their tree-sitter grammar sidecar (\`*.grammars.so\`) also has zero DT_NEEDED and
+is mapped directly in-process on first grammar use.
+Darwin binaries link \`/usr/lib/libSystem.B.dylib\` alone (5 dyld initializers;
+Apple ships no static libc); \`-pure\` builds drop \`nslookup\`, \`iostat\`, and
+\`lsblk\` so they never call \`dlopen()\`.
 macOS minimums: arm64 11.0, x86_64 10.13.
+FreeBSD binaries link libc/libthr/libm and load tree-sitter grammars from \`*.grammars.so\`.
+Windows binaries are PE32+ executables linking standard Windows OS DLLs only and
+load tree-sitter grammars on demand from \`*.grammars.dll\`.
 
 ## Verify your download
 
-Every artifact ships with a SHA-256 checksum in two forms: `<artifact>.sha256`
-beside each file, so one artifact can be verified alone, and `SHA256SUMS` for
+Every artifact ships with a SHA-256 checksum in two forms: \`<artifact>.sha256\`
+beside each file, so one artifact can be verified alone, and \`SHA256SUMS\` for
 the whole set at once.
 
-```sh
+\`\`\`sh
 shasum -a 256 -c SHA256SUMS                 # everything you downloaded
 shasum -a 256 -c "${P}-linux-arm64.sha256"  # a single artifact
-```
+\`\`\`
 
 GitHub does not preserve file modes on release assets, so the binaries arrive
 non-executable. Make yours executable first:
 
-```sh
+\`\`\`sh
 chmod +x ${P}-linux-arm64 ${P}-darwin-arm64
-```
+\`\`\`
+EOF
+	cat <<'EOF'
 
 Expect one `OK` per file. A `FAILED` line means a corrupt or truncated
 download: re-download it rather than running it.
