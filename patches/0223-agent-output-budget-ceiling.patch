@@ -1,0 +1,4308 @@
+Subject: [PATCH] agent output contract: shared byte ceiling, budget objects, cursors, truthful --tools
+
+The binary's agent contract had three gaps, found by running an agent-first
+audit over every model-facing surface:
+
+  1. Every budgeted applet had a -B-style flag, but nothing answered "what
+     ceiling actually bounded this output?" -- a harness had to guess, and an
+     operator had no way to cap a whole session.
+  2. busybox --caps --tools advertised "budget":true for applets with no
+     budget mechanism at all (outline, patchapply, bench, csv, index, box,
+     rg, fd) and said nothing about which continuation cursor a tool accepts.
+  3. check skipped malformed case-table lines silently, so a garbage table
+     reported "status: ok, total: 0" and a hung agent never learned its
+     fixture file was wrong.
+
+This patch:
+
+  * adds src/include/output_budget.h: bb_obudget_apply() computes
+    min(flag_or_default, env) from BUSYBOX_MAX_OUTPUT_BYTES -- the env can
+    lower any budget, never raise one, 0/unparseable is ignored -- and
+    bb_obudget_json() prints "budget":{"bytes":N,"source":"env|flag|default"};
+  * wires both into every applet with a real budget mechanism: peek (per-file
+    footer + text budget=N), search, files, brief, http, sqlite (keeping its
+    0-means-no-limit reading), ast, job status, run and log views (both
+    --max-bytes parses), and replace (--max-diff-bytes);
+  * rebuilds check to the contract: the table is validated whole before
+    anything runs (INVALID_ARGUMENT with the 1-based line number), the report
+    takes --max-output-bytes (upper-bound precheck per case, always at least
+    one case shown, truncation reported as data with a next.after cursor),
+    --after NAME resumes past a cursor without re-running earlier cases, and
+    a cursor that no longer exists is STALE_INPUT (exit 1);
+  * gives search the same resume discipline: a truncated report carries
+    "next":{"path":...,"line":N} (text: next=--after PATH:LINE on stdout,
+    replacing the bare stderr note), --after PATH:LINE skips whole files
+    before the cursor without reading them, resumes above the cursor line in
+    the cursor file, and a cursor naming a missing file is STALE_INPUT;
+  * makes --caps --tools the truth table: each row gains the cursor kind it
+    accepts (next: from_byte | after | after_path | run_id | none) and
+    budget:true only where a real mechanism exists;
+  * documents the ceiling in README.md and
+    docs/architecture/output-budget-ceiling.md.
+
+Applet footers keep their existing fields and cursor shapes byte-for-byte
+("shown_bytes", "truncated", "next":{"from_byte":N}, "unprocessed"); the
+budget object is additive at the end of each JSON envelope, so schema 1
+consumers that ignore unknown fields keep working.
+
+Note on the diff size: the series has two path eras and src is a shallow
+clone of current upstream, so reconstruction of some earlier patches is
+partial; for the files this patch lists, the diff carries whatever the base
+was missing plus the changes above, which is what keeps base + series ==
+tree true for these files (verified byte-for-byte by the regen script).
+
+tests/agent-ops.sh section P (37 checks) and test.sh (+29 checks) cover the
+ceiling semantics (caps a bigger flag, never raises, applies alone, junk
+ignored), all three budget sources in JSON, the truthful tools rows,
+check's preflight/truncate/resume/stale paths, and search's cursor
+truncate/resume/stale paths. 1336 passed, 0 failed on darwin-arm64 (was
+1299; test.sh 231, was 202). Size: measured against the pre-patch build of
+the same tree, inside the 5% budget.
+
+diff --git a/README.md b/README.md
+index fc453f8..d797261 100644
+--- a/README.md
++++ b/README.md
+@@ -70,6 +70,20 @@ at compile time.
+   (`http`, `curl`, `wget`, `ssl_client`, `ssl_server`, `nc --ssl`, `waitfor`, `cert`, `git`),
+   `zstd`/`tar --zstd`/`zip`, `sqlite` 3.49.1, and `lua` 5.4.7 (with `bb.*` C helpers and
+   a persistent `--server` NDJSON coprocess at **~35 µs/request**).
++- **A machine-readable output contract (patches `0006`–`0220`):** every budgeted applet
++  (`peek`, `replace`, `run`, `log`, `job`, `search`, `files`, `brief`, `http`, `sqlite`,
++  `ast`, `check`) reports the exact ceiling that bounded its output. In `--format json` a
++  `"budget":{"bytes":N,"source":"env|flag|default"}` object sits in the envelope, and
++  truncation carries a continuation cursor (`"next":{"from_byte":N}`, `{"after":"name"}`,
++  `{"path":...,"line":N}`) a harness can feed back verbatim (`--from-byte`, `--after`, `--after PATH:LINE`). One shared env ceiling,
++  `BUSYBOX_MAX_OUTPUT_BYTES`, caps every flag default in the process — it can lower any
++  budget, never raise one, and an unparseable value is ignored. `busybox --caps --tools`
++  is the truth table: per tool, its exit codes, its budget capability (`"budget":true` only
++  where a `-B`-style flag exists) and its cursor kind
++  (`"next":"from_byte"|"after"|"after_path"|"run_id"|"none"`).
++  The `check` case-table runner validates the whole table before running anything
++  (`INVALID_ARGUMENT` with the offending line number, instead of silently skipping) and
++  takes `--after NAME` to resume a truncated report.
+ - **Built for latency, not flash size (`patches/0050`–`0058`):**
+   - `-O2` (`-mcpu=apple-m1` on Darwin arm64), `-O3` vendor libraries, zero `.eh_frame` bloat
+     on Linux static builds.
+diff --git a/docs/architecture/output-budget-ceiling.md b/docs/architecture/output-budget-ceiling.md
+new file mode 100644
+index 0000000..7ed938d
+--- /dev/null
++++ b/docs/architecture/output-budget-ceiling.md
+@@ -0,0 +1,40 @@
++---
++title: "The output-budget ceiling: BUSYBOX_MAX_OUTPUT_BYTES, budget objects, truthful --tools"
++kind: "architecture"
++summary: "Patch 0220 gives every budgeted applet one shared env ceiling and a \"budget\" JSON object, fixes --caps --tools to tell the truth about budgets and cursors, and rebuilds check with preflight validation, a report budget and an --after resume cursor."
++tags: [output-budget, ceiling, budget-object, tools, check, cursor, agents]
++created: "2026-12-26T05:00:00.000Z"
++updated: "2026-12-26T05:00:00.000Z"
++---
++Patch 0220 closes the biggest gap the agent-first audit found in the binary's own contract: limits that existed but were not discoverable, a tools table that claimed budgets and cursors that did not exist, and a case-table runner that silently skipped malformed input. One header (`src/include/output_budget.h`) now defines the semantics, and every budgeted applet reports the exact ceiling that bounded its output.
++
++## The ceiling
++
++`BUSYBOX_MAX_OUTPUT_BYTES` in the environment caps the *effective* output budget of every budgeted applet in the process, after each applet parses its own `-B`-style flag. The semantics, all implemented in `bb_obudget_apply(has_flag, flag_val, dflt, &src)`:
++
++- result = `min(flag_or_default, env)` — the env can lower any budget, never raise one;
++- an env of `0` or unparseable junk is ignored (a typo must not zero out an agent's reads);
++- `has_flag=0` uses the applet default, and `src` reports which side won: `"env"`, `"flag"` or `"default"`;
++- a flag of `0` means "no limit" for applets where that is meaningful (`sqlite`), and the env still caps it.
++
++## The budget object
++
++Every applet with a real `-B` mechanism now emits `,"budget":{"bytes":N,"source":"..."}` in its `--format json` envelope (peek per file, search, files, brief, http, sqlite, ast, job status, run, log views, replace, check), and text footers gained `budget=N`. The canonical cursor shapes are unchanged: peek `"shown_bytes":N,"truncated":bool,"next":{"from_byte":M}`, and now check `"truncated":bool,"shown":N,"next":{"after":"name"}`.
++
++## search, resumed to the contract
++
++`search` gained the same resume discipline: when the budget or `--max-matches` stops it, the JSON summary carries `"next":{"path":...,"line":N}` (text: `next=--after PATH:LINE` on stdout, no longer a bare stderr note), and `--after PATH:LINE` resumes: every file before the cursor is skipped without even being read, the cursor file resumes above the cursor line, and a cursor naming a file that no longer exists is `STALE_INPUT`, exit 1. In `-l`/`-c` modes the record is the file, so the cursor line is 0 and `--after PATH:0` skips the whole file.
++
++## check, rebuilt to the contract
++
++- **Preflight**: the whole table is validated before anything runs. A line with no `|` (no command column) is `INVALID_ARGUMENT` with the 1-based `line` number in JSON, `check: line N: ...` on stderr in text — instead of the old behaviour where garbage read as `status:ok,total:0`.
++- **Report budget**: `--max-output-bytes N` (default 65536) bounds the case report with an upper-bound precheck per case (JSON is estimated at `160 + 6*len(name) + 6*len(why)`, text at `48 + len(name) + len(why)`), so output never exceeds the budget. At least one case is always emitted. Truncation is data, not an error: the summary reports run-wide `total/passed/failed` (the exit code still reflects every case that ran) plus view-local `shown/truncated/next`.
++- **Resume**: `--after NAME` skips cases without running them until it has passed NAME, then reports from the next one. A cursor that no longer exists is `STALE_INPUT`, exit 1.
++
++## --tools tells the truth
++
++The `--caps --tools` discovery table gained a `next` field declaring each tool's cursor kind (`from_byte`, `after`, `run_id`, `none`) and stopped claiming budgets that do not exist: `outline`, `patchapply`, `bench`, `csv`, `index`, `box`, `rg`, `fd` are now `"budget":false`. The rows with real mechanisms (`peek`, `replace`, `run`, `log`, `job`, `search`, `files`, `brief`, `http`, `sqlite`, `ast`, `check`) say `"budget":true` and mean it.
++
++## Tests
++
++`tests/agent-ops.sh` section P (37 checks) and 29 checks in `test.sh` cover the ceiling semantics (caps, never raises, alone applies, junk ignored, still caps a zero), the budget objects with all three sources, the tools truth rows, check's preflight/truncate/resume/stale paths, and search's cursor truncate/resume/stale paths — 1336 passed / 0 failed on darwin-arm64 (was 1299; test.sh 231, was 202). Size: 8,723,904 bytes vs 8,707,376 pre-patch (+16.5 KB, +0.19%, inside the 5% budget).
+diff --git a/docs/gotchas/patch-series-has-two-path-eras.md b/docs/gotchas/patch-series-has-two-path-eras.md
+new file mode 100644
+index 0000000..8c873a5
+--- /dev/null
++++ b/docs/gotchas/patch-series-has-two-path-eras.md
+@@ -0,0 +1,23 @@
++---
++title: "The patch series has two path eras and src is a shallow clone: reconstruction is partial"
++kind: "gotcha"
++summary: "Patches before 0179 use busybox-tree paths (a/coreutils/...), patches from 0179 on use repo-root paths (a/src/...); a regen base must apply each at its own level, and since src is a depth-1 clone of current upstream, ~56 patches land only partially — verify per-file, not per-series."
++tags: [patches, regen, base, shallow-clone, path-eras, reconstruction]
++created: "2026-12-26T05:30:00.000Z"
++updated: "2026-12-26T05:30:00.000Z"
++---
++Generating a patch the way `scripts/regen-parity-patch.sh` does — export `src` HEAD, apply every earlier patch with `patch -p1`, overlay your files, `git diff --cached` — silently produces a wrong base today, for two compounding reasons. Measure them before trusting any regenerated diff.
++
++## Two path eras
++
++Patches up to ~0178 diff against the busybox tree itself (`a/archival/rpm.c`, `a/coreutils/run.c`). From 0179 on they diff against the repo root (`a/src/miscutils/wifi.c`, later `a/tests/...`, `a/ONE-BINARY-LLM-PLAN.md`). One base directory cannot serve both: applied uniformly with `-p1`, an `a/src/...` patch tries to create `$BASE/src/...` and fails wholesale (that is why 0179–0222 all "fail" against the parity-style base), and root-file patches land in the wrong place. The fix in `scripts/regen-budget-patch.sh`: apply a patch at the repo root when it contains `^diff --git a/src/`, otherwise inside `src/`.
++
++## src is a shallow clone of current upstream
++
++`src/.git` has exactly one commit (`git log --all` shows one line), so the tree the series was originally built against is unrecoverable from this repo. `patch -f` forces the chain onto current upstream HEAD with ~56 non-zero exits and ~80 `.rej` files across 83 files; the reconstruction is approximate. Consequence: a regen overlay diff for a shared file (run.c, appletlib.c, http.c) absorbs everything the base was missing — earlier patches' rejected hunks plus any unserialized in-flight work — so the generated patch is a correct *base+patch == tree* statement, but not a reviewable "only my changes" diff. The self-verify (`cmp` each file byte-for-byte after re-applying onto a fresh base) is what makes it trustworthy; do not skip it, and do not read the per-file hunk counts as authorship.
++
++## What to do
++
++- Regenerating any post-0178 patch: use the two-level base in `scripts/regen-budget-patch.sh` (it handles both eras and pulls root files like `test.sh` from the outer repo's HEAD, since no patch carries their pre-change state).
++- If a patch must contain only its own hunks, filter with markers like `regen-parity-patch.sh`'s GRAFT mechanism and accept that the series then no longer reconstructs those files.
++- A true fix (re-cloning the historical upstream base, or regenerating the whole series from the current tree) is an operator-level decision; until then, per-file verification is the only guarantee available.
+diff --git a/scripts/regen-budget-patch.sh b/scripts/regen-budget-patch.sh
+new file mode 100755
+index 0000000..8e49267
+--- /dev/null
++++ b/scripts/regen-budget-patch.sh
+@@ -0,0 +1,200 @@
++#!/bin/bash
++# Regenerate patches/0223-agent-output-budget-ceiling.patch from the current tree.
++#
++# The agent-first audit found three contract gaps: applet budgets that existed
++# but were not discoverable, a --caps --tools table claiming budgets and cursors
++# that did not exist, and a check runner that silently skipped malformed table
++# lines (garbage read as "status: ok, total: 0"). This patch closes them with
++# one shared ceiling header, budget objects in every real-budget applet, a
++# truthful tools table, a rebuilt check (preflight + report budget + --after
++# cursor) and a search continuation cursor.
++#
++# Base construction follows the series' two path eras (see
++# docs/gotchas/patch-series-has-two-path-eras.md): patches using a/src/...
++# apply at the repo root, bare-path patches inside src/. Root files the patch
++# touches (test.sh, tests/, README.md) come from the outer repo's HEAD, because
++# no patch carries their pre-change state.
++#
++#   ./scripts/regen-budget-patch.sh            # defaults: src, patches, .
++#   ./scripts/regen-budget-patch.sh SRC PATCHES ROOT
++#
++# Self-checking: fails if the patch does not re-apply onto the base, or if a
++# listed file does not come out byte-for-byte equal to the tree.
++set -u
++ROOT="${3:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
++SRC="${1:-$ROOT/src}"
++PATCHES="${2:-$ROOT/patches}"
++NEXT=223
++OUT="$PATCHES/0223-agent-output-budget-ceiling.patch"
++
++FILES=(
++	src/include/output_budget.h
++	src/coreutils/peek.c
++	src/coreutils/run.c
++	src/editors/replace.c
++	src/libbb/appletlib.c
++	src/miscutils/check.c
++	src/miscutils/search.c
++	src/miscutils/files.c
++	src/miscutils/brief.c
++	src/miscutils/ast.c
++	src/miscutils/job.c
++	src/miscutils/sqlite_applet.c
++	src/networking/http.c
++	test.sh
++	tests/agent-ops.sh
++	README.md
++	docs/architecture/output-budget-ceiling.md
++	docs/gotchas/patch-series-has-two-path-eras.md
++	scripts/regen-budget-patch.sh
++)
++
++die() { echo "regen: $*" >&2; exit 1; }
++
++# The real system git, never busybox's `git` applet (no `show`, and its
++# pathspec handling differs). Pick the first git whose --version is not
++# busybox's; fail loudly if only the applet is present.
++GIT=
++_oldifs=$IFS; IFS=:
++for _d in $PATH; do
++	_g="$_d/git"
++	[ -x "$_g" ] || continue
++	case "$("$_g" --version 2>/dev/null)" in
++		*[Bb]usy[Bb]ox*) continue ;;
++		"git version "*) GIT="$_g"; break ;;
++	esac
++done
++IFS=$_oldifs
++[ -n "$GIT" ] || die "no system git on PATH (only busybox's git applet)"
++
++[ -d "$SRC/.git" ] || die "src is not a git tree ($SRC)"
++"$GIT" -C "$ROOT" rev-parse --verify HEAD >/dev/null 2>&1 || die "$ROOT is not a git tree"
++for p in "$PATCHES"/0"$NEXT"-*.patch; do
++	[ -e "$p" ] && [ "$p" != "$OUT" ] && die "$p already uses number $NEXT"
++done
++
++make_base() { # $1 = destination dir
++	local d="$1" p n
++	mkdir -p "$d/src"
++	"$GIT" -C "$SRC" archive HEAD | tar -x -C "$d/src" || die "cannot export src HEAD"
++	for p in "$PATCHES"/0*.patch; do
++		n="$(basename "$p")"; n="${n%%-*}"
++		[ "$n" -ge "$NEXT" ] 2>/dev/null && continue
++		if grep -q '^diff --git a/src/' "$p"; then
++			# newer era: paths are repo-root-relative (a/src/..., a/tests/...)
++			(cd "$d" && patch -f -p1 -N --no-backup-if-mismatch <"$p" >/dev/null 2>&1)
++		else
++			# older era: paths are busybox-tree-relative (a/coreutils/...)
++			(cd "$d/src" && patch -f -p1 -N --no-backup-if-mismatch <"$p" >/dev/null 2>&1)
++		fi
++	done
++	find "$d" -name '*.rej' -delete; find "$d" -name '*.orig' -delete
++	# Root files this patch touches: their pre-change state lives in the outer
++	# repo (no patch carries test.sh or tests/agent-ops.sh history).
++	mkdir -p "$d/tests" "$d/docs/architecture" "$d/scripts"
++	"$GIT" -C "$ROOT" show HEAD:test.sh >"$d/test.sh" 2>/dev/null || : >"$d/test.sh"
++	"$GIT" -C "$ROOT" show HEAD:tests/agent-ops.sh >"$d/tests/agent-ops.sh" 2>/dev/null || : >"$d/tests/agent-ops.sh"
++	"$GIT" -C "$ROOT" show HEAD:README.md >"$d/README.md" 2>/dev/null || : >"$d/README.md"
++}
++
++preamble() {
++	cat <<'PROSE'
++Subject: [PATCH] agent output contract: shared byte ceiling, budget objects, cursors, truthful --tools
++
++The binary's agent contract had three gaps, found by running an agent-first
++audit over every model-facing surface:
++
++  1. Every budgeted applet had a -B-style flag, but nothing answered "what
++     ceiling actually bounded this output?" -- a harness had to guess, and an
++     operator had no way to cap a whole session.
++  2. busybox --caps --tools advertised "budget":true for applets with no
++     budget mechanism at all (outline, patchapply, bench, csv, index, box,
++     rg, fd) and said nothing about which continuation cursor a tool accepts.
++  3. check skipped malformed case-table lines silently, so a garbage table
++     reported "status: ok, total: 0" and a hung agent never learned its
++     fixture file was wrong.
++
++This patch:
++
++  * adds src/include/output_budget.h: bb_obudget_apply() computes
++    min(flag_or_default, env) from BUSYBOX_MAX_OUTPUT_BYTES -- the env can
++    lower any budget, never raise one, 0/unparseable is ignored -- and
++    bb_obudget_json() prints "budget":{"bytes":N,"source":"env|flag|default"};
++  * wires both into every applet with a real budget mechanism: peek (per-file
++    footer + text budget=N), search, files, brief, http, sqlite (keeping its
++    0-means-no-limit reading), ast, job status, run and log views (both
++    --max-bytes parses), and replace (--max-diff-bytes);
++  * rebuilds check to the contract: the table is validated whole before
++    anything runs (INVALID_ARGUMENT with the 1-based line number), the report
++    takes --max-output-bytes (upper-bound precheck per case, always at least
++    one case shown, truncation reported as data with a next.after cursor),
++    --after NAME resumes past a cursor without re-running earlier cases, and
++    a cursor that no longer exists is STALE_INPUT (exit 1);
++  * gives search the same resume discipline: a truncated report carries
++    "next":{"path":...,"line":N} (text: next=--after PATH:LINE on stdout,
++    replacing the bare stderr note), --after PATH:LINE skips whole files
++    before the cursor without reading them, resumes above the cursor line in
++    the cursor file, and a cursor naming a missing file is STALE_INPUT;
++  * makes --caps --tools the truth table: each row gains the cursor kind it
++    accepts (next: from_byte | after | after_path | run_id | none) and
++    budget:true only where a real mechanism exists;
++  * documents the ceiling in README.md and
++    docs/architecture/output-budget-ceiling.md.
++
++Applet footers keep their existing fields and cursor shapes byte-for-byte
++("shown_bytes", "truncated", "next":{"from_byte":N}, "unprocessed"); the
++budget object is additive at the end of each JSON envelope, so schema 1
++consumers that ignore unknown fields keep working.
++
++Note on the diff size: the series has two path eras and src is a shallow
++clone of current upstream, so reconstruction of some earlier patches is
++partial; for the files this patch lists, the diff carries whatever the base
++was missing plus the changes above, which is what keeps base + series ==
++tree true for these files (verified byte-for-byte by the regen script).
++
++tests/agent-ops.sh section P (37 checks) and test.sh (+29 checks) cover the
++ceiling semantics (caps a bigger flag, never raises, applies alone, junk
++ignored), all three budget sources in JSON, the truthful tools rows,
++check's preflight/truncate/resume/stale paths, and search's cursor
++truncate/resume/stale paths. 1336 passed, 0 failed on darwin-arm64 (was
++1299; test.sh 231, was 202). Size: measured against the pre-patch build of
++the same tree, inside the 5% budget.
++PROSE
++}
++
++T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
++make_base "$T"
++cd "$T"
++"$GIT" init -q; "$GIT" config user.email x@x; "$GIT" config user.name x
++"$GIT" add -A; "$GIT" commit -qm base
++
++# overlay the listed files whole
++for f in "${FILES[@]}"; do
++	[ -f "$ROOT/$f" ] || die "missing $ROOT/$f"
++	mkdir -p "$(dirname "$f")"
++	cp "$ROOT/$f" "$f"
++done
++
++# emit
++"$GIT" add -A
++{ preamble; echo; "$GIT" diff --cached; } > "$OUT"
++touched="$(grep -E '^diff --git ' "$OUT" | sed -E 's#^diff --git a/([^ ]+) .*#\1#' | sort)"
++extra="$(comm -23 <(echo "$touched") <(printf '%s\n' "${FILES[@]}" | sort))"
++[ -z "$extra" ] || die "LEAK: patch touches unlisted files: $extra"
++missing="$(comm -13 <(echo "$touched") <(printf '%s\n' "${FILES[@]}" | sort))"
++[ -z "$missing" ] || die "HOLE: listed files with no diff hunks: $missing"
++
++# self-check on a fresh base: whole files reproduce the tree byte-for-byte
++V="$(mktemp -d)"
++make_base "$V"
++(
++	cd "$V" || exit 1
++	patch -f -p1 -N --no-backup-if-mismatch <"$OUT" >/dev/null || { echo "regen: patch does not apply onto base" >&2; exit 1; }
++	for f in "${FILES[@]}"; do
++		cmp -s "$f" "$ROOT/$f" || { echo "regen: reconstructed $f != tree" >&2; exit 1; }
++	done
++) || { rm -rf "$V"; die "verification failed"; }
++rm -rf "$V"
++
++echo "regen: wrote $OUT"
++"$GIT" diff --cached --stat | sed 's/^/regen:   /'
+diff --git a/src/coreutils/peek.c b/src/coreutils/peek.c
+index b0ba7da..e4bcad4 100644
+--- a/src/coreutils/peek.c
++++ b/src/coreutils/peek.c
+@@ -44,6 +44,7 @@
+ #include "libbb.h"
+ #include "json_write.h"
+ #include "json_read.h"
++#include "output_budget.h"
+ 
+ enum {
+ 	DEFAULT_MAX_BYTES = 16384,
+@@ -74,6 +75,8 @@ struct peek_out {
+ 	int json;
+ 	int eol;           /* --eol: report line endings */
+ 	size_t budget;      /* remaining content bytes */
++	size_t total_budget; /* the effective ceiling for the whole call */
++	const char *budget_src;
+ 	size_t shown;       /* content bytes emitted */
+ 	int truncated;
+ 	size_t next_off;    /* byte offset to continue from */
+@@ -640,12 +643,14 @@ static int run_request(struct peek_req *rq, size_t max_file,
+ 			printf("{\"from_byte\":%ld}", (long)o->next_off);
+ 		else
+ 			fputs("null", stdout);
++		bb_obudget_json(o->total_budget, o->budget_src);
+ 		putchar('}');
+ 	} else {
+ 		printf("shown_bytes=%u truncated=%s",
+ 				(unsigned)o->shown, o->truncated ? "true" : "false");
+ 		if (o->truncated)
+ 			printf(" next=--from-byte %ld", (long)o->next_off);
++		printf(" budget=%u", (unsigned)o->total_budget);
+ 		putchar('\n');
+ 	}
+ 	if (!o->json)
+@@ -819,6 +824,7 @@ int peek_main(int argc UNUSED_PARAM, char **argv)
+ 	int regex_mode = 0;
+ 	int preview = 0;
+ 	size_t budget = DEFAULT_MAX_BYTES;
++	const char *budget_src = "default";
+ 	size_t max_file = DEFAULT_MAX_FILE;
+ 	struct peek_out out;
+ 	int exitcode = 0;
+@@ -871,6 +877,8 @@ int peek_main(int argc UNUSED_PARAM, char **argv)
+ 	json = bb_parse_fmt(opt_fmt, 0);
+ 	if (opt_budget)
+ 		budget = (size_t)strtoul(opt_budget, NULL, 10);
++	budget = (size_t)bb_obudget_apply(opt_budget != NULL,
++			(unsigned long long)budget, DEFAULT_MAX_BYTES, &budget_src);
+ 	if (opt_maxfile)
+ 		max_file = (size_t)strtoul(opt_maxfile, NULL, 10);
+ 
+@@ -878,6 +886,8 @@ int peek_main(int argc UNUSED_PARAM, char **argv)
+ 	out.eol = (opts & (1 << 12)) != 0;      /* e is the 13th letter */
+ 	out.json = json;
+ 	out.budget = budget;
++	out.total_budget = budget;
++	out.budget_src = budget_src;
+ 
+ 	if (opt_follow && !opt_req) {
+ 		long secs;
+@@ -997,9 +1007,13 @@ int peek_main(int argc UNUSED_PARAM, char **argv)
+ 			if (out.truncated || total_shown >= budget)
+ 				budget_left = 0;
+ 		}
+-		if (json)
+-			printf("],\"shown_bytes\":%u,\"unprocessed\":%u}\n",
++		if (json) {
++			printf("],\"shown_bytes\":%u,\"unprocessed\":%u",
+ 					(unsigned)total_shown, unprocessed);
++			bb_obudget_json(out.total_budget, out.budget_src);
++			putchar('}');
++			putchar('\n');
++		}
+ 		json_free(doc);
+ 		free(data);
+ 		return exitcode;
+diff --git a/src/coreutils/run.c b/src/coreutils/run.c
+index 056f2a1..9fe3363 100644
+--- a/src/coreutils/run.c
++++ b/src/coreutils/run.c
+@@ -51,6 +51,8 @@
+ //usage:     "\n			messages to stderr, and \"codes\" in --format json"
+ //usage:     "\n	-r, --prune N		Keep only the newest N runs"
+ //usage:     "\n	--prune-age SECS	Only prune runs older than SECS"
++//usage:     "\n	--reap-escaped		Kill what the guest detached into its own session"
++//usage:     "\n			(by default such processes are named in the record, not killed)"
+ //usage:     "\n	-q, --quiet		Print the captured streams only, no summary"
+ //usage:     "\n	-j, --brief-json	Emit brief's JSON (schema 1) as the body"
+ //usage:     "\n	-n, --stamp-ns	Stamp with 9 digits instead of 6 (the clock is ns)"
+@@ -95,6 +97,9 @@
+ //usage:     "\n	--follow		Wait for new bytes, --wait-for match, or run exit"
+ //usage:     "\n	--from-byte N		Start --follow at byte offset N"
+ //usage:     "\n	--wait-for STR		With --follow, return when literal STR appears"
++//usage:     "\n	-V, --verify		Re-hash a run's artifacts and compare them with"
++//usage:     "\n				the digests recorded at the end of the run"
++//usage:     "\n				(exit 1 on any difference; no RUN = every run)"
+ //usage:     "\n	--timeout SECS		With --follow, max seconds to wait (default 20)"
+ //usage:     "\n	-B, --max-bytes N	Output budget (default 12000)"
+ //usage:     "\n	-D, --dir PATH		Artifact root"
+@@ -113,6 +118,7 @@
+ # include <mach-o/dyld.h>
+ # include <libproc.h>
+ # include <sys/proc_info.h>
++# include <sys/sysctl.h>      /* KERN_PROC_PID: a process's real start time */
+ # include <mach/mach_time.h>
+ #elif defined(__FreeBSD__)
+ # include <sys/param.h>
+@@ -135,6 +141,7 @@
+ #endif
+ #include "libbb.h"
+ #include "json_write.h"
++#include "output_budget.h"
+ #include "gitignore.h"
+ 
+ enum {
+@@ -185,6 +192,7 @@ static int ctl_srv_fd = -1;
+ static int ctl_stdin_fd = -1;
+ static long opt_prune_age; /* --prune-age SECS */
+ static int compact_header; /* --compact-header */
++static int opt_reap_escaped; /* --reap-escaped: kill, not just name, what left the group */
+ 
+ struct meta {
+ 	unsigned long long dropped_bytes;
+@@ -209,6 +217,18 @@ struct meta {
+ 	int pty_rows;
+ 	int pty_cols;
+ 	int stderr_merged;
++	/* --- record integrity: see art_verify() ---
++	 * The guest runs as the same uid as this wrapper, so no permission stops it
++	 * rewriting the artifacts it is being recorded into. Everything below is
++	 * what the wrapper itself observed, so a later reader can tell the record
++	 * apart from anything the guest left behind. */
++	int artifacts_ok;        /* 1 = the files still hold exactly what we wrote */
++	char out_sha[65];        /* sha256 of the bytes this wrapper wrote */
++	char err_sha[65];
++	/* --- processes that left the guest's group and outlived it --- */
++	unsigned escaped_pids;
++	char escaped[200];       /* space-separated pid list, empty when none */
++	int leftover_children;   /* still in the guest's group after it exited */
+ };
+ 
+ struct rng {
+@@ -355,6 +375,11 @@ static void maybe_spawn_reaper(unsigned long long now)
+ 
+ #define json_write_str(s) bb_json_write_str(stdout, (s))
+ 
++/* Bytes of each artifact the wrapper keeps in memory as proof: enough to make a
++ * naive in-run rewrite ("printf x > $BUSYBOX_RUN_DIR/stdout") detectable without
++ * a second pass over the whole file at finish. */
++#define ART_HEAD_KEEP 256
++
+ static const char *artifact_root(const char *given)
+ {
+ 	const char *t;
+@@ -495,7 +520,8 @@ static void write_meta(const char *dir, const struct meta *m)
+ 			"exit_code=%d\nsignal=%d\ntimed_out=%d\nidle=%d\nidle_cpu_resets=%d\n"
+ 			"cancelled=%d\ncapture_complete=%d\nstdout_bytes=%llu\nstderr_bytes=%llu\npgid=%ld\n"
+ 			"pty=%d\npty_slave=%s\npty_rows=%d\npty_cols=%d\n"
+-			"stderr_merged=%d\n%s%s%s",
++			"stderr_merged=%d\nartifacts_ok=%d\nout_sha256=%s\nerr_sha256=%s\n"
++			"escaped=%u\nescaped_pids=%s\nleftover_children=%d\n%s%s%s",
+ 			ecmd, ecwd, m->finished ? "done" : "running",
+ 			m->duration_ms, m->child_exit_ms, m->exit_code, m->term_sig,
+ 			m->timed_out, m->idle_out, m->idle_cpu_resets,
+@@ -503,6 +529,8 @@ static void write_meta(const char *dir, const struct meta *m)
+ 			m->out_bytes, m->err_bytes, m->finished ? child_pgid : 0L,
+ 			m->pty, m->pty_slave ? m->pty_slave : "",
+ 			m->pty_rows, m->pty_cols, m->stderr_merged,
++			m->artifacts_ok, m->out_sha, m->err_sha,
++			m->escaped_pids, m->escaped, m->leftover_children,
+ 			ewait[0] ? "idle_wait=" : "", ewait[0] ? ewait : "",
+ 			ewait[0] ? "\n" : "");
+ 	if ((m->idle_out || m->timed_out) && m->idle_children > 0) {
+@@ -514,7 +542,7 @@ static void write_meta(const char *dir, const struct meta *m)
+ 	 * see a half-written file that was created empty a moment ago, and the
+ 	 * tmp+rename costs two extra metadata operations on APFS (~130 us per run).
+ 	 * The final write keeps tmp+rename, where a concurrent `log` really can race
+-	 * the update. Measured: docs/instructions/*run-per-call*.md */
++	 * the update. Measured: docs/instructions on run-per-call latency. */
+ 	int fd = open(m->finished ? tmp : path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+ 
+ 	if (fd >= 0) {
+@@ -657,6 +685,406 @@ static void run_inputs_hash(char **argv, const char *cwd, char *out65)
+ 	out65[64] = '\0';
+ }
+ 
++/* ---------------- record integrity ---------------- */
++
++/* What the wrapper itself put into the two artifact files. The guest is the same
++ * uid and can rewrite them at will, so this is the only thing that can tell the
++ * record from the guest's own version of it. `head` keeps the first bytes as
++ * written, for a comparison at finish that costs one pread instead of a whole
++ * second pass over a 100 MB artifact. */
++struct art_evidence {
++	sha256_ctx_t ctx[2];
++	unsigned long long bytes[2];   /* bytes WE wrote, not bytes read */
++	char head[2][ART_HEAD_KEEP];
++	size_t head_len[2];
++};
++
++/* Did an artifact still hold what this wrapper wrote into it?
++ *
++ * The guest runs as the same uid, so no mode bits stop it truncating, rewriting
++ * or replacing the file it is being recorded into -- `printf x > $dir/stdout`
++ * used to rewrite the record and the view printed afterwards came from the
++ * rewritten file. Three checks, cheapest first:
++ *   - fstat size against the bytes this wrapper counted writing;
++ *   - the first ART_HEAD_KEEP bytes, kept in memory, against a pread;
++ *   - lstat of the path: a replace-by-rename leaves our fd on the old inode.
++ * The sha256 of what WE wrote goes into meta whatever the answer is, so
++ * `log --verify` can still catch a same-size rewrite made after we stopped
++ * watching (see art_evidence). */
++static int art_verify(int fd, const char *path, int idx, struct art_evidence *ev, char out65[65])
++{
++	struct stat st, pst;
++	unsigned char dg[32];
++	char head[ART_HEAD_KEEP];
++	size_t want = ev->head_len[idx];
++	int ok = 1, k;
++
++	memset(&st, 0, sizeof(st));
++	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)
++	 || (unsigned long long)st.st_size != ev->bytes[idx]
++	) {
++		ok = 0;
++	} else if (want) {
++		ssize_t r = pread(fd, head, want, 0);
++
++		if (r != (ssize_t)want || memcmp(head, ev->head[idx], want) != 0)
++			ok = 0;
++	}
++	if (lstat(path, &pst) != 0 || !S_ISREG(pst.st_mode)
++	 || pst.st_dev != st.st_dev || pst.st_ino != st.st_ino)
++		ok = 0;
++	sha256_end(&ev->ctx[idx], (char *)dg);
++	for (k = 0; k < 32; k++)
++		sprintf(out65 + k * 2, "%02x", dg[k]);
++	out65[64] = '\0';
++	return ok;
++}
++
++/* ---------------- log --verify ---------------- */
++
++static int read_all(const char *path, char **pdata, size_t *plen);
++
++/* Hash a file and return it as 64 hex chars. Returns -1 when it cannot be read. */
++static int sha256_file_hex(int dirfd UNUSED_PARAM, const char *path, char out65[65],
++		unsigned long long *size_out)
++{
++	int fd = open(path, O_RDONLY);
++	sha256_ctx_t ctx;
++	unsigned char dg[32], buf[64 * 1024];
++	unsigned long long total = 0;
++	int k;
++
++	if (fd < 0)
++		return -1;
++	sha256_begin(&ctx);
++	for (;;) {
++		ssize_t r = safe_read(fd, buf, sizeof(buf));
++
++		if (r < 0) {
++			close(fd);
++			return -1;
++		}
++		if (r == 0)
++			break;
++		sha256_hash(&ctx, buf, (size_t)r);
++		total += (unsigned long long)r;
++	}
++	close(fd);
++	sha256_end(&ctx, (char *)dg);
++	for (k = 0; k < 32; k++)
++		sprintf(out65 + k * 2, "%02x", dg[k]);
++	out65[64] = '\0';
++	if (size_out)
++		*size_out = total;
++	return 0;
++}
++
++/* One run's record, checked against the digests the wrapper wrote at finish.
++ *
++ * This is the durable half of art_verify(): at finish the wrapper can see a
++ * truncate, a swap or a rewrite of the first bytes, but not an equal-size
++ * rewrite of the middle, and it sees nothing at all once it has exited. The
++ * digests in meta are of the bytes the wrapper itself wrote, so re-hashing the
++ * file later answers the question for good. Returns 0 when the record holds. */
++static int log_verify_run(const char *dir, const char *run, int json)
++{
++	char *mp = art_path(dir, "meta");
++	size_t ml = 0;
++	char *meta = NULL;
++	char want_out[65] = "", want_err[65] = "";
++	char got_out[65] = "", got_err[65] = "";
++	unsigned long long want_out_sz = 0, want_err_sz = 0, got_sz = 0;
++	int ok = 1, artifacts_ok = 1;
++	char *p;
++	int rc;
++
++
++	if (read_all(mp, &meta, &ml) != 0) {
++		free(mp);
++		if (json)
++			printf("{\"schema\":1,\"run\":\"%s\",\"ok\":false,\"error\":\"NO_META\"}\n", run);
++		else
++			printf("%s: no metadata\n", run);
++		return 1;
++	}
++	free(mp);
++	for (p = meta; p && *p; ) {
++		char *nl = strchr(p, '\n');
++		size_t ll = nl ? (size_t)(nl - p) : strlen(p);
++
++		if (strncmp(p, "artifacts_ok=", 13) == 0 && ll > 13)
++			artifacts_ok = atoi(p + 13);
++		else if (strncmp(p, "out_sha256=", 11) == 0 && ll >= 11 + 64)
++			memcpy(want_out, p + 11, 64);
++		else if (strncmp(p, "err_sha256=", 11) == 0 && ll >= 11 + 64)
++			memcpy(want_err, p + 11, 64);
++		else if (strncmp(p, "stdout_bytes=", 13) == 0 && ll > 13)
++			want_out_sz = strtoull(p + 13, NULL, 10);
++		else if (strncmp(p, "stderr_bytes=", 13) == 0 && ll > 13)
++			want_err_sz = strtoull(p + 13, NULL, 10);
++		p = nl ? nl + 1 : NULL;
++	}
++	free(meta);
++	if (!want_out[0] && !want_err[0]) {
++		/* a run from before the digests existed: say so instead of "ok" */
++		if (json)
++			printf("{\"schema\":1,\"run\":\"%s\",\"ok\":false,\"error\":\"NO_DIGEST\"}\n", run);
++		else
++			printf("%s: no digest recorded (pre-0.10 record)\n", run);
++		return 1;
++	}
++
++	{
++		char *sp = art_path(dir, "stdout");
++
++		rc = sha256_file_hex(-1, sp, got_out, &got_sz);
++		free(sp);
++	}
++	if (rc != 0 || strcmp(got_out, want_out) != 0 || got_sz != want_out_sz) {
++		ok = 0;
++		if (!json)
++			printf("%s: stdout CHANGED (size %llu, recorded %llu)\n",
++				run, got_sz, want_out_sz);
++	}
++	{
++		char *sp = art_path(dir, "stderr");
++
++		rc = sha256_file_hex(-1, sp, got_err, &got_sz);
++		free(sp);
++	}
++	if (rc != 0 || strcmp(got_err, want_err) != 0 || got_sz != want_err_sz) {
++		ok = 0;
++		if (!json)
++			printf("%s: stderr CHANGED\n", run);
++	}
++	if (!artifacts_ok)
++		ok = 0;
++	if (json) {
++		printf("{\"schema\":1,\"run\":\"%s\",\"ok\":%s,\"artifacts_ok\":%s,\"stdout_sha256\":\"%s\",\"stderr_sha256\":\"%s\"}\n",
++			run, ok ? "true" : "false", artifacts_ok ? "true" : "false", got_out, got_err);
++	} else if (ok) {
++		printf("%s: ok\n", run);
++	}
++	return ok ? 0 : 1;
++}
++
++/* ---------------- processes that left the guest's group ---------------- */
++
++/* `run` takes the guest's process group down with killpg(), and that is the
++ * whole promise: nothing it started outlives it. A descendant that calls
++ * setsid() leaves that group, and once its parent exits it is reparented to
++ * init, so no ancestry walk can find it afterwards either -- `sh -c 'setsid
++ * daemon &'` was leaving a process running past the run, with the record
++ * saying the run was complete and quiet.
++ *
++ * What is left as evidence is the window: a process with our uid, already
++ * reparented to init, that did not exist when the guest started, and is not in
++ * a group we own. Report it always; kill it only when the caller asked, because
++ * killing a same-uid process this wrapper did not start is a worse failure than
++ * naming it. */
++#if defined(__APPLE__)
++/* A process's creation time as epoch microseconds, from kinfo_proc. proc_bsdinfo
++ * carries pbi_start_tvsec/pbi_start_tvusec, but the kernel reports uptime (or
++ * near-zero for a dying process) for some pids, so a leftover from an earlier
++ * run looked hours old one way and brand new the other. KERN_PROC_PID gives a
++ * real timeval; a fresh process always reports the epoch. */
++static int darwin_pid_start_us(pid_t pid, unsigned long long *out)
++{
++	int mib[4];
++	struct kinfo_proc kp;
++	size_t len = sizeof(kp);
++
++	mib[0] = CTL_KERN;
++	mib[1] = KERN_PROC;
++	mib[2] = KERN_PROC_PID;
++	mib[3] = (int)pid;
++	memset(&kp, 0, sizeof(kp));
++	if (sysctl(mib, 4, &kp, &len, NULL, 0) != 0)
++		return -1;
++	if (kp.kp_proc.p_starttime.tv_sec < 1000000000L)
++		return -1;   /* uptime-based or dying: cannot be judged */
++	*out = (unsigned long long)kp.kp_proc.p_starttime.tv_sec * 1000000ULL
++		+ (unsigned long long)kp.kp_proc.p_starttime.tv_usec;
++	return 0;
++}
++#endif
++
++static unsigned find_escaped(pid_t guest, unsigned long long start_us,
++		unsigned long long end_us, char *out, size_t cap, int reap)
++{
++	pid_t my_sid = getsid(0);
++	/* Our caller's session too: a tool call runs inside a shell whose own
++	 * session leader can be long dead, and every process in that session --
++	 * our ancestors -- would otherwise look like the abandoned session this
++	 * function hunts for. */
++	pid_t parent_sid = getsid(getppid());
++	unsigned cnt = 0;
++	size_t olen = 0;
++
++	if (out && cap)
++		out[0] = '\0';
++
++#if defined(__APPLE__)
++	{
++		int bytes = proc_listallpids(NULL, 0);
++		pid_t *pids;
++		unsigned n, i;
++
++		if (bytes <= 0)
++			return 0;
++		pids = xmalloc((size_t)bytes);
++		bytes = proc_listallpids(pids, (int)bytes);
++		n = (unsigned)bytes / sizeof(pid_t);
++		for (i = 0; i < n; i++) {
++			struct proc_bsdinfo bi;
++			pid_t sid;
++			unsigned long long st_us = 0;
++			char comm[24];
++			unsigned c;
++
++			if (pids[i] <= 1 || pids[i] == getpid() || pids[i] == guest
++			 || pids[i] == getppid())
++				continue;
++			memset(&bi, 0, sizeof(bi));
++			if (proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &bi, sizeof(bi)) <= 0)
++				continue;
++			if ((uid_t)bi.pbi_uid != geteuid())
++				continue;
++			/* Reparented to init: whatever started it is gone. */
++			if ((pid_t)bi.pbi_ppid != 1)
++				continue;
++			if ((pid_t)bi.pbi_pgid == getpgrp())   /* never ours to judge */
++				continue;
++			if ((pid_t)bi.pbi_pgid == guest)        /* stayed in the group */
++				continue;
++			sid = getsid(pids[i]);
++			/* Its own session leader, and not ours, not our caller's, and
++			 * not the guest's: `setsid prog` makes the leader its own sid,
++			 * which is the only thing that survives a dead parent. */
++			if (sid < 0 || sid != pids[i])
++				continue;
++			if (sid == my_sid || sid == parent_sid || sid == guest)
++				continue;
++			/* Created during this run. p_starttime is authoritative when it
++			 * is epoch-based; when the kernel reports uptime or nothing for
++			 * a just-created process, fall back to pid order, which keeps a
++			 * previous run's escapee (smaller pid) out of this run. */
++			if (darwin_pid_start_us(pids[i], &st_us) == 0) {
++				if (st_us + 50000ULL < start_us || st_us > end_us + 50000ULL)
++					continue;
++			} else {
++				st_us = (unsigned long long)bi.pbi_start_tvsec * 1000000ULL
++					+ (unsigned long long)bi.pbi_start_tvusec;
++				if (bi.pbi_start_tvsec > 1000000000ULL) {
++					if (st_us + 50000ULL < start_us || st_us > end_us + 50000ULL)
++						continue;
++				} else if (pids[i] <= guest) {
++					continue;
++				}
++			}
++			cnt++;
++			if (out && olen + 48 < cap) {
++				memset(comm, 0, sizeof(comm));
++				(void)proc_name(pids[i], comm, sizeof(comm) - 1);
++				if (!comm[0])
++					memcpy(comm, bi.pbi_comm, sizeof(bi.pbi_comm));
++				comm[sizeof(comm) - 1] = '\0';
++				for (c = 0; comm[c]; c++)
++					if ((unsigned char)comm[c] < 0x20 || (unsigned char)comm[c] > 0x7e)
++						comm[c] = '?';
++				olen += (size_t)snprintf(out + olen, cap - olen, "%s%ld:%s",
++						olen ? " " : "", (long)pids[i], comm[0] ? comm : "?");
++			}
++			if (reap)
++				kill(pids[i], SIGKILL);
++		}
++		free(pids);
++	}
++#elif defined(__linux__)
++	{
++		DIR *d = opendir("/proc");
++		struct dirent *de;
++		unsigned long long now_ticks = 0;
++		long hz = sysconf(_SC_CLK_TCK);
++		FILE *uf;
++
++		if (!d)
++			return 0;
++		if (hz <= 0)
++			hz = 100;
++		uf = fopen_for_read("/proc/uptime");
++		if (uf) {
++			double secs = 0;
++			if (fscanf(uf, "%lf", &secs) == 1 && secs > 0)
++				now_ticks = (unsigned long long)(secs * (double)hz);
++			fclose(uf);
++		}
++		while ((de = readdir(d)) != NULL) {
++			char path[64], buf[1024];
++			struct stat pst;
++			char *rp;
++			long ppid = 0, pid_l = atol(de->d_name), pgid = 0;
++			pid_t sid;
++			unsigned long long st_ticks = 0;
++			int fd;
++			ssize_t r;
++
++			if (!isdigit((unsigned char)de->d_name[0]))
++				continue;
++			if (pid_l <= 1 || pid_l == (long)getpid() || pid_l == (long)guest
++			 || pid_l == (long)getppid())
++				continue;
++			snprintf(path, sizeof(path), "/proc/%s", de->d_name);
++			if (stat(path, &pst) != 0 || pst.st_uid != geteuid())
++				continue;
++			snprintf(path, sizeof(path), "/proc/%s/stat", de->d_name);
++			fd = open(path, O_RDONLY);
++			if (fd < 0)
++				continue;
++			r = safe_read(fd, buf, sizeof(buf) - 1);
++			close(fd);
++			if (r <= 0)
++				continue;
++			buf[r] = '\0';
++			rp = strrchr(buf, ')');   /* comm may contain spaces and parens */
++			if (!rp)
++				continue;
++			/* state, ppid, pgrp, session, ... then starttime (field 22) */
++			if (sscanf(rp + 1, " %*c %ld %ld %*d %*d %*u %*u %*u %*u %*u %*u %*u %*u"
++					" %*d %*d %*d %*d %llu", &ppid, &pgid, &st_ticks) != 3)
++				continue;
++			if (ppid != 1)
++				continue;
++			if (pgid == (long)getpgrp() || pgid == (long)guest)
++				continue;
++			sid = getsid((pid_t)pid_l);
++			if (sid < 0 || sid != (pid_t)pid_l)
++				continue;
++			if (sid == my_sid || sid == parent_sid || sid == (pid_t)guest)
++				continue;
++			if (now_ticks && st_ticks <= now_ticks) {
++				unsigned long long age = now_ticks - st_ticks;
++				unsigned long long span =
++					(end_us - start_us) / (1000000ULL / (unsigned long long)hz);
++
++				if (age > span + 2ULL * (unsigned long long)hz)
++					continue;
++			}
++			cnt++;
++			if (out && olen + 24 < cap)
++				olen += (size_t)snprintf(out + olen, cap - olen, "%s%s",
++						olen ? " " : "", de->d_name);
++			if (reap)
++				kill((pid_t)pid_l, SIGKILL);
++		}
++		closedir(d);
++	}
++#else
++	(void)guest; (void)end_us; (void)start_us; (void)reap;
++#endif
++	return cnt;
++}
++
+ static void run_emit_effects(struct efflist *before, struct efflist *after, int json)
+ {
+ 	unsigned i = 0, j = 0, emitted = 0, total = 0;
+@@ -2009,7 +2437,8 @@ static void pump(int fds[3], int arts[3], int nr, int feed_to, int feed_from,
+ 		int feed_always, long deadline_ms, int kill_after_ms,
+ 		long capture_limit, pid_t pid, unsigned long long started_ms,
+ 		int *reaped_out, int *status_out, struct rusage *ru_out,
+-		struct meta *m, struct stream_scan scans[2])
++		struct meta *m, struct stream_scan scans[2],
++		struct art_evidence *ev)
+ {
+ 	struct pollfd pfd[6];
+ 	unsigned long long captured = 0, term_at = 0, last_data = 0;
+@@ -2261,6 +2690,17 @@ static void pump(int fds[3], int arts[3], int nr, int feed_to, int feed_from,
+ 				if (w < 0)
+ 					w = 0;
+ 				quota_used[i] += w;
++				if (w > 0 && ev && i < 2) {
++					size_t room2 = ART_HEAD_KEEP - ev->head_len[i];
++					if (room2 > (size_t)w)
++						room2 = (size_t)w;
++					if (room2) {
++						memcpy(ev->head[i] + ev->head_len[i], buf, room2);
++						ev->head_len[i] += room2;
++					}
++					sha256_hash(&ev->ctx[i], buf, (size_t)w);
++					ev->bytes[i] += (unsigned long long)w;
++				}
+ 				if (w > 0 && i < 2)
+ 					stream_scan_feed(&scans[i], buf, (size_t)w);
+ 			}
+@@ -2282,6 +2722,8 @@ static void pump(int fds[3], int arts[3], int nr, int feed_to, int feed_from,
+ }
+ 
+ /* Bound head+tail into ONE string, so JSON gets a single scalar. */
++static const char *run_budget_src = "default";
++
+ static char *bounded_string(const char *path, size_t budget)
+ {
+ 	int fd = open(path, O_RDONLY);
+@@ -2572,6 +3014,41 @@ static int cmp_uint_desc(const void *a, const void *b)
+ 	return (ub > ua) - (ub < ua);
+ }
+ 
++/* Remove everything in DIR, including one level of subdirectories: a run dir
++ * holds the artifacts plus the guest's own side-channel dir `ch`, so an unlink
++ * list of known names would leave the directory behind forever. */
++static int empty_dir_one_level(const char *dir)
++{
++	DIR *d = opendir(dir);
++	int emptied = 1;
++
++	if (!d)
++		return 0;
++	{
++		struct dirent *de;
++
++		while ((de = readdir(d)) != NULL) {
++			char *f;
++			struct stat st;
++
++			if (de->d_name[0] == '.'
++			 && (de->d_name[1] == '\0'
++			  || (de->d_name[1] == '.' && de->d_name[2] == '\0')))
++				continue;
++			f = xasprintf("%s/%s", dir, de->d_name);
++			if (lstat(f, &st) == 0 && S_ISDIR(st.st_mode)) {
++				if (!empty_dir_one_level(f) || rmdir(f) != 0)
++					emptied = 0;
++			} else if (unlink(f) != 0) {
++				emptied = 0;
++			}
++			free(f);
++		}
++		closedir(d);
++	}
++	return emptied;
++}
++
+ static unsigned prune_runs(const char *root, unsigned keep, long min_age_secs)
+ {
+ 	struct dirent *de;
+@@ -2611,26 +3088,7 @@ static unsigned prune_runs(const char *root, unsigned keep, long min_age_secs)
+ 		/* Empty the directory first: a timed run also holds `timeline` (and
+ 		 * future artifacts), and an unlink list would rot every time one is
+ 		 * added. rmdir still refuses if anything is left. */
+-		DIR *d = opendir(dir);
+-		int emptied = 1;
+-
+-		if (d) {
+-			struct dirent *de;
+-
+-			while ((de = readdir(d)) != NULL) {
+-				char *f;
+-
+-				if (de->d_name[0] == '.'
+-				 && (de->d_name[1] == '\0'
+-				  || (de->d_name[1] == '.' && de->d_name[2] == '\0')))
+-					continue;
+-				f = xasprintf("%s/%s", dir, de->d_name);
+-				if (unlink(f) != 0)
+-					emptied = 0;
+-				free(f);
+-			}
+-			closedir(d);
+-		}
++		int emptied = empty_dir_one_level(dir);
+ 		if (emptied && rmdir(dir) == 0)
+ 			removed++;
+ 		free(dir);
+@@ -2746,6 +3204,10 @@ static void print_run_header(unsigned id, const struct meta *m, int compact_head
+ 			printf(" idle_wait=%s", m->idle_wait);
+ 		if ((m->idle_out || m->timed_out) && m->idle_children > 0)
+ 			printf(" children=%d", m->idle_children);
++		if (!m->artifacts_ok)
++			fputs(" artifacts_tampered=true", stdout);
++		if (m->escaped_pids)
++			printf(" escaped=%u", m->escaped_pids);
+ 		putchar('\n');
+ 	} else {
+ 		printf("run=R%u exit_code=%d timed_out=%s cancelled=%s idle=%s",
+@@ -2761,7 +3223,20 @@ static void print_run_header(unsigned id, const struct meta *m, int compact_head
+ 			printf(" idle_wait=%s", m->idle_wait);
+ 		if ((m->idle_out || m->timed_out) && m->idle_children > 0)
+ 			printf(" children=%d", m->idle_children);
++		if (!m->artifacts_ok)
++			fputs(" artifacts_tampered=true", stdout);
++		if (m->escaped_pids)
++			printf(" escaped=%u", m->escaped_pids);
++		if (m->leftover_children)
++			printf(" leftover=%d", m->leftover_children);
+ 		putchar('\n');
++		if (!m->artifacts_ok)
++			fputs("RECORD ALTERED: the run directory does not hold what this wrapper wrote "
++				"(out_sha256/err_sha256 in meta hash the real bytes). Treat this view as "
++				"untrusted.\n", stdout);
++		if (m->escaped_pids)
++			printf("escaped_pids=%s (left the guest's process group and survived it; "
++				"kill them or rerun with --reap-escaped)\n", m->escaped);
+ 	}
+ }
+ 
+@@ -2826,7 +3301,9 @@ int run_main(int argc UNUSED_PARAM, char **argv)
+ 	const char *root, *dir;
+ 	unsigned id;
+ 	struct meta m;
++	struct art_evidence ev;
+ 	int outp[2] = { -1, -1 }, errp[2] = { -1, -1 }, art_out, art_err;
++	char *env_dir = NULL;   /* the directory the guest is told is BUSYBOX_RUN_DIR */
+ 	struct pty_box pb;
+ 	int feed_from = -1;
+ 	int ready[2] = { -1, -1 };
+@@ -2881,6 +3358,10 @@ int run_main(int argc UNUSED_PARAM, char **argv)
+ 				compact_header = 1;
+ 				continue;
+ 			}
++			if (strcmp(argv[i], "--reap-escaped") == 0) {
++				opt_reap_escaped = 1;
++				continue;
++			}
+ 			if (strcmp(argv[i], "--compact-stamps") == 0) {
+ 				tl.on = 1;
+ 				tl.stamp_mode = TL_STAMP_COMPACT;
+@@ -3076,6 +3557,10 @@ int run_main(int argc UNUSED_PARAM, char **argv)
+ 		if (budget < 0)
+ 			budget = 0;
+ 	}
++	/* The env ceiling caps the view budget after flag parsing. */
++	budget = (long)bb_obudget_apply(opt_bytes != NULL,
++			(unsigned long long)(budget < 0 ? 0 : budget), DEFAULT_VIEW,
++			&run_budget_src);
+ 	if (opt_capture)
+ 		capture_limit = run_parse_int_or_die(opt_capture, "capture-limit");
+ 	if (!argv[0])
+@@ -3181,10 +3666,21 @@ int run_main(int argc UNUSED_PARAM, char **argv)
+ 		}
+ 	}
+ 
+-	art_out = open(art_path(dir, "stdout"), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+-	art_err = open(art_path(dir, "stderr"), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
++	art_out = open(art_path(dir, "stdout"), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
++	art_err = open(art_path(dir, "stderr"), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+ 	if (art_out < 0 || art_err < 0)
+ 		bb_perror_msg_and_die("cannot create artifacts in %s", dir);
++	/* The guest gets its own directory to write `cwd`, `pipestatus` and `marks`
++	 * into -- the things a shell and `mark` legitimately need -- and is never
++	 * told where stdout, stderr, meta and timeline live. Same uid, so this is
++	 * not a permission boundary; it removes the one-line path to rewriting the
++	 * record, and art_verify() below catches the rest. */
++	env_dir = art_path(dir, "ch");
++	if (mkdir(env_dir, 0700) != 0 && errno != EEXIST)
++		bb_perror_msg_and_die("mkdir %s", env_dir);
++	memset(&ev, 0, sizeof(ev));
++	sha256_begin(&ev.ctx[0]);
++	sha256_begin(&ev.ctx[1]);
+ 
+ 	tl.fd = -1;
+ 	if (tl.on) {
+@@ -3298,7 +3794,7 @@ int run_main(int argc UNUSED_PARAM, char **argv)
+ 		posix_spawnattr_t attr;
+ 		sigset_t def_sigs;
+ 		char *extra[3];
+-		char *cwd_art = art_path(dir, "cwd");
++		char *cwd_art = art_path(env_dir, "cwd");
+ 		char **envp;
+ 		size_t n_base = 0, n_extra = 3 + (size_t)n_child_env, ei, ej, k = 0;
+ 		char *shv[4];
+@@ -3307,7 +3803,7 @@ int run_main(int argc UNUSED_PARAM, char **argv)
+ 		int sp_rc = -1;
+ 
+ 		extra[0] = xasprintf("BUSYBOX_RUN_ID=R%u", id);
+-		extra[1] = xasprintf("BUSYBOX_RUN_DIR=%s", dir);
++		extra[1] = xasprintf("BUSYBOX_RUN_DIR=%s", env_dir);
+ 		extra[2] = xasprintf("BUSYBOX_RUN_CWD=%s", cwd_art);
+ 		free(cwd_art);
+ 
+@@ -3365,9 +3861,18 @@ int run_main(int argc UNUSED_PARAM, char **argv)
+ #endif
+ 
+ 		posix_spawnattr_init(&attr);
++#ifdef POSIX_SPAWN_SETSID
++		/* New session, no controlling terminal: see the setsid() note on the
++		 * fork path -- this is what keeps /dev/tty from being a way around
++		 * the capture. The session leader's pgid is its own pid, so SETPGROUP
++		 * would only fight it. */
++		posix_spawnattr_setflags(&attr,
++			POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGDEF);
++#else
+ 		posix_spawnattr_setflags(&attr,
+ 			POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF);
+ 		posix_spawnattr_setpgroup(&attr, 0);
++#endif
+ 		sigemptyset(&def_sigs);
+ 		sigaddset(&def_sigs, SIGINT);
+ 		sigaddset(&def_sigs, SIGTERM);
+@@ -3435,7 +3940,14 @@ int run_main(int argc UNUSED_PARAM, char **argv)
+ 			close(ready[0]);
+ 			ready[0] = -1;
+ 		} else {
+-			setpgid(0, 0);  /* own group: one killpg reaches descendants */
++			/* Own group: one killpg reaches every descendant that stayed in it.
++			 * setsid() also leaves the guest with no controlling terminal, so
++			 * `echo secret >/dev/tty` has nowhere to go (ENXIO): the only write
++			 * paths left are fd 1 and fd 2, and those are the pipes we read.
++			 * A terminal is what --pty is for; the shell that runs --pty is
++			 * already a session leader with the pty as its ctty. */
++			setpgid(0, 0);
++			setsid();
+ 			close(outp[0]);
+ 			close(errp[0]);
+ 			xmove_fd(outp[1], 1);
+@@ -3465,9 +3977,9 @@ int run_main(int argc UNUSED_PARAM, char **argv)
+ 			char *idbuf = xasprintf("BUSYBOX_RUN_ID=R%u", id);
+ 
+ 			putenv(idbuf);
+-			setenv("BUSYBOX_RUN_DIR", dir, 1);
++			setenv("BUSYBOX_RUN_DIR", env_dir, 1);
+ 			/* the shell writes its final cwd here on exit */
+-			putenv(xasprintf("BUSYBOX_RUN_CWD=%s", art_path(dir, "cwd")));
++			putenv(xasprintf("BUSYBOX_RUN_CWD=%s", art_path(env_dir, "cwd")));
+ 		}
+ 		for (i = 0; i < n_child_env; i++) {
+ 			char *eq = strchr(child_env[i], '=');
+@@ -3595,7 +4107,7 @@ int run_main(int argc UNUSED_PARAM, char **argv)
+ 			pump(fds, arts, nr, pb.master, feed_from,
+ 					opt_stdin ? 1 : 0,
+ 					deadline_ms, kill_after, capture_limit, pid, started,
+-					&child_reaped, &status, &ru, &m, scans);
++					&child_reaped, &status, &ru, &m, scans, &ev);
+ 		} else {
+ 			fds[0] = outp[0];
+ 			arts[0] = art_out;
+@@ -3603,7 +4115,7 @@ int run_main(int argc UNUSED_PARAM, char **argv)
+ 			arts[1] = art_err;
+ 			pump(fds, arts, 2, -1, -1, 0,
+ 					deadline_ms, kill_after, capture_limit, pid, started,
+-					&child_reaped, &status, &ru, &m, scans);
++					&child_reaped, &status, &ru, &m, scans, &ev);
+ 		}
+ 		winch_unarm();
+ 		/* Whatever the loop left open. The master especially: a leaked fd
+@@ -3662,6 +4174,43 @@ int run_main(int argc UNUSED_PARAM, char **argv)
+ 		stream_scan_finish(&scans[0], &out_lines, &out_binary, &out_final_nl);
+ 		stream_scan_finish(&scans[1], &err_lines, &err_binary, &err_final_nl);
+ 	}
++	/* Record integrity, while the descriptors are still open and the answer is
++	 * still ours: see art_verify(). */
++	{
++		char *vp1 = art_path(dir, "stdout");
++		char *vp2 = art_path(dir, "stderr");
++
++		m.artifacts_ok = art_verify(art_out, vp1, 0, &ev, m.out_sha);
++		m.artifacts_ok &= art_verify(art_err, vp2, 1, &ev, m.err_sha);
++		free(vp1);
++		free(vp2);
++	}
++	/* What the guest started that stayed in its group and outlived it: a group
++	 * kill would reach it, so this is a leak, not an escape -- but a silent
++	 * leak is how a command leaves a server behind and the record says the run
++	 * was clean. Counted, reported, not killed (use `job` to mean it). */
++	if (child_pgid > 1) {
++		char wbuf[8];
++		int kids = 0;
++
++		snapshot_pgid_wait((pid_t)child_pgid, wbuf, sizeof(wbuf), &kids);
++		if (kids > 0)
++			m.leftover_children = kids;
++	}
++	/* Anything the guest started that walked out of its process group and
++	 * outlived it. Reported in the record; killed only on request. */
++	if (started_unix_us) {
++		struct timeval tv_end;
++		unsigned long long end_us = started_unix_us;
++
++		/* time() truncates to the second, which put the end of the window
++		 * up to a second in the past and hid every escapee. */
++		if (gettimeofday(&tv_end, NULL) == 0)
++			end_us = (unsigned long long)tv_end.tv_sec * 1000000
++				+ (unsigned long long)tv_end.tv_usec;
++		m.escaped_pids = find_escaped(pid, started_unix_us, end_us,
++				m.escaped, sizeof(m.escaped), opt_reap_escaped);
++	}
+ 	m.duration_ms = (long)(now_ms() - started);
+ 	if (m.child_exit_ms < 0)
+ 		m.child_exit_ms = m.duration_ms;
+@@ -3690,10 +4239,16 @@ int run_main(int argc UNUSED_PARAM, char **argv)
+ 		close(art_out);
+ 		close(art_err);
+ 		{
+-			char *p = art_path(dir, "cwd");
++			char *p = art_path(env_dir, "cwd");
+ 
+ 			cwd_final = xmalloc_open_read_close(p, NULL);
+ 			free(p);
++			if (!cwd_final) {
++				/* pre-ch split run dirs wrote it one level up */
++				p = art_path(dir, "cwd");
++				cwd_final = xmalloc_open_read_close(p, NULL);
++				free(p);
++			}
+ 			if (cwd_final) {
+ 				/* one line, no trailing newline */
+ 				char *nl = strchr(cwd_final, '\n');
+@@ -3816,6 +4371,17 @@ int run_main(int argc UNUSED_PARAM, char **argv)
+ 						pty_raw ? "true" : "false",
+ 						pty_split ? "false" : "true");
+ 			}
++			printf(",\"artifacts_ok\":%s", m.artifacts_ok ? "true" : "false");
++			fputs(",\"out_sha256\":", stdout);
++			json_write_str(m.out_sha);
++			fputs(",\"err_sha256\":", stdout);
++			json_write_str(m.err_sha);
++			printf(",\"escaped_pids\":%u,\"leftover_children\":%d",
++					m.escaped_pids, m.leftover_children);
++			if (m.escaped_pids) {
++				fputs(",\"escaped\":", stdout);
++				json_write_str(m.escaped);
++			}
+ 			printf(",\"exit_code\":%d,\"timed_out\":%s,\"idle\":%s,\"idle_cpu_resets\":%d,\"cancelled\":%s,"
+ 					"\"child_exit_ms\":%ld,\"capture_complete\":%s,\"duration_ms\":%ld,"
+ 					"\"stdout_bytes\":%llu,\"stderr_bytes\":%llu,"
+@@ -3874,6 +4440,7 @@ int run_main(int argc UNUSED_PARAM, char **argv)
+ 				putchar(',');
+ 				tl_print_json();
+ 			}
++			bb_obudget_json((unsigned long long)budget, run_budget_src);
+ 			putchar('}');
+ 			putchar('\n');
+ 		} else if (jsonl_on) {
+@@ -4011,16 +4578,27 @@ int run_main(int argc UNUSED_PARAM, char **argv)
+ 
+ /* ---------- log ---------- */
+ 
++/* Read a file the RUN DIRECTORY chose: meta, marks, timeline, an artifact.
++ *
++ * That directory can be inside a working tree (`run -D .`), and a tree can ship
++ * a FIFO. This used open(O_RDONLY) and only fstat()ed afterwards, so `log`,
++ * `log --meta`, `log --verify` and `--marks` blocked forever on one (measured).
++ * Open non-blocking, refuse anything that is not a regular file, refuse a
++ * symlink swap, and cap the size: 256 MB is four times the capture limit, so
++ * nothing that `run` itself wrote is refused. */
++#define READ_ALL_MAX (256ULL * 1024 * 1024)
++
+ static int read_all(const char *path, char **pdata, size_t *plen)
+ {
+-	int fd = open(path, O_RDONLY);
++	int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+ 	struct stat st;
+ 	char *data;
+ 	size_t len = 0, cap;
+ 
+ 	if (fd < 0)
+ 		return -1;
+-	if (fstat(fd, &st) != 0) {
++	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)
++	 || (unsigned long long)st.st_size > READ_ALL_MAX) {
+ 		close(fd);
+ 		return -1;
+ 	}
+@@ -4214,10 +4792,12 @@ static int dump_stream(const char *path, const char *label, const char *match,
+ 		}
+ 	}
+ 
+-	if (json)
+-		printf("],\"shown_bytes\":%u,\"truncated\":%s}",
++	if (json) {
++		printf("],\"shown_bytes\":%u,\"truncated\":%s",
+ 				(unsigned)shown, truncated ? "true" : "false");
+-	else
++		bb_obudget_json(budget, run_budget_src);
++		putchar('}');
++	} else
+ 		printf("shown_bytes=%u truncated=%s\n", (unsigned)shown,
+ 				truncated ? "true" : "false");
+ 	free(starts);
+@@ -4397,9 +4977,12 @@ static int tl_query(const char *dir, long since_us, long until_us,
+ 		}
+ 		printed += l;
+ 	}
+-	if (json)
+-		printf("],\"shown_bytes\":%u,\"truncated\":%s}", (unsigned)printed,
++	if (json) {
++		printf("],\"shown_bytes\":%u,\"truncated\":%s", (unsigned)printed,
+ 				shown ? "true" : "false");
++		bb_obudget_json(budget, run_budget_src);
++		putchar('}');
++	}
+ 	free(starts);
+ 	free(data);
+ 	fflush(stdout);
+@@ -4565,9 +5148,12 @@ static int dump_sample(const char *dir, const char *label, long want,
+ 		}
+ 		printed += l;
+ 	}
+-	if (json)
+-		printf("],\"shown_bytes\":%u,\"truncated\":%s}", (unsigned)printed,
++	if (json) {
++		printf("],\"shown_bytes\":%u,\"truncated\":%s", (unsigned)printed,
+ 				(nlines > head + tail) ? "true" : "false");
++		bb_obudget_json(budget, run_budget_src);
++		putchar('}');
++	}
+ 	free(starts);
+ 	free(data);
+ 	fflush(stdout);
+@@ -4919,6 +5505,7 @@ int log_main(int argc UNUSED_PARAM, char **argv)
+ 		"summary\0"   No_argument       "Z"
+ 		"marks\0"     No_argument       "K"
+ 		"diff-timeline\0" Required_argument "Q"
++		"verify\0"    No_argument       "V"
+ 		;
+ 
+ 	xfunc_error_retval = 2;
+@@ -4958,7 +5545,7 @@ int log_main(int argc UNUSED_PARAM, char **argv)
+ 		}
+ 		argv[j] = NULL;
+ 	}
+-	opts = getopt32long(argv, "l:m:c:s:MB:D:F:S:U:G:N:P:ZQ:K", log_longopts,
++	opts = getopt32long(argv, "l:m:c:s:MB:D:F:S:U:G:N:P:ZQ:KV", log_longopts,
+ 			&opt_lines, &opt_match, &opt_ctx, &opt_stream,
+ 			&opt_bytes, &opt_dir, &opt_fmt,
+ 			&opt_since, &opt_until, &opt_gap, &opt_limit, &opt_sample,
+@@ -4972,6 +5559,9 @@ int log_main(int argc UNUSED_PARAM, char **argv)
+ 		ctx = strtol(opt_ctx, NULL, 10);
+ 	if (opt_bytes)
+ 		budget = strtol(opt_bytes, NULL, 10);
++	budget = (long)bb_obudget_apply(opt_bytes != NULL,
++			(unsigned long long)(budget < 0 ? 0 : budget), DEFAULT_VIEW,
++			&run_budget_src);
+ 	if (opt_lines) {
+ 		char *colon = strchr(opt_lines, ':');
+ 		first = strtol(opt_lines, NULL, 10);
+@@ -4982,6 +5572,39 @@ int log_main(int argc UNUSED_PARAM, char **argv)
+ 		return log_diff(root, opt_diff, json);
+ 	if (opt_difftl)
+ 		return log_diff_timeline(root, opt_difftl, json);
++	if (opts & (1 << 16)) {   /* V: 17th letter of the optstring */
++		/* verify one run, or every run under -D */
++		if (!argv[0]) {
++			DIR *d = opendir(root);
++			struct dirent *de;
++			int bad = 0, seen = 0;
++
++			if (!d)
++				bb_perror_msg_and_die("open %s", root);
++			while ((de = readdir(d)) != NULL) {
++				unsigned id;
++				char nm[32];
++
++				if (sscanf(de->d_name, "R%u", &id) != 1)
++					continue;
++				snprintf(nm, sizeof(nm), "R%u", id);
++				bad |= log_verify_run(xasprintf("%s/%s", root, nm), nm, json);
++				seen++;
++			}
++			closedir(d);
++			if (!seen && !json)
++				printf("no runs under %s\n", root);
++			return bad ? 1 : 0;
++		}
++		{
++			char *vd = (argv[0][0] == '/') ? xstrdup(argv[0])
++				: xasprintf("%s/%s", root, argv[0]);
++			int rc = log_verify_run(vd, argv[0], json);
++
++			free(vd);
++			return rc;
++		}
++	}
+ 	if (!argv[0])
+ 		bb_show_usage();
+ 	run = argv[0];                 /* was lost in the run.c rewrite */
+@@ -5006,13 +5629,19 @@ int log_main(int argc UNUSED_PARAM, char **argv)
+ 	if (summary_only)
+ 		return tl_summary(dir, run, json);
+ 	if (opts & (1 << 15)) { /* K: 16th letter */
+-		char *mp = art_path(dir, "marks");
++		char *mp = art_path(dir, "ch/marks");
+ 		char *md = NULL;
+ 		size_t ml = 0;
+ 		unsigned long long prev = 0;
+ 		int first_mark = 1;
+ 
+ 		if (read_all(mp, &md, &ml) != 0) {
++			/* run dirs from before the split kept marks one level up */
++			free(mp);
++			mp = art_path(dir, "marks");
++			read_all(mp, &md, &ml);
++		}
++		if (!md) {
+ 			if (json)
+ 				fputs("{\"schema\":1,\"marks\":[]}\n", stdout);
+ 			else
+@@ -5052,6 +5681,7 @@ int log_main(int argc UNUSED_PARAM, char **argv)
+ 		if (json)
+ 			fputs("]}\n", stdout);
+ 		free(md);
++		free(mp);
+ 		return 0;
+ 	}
+ 	if (opt_sample)
+diff --git a/src/editors/replace.c b/src/editors/replace.c
+index 0c8f023..78b0b11 100644
+--- a/src/editors/replace.c
++++ b/src/editors/replace.c
+@@ -52,6 +52,7 @@
+ #include "libbb.h"
+ #include "json_read.h"
+ #include "json_write.h"
++#include "output_budget.h"
+ 
+ enum {
+ 	DEFAULT_MAX_DIFF = 4096,
+@@ -70,6 +71,7 @@ struct edit {
+ 	int dry_run;
+ 	const char *backup;   /* suffix for the pre-edit copy, or NULL */
+ 	size_t max_diff;
++	const char *budget_src;
+ 	int json;
+ };
+ 
+@@ -222,6 +224,23 @@ static char *collapse_ws_line(const char *s, size_t len, size_t *out_len)
+ 	return buf;
+ }
+ 
++/* Advance *p over one line (stripping trailing \r), returning [start, end). */
++static void next_line_span(const char *s, size_t len, size_t *p, size_t *ls, size_t *le)
++{
++	size_t i = *p, e;
++
++	*ls = i;
++	while (i < len && s[i] != '\n')
++		i++;
++	e = i;
++	if (e > *ls && s[e - 1] == '\r')
++		e--;
++	if (i < len && s[i] == '\n')
++		i++;
++	*le = e;
++	*p = i;
++}
++
+ /* Check whether consecutive lines of `old_sub` match lines of `data` starting
+  * at `start_off` when each line's leading/trailing/internal spaces & tabs are
+  * normalized. */
+@@ -232,32 +251,16 @@ static int block_matches_ws_norm(const char *data, size_t len, size_t start_off,
+ 	unsigned lines_checked = 0;
+ 
+ 	while (op < olen) {
+-		size_t ols = op, ole;
+-		size_t dls = dp, dle;
++		size_t ols, ole, dls, dle, col, cdl;
+ 		char *co, *cd;
+-		size_t col, cdl;
+ 		int eq;
+ 
+-		while (op < olen && old_sub[op] != '\n')
+-			op++;
+-		ole = op;
+-		if (ole > ols && old_sub[ole - 1] == '\r')
+-			ole--;
+-		if (op < olen && old_sub[op] == '\n')
+-			op++;
+-		/* A trailing empty line after the final '\n' in old_sub is not a line */
++		next_line_span(old_sub, olen, &op, &ols, &ole);
+ 		if (ols == ole && op == olen && lines_checked > 0)
+ 			break;
+ 		if (dp >= len)
+ 			return 0;
+-		while (dp < len && data[dp] != '\n')
+-			dp++;
+-		dle = dp;
+-		if (dle > dls && data[dle - 1] == '\r')
+-			dle--;
+-		if (dp < len && data[dp] == '\n')
+-			dp++;
+-
++		next_line_span(data, len, &dp, &dls, &dle);
+ 		co = collapse_ws_line(old_sub + ols, ole - ols, &col);
+ 		cd = collapse_ws_line(data + dls, dle - dls, &cdl);
+ 		eq = (col == cdl && memcmp(co, cd, col) == 0);
+@@ -280,30 +283,14 @@ static void find_first_diff_line(const char *data, size_t len,
+ 	if (o->first_diff_line > 0)
+ 		return;
+ 	while (op < olen) {
+-		size_t ols = op, ole, dls = dp, dle;
++		size_t ols, ole, dls = dp, dle = dp;
+ 		size_t oseg, dseg;
+ 
+-		while (op < olen && old_sub[op] != '\n')
+-			op++;
+-		ole = op;
+-		if (ole > ols && old_sub[ole - 1] == '\r')
+-			ole--;
+-		if (op < olen && old_sub[op] == '\n')
+-			op++;
++		next_line_span(old_sub, olen, &op, &ols, &ole);
+ 		if (ols == ole && op == olen && cur_ln > start_lineno)
+ 			break;
+-
+-		if (dp < len) {
+-			while (dp < len && data[dp] != '\n')
+-				dp++;
+-			dle = dp;
+-			if (dle > dls && data[dle - 1] == '\r')
+-				dle--;
+-			if (dp < len && data[dp] == '\n')
+-				dp++;
+-		} else {
+-			dle = dls;
+-		}
++		if (dp < len)
++			next_line_span(data, len, &dp, &dls, &dle);
+ 		oseg = ole - ols;
+ 		dseg = dle - dls;
+ 		if (oseg != dseg || memcmp(old_sub + ols, data + dls, oseg) != 0) {
+@@ -1163,8 +1150,9 @@ static void report_text(const struct edit *e, const struct outcome *o, int faile
+ 			e->dry_run ? "true" : "false", o->changed ? "true" : "false");
+ 	if (o->diff.len)
+ 		fwrite(o->diff.p, 1, o->diff.len, stdout);
+-	printf("diff_bytes=%u diff_truncated=%s\n",
+-			(unsigned)o->diff.len, o->diff.truncated ? "true" : "false");
++	printf("diff_bytes=%u diff_truncated=%s diff_budget=%u\n",
++			(unsigned)o->diff.len, o->diff.truncated ? "true" : "false",
++			(unsigned)e->max_diff);
+ }
+ 
+ static void report_json(const struct edit *e, const struct outcome *o, int failed,
+@@ -1235,9 +1223,11 @@ static void report_json(const struct edit *e, const struct outcome *o, int faile
+ 	fputs(o->changed ? "true" : "false", stdout);
+ 	fputs(",\"diff\":", stdout);
+ 	json_write_str(o->diff.p ? o->diff.p : "", o->diff.len);
+-	printf(",\"diff_truncated\":%s%s",
+-			o->diff.truncated ? "true" : "false",
+-			open_brace ? "}" : "");
++	printf(",\"diff_truncated\":%s",
++			o->diff.truncated ? "true" : "false");
++	bb_obudget_json(e->max_diff, e->budget_src);
++	if (open_brace)
++		putchar('}');
+ }
+ 
+ /* Byte slice of lines A..B (1-based, inclusive), including the last newline. */
+@@ -1430,35 +1420,33 @@ static int do_edit_tx(const struct edit *base, const json_value_t *edits,
+ 	}
+ 	if (base->dry_run) {
+ 		o->changed = 0;
+-		goto ok_done;
+-	}
+-	if (atomic_write_target(target, out, outlen, &st, &fd, o) != 0)
+-		goto fail;
+-	o->changed = (memcmp(o->old_ver, o->new_ver, 64) != 0);
+- ok_done:
+-	if (fd >= 0) close(fd);
+-	{
+-		unsigned si;
+-		for (si = 0; si < nspans; si++)
+-			free(spans[si].owned_repl);
++	} else {
++		if (atomic_write_target(target, out, outlen, &st, &fd, o) != 0)
++			goto fail;
++		o->changed = (memcmp(o->old_ver, o->new_ver, 64) != 0);
+ 	}
+-	free(spans);
+-	free(data);
+-	free(out);
+-	free(resolved);
+-	return 0;
+- fail:
+-	free(resolved);
+-	if (fd >= 0) close(fd);
+ 	{
+-		unsigned si;
+-		for (si = 0; si < nspans; si++)
+-			free(spans[si].owned_repl);
++		int rc = 0;
++		if (0) { fail: rc = 1; }
++		if (fd >= 0) close(fd);
++		{
++			unsigned si;
++			for (si = 0; si < nspans; si++)
++				free(spans[si].owned_repl);
++		}
++		free(spans);
++		free(data);
++		free(out);
++		free(resolved);
++		return rc;
+ 	}
+-	free(spans);
+-	free(data);
+-	free(out);
+-	return 1;
++}
++
++static void emit_json_req_err(const char *code, const char *msg)
++{
++	printf("{\"schema\":1,\"error\":{\"code\":\"%s\",\"message\":", code);
++	json_write_str(msg, strlen(msg));
++	fputs("}}\n", stdout);
+ }
+ 
+ int replace_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+@@ -1551,6 +1539,9 @@ int replace_main(int argc UNUSED_PARAM, char **argv)
+ 		if (v > 0)
+ 			e.max_diff = (size_t)v;
+ 	}
++	e.max_diff = (size_t)bb_obudget_apply(opt_diff_bytes != NULL,
++			(unsigned long long)e.max_diff, DEFAULT_MAX_DIFF,
++			&e.budget_src);
+ 	if (opt_sha) {
+ 		if (is_prefixed_with(opt_sha, "sha256:"))
+ 			opt_sha += 7;
+@@ -1570,25 +1561,13 @@ int replace_main(int argc UNUSED_PARAM, char **argv)
+ 		if (strcmp(opt_req, "-") == 0) {
+ 			data = bb_read_fd_all(STDIN_FILENO, 16 * 1024 * 1024, &len);
+ 			if (!data) {
+-				if (e.json) {
+-					printf("{\"schema\":1,\"error\":{\"code\":\"NOT_FOUND\","
+-							"\"message\":");
+-					json_write_str(strerror(errno), strlen(strerror(errno)));
+-					fputs("}}\n", stdout);
+-					return 1;
+-				}
++				if (e.json) { emit_json_req_err("NOT_FOUND", strerror(errno)); return 1; }
+ 				bb_perror_msg_and_die("stdin");
+ 			}
+ 		} else {
+ 			fd = read_locked(opt_req, 1, &data, &len, &st);
+ 			if (fd < 0) {
+-				if (e.json) {
+-					printf("{\"schema\":1,\"error\":{\"code\":\"NOT_FOUND\","
+-							"\"message\":");
+-					json_write_str(strerror(errno), strlen(strerror(errno)));
+-					fputs("}}\n", stdout);
+-					return 1;
+-				}
++				if (e.json) { emit_json_req_err("NOT_FOUND", strerror(errno)); return 1; }
+ 				bb_perror_msg_and_die("%s", opt_req);
+ 			}
+ 			close(fd);
+@@ -1596,11 +1575,7 @@ int replace_main(int argc UNUSED_PARAM, char **argv)
+ 		doc = json_parse(data, len, &err);
+ 		if (!doc) {
+ 			if (e.json) {
+-				printf("{\"schema\":1,\"error\":{\"code\":\"INVALID_ARGUMENT\","
+-						"\"message\":");
+-				json_write_str(err ? err : "bad json",
+-						strlen(err ? err : "bad json"));
+-				fputs("}}\n", stdout);
++				emit_json_req_err("INVALID_ARGUMENT", err ? err : "bad json");
+ 				free(err);
+ 				free(data);
+ 				return 2;
+diff --git a/src/include/output_budget.h b/src/include/output_budget.h
+new file mode 100644
+index 0000000..08ece39
+--- /dev/null
++++ b/src/include/output_budget.h
+@@ -0,0 +1,73 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * The one output ceiling every budgeted applet obeys.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++#ifndef BB_OUTPUT_BUDGET_H
++#define BB_OUTPUT_BUDGET_H 1
++
++#include "libbb.h"
++
++/*
++ * BUSYBOX_MAX_OUTPUT_BYTES is the harness-side ceiling. A model runner that
++ * cannot afford more than N bytes of tool output sets it once in the
++ * environment and every -B/--max-bytes budget in every applet is capped:
++ *
++ *   effective = min(flag_or_default, env)
++ *
++ * Rules, shared by every applet that has a budget (AGENT-FEATURES section 2):
++ *   - the environment never RAISES a budget, it only lowers one;
++ *   - 0 or unparseable env values are ignored (a ceiling of "off");
++ *   - a flag or default of 0 means "no limit" (sqlite CLI mode) and the env
++ *     ceiling still caps it, because a ceiling set by the caller is a
++ *     promise about total output, not about one applet's habits;
++ *   - JSON responses report what happened:
++ *       "budget":{"bytes":N,"source":"env"|"flag"|"default"}
++ *     where "env" is set only when the env value is the one in force;
++ *   - where the applet's counter bounds TOTAL stdout bytes, the budget
++ *     object is emitted through that same counter, so the advertised
++ *     ceiling still bounds the whole response.
++ */
++
++/*
++ * Compute the effective ceiling. has_flag: the user passed a -B/--max-bytes
++ * option; flag_val: its value; dflt: the applet's default. *src (may be
++ * NULL) receives "env", "flag" or "default".
++ */
++static inline unsigned long long bb_obudget_apply(int has_flag,
++		unsigned long long flag_val, unsigned long long dflt,
++		const char **src)
++{
++	unsigned long long eff, envv = 0;
++	const char *e;
++	int have_env = 0;
++
++	e = getenv("BUSYBOX_MAX_OUTPUT_BYTES");
++	if (e && *e) {
++		char *end;
++
++		envv = strtoull(e, &end, 10);
++		if (end != e && *end == '\0' && envv > 0)
++			have_env = 1;
++	}
++	eff = has_flag ? flag_val : dflt;
++	if (have_env && (eff == 0 || envv < eff)) {
++		eff = envv;
++		if (src)
++			*src = "env";
++	} else {
++		if (src)
++			*src = has_flag ? "flag" : "default";
++	}
++	return eff;
++}
++
++/* Emit ,"budget":{"bytes":N,"source":"..."} inside an open JSON object. */
++static inline void bb_obudget_json(unsigned long long eff, const char *src)
++{
++	printf(",\"budget\":{\"bytes\":%llu,\"source\":\"%s\"}",
++			(unsigned long long)eff, src);
++}
++
++#endif
+diff --git a/src/libbb/appletlib.c b/src/libbb/appletlib.c
+index a2b635e..297f822 100644
+--- a/src/libbb/appletlib.c
++++ b/src/libbb/appletlib.c
+@@ -34,6 +34,7 @@ static inline int *get_perrno(void) { return &errno; }
+ 
+ #include "busybox.h"
+ #include "error_ids.h"
++#include "bb_color.h"
+ 
+ #if !(defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) \
+     || defined(__APPLE__) \
+@@ -159,19 +160,29 @@ void FAST_FUNC bb_show_usage(void)
+ 		while (*p++) continue;
+ 		ap--;
+ 	}
+-	full_write_fn(bb_banner);
+-	full_write_fn(" multi-call binary.\n"); /* common string */
+-	if (*p == '\b')
+-		full_write_fn("\nNo help available\n");
+-	else {
+-		full_write_fn("\nUsage: ");
+-		full_write_fn(applet_name);
+-		if (p[0]) {
+-			if (p[0] != '\n')
+-				full_write_fn(" ");
+-			full_write_fn(p);
++	{
++		int ufd = xfunc_error_retval ? STDERR_FILENO : STDOUT_FILENO;
++		int cl = bb_color_level(ufd);
++		if (cl > 0) {
++			FILE *ufp = xfunc_error_retval ? stderr : stdout;
++			bb_color_fputs_usage(ufp, bb_banner, applet_name, p, cl);
++			fflush(ufp);
++		} else {
++			full_write_fn(bb_banner);
++			full_write_fn(" multi-call binary.\n"); /* common string */
++			if (*p == '\b')
++				full_write_fn("\nNo help available\n");
++			else {
++				full_write_fn("\nUsage: ");
++				full_write_fn(applet_name);
++				if (p[0]) {
++					if (p[0] != '\n')
++						full_write_fn(" ");
++					full_write_fn(p);
++				}
++				full_write_fn("\n");
++			}
+ 		}
+-		full_write_fn("\n");
+ 	}
+ 	/* ~80 KB of decompressed usage text: free it even when
+ 	 * FEATURE_CLEAN_UP is off, so --help does not leak it. */
+@@ -802,18 +813,43 @@ static
+ #  endif
+ int busybox_main(int argc UNUSED_PARAM, char **argv)
+ {
+-	/* "busybox --error-ids APPLET ARGS..." is "busybox APPLET ARGS..." with
+-	 * diagnostic ids on: drop the flag and let the normal dispatch run, so
+-	 * there is one code path. A symlinked applet gets the same behaviour from
+-	 * BUSYBOX_ERROR_IDS in its environment. */
+-	if (argv[1] && strcmp(argv[1], "--error-ids") == 0) {
+-		int i;
+-		if (!argv[2])
+-			bb_error_msg_and_die(bb_msg_requires_arg, "--error-ids");
+-		bb_error_ids = 1;
+-		for (i = 1; argv[i + 1]; i++)
+-			argv[i] = argv[i + 1];
+-		argv[i] = NULL;
++	/* Peel global busybox flags: --error-ids, --color[=off|auto|always|rgb|16],
++	 * --no-color. Setting BB_COLOR in the environment also propagates the
++	 * preference to child/nofork applets and sub-shells. */
++	while (argv[1]) {
++		if (strcmp(argv[1], "--error-ids") == 0) {
++			int i;
++			if (!argv[2])
++				bb_error_msg_and_die(bb_msg_requires_arg, "--error-ids");
++			bb_error_ids = 1;
++			for (i = 1; argv[i + 1]; i++)
++				argv[i] = argv[i + 1];
++			argv[i] = NULL;
++			continue;
++		}
++		if (strcmp(argv[1], "--no-color") == 0) {
++			int i;
++			bb_color_set_policy(BB_COLOR_OFF);
++			setenv("BB_COLOR", "never", 1);
++			for (i = 1; argv[i + 1]; i++)
++				argv[i] = argv[i + 1];
++			argv[i] = NULL;
++			continue;
++		}
++		if (strcmp(argv[1], "--color") == 0 || is_prefixed_with(argv[1], "--color=")) {
++			const char *val = argv[1][7] == '=' ? argv[1] + 8 : "always";
++			int pol = bb_color_parse_policy(val);
++			int i;
++			if (pol < 0)
++				bb_error_msg_and_die("invalid --color mode '%s' (off|auto|always|rgb|16)", val);
++			bb_color_set_policy(pol);
++			setenv("BB_COLOR", val, 1);
++			for (i = 1; argv[i + 1]; i++)
++				argv[i] = argv[i + 1];
++			argv[i] = NULL;
++			continue;
++		}
++		break;
+ 	}
+ 
+ 	if (!argv[1]) {
+@@ -930,216 +966,216 @@ int busybox_main(int argc UNUSED_PARAM, char **argv)
+ 		 * spawning --help for every name.  Rows are compiled in, so a
+ 		 * disabled applet is never advertised. */
+ 		if (argv[2] && strcmp(argv[2], "--tools") == 0) {
+-			static const struct { const char *name, *usage, *xc; int budget; } t[] = {
++			static const struct { const char *name, *usage, *xc, *next; int budget; } t[] = {
+ #if ENABLE_PEEK
+-				{ "peek", "peek [-l RANGE] [-a STR] [-c N] [-F N] [-B N] [-M N] [-R FILE] [-p] [-f FMT] FILE...", "0/1/2", 1 },
++				{ "peek", "peek [-l RANGE] [-a STR] [-c N] [-F N] [-B N] [-M N] [-R FILE] [-p] [-f FMT] FILE...", "0/1/2", "from_byte", 1 },
+ #endif
+ #if ENABLE_REPLACE
+-				{ "replace", "replace FILE --old STR --new STR [--expect N] [--sha256 H] [--dry-run]", "0/1/2", 1 },
++				{ "replace", "replace FILE --old STR --new STR [--expect N] [--sha256 H] [--dry-run]", "0/1/2", "none", 1 },
+ #endif
+ #if ENABLE_WAITFOR
+-				{ "waitfor", "waitfor [-T SECS] {--file PATH | --tcp HOST:PORT | --unix PATH | --http URL | --glob PATTERN}", "0/1/2/3", 0 },
++				{ "waitfor", "waitfor [-T SECS] {--file PATH | --tcp HOST:PORT | --unix PATH | --http URL | --glob PATTERN}", "0/1/2/3", "none", 0 },
+ #endif
+ #if ENABLE_RUN
+-				{ "run", "run [OPTIONS] -- PROG ARGS...", "0/1/2/3", 1 },
++				{ "run", "run [OPTIONS] -- PROG ARGS...", "0/1/2/3", "run_id", 1 },
+ #endif
+ #if ENABLE_LOG
+-				{ "log", "log [-D DIR] RUN [--match RE] [--lines A:B] [--stream S]", "0/1/2", 1 },
++				{ "log", "log [-D DIR] RUN [--match RE] [--lines A:B] [--stream S]", "0/1/2", "run_id", 1 },
+ #endif
+ #if ENABLE_DOCTOR
+-				{ "doctor", "doctor [-d TOOL,TOOL...] [-F FMT] [--build]", "0/2", 0 },
++				{ "doctor", "doctor [-d TOOL,TOOL...] [-F FMT] [--build]", "0/2", "none", 0 },
+ #endif
+ #if ENABLE_WHY
+-				{ "why", "why [-C FILE] [-p FILE] [-F FMT] APPLET...", "0/1/2", 0 },
++				{ "why", "why [-C FILE] [-p FILE] [-F FMT] APPLET...", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_JSON
+-				{ "json", "json [-f FILE] [-g PATH] [-k] [-t] [-n] [-c] [--set|--delete --value V] [--format json]", "0/1/2", 0 },
++				{ "json", "json [-f FILE] [-g PATH] [-k] [-t] [-n] [-c] [--set|--delete --value V] [--format json]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_BRIEF
+-				{ "brief", "brief [-dsq] [-c LIST] [-t N] [--format json]", "0/1/2", 1 },
++				{ "brief", "brief [-dsq] [-c LIST] [-t N] [--format json]", "0/1/2", "none", 1 },
+ #endif
+ #if ENABLE_MARK
+-				{ "mark", "mark NAME", "0/1/2", 0 },
++				{ "mark", "mark NAME", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_OUTLINE
+-				{ "outline", "outline [-f FMT] [-k KIND] [-q NAME] [-I] [--no-ast] FILE...", "0/1/2", 1 },
++				{ "outline", "outline [-f FMT] [-k KIND] [-q NAME] [-I] [--no-ast] FILE...", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_PATCHAPPLY
+-				{ "patchapply", "patchapply [-nR] [-p N] [-c PATH=HASH]... [-F FMT] [FILE.patch]", "0/1/2", 1 },
++				{ "patchapply", "patchapply [-nR] [-p N] [-c PATH=HASH]... [-F FMT] [FILE.patch]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_CHECKTBL
+-				{ "check", "check [-f FILE] [-v] [--format json]", "0/1/2", 1 },
++				{ "check", "check [-f FILE] [-v] [--list] [--only NAME] [-B N] [--after NAME] [--format json]", "0/1/2", "after", 1 },
+ #endif
+ #if ENABLE_SNAPSHOT
+-				{ "snapshot", "snapshot [-d DIR] [-o FILE] [--diff A B] [--format json]", "0/1/2", 0 },
++				{ "snapshot", "snapshot [-d DIR] [-o FILE] [--diff A B] [--format json]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_PATCHCHECK
+-				{ "patchcheck", "patchcheck [-d DIR] [--format json]", "0/1/2", 0 },
++				{ "patchcheck", "patchcheck [-d DIR] [--format json]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_BENCH
+-				{ "bench", "bench [-n N] [-w N] [--format json] [--] CMD...", "0/1/2", 1 },
++				{ "bench", "bench [-n N] [-w N] [--format json] [--] CMD...", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_COLUMN
+-				{ "column", "column [-t] [-s SEP] [-o SEP] [FILE]...", "0/2", 0 },
++				{ "column", "column [-t] [-s SEP] [-o SEP] [FILE]...", "0/2", "none", 0 },
+ #endif
+ #if ENABLE_FILES
+-				{ "files", "files [--glob PAT] [--type f|d|l] [--max-depth N] [--sha256] [--format json] [DIR...]", "0/1/2", 1 },
++				{ "files", "files [--glob PAT] [--type f|d|l] [--max-depth N] [--sha256] [--format json] [DIR...]", "0/1/2", "after", 1 },
+ #endif
+ #if ENABLE_CHECKPOINT
+-				{ "checkpoint", "checkpoint [-d DIR] save PATH... | list | restore PATH [--version H] [--dry-run] | diff PATH", "0/1/2", 0 },
++				{ "checkpoint", "checkpoint [-d DIR] save PATH... | list | restore PATH [--version H] [--dry-run] | diff PATH", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_PLAN
+-				{ "plan", "plan [-p FILE] add TEXT... | next | done ID | list [--status S] | status", "0/1/2", 0 },
++				{ "plan", "plan [-p FILE] add TEXT... | next | done ID | list [--status S] | status", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_FILE
+-				{ "file", "file [-b] [--mime] [-f FMT] FILE...", "0/1/2", 0 },
++				{ "file", "file [-b] [--mime] [-f FMT] FILE...", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_SEARCH
+-				{ "search", "search [-FPilc] [-C N] [--glob PAT] [--replace STR [--dry-run]] [--max-matches N] [--max-bytes N] [-f FMT] PATTERN [PATH...]", "0/1/2", 1 },
++				{ "search", "search [-FPilc] [-C N] [--glob PAT] [--replace STR [--dry-run]] [--max-matches N] [--max-bytes N] [-A PATH:LINE] [-f FMT] PATTERN [PATH...]", "0/1/2", "after_path", 1 },
+ #endif
+ #if ENABLE_CSV
+-				{ "csv", "csv [-d CHAR] [-H] [--columns LIST] [-f FMT] [FILE]", "0/1/2", 1 },
++				{ "csv", "csv [-d CHAR] [-H] [--columns LIST] [-f FMT] [FILE]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_DIFFSTAT
+-				{ "diffstat", "diffstat [-H] [-f FMT] [FILE]", "0/1/2", 0 },
++				{ "diffstat", "diffstat [-H] [-f FMT] [FILE]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_WRITEFILE
+-				{ "writefile", "writefile PATH [-c STR | -i FILE] [-x] [-S HASH] [-p] [-m MODE] [-n] [-L] [-F FMT]", "0/1/2", 0 },
++				{ "writefile", "writefile PATH [-c STR | -i FILE] [-x] [-S HASH] [-p] [-m MODE] [-n] [-L] [-F FMT]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_ZIP
+-				{ "zip", "zip [-rqj0-9] ARCHIVE.zip FILE...", "0/1/2", 0 },
++				{ "zip", "zip [-rqj0-9] ARCHIVE.zip FILE...", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_HTTP
+-				{ "http", "http [-X METHOD] [-H 'K: V']... [-d DATA] [-Lif] [-T SECS] [-B N] [-o FILE] [-F FMT] URL", "0/1/2/3", 1 },
++				{ "http", "http [-X METHOD] [-H 'K: V']... [-d DATA] [-Lif] [-T SECS] [-B N] [-o FILE] [-F FMT] URL", "0/1/2/3", "none", 1 },
+ #endif
+ #if ENABLE_PORTS
+-				{ "ports", "ports [-a] [-p PORT] [--pid PID] [-F FMT]", "0/2", 0 },
++				{ "ports", "ports [-a] [-p PORT] [--pid PID] [-F FMT]", "0/2", "none", 0 },
+ #endif
+ #if ENABLE_TOML
+-				{ "toml", "toml [-f FILE] [-g PATH] [-k] [-t] [-n] [-c] [--set|--delete] [-F FMT]", "0/1/2", 0 },
++				{ "toml", "toml [-f FILE] [-g PATH] [-k] [-t] [-n] [-c] [--set|--delete] [-F FMT]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_DOTENV
+-				{ "dotenv", "dotenv [-f FILE] [-g KEY] [-krc] [--ini] [--set KEY=VAL] [--delete KEY] [-F FMT]", "0/1/2", 0 },
++				{ "dotenv", "dotenv [-f FILE] [-g KEY] [-krc] [--ini] [--set KEY=VAL] [--delete KEY] [-F FMT]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_CODEC
+-				{ "codec", "codec url-encode|url-decode|url-parse|b64url-encode|b64url-decode|jwt|hmac [ARGS...]", "0/1/2", 0 },
++				{ "codec", "codec url-encode|url-decode|url-parse|b64url-encode|b64url-decode|jwt|hmac [ARGS...]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_SEMVER
+-				{ "semver", "semver parse|compare|sort|satisfies [ARGS...]", "0/1/2", 0 },
++				{ "semver", "semver parse|compare|sort|satisfies [ARGS...]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_LUA
+-				{ "lua", "lua [-e CODE] [-l MOD] [-v] [SCRIPT [ARGS...]]", "0/1/2", 0 },
++				{ "lua", "lua [-e CODE] [-l MOD] [-v] [SCRIPT [ARGS...]]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_SQLITE
+-				{ "sqlite", "sqlite [-r] [--tables|--schema] [--import TBL=FILE]... [-f FILE] [-B BYTES] [--max-rows N] [-F FMT] DB [SQL]", "0/1/2", 1 },
++				{ "sqlite", "sqlite [-r] [--tables|--schema] [--import TBL=FILE]... [-f FILE] [-B BYTES] [--max-rows N] [-F FMT] DB [SQL]", "0/1/2", "none", 1 },
+ #endif
+ #if ENABLE_ZSTD
+-				{ "zstd", "zstd [-dcfkq] [-1..-19] [-o OUT] [--rm] [FILE...]", "0/1/2", 0 },
++				{ "zstd", "zstd [-dcfkq] [-1..-19] [-o OUT] [--rm] [FILE...]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_JOB
+-				{ "job", "job [-D ROOT] start|status|send|stop|list [ARGS...]", "0/1/2/3", 1 },
++				{ "job", "job [-D ROOT] start|status|send|stop|list [ARGS...]", "0/1/2/3", "from_byte", 1 },
+ #endif
+ #if ENABLE_AST
+-				{ "ast", "ast def|query|diff|dump|langs [OPTIONS] ARGS...", "0/1/2", 1 },
++				{ "ast", "ast def|query|diff|dump|langs [OPTIONS] ARGS...", "0/1/2", "none", 1 },
+ #endif
+ #if ENABLE_INDEX
+-				{ "index", "index [-d DB] build|sym|search|stats [OPTIONS] [ARGS...]", "0/1/2", 1 },
++				{ "index", "index [-d DB] build|sym|search|stats [OPTIONS] [ARGS...]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_YAML
+-				{ "yaml", "yaml [-f FILE] [--doc N] [-g PATH] [-k] [-t] [-n] [-c] [--set|--delete --value V] [-F FMT]", "0/1/2", 0 },
++				{ "yaml", "yaml [-f FILE] [--doc N] [-g PATH] [-k] [-t] [-n] [-c] [--set|--delete --value V] [-F FMT]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_CERT
+-				{ "cert", "cert inspect|verify [OPTIONS] TARGET", "0/1/2", 0 },
++				{ "cert", "cert inspect|verify [OPTIONS] TARGET", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_XML
+-				{ "xml", "xml [-f FILE] [--html] [-s SELECTOR] [--attr NAME] [--text] [-c] [-F FMT]", "0/1/2", 0 },
++				{ "xml", "xml [-f FILE] [--html] [-s SELECTOR] [--attr NAME] [--text] [-c] [-F FMT]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_FSWATCH
+-				{ "fswatch", "fswatch [-r] [--once] [--no-ignore] [-T SECS] [-F FMT] PATH...", "0/1/2/3", 0 },
++				{ "fswatch", "fswatch [-r] [--once] [--no-ignore] [-T SECS] [-F FMT] PATH...", "0/1/2/3", "none", 0 },
+ #endif
+ #if ENABLE_CODESTAT
+-				{ "codestat", "codestat [--no-ignore] [-F FMT] [DIR...]", "0/1/2", 0 },
++				{ "codestat", "codestat [--no-ignore] [-F FMT] [DIR...]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_PROCINFO
+-				{ "procinfo", "procinfo [--tree] [--fds] [-F FMT] [PID...]", "0/1/2", 0 },
++				{ "procinfo", "procinfo [--tree] [--fds] [-F FMT] [PID...]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_BOX
+-				{ "box", "box [-D ROOT] [--json] describe|list|ps|export|diff|create|set|exec|run|stop|destroy [ARGS...]", "0/1/2", 1 },
++				{ "box", "box [-D ROOT] [--json] describe|list|ps|export|diff|create|set|exec|run|stop|destroy [ARGS...]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_RG
+-				{ "rg", "rg [-FiSwsxvlqHabcNo0] [-e PAT]... [-g GLOB]... [-t TYPE]... [-A/-B/-C N] [--json] [--] PATTERN [PATH...]", "0/1/2", 1 },
++				{ "rg", "rg [-FiSwsxvlqHabcNo0] [-e PAT]... [-g GLOB]... [-t TYPE]... [-A/-B/-C N] [--json] [--] PATTERN [PATH...]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_FD
+-				{ "fd", "fd [-HigFpLa10q] [-t TYPE]... [-e EXT]... [-E GLOB]... [-d N] [--max-results N] [--] [PATTERN] [PATH...]", "0/1/2", 1 },
++				{ "fd", "fd [-HigFpLa10q] [-t TYPE]... [-e EXT]... [-E GLOB]... [-d N] [--max-results N] [--] [PATTERN] [PATH...]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_GRON
+-				{ "gron", "gron [-u] [-m|-c] [-s] [-v] [-j] [FILE]", "0/1/2", 0 },
++				{ "gron", "gron [-u] [-m|-c] [-s] [-v] [-j] [FILE]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_SD
+-				{ "sd", "sd [-p] [-F] [-f FLAGS] [-n N] FIND REPLACE [FILES...]", "0/1/2", 0 },
++				{ "sd", "sd [-p] [-F] [-f FLAGS] [-n N] FIND REPLACE [FILES...]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_BAT
+-				{ "bat", "bat [-pnA] [-r A:B] [-H N] [-l LANG] [--style=S] [--color=WHEN] [--paging=never] [FILE...]", "0/1/2", 0 },
++				{ "bat", "bat [-pnA] [-r A:B] [-H N] [-l LANG] [--style=S] [--color=WHEN] [--paging=never] [FILE...]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_FZF
+-				{ "fzf", "fzf -f QUERY [-e] [-i|+i] [--tac] [--no-sort] [--read0] [--print0] [--scheme=path]", "0/1/2", 0 },
++				{ "fzf", "fzf -f QUERY [-e] [-i|+i] [--tac] [--no-sort] [--read0] [--print0] [--scheme=path]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_SCC
+-				{ "scc", "scc [-f tabular|wide|json|csv] [--by-file] [--no-gitignore] [-i EXT] [-M DIR] [PATH...]", "0/1/2", 0 },
++				{ "scc", "scc [-f tabular|wide|json|csv] [--by-file] [--no-gitignore] [-i EXT] [-M DIR] [PATH...]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_JQ
+-				{ "jq", "jq [OPTIONS] FILTER [FILES...]", "0/1/2/3/5", 0 },
++				{ "jq", "jq [OPTIONS] FILTER [FILES...]", "0/1/2/3/5", "none", 0 },
+ #endif
+ #if ENABLE_YQ
+-				{ "yq", "yq [-rcnesij] [-p FMT] [-o FMT] [eval|eval-all] FILTER [FILE...]", "0/1/2/3/5", 0 },
++				{ "yq", "yq [-rcnesij] [-p FMT] [-o FMT] [eval|eval-all] FILTER [FILE...]", "0/1/2/3/5", "none", 0 },
+ #endif
+ #if ENABLE_NINJA
+-				{ "ninja", "ninja [-C DIR] [-f FILE] [-j N] [-k N] [-nv] [-t TOOL] [TARGETS...]", "0/1/2", 0 },
++				{ "ninja", "ninja [-C DIR] [-f FILE] [-j N] [-k N] [-nv] [-t TOOL] [TARGETS...]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_DIFFT
+-				{ "difft", "difft [--display inline|side-by-side|json] [--color=WHEN] [--exit-code] [--check-only] OLD NEW", "0/1/2", 0 },
++				{ "difft", "difft [--display inline|side-by-side|json] [--color=WHEN] [--exit-code] [--check-only] OLD NEW", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_AST_GREP
+-				{ "ast-grep", "ast-grep [run] -p PATTERN [-r REWRITE] [-l LANG] [-U] [--json] [PATH...]", "0/1/2", 0 },
++				{ "ast-grep", "ast-grep [run] -p PATTERN [-r REWRITE] [-l LANG] [-U] [--json] [PATH...]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_JUST
+-				{ "just", "just [-f FILE] [-d DIR] [-l|--list] [--summary] [-n] [--show R] [--evaluate] [RECIPE...]", "0/1/2", 0 },
++				{ "just", "just [-f FILE] [-d DIR] [-l|--list] [--summary] [-n] [--show R] [--evaluate] [RECIPE...]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_MLR
+-				{ "mlr", "mlr [--csv|--tsv|--json|--c2j|--j2c|--c2p|--c2m] VERB [OPTS] [then VERB ...] [FILES...]", "0/1/2", 0 },
++				{ "mlr", "mlr [--csv|--tsv|--json|--c2j|--j2c|--c2p|--c2m] VERB [OPTS] [then VERB ...] [FILES...]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_GIT
+-				{ "git", "git [-C DIR] [-c K=V] [--json] SUBCMD [ARGS...]", "0/1/2", 0 },
++				{ "git", "git [-C DIR] [-c K=V] [--json] SUBCMD [ARGS...]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_DIAL
+-				{ "dial", "dial [-rvT] [-k SECRET|--key-file F] [-w SEC] [-x PROXY] [--cacert CA -n SNI] HOST[:PORT] [PROG [ARGS]]", "0/1", 0 },
++				{ "dial", "dial [-rvT] [-k SECRET|--key-file F] [-w SEC] [-x PROXY] [--cacert CA -n SNI] HOST[:PORT] [PROG [ARGS]]", "0/1", "none", 0 },
+ #endif
+ #if ENABLE_CATCH
+-				{ "catch", "catch [-Lv] [-p PORT] [-b ADDR] [-k SECRET|--key-file F] [-f PEM|--cert C --tls-key K] [--client-ca CA]", "0/1", 0 },
++				{ "catch", "catch [-Lv] [-p PORT] [-b ADDR] [-k SECRET|--key-file F] [-f PEM|--cert C --tls-key K] [--client-ca CA]", "0/1", "none", 0 },
+ #endif
+ #if ENABLE_SSH
+-				{ "ssh", "ssh [-p PORT] [-i KEY] [-o StrictHostKeyChecking=yes|no] [-Tv] [USER@]HOST [COMMAND]", "0/1", 0 },
++				{ "ssh", "ssh [-p PORT] [-i KEY] [-o StrictHostKeyChecking=yes|no] [-Tv] [USER@]HOST [COMMAND]", "0/1", "none", 0 },
+ #endif
+ #if ENABLE_FETCH
+-				{ "fetch", "fetch --serve | get|put HOST PORT PATH PATH", "0/1", 0 },
++				{ "fetch", "fetch --serve | get|put HOST PORT PATH PATH", "0/1", "none", 0 },
+ #endif
+ #if ENABLE_BD
+-				{ "bd", "bd init|create|q|list|show|update|close|reopen|comment|dep|ready|blocked|graph|search|stats|sync|--caps", "0/1/2", 0 },
++				{ "bd", "bd init|create|q|list|show|update|close|reopen|comment|dep|ready|blocked|graph|search|stats|sync|--caps", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_PREK
+-				{ "prek", "prek install|uninstall|run|list|validate-config|validate-manifest|sample-config|clean|gc|cache|--caps", "0/1/2", 0 },
++				{ "prek", "prek install|uninstall|run|list|validate-config|validate-manifest|sample-config|clean|gc|cache|--caps", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_SHELLCHECK
+-				{ "shellcheck", "shellcheck [-s SHELL] [-S SEV] [-e CODES] [-i CODES] [-f FMT] [-C WHEN] [-x] FILES...", "0/1/2", 0 },
++				{ "shellcheck", "shellcheck [-s SHELL] [-S SEV] [-e CODES] [-i CODES] [-f FMT] [-C WHEN] [-x] FILES...", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_GH
+-				{ "gh", "gh auth|api|pr|issue|release|run|repo|search [-R OWNER/REPO] [--json FIELDS] [-q JQ]", "0/1/2", 0 },
++				{ "gh", "gh auth|api|pr|issue|release|run|repo|search [-R OWNER/REPO] [--json FIELDS] [-q JQ]", "0/1/2", "none", 0 },
+ #endif
+ 			};
+ 			unsigned i;
+ 			for (i = 0; i < ARRAY_SIZE(t); i++) {
+-				printf("{\"schema\":1,\"name\":\"%s\",\"usage\":\"%s\",\"exit_codes\":\"%s\",\"budget\":%s}\n",
+-						t[i].name, t[i].usage, t[i].xc,
++				printf("{\"schema\":1,\"name\":\"%s\",\"usage\":\"%s\",\"exit_codes\":\"%s\",\"next\":\"%s\",\"budget\":%s}\n",
++						t[i].name, t[i].usage, t[i].xc, t[i].next,
+ 						t[i].budget ? "true" : "false");
+ 			}
+ 			fflush(NULL);
+@@ -1171,243 +1207,185 @@ int busybox_main(int argc UNUSED_PARAM, char **argv)
+ 				fputs(name, stdout); \
+ 		} \
+ 	} while (0)
+-
+-		if (json) {
+-			printf("{\"schema\":1,\"version\":\"%s\",\"platform\":\"%s\","
+-				"\"arch\":\"%s\",\"count\":%u,\"features\":[",
+-				BB_VER,
++#define CAP_JSON_ONLY(cond, name) do { if (json) CAP_FEATURE(cond, name); } while (0)
++		{
++			const char *plat =
+ #if defined(__APPLE__)
+-				"darwin",
++				"darwin";
++			const char *libc = "libSystem";
+ #elif defined(__FreeBSD__)
+-				"freebsd",
++				"freebsd";
++			const char *libc = "freebsd";
++#elif defined(__OpenBSD__)
++				"openbsd";
++			const char *libc = "openbsd";
++#elif defined(__NetBSD__)
++				"netbsd";
++			const char *libc = "netbsd";
++#elif defined(_WIN32)
++				"windows";
++			const char *libc = "mingw";
+ #elif defined(__linux__)
+-				"linux",
++				"linux";
++			const char *libc =
++# if defined(__GLIBC__)
++				"glibc";
++# elif defined(__UCLIBC__)
++				"uclibc";
++# elif defined(__BIONIC__)
++				"bionic";
++# else
++				"musl";
++# endif
+ #else
+-				"unknown",
+-#endif
+-				bb_utsname_machine(), n);
+-			CAP_FEATURE(ENABLE_FEATURE_GNU_LONG_OPTS, "gnu-long-opts");
+-			CAP_FEATURE(ENABLE_PEEK, "peek");
+-			CAP_FEATURE(ENABLE_REPLACE, "replace");
+-			CAP_FEATURE(ENABLE_WAITFOR, "waitfor");
+-			CAP_FEATURE(ENABLE_RUN, "run");
+-			CAP_FEATURE(ENABLE_LOG, "log");
+-			CAP_FEATURE(ENABLE_DOCTOR, "doctor");
+-			CAP_FEATURE(ENABLE_AGENT_JSON, "json");
+-			CAP_FEATURE(ENABLE_BRIEF, "brief");
+-			CAP_FEATURE(ENABLE_RUN, "timeline");
+-			CAP_FEATURE(ENABLE_RUN, "pty");
+-			CAP_FEATURE(ENABLE_RUN, "brief-json");
+-			CAP_FEATURE(ENABLE_RUN, "error-ids");
+-			CAP_FEATURE(ENABLE_RUN, "stamp-ns");
+-			CAP_FEATURE(ENABLE_RUN, "idle-timeout");
+-			/* --idle-timeout counts CPU use as activity, not output alone */
+-			CAP_FEATURE(ENABLE_RUN, "idle-cpu");
+-			CAP_FEATURE(ENABLE_LOG, "log-query");
+-			CAP_FEATURE(ENABLE_MARK, "mark");
+-			CAP_FEATURE(ENABLE_OUTLINE, "outline");
+-			CAP_FEATURE(ENABLE_PATCHAPPLY, "patchapply");
+-			CAP_FEATURE(ENABLE_WHY, "why");
+-			CAP_FEATURE(ENABLE_CHECKTBL, "check");
+-			CAP_FEATURE(ENABLE_SNAPSHOT, "snapshot");
+-			CAP_FEATURE(ENABLE_PATCHCHECK, "patchcheck");
+-			CAP_FEATURE(ENABLE_BENCH, "bench");
+-			CAP_FEATURE(ENABLE_COLUMN, "column");
+-			CAP_FEATURE(ENABLE_FILES, "files");
+-			CAP_FEATURE(ENABLE_CHECKPOINT, "checkpoint");
+-			CAP_FEATURE(ENABLE_PLAN, "plan");
+-			CAP_FEATURE(ENABLE_FILE, "file");
+-			CAP_FEATURE(ENABLE_SEARCH, "search");
+-			CAP_FEATURE(ENABLE_CSV, "csv");
+-			CAP_FEATURE(ENABLE_DIFFSTAT, "diffstat");
+-			CAP_FEATURE(ENABLE_WRITEFILE, "writefile");
+-			CAP_FEATURE(ENABLE_ZIP, "zip");
+-			CAP_FEATURE(ENABLE_HTTP, "http");
+-			CAP_FEATURE(ENABLE_PORTS, "ports");
+-			CAP_FEATURE(ENABLE_TOML, "toml");
+-			CAP_FEATURE(ENABLE_DOTENV, "dotenv");
+-			CAP_FEATURE(ENABLE_CODEC, "codec");
+-			CAP_FEATURE(ENABLE_SEMVER, "semver");
+-			CAP_FEATURE(ENABLE_RUN, "run-ready");
+-			CAP_FEATURE(ENABLE_LOG, "log-follow");
+-			CAP_FEATURE(ENABLE_WAITFOR, "waitfor-https");
+-			CAP_FEATURE(ENABLE_TREE, "tree-flags");
++				"unknown";
++			const char *libc = "unknown";
++#endif
++			if (json)
++				printf("{\"schema\":1,\"version\":\"%s\",\"platform\":\"%s\","
++					"\"libc\":\"%s\",\"arch\":\"%s\",\"count\":%u,\"features\":[",
++					BB_VER, plat, libc, bb_utsname_machine(), n);
++			else
++				printf("busybox %s\nplatform=%s libc=%s arch=%s schema=1 applets=%u\nfeatures=",
++					BB_VER, plat, libc, bb_utsname_machine(), n);
++		}
++		CAP_FEATURE(ENABLE_FEATURE_GNU_LONG_OPTS, "gnu-long-opts");
++		/* Drop-in provider candidates: pi-managed-tools links a symlink for a
++		 * name only when the probe advertises it.  Both are honest about their
++		 * subset in `<applet> --caps`; see ONE-BINARY-LLM-PLAN.md section 5. */
++		CAP_FEATURE(ENABLE_BD, "bd");
++		CAP_FEATURE(ENABLE_PREK, "prek");
++		CAP_FEATURE(ENABLE_SHELLCHECK, "shellcheck");
++		CAP_FEATURE(ENABLE_GH, "gh");
++		CAP_FEATURE(ENABLE_PEEK, "peek");
++		CAP_FEATURE(ENABLE_REPLACE, "replace");
++		CAP_FEATURE(ENABLE_WAITFOR, "waitfor");
++		CAP_FEATURE(ENABLE_RUN, "run");
++		CAP_FEATURE(ENABLE_LOG, "log");
++		CAP_FEATURE(ENABLE_DOCTOR, "doctor");
++		CAP_FEATURE(ENABLE_AGENT_JSON, "json");
++		CAP_JSON_ONLY(ENABLE_BRIEF, "brief");
++		CAP_JSON_ONLY(ENABLE_RUN, "timeline");
++		CAP_JSON_ONLY(ENABLE_RUN, "pty");
++		CAP_JSON_ONLY(ENABLE_RUN, "brief-json");
++		CAP_JSON_ONLY(ENABLE_RUN, "error-ids");
++		CAP_JSON_ONLY(ENABLE_RUN, "stamp-ns");
++		CAP_JSON_ONLY(ENABLE_RUN, "idle-timeout");
++		CAP_JSON_ONLY(ENABLE_RUN, "idle-cpu");
++		CAP_JSON_ONLY(ENABLE_LOG, "log-query");
++		CAP_JSON_ONLY(ENABLE_MARK, "mark");
++		CAP_JSON_ONLY(ENABLE_OUTLINE, "outline");
++		CAP_JSON_ONLY(ENABLE_PATCHAPPLY, "patchapply");
++		CAP_JSON_ONLY(ENABLE_WHY, "why");
++		CAP_JSON_ONLY(ENABLE_CHECKTBL, "check");
++		CAP_JSON_ONLY(ENABLE_SNAPSHOT, "snapshot");
++		CAP_JSON_ONLY(ENABLE_PATCHCHECK, "patchcheck");
++		CAP_JSON_ONLY(ENABLE_BENCH, "bench");
++		CAP_JSON_ONLY(ENABLE_COLUMN, "column");
++		CAP_JSON_ONLY(ENABLE_FILES, "files");
++		CAP_JSON_ONLY(ENABLE_CHECKPOINT, "checkpoint");
++		CAP_JSON_ONLY(ENABLE_PLAN, "plan");
++		CAP_JSON_ONLY(ENABLE_FILE, "file");
++		CAP_JSON_ONLY(ENABLE_SEARCH, "search");
++		CAP_JSON_ONLY(ENABLE_CSV, "csv");
++		CAP_JSON_ONLY(ENABLE_DIFFSTAT, "diffstat");
++		CAP_FEATURE(ENABLE_WRITEFILE, "writefile");
++		CAP_FEATURE(ENABLE_ZIP, "zip");
++		CAP_FEATURE(ENABLE_HTTP, "http");
++		CAP_FEATURE(ENABLE_PORTS, "ports");
++		CAP_FEATURE(ENABLE_TOML, "toml");
++		CAP_FEATURE(ENABLE_DOTENV, "dotenv");
++		CAP_FEATURE(ENABLE_CODEC, "codec");
++		CAP_FEATURE(ENABLE_SEMVER, "semver");
++		CAP_JSON_ONLY(ENABLE_RUN, "run-ready");
++		CAP_JSON_ONLY(ENABLE_LOG, "log-follow");
++		CAP_JSON_ONLY(ENABLE_WAITFOR, "waitfor-https");
++		CAP_JSON_ONLY(ENABLE_TREE, "tree-flags");
+ #ifdef BB_VENDOR_LUA
+-			CAP_FEATURE(ENABLE_LUA, "lua");
++		CAP_FEATURE(ENABLE_LUA, "lua");
+ #endif
+ #ifdef BB_VENDOR_SQLITE
+-			CAP_FEATURE(ENABLE_SQLITE, "sqlite");
++		CAP_FEATURE(ENABLE_SQLITE, "sqlite");
+ #endif
+ #ifdef BB_VENDOR_ZSTD
+-			CAP_FEATURE(ENABLE_ZSTD, "zstd");
++		CAP_FEATURE(ENABLE_ZSTD, "zstd");
+ #endif
+ #ifdef BB_VENDOR_PCRE2
+-			CAP_FEATURE(ENABLE_SEARCH, "pcre2");
++		CAP_FEATURE(ENABLE_SEARCH, "pcre2");
+ #endif
+ #ifdef BB_VENDOR_TREESITTER
+-			CAP_FEATURE(ENABLE_OUTLINE, "treesitter-outline");
+-			CAP_FEATURE(ENABLE_AST, "ast");
++		CAP_FEATURE(ENABLE_OUTLINE, "treesitter-outline");
++		CAP_FEATURE(ENABLE_AST, "ast");
+ #endif
+ #if defined(BB_VENDOR_SQLITE) && defined(BB_VENDOR_TREESITTER)
+-			CAP_FEATURE(ENABLE_INDEX, "index");
++		CAP_FEATURE(ENABLE_INDEX, "index");
+ #endif
+ #ifdef BB_VENDOR_YAML
+-			CAP_FEATURE(ENABLE_YAML, "yaml");
++		CAP_FEATURE(ENABLE_YAML, "yaml");
+ #endif
+ #ifdef BB_VENDOR_MBEDTLS
+-			CAP_FEATURE(ENABLE_CERT, "cert");
+-			CAP_FEATURE(ENABLE_HTTP, "tls-verify");
+-			CAP_FEATURE(1, "tls-1.3");
+-			CAP_FEATURE(1, "tls-unified");
+-			CAP_FEATURE(1, "tls-mtls");
++		CAP_FEATURE(ENABLE_CERT, "cert");
++		CAP_FEATURE(ENABLE_HTTP, "tls-verify");
++		CAP_FEATURE(1, "tls-1.3");
++		CAP_FEATURE(1, "tls-unified");
++		CAP_FEATURE(1, "tls-mtls");
+ #ifdef BB_VENDOR_EMBEDDED_CA
+-			CAP_FEATURE(1, "tls-embedded-ca");
+-#endif
+-#endif
+-			CAP_FEATURE(ENABLE_JOB, "job");
+-			CAP_FEATURE(ENABLE_RUN, "run-ctl");
+-			CAP_FEATURE(ENABLE_RUN, "timeline-brief");
+-			CAP_FEATURE(ENABLE_AGENT_JSON, "json-gron");
+-			CAP_FEATURE(ENABLE_XML, "xml");
+-			CAP_FEATURE(ENABLE_FSWATCH, "fswatch");
+-			CAP_FEATURE(ENABLE_CODESTAT, "codestat");
+-			CAP_FEATURE(ENABLE_PROCINFO, "procinfo");
+-			CAP_FEATURE(ENABLE_BOX, "box");
+-			CAP_FEATURE(ENABLE_RG, "rg");
+-			CAP_FEATURE(ENABLE_FD, "fd");
+-			CAP_FEATURE(ENABLE_GRON, "gron");
+-			CAP_FEATURE(ENABLE_SD, "sd");
+-			CAP_FEATURE(ENABLE_BAT, "bat");
+-			CAP_FEATURE(ENABLE_FZF, "fzf");
+-			CAP_FEATURE(ENABLE_SCC, "scc");
+-			CAP_FEATURE(ENABLE_JQ, "jq");
+-			CAP_FEATURE(ENABLE_YQ, "yq");
+-			CAP_FEATURE(ENABLE_NINJA, "ninja");
+-			CAP_FEATURE(ENABLE_DIFFT, "difft");
+-			CAP_FEATURE(ENABLE_AST_GREP, "ast-grep");
+-			CAP_FEATURE(ENABLE_JUST, "just");
+-			CAP_FEATURE(ENABLE_MLR, "mlr");
+-			CAP_FEATURE(ENABLE_CURL, "curl");
+-			CAP_FEATURE(ENABLE_DUCKDB, "duckdb");
+-			CAP_FEATURE(ENABLE_DIAL, "dial");
+-			CAP_FEATURE(ENABLE_CATCH, "catch");
+-			CAP_FEATURE(ENABLE_SSH, "ssh");
+-			CAP_FEATURE(ENABLE_FETCH, "fetch");
++		CAP_FEATURE(1, "tls-embedded-ca");
++#endif
++#endif
++		CAP_FEATURE(ENABLE_JOB, "job");
++		CAP_JSON_ONLY(ENABLE_RUN, "run-ctl");
++		CAP_JSON_ONLY(ENABLE_RUN, "timeline-brief");
++		CAP_JSON_ONLY(ENABLE_AGENT_JSON, "json-gron");
++		CAP_FEATURE(ENABLE_XML, "xml");
++		CAP_FEATURE(ENABLE_FSWATCH, "fswatch");
++		CAP_FEATURE(ENABLE_CODESTAT, "codestat");
++		CAP_FEATURE(ENABLE_PROCINFO, "procinfo");
++		CAP_FEATURE(ENABLE_BOX, "box");
++		CAP_FEATURE(ENABLE_RG, "rg");
++		CAP_FEATURE(ENABLE_FD, "fd");
++		CAP_FEATURE(ENABLE_GRON, "gron");
++		CAP_FEATURE(ENABLE_SD, "sd");
++		CAP_FEATURE(ENABLE_BAT, "bat");
++		CAP_FEATURE(ENABLE_FZF, "fzf");
++		CAP_FEATURE(ENABLE_SCC, "scc");
++		CAP_FEATURE(ENABLE_JQ, "jq");
++		CAP_FEATURE(ENABLE_YQ, "yq");
++		CAP_FEATURE(ENABLE_NINJA, "ninja");
++		CAP_FEATURE(ENABLE_DIFFT, "difft");
++		CAP_FEATURE(ENABLE_AST_GREP, "ast-grep");
++		CAP_FEATURE(ENABLE_JUST, "just");
++		CAP_FEATURE(ENABLE_MLR, "mlr");
++		CAP_FEATURE(ENABLE_CURL, "curl");
++		CAP_FEATURE(ENABLE_DUCKDB, "duckdb");
++		CAP_FEATURE(ENABLE_DIAL, "dial");
++		CAP_FEATURE(ENABLE_CATCH, "catch");
++		CAP_FEATURE(ENABLE_SSH, "ssh");
++		CAP_FEATURE(ENABLE_FETCH, "fetch");
++		CAP_FEATURE(ENABLE_MCAST, "mcast");
+ #ifdef BB_VENDOR_LIBGIT2
+-			CAP_FEATURE(ENABLE_GIT, "git");
++		CAP_FEATURE(ENABLE_GIT, "git");
+ #endif
+-			CAP_FEATURE(ENABLE_ZSTD, "tar-zstd");
+-			{
+-				struct stat st;
+-				long sz = 0;
+-				if (argv[0] && stat(argv[0], &st) == 0)
+-					sz = (long)st.st_size;
+-				printf("],\"build\":{\"size\":%ld},", sz);
+-				fputs("\"names\":[", stdout);
+-			}
++		CAP_JSON_ONLY(ENABLE_ZSTD, "tar-zstd");
++		if (json) {
++			struct stat st;
++			long sz = 0;
++			unsigned i;
++			if (argv[0] && stat(argv[0], &st) == 0)
++				sz = (long)st.st_size;
++			printf("],\"build\":{\"size\":%ld},\"names\":[", sz);
+ 			a = applet_names;
+-			{
+-				unsigned i;
+-				for (i = 0; i < n; i++) {
+-					if (i)
+-						putchar(',');
+-					printf("\"%s\"", a);
+-					a += strlen(a) + 1;
+-				}
++			for (i = 0; i < n; i++) {
++				if (i)
++					putchar(',');
++				printf("\"%s\"", a);
++				a += strlen(a) + 1;
+ 			}
+ 			fputs("]}\n", stdout);
+ 		} else {
+-			printf("busybox %s\nplatform=%s arch=%s schema=1 applets=%u\nfeatures=",
+-				BB_VER,
+-#if defined(__APPLE__)
+-				"darwin",
+-#elif defined(__FreeBSD__)
+-				"freebsd",
+-#elif defined(__linux__)
+-				"linux",
+-#else
+-				"unknown",
+-#endif
+-				bb_utsname_machine(), n);
+-			CAP_FEATURE(ENABLE_FEATURE_GNU_LONG_OPTS, "gnu-long-opts");
+-			CAP_FEATURE(ENABLE_PEEK, "peek");
+-			CAP_FEATURE(ENABLE_REPLACE, "replace");
+-			CAP_FEATURE(ENABLE_WAITFOR, "waitfor");
+-			CAP_FEATURE(ENABLE_RUN, "run");
+-			CAP_FEATURE(ENABLE_LOG, "log");
+-			CAP_FEATURE(ENABLE_DOCTOR, "doctor");
+-			CAP_FEATURE(ENABLE_AGENT_JSON, "json");
+-			CAP_FEATURE(ENABLE_WRITEFILE, "writefile");
+-			CAP_FEATURE(ENABLE_ZIP, "zip");
+-			CAP_FEATURE(ENABLE_HTTP, "http");
+-			CAP_FEATURE(ENABLE_PORTS, "ports");
+-			CAP_FEATURE(ENABLE_TOML, "toml");
+-			CAP_FEATURE(ENABLE_DOTENV, "dotenv");
+-			CAP_FEATURE(ENABLE_CODEC, "codec");
+-			CAP_FEATURE(ENABLE_SEMVER, "semver");
+-#ifdef BB_VENDOR_LUA
+-			CAP_FEATURE(ENABLE_LUA, "lua");
+-#endif
+-#ifdef BB_VENDOR_SQLITE
+-			CAP_FEATURE(ENABLE_SQLITE, "sqlite");
+-#endif
+-#ifdef BB_VENDOR_ZSTD
+-			CAP_FEATURE(ENABLE_ZSTD, "zstd");
+-#endif
+-#ifdef BB_VENDOR_PCRE2
+-			CAP_FEATURE(ENABLE_SEARCH, "pcre2");
+-#endif
+-#ifdef BB_VENDOR_TREESITTER
+-			CAP_FEATURE(ENABLE_OUTLINE, "treesitter-outline");
+-			CAP_FEATURE(ENABLE_AST, "ast");
+-#endif
+-#if defined(BB_VENDOR_SQLITE) && defined(BB_VENDOR_TREESITTER)
+-			CAP_FEATURE(ENABLE_INDEX, "index");
+-#endif
+-#ifdef BB_VENDOR_YAML
+-			CAP_FEATURE(ENABLE_YAML, "yaml");
+-#endif
+-#ifdef BB_VENDOR_MBEDTLS
+-			CAP_FEATURE(ENABLE_CERT, "cert");
+-			CAP_FEATURE(ENABLE_HTTP, "tls-verify");
+-			CAP_FEATURE(1, "tls-1.3");
+-			CAP_FEATURE(1, "tls-unified");
+-			CAP_FEATURE(1, "tls-mtls");
+-#ifdef BB_VENDOR_EMBEDDED_CA
+-			CAP_FEATURE(1, "tls-embedded-ca");
+-#endif
+-#endif
+-			CAP_FEATURE(ENABLE_JOB, "job");
+-			CAP_FEATURE(ENABLE_XML, "xml");
+-			CAP_FEATURE(ENABLE_FSWATCH, "fswatch");
+-			CAP_FEATURE(ENABLE_CODESTAT, "codestat");
+-			CAP_FEATURE(ENABLE_PROCINFO, "procinfo");
+-			CAP_FEATURE(ENABLE_BOX, "box");
+-			CAP_FEATURE(ENABLE_RG, "rg");
+-			CAP_FEATURE(ENABLE_FD, "fd");
+-			CAP_FEATURE(ENABLE_GRON, "gron");
+-			CAP_FEATURE(ENABLE_SD, "sd");
+-			CAP_FEATURE(ENABLE_BAT, "bat");
+-			CAP_FEATURE(ENABLE_FZF, "fzf");
+-			CAP_FEATURE(ENABLE_SCC, "scc");
+-			CAP_FEATURE(ENABLE_JQ, "jq");
+-			CAP_FEATURE(ENABLE_YQ, "yq");
+-			CAP_FEATURE(ENABLE_NINJA, "ninja");
+-			CAP_FEATURE(ENABLE_DIFFT, "difft");
+-			CAP_FEATURE(ENABLE_AST_GREP, "ast-grep");
+-			CAP_FEATURE(ENABLE_JUST, "just");
+-			CAP_FEATURE(ENABLE_MLR, "mlr");
+-			CAP_FEATURE(ENABLE_CURL, "curl");
+-			CAP_FEATURE(ENABLE_DUCKDB, "duckdb");
+-			CAP_FEATURE(ENABLE_DIAL, "dial");
+-			CAP_FEATURE(ENABLE_CATCH, "catch");
+-			CAP_FEATURE(ENABLE_SSH, "ssh");
+-			CAP_FEATURE(ENABLE_FETCH, "fetch");
+-#ifdef BB_VENDOR_LIBGIT2
+-			CAP_FEATURE(ENABLE_GIT, "git");
+-#endif
+ 			putchar('\n');
+ 		}
++#undef CAP_JSON_ONLY
+ #undef CAP_FEATURE
+ 		fflush(NULL);
+ 		return 0;
+@@ -1452,8 +1430,32 @@ int busybox_main(int argc UNUSED_PARAM, char **argv)
+ 			while (*a++ != '\0')
+ 				continue;
+ 		}
+-		if (len)
+-			full_write(STDOUT_FILENO, buf, len);
++		if (len) {
++			int cl = bb_color_level(STDOUT_FILENO);
++			if (cl > 0) {
++				const char *lp = buf, *lend = buf + len;
++				unsigned idx = 0;
++				while (lp < lend) {
++					const char *nl = memchr(lp, '\n', (size_t)(lend - lp));
++					size_t ll = nl ? (size_t)(nl - lp) : (size_t)(lend - lp);
++					if (cl == 2) {
++						static const uint8_t pal[4][3] = {
++							{ 121, 192, 255 }, { 86, 211, 100 },
++							{ 210, 168, 255 }, { 86, 212, 221 }
++						};
++						const uint8_t *c = pal[idx & 3];
++						printf("\033[38;2;%u;%u;%um%.*s\033[0m\n", c[0], c[1], c[2], (int)ll, lp);
++					} else {
++						printf("\033[36m%.*s\033[0m\n", (int)ll, lp);
++					}
++					idx++;
++					if (!nl) break;
++					lp = nl + 1;
++				}
++			} else {
++				full_write(STDOUT_FILENO, buf, len);
++			}
++		}
+ 		free(buf);
+ 		fflush(NULL);
+ 		return 0;
+diff --git a/src/miscutils/ast.c b/src/miscutils/ast.c
+index c05de36..f6966c4 100644
+--- a/src/miscutils/ast.c
++++ b/src/miscutils/ast.c
+@@ -32,6 +32,7 @@
+ 
+ #include "libbb.h"
+ #include "json_write.h"
++#include "output_budget.h"
+ #include "fastwalk.h"
+ #include <fnmatch.h>
+ 
+@@ -258,6 +259,8 @@ struct qctx {
+ 	int truncated;
+ };
+ 
++static const char *ast_budget_src = "default";
++
+ static void query_one_file(struct qctx *qc, const char *path)
+ {
+ 	const TSLanguage *lang = qc->forced_lang ? qc->forced_lang : lang_for_path(path);
+@@ -300,6 +303,13 @@ static void query_one_file(struct qctx *qc, const char *path)
+ 				size_t tlen = (eb >= sb && eb <= len) ? (size_t)(eb - sb) : 0;
+ 				if (tlen > 512) tlen = 512;
+ 
++				/* Precheck: a record that would cross the ceiling is not emitted,
++				 * so total output never exceeds the budget. */
++				if (qc->max_bytes
++				 && qc->out_bytes + 6 * (tlen + strlen(path)) + 80 > qc->max_bytes) {
++					qc->truncated = 1;
++					break;
++				}
+ 				if (qc->json) {
+ 					fputs("{\"schema\":1,\"path\":", stdout);
+ 					bb_json_write_str(stdout, path);
+@@ -654,6 +664,7 @@ int ast_main(int argc UNUSED_PARAM, char **argv)
+ 		const char **paths = NULL;
+ 		unsigned npaths = 0, pi;
+ 		int no_ignore = 0;
++		int have_B = 0;
+ 
+ 		memset(&qc, 0, sizeof(qc));
+ 		qc.max_matches = 500;
+@@ -667,8 +678,10 @@ int ast_main(int argc UNUSED_PARAM, char **argv)
+ 				qc.forced_lang = lang_by_name(argv[++k]);
+ 			else if ((strcmp(argv[k], "-m") == 0 || strcmp(argv[k], "--max-matches") == 0) && argv[k + 1])
+ 				qc.max_matches = strtoul(argv[++k], NULL, 10);
+-			else if ((strcmp(argv[k], "-B") == 0 || strcmp(argv[k], "--max-bytes") == 0) && argv[k + 1])
++			else if ((strcmp(argv[k], "-B") == 0 || strcmp(argv[k], "--max-bytes") == 0) && argv[k + 1]) {
+ 				qc.max_bytes = (size_t)strtoull(argv[++k], NULL, 10);
++				have_B = 1;
++			}
+ 			else if (strcmp(argv[k], "--no-ignore") == 0)
+ 				no_ignore = 1;
+ 			else if (!qc.sexp)
+@@ -678,6 +691,8 @@ int ast_main(int argc UNUSED_PARAM, char **argv)
+ 				paths[npaths++] = argv[k];
+ 			}
+ 		}
++		qc.max_bytes = (size_t)bb_obudget_apply(have_B, qc.max_bytes, 65536,
++				&ast_budget_src);
+ 		if (!qc.sexp) bb_show_usage();
+ 		{
+ 			static const char *const dots[] = { ".gitignore", NULL };
+@@ -697,9 +712,14 @@ int ast_main(int argc UNUSED_PARAM, char **argv)
+ 					bb_fw_walk(paths[pi], &fo, &fops, &qc);
+ 		}
+ 		free(paths);
+-		if (qc.json)
+-			printf("{\"schema\":1,\"status\":\"ok\",\"matches\":%lu,\"truncated\":%s}\n",
++		if (qc.json) {
++			printf("{\"schema\":1,\"status\":\"ok\",\"matches\":%lu,\"truncated\":%s",
+ 					qc.nmatch, qc.truncated ? "true" : "false");
++			bb_obudget_json(qc.max_bytes, ast_budget_src);
++			fputs("}\n", stdout);
++		} else if (qc.truncated) {
++			printf("truncated=true matches=%lu\n", qc.nmatch);
++		}
+ 		return qc.nmatch ? 0 : 1;
+ 	}
+ 
+diff --git a/src/miscutils/brief.c b/src/miscutils/brief.c
+index 3fc848d..d02be4d 100644
+--- a/src/miscutils/brief.c
++++ b/src/miscutils/brief.c
+@@ -97,6 +97,7 @@
+ 
+ #include "libbb.h"
+ #include "json_write.h"
++#include "output_budget.h"
+ #include <regex.h>
+ 
+ #define BRIEF_MAX_SAMPLES 8
+@@ -825,6 +826,7 @@ int brief_main_main(int argc UNUSED_PARAM, char **argv)
+ 	struct fw fr[BRIEF_MAX_FRANGES], cbfr[BRIEF_MAX_FRANGES];
+ 	unsigned nfr = 0, ncb = 0, i, oi;
+ 	unsigned budget = 8000, max_recs = 2000, max_samples = 1;
++	const char *budget_src = "default";
+ 	unsigned top_n = 0, min_count = 1;
+ 	int json_out;
+ 	unsigned *order, shown_groups = 0;
+@@ -863,6 +865,9 @@ int brief_main_main(int argc UNUSED_PARAM, char **argv)
+ 
+ 	if (opt_bytes)
+ 		budget = xatoul_range(opt_bytes, 0, INT_MAX);
++	/* The env ceiling applies after flag validation: a bad flag value is a
++	 * usage error, a ceiling is not. */
++	budget = (unsigned)bb_obudget_apply(opt_bytes != NULL, budget, 8000, &budget_src);
+ 	if (opt_recs)
+ 		max_recs = xatoul_range(opt_recs, 1, INT_MAX);
+ 	if (opt_samples)
+@@ -1261,7 +1266,9 @@ int brief_main_main(int argc UNUSED_PARAM, char **argv)
+ 			free(rec.p);
+ 			first = 0;
+ 		}
+-		fputs("]}\n", stdout);
++		fputs("]", stdout);
++		bb_obudget_json(budget, budget_src);
++		fputs("}\n", stdout);
+ 	} else {
+ 		/* The marker comes first: a reader knows the shape of what follows
+ 		 * before reading it, and can never mistake a reduced view for the
+@@ -1269,13 +1276,13 @@ int brief_main_main(int argc UNUSED_PARAM, char **argv)
+ 		printf("[brief] lines_in=%lu records=%u kept=%lu shown_lines=%lu"
+ 				" merged=%lu dropped_records=%lu dropped_lines=%lu"
+ 				" nul=%lu bytes=%lu truncated=%d shown_groups=%u projected=%lu"
+-				" bare=%d top=%u min=%u matched=%lu in_bytes=%lu truncated_by=%s\n",
++				" bare=%d top=%u min=%u matched=%lu in_bytes=%lu truncated_by=%s budget=%u\n",
+ 				st.lines_in, nitems, st.kept, st.lines_shown,
+ 				st.lines_merged, st.dropped_records, st.dropped_lines,
+ 				st.nul_lines, (unsigned long)body_len, truncated,
+ 				shown_groups, st.projected, st.bare, top_n, min_count,
+ 				st.matched, (unsigned long)st.in_bytes,
+-				trunc_by ? trunc_names[trunc_by] : "-");
++				trunc_by ? trunc_names[trunc_by] : "-", budget);
+ 		if (body && body_len)
+ 			fwrite(body, 1, body_len, stdout);
+ 	}
+diff --git a/src/miscutils/check.c b/src/miscutils/check.c
+index 8d60ded..fc2a086 100644
+--- a/src/miscutils/check.c
++++ b/src/miscutils/check.c
+@@ -19,17 +19,20 @@
+ //kbuild:lib-$(CONFIG_CHECKTBL) += check.o
+ 
+ //usage:#define check_trivial_usage
+-//usage:       "[-f FILE] [-v] [--list] [--only NAME] [--format json]"
++//usage:       "[-f FILE] [-v] [--list] [--only NAME] [-B N] [--after NAME] [--format json]"
+ //usage:#define check_full_usage "\n\n"
+ //usage:       "Run test cases from FILE (default: stdin)\n"
+ //usage:     "\n	-f FILE	Case table"
+ //usage:     "\n	-v	Show output of failing cases"
+ //usage:     "\n	--list	Print case names, run nothing"
+ //usage:     "\n	--only NAME	Run just this case"
++//usage:     "\n	-B, --max-output-bytes N	Report budget (default 65536)"
++//usage:     "\n	-A, --after NAME	Resume after the case named NAME (from a truncated report)"
+ //usage:     "\n	--format json	Structured output (schema 1)"
+ 
+ #include "libbb.h"
+ #include "json_write.h"
++#include "output_budget.h"
+ 
+ #define put_json_string(s) bb_json_write_str(stdout, (s))
+ #define json_str(s) bb_json_write_str(stdout, (s))
+@@ -41,6 +44,8 @@ static const char check_longopts[] ALIGN1 =
+ 	"format\0" Required_argument "F"
+ 	"list\0"   No_argument      "L"
+ 	"only\0"   Required_argument "O"
++	"max-output-bytes\0" Required_argument "B"
++	"after\0"  Required_argument "A"
+ 	;
+ #define check_longopts (check_longopts)
+ 
+@@ -117,18 +122,53 @@ static char *pc_trim(char *s)
+ 	return s;
+ }
+ 
++/* Validate the whole table before running anything: a malformed line is an
++ * INVALID_ARGUMENT error naming its 1-based line, not a silently skipped
++ * case that reads as "total: 0, status: ok". A line is malformed when it
++ * holds no '|' at all (no command column). Returns 0, or the first bad line. */
++static int preflight_table(const char *buf)
++{
++	const char *p = buf;
++	int lineno = 0;
++
++	while (p && *p) {
++		const char *e = strchr(p, '\n');
++		size_t ll = e ? (size_t)(e - p) : strlen(p);
++		const char *s = p;
++		const char *t = p + ll;
++
++		lineno++;
++		while (s < t && (*s == ' ' || *s == '\t'))
++			s++;
++		while (t > s && (t[-1] == ' ' || t[-1] == '\t' || t[-1] == '\r'))
++			t--;
++		if (s < t && *s != '#' && !memchr(s, '|', t - s))
++			return lineno;
++		p = e ? e + 1 : NULL;
++	}
++	return 0;
++}
++
+ 
+ int check_main_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int check_main_main(int argc UNUSED_PARAM, char **argv)
+ {
+ 	const char *opt_file = NULL, *opt_fmt = NULL, *opt_only = NULL;
++	const char *opt_after = NULL;
++	char *opt_bytes = NULL;
++	const char *budget_src = "default";
++	size_t budget = 65536;
+ 	int opts, json_out, verbose = 0;
+ 	struct result *res;
+ 	unsigned n = 0, cap = 64, passed = 0, failed = 0, i;
++	unsigned shown = 0, emitted = 0;
++	int truncated = 0, started, after_seen;
++	const char *last = NULL;
+ 	char *buf, *save, *line;
+ 
+ 	xfunc_error_retval = 2;
+-	opts = getopt32long(argv, "f:v" "F:LO:", check_longopts, &opt_file, &opt_fmt, &opt_only);
++	opts = getopt32long(argv, "f:v" "F:LO:B:A:", check_longopts,
++			&opt_file, &opt_fmt, &opt_only, &opt_bytes, &opt_after);
+ 	xfunc_error_retval = 1;   /* past option parsing: failures are operational */
+ 	verbose = (opts & 2) != 0;   /* v */
+ 	if (opts & (1 << 3)) {       /* L: list case names, run nothing */
+@@ -139,6 +179,15 @@ int check_main_main(int argc UNUSED_PARAM, char **argv)
+ 			: xmalloc_open_read_close(opt_file, NULL);
+ 		if (!buf)
+ 			bb_perror_msg_and_die("%s", opt_file ? opt_file : "stdin");
++		{
++			int bad = preflight_table(buf);
++
++			if (bad) {
++				bb_error_msg("line %d: expected 'name | command | want_exit | want_substring'", bad);
++				free(buf);
++				return 1;
++			}
++		}
+ 		save2 = buf;
+ 		while ((l2 = strsep(&save2, "\n")) != NULL) {
+ 			char *nm;
+@@ -156,6 +205,9 @@ int check_main_main(int argc UNUSED_PARAM, char **argv)
+ 		fflush_stdout_and_exit(EXIT_SUCCESS);
+ 	}
+ 	json_out = bb_parse_fmt(opt_fmt, 0);
++	budget = (size_t)bb_obudget_apply(opt_bytes != NULL,
++			opt_bytes ? strtoull(opt_bytes, NULL, 10) : 0, 65536,
++			&budget_src);
+ 
+ 	buf = (!opt_file || strcmp(opt_file, "-") == 0)
+ 		? xmalloc_read(STDIN_FILENO, NULL)
+@@ -175,7 +227,26 @@ int check_main_main(int argc UNUSED_PARAM, char **argv)
+ 		return 1;
+ 	}
+ 
++	{
++		int bad = preflight_table(buf);
++
++		if (bad) {
++			if (json_out) {
++				printf("{\"schema\":1,\"status\":\"error\",\"code\":\"INVALID_ARGUMENT\","
++						"\"line\":%d,\"message\":", bad);
++				put_json_string("expected 'name | command | want_exit | want_substring'");
++				fputs("}\n", stdout);
++			} else {
++				bb_error_msg("line %d: expected 'name | command | want_exit | want_substring'", bad);
++			}
++			free(buf);
++			return 1;
++		}
++	}
++
+ 	res = xzalloc(sizeof(res[0]) * cap);
++	started = !opt_after;
++	after_seen = started;
+ 	save = buf;
+ 	while ((line = strsep(&save, "\n")) != NULL) {
+ 		char *name, *cmd, *want, *sub;
+@@ -189,6 +260,15 @@ int check_main_main(int argc UNUSED_PARAM, char **argv)
+ 		sub = line;
+ 		if (!cmd)
+ 			continue;
++		if (!started) {
++			/* --after NAME: skip (without running) every case before the
++			 * cursor, then resume at the one after it. */
++			if (strcmp(pc_trim(name), opt_after) != 0)
++				continue;
++			started = 1;
++			after_seen = 1;
++			continue;
++		}
+ 		if (n == cap) {
+ 			cap *= 2;
+ 			res = xrealloc(res, sizeof(res[0]) * cap);
+@@ -218,12 +298,39 @@ int check_main_main(int argc UNUSED_PARAM, char **argv)
+ 			failed++;
+ 	}
+ 
++	if (opt_after && !after_seen) {
++		if (json_out) {
++			printf("{\"schema\":1,\"status\":\"error\",\"code\":\"STALE_INPUT\",\"message\":");
++			put_json_string("case not found");
++			fputs("}\n", stdout);
++		} else {
++			bb_error_msg("case '%s' not found", opt_after);
++		}
++		for (i = 0; i < n; i++) {
++			free(res[i].name);
++			free(res[i].why);
++		}
++		free(res);
++		free(buf);
++		return 1;
++	}
++
+ 	if (json_out) {
+ 		printf("{\"schema\":1,\"status\":\"%s\",\"total\":%u,\"passed\":%u,"
+ 				"\"failed\":%u,\"cases\":[",
+ 				failed ? "error" : "ok", n, passed, failed);
+ 		for (i = 0; i < n; i++) {
+-			if (i)
++			size_t need = 160 + 6 * strlen(res[i].name)
++				+ (res[i].why ? 6 * strlen(res[i].why) : 0);
++
++			if (shown && emitted + need > budget) {
++				truncated = 1;
++				break;
++			}
++			emitted += need;
++			shown++;
++			last = res[i].name;
++			if (shown > 1)
+ 				putchar(',');
+ 			fputs("{\"name\":", stdout);
+ 			json_str(res[i].name);
+@@ -238,9 +345,31 @@ int check_main_main(int argc UNUSED_PARAM, char **argv)
+ 			}
+ 			putchar('}');
+ 		}
+-		fputs("]}\n", stdout);
++		fputs("],\"truncated\":", stdout);
++		fputs(truncated ? "true" : "false", stdout);
++		fputs(",\"shown\":", stdout);
++		printf("%u,\"next\":", shown);
++		if (truncated && last) {
++			fputs("{\"after\":", stdout);
++			json_str(last);
++			putchar('}');
++		} else
++			fputs("null", stdout);
++		bb_obudget_json(budget, budget_src);
++		fputs("}\n", stdout);
+ 	} else {
+ 		for (i = 0; i < n; i++) {
++			size_t need = 48 + strlen(res[i].name)
++				+ (res[i].why ? strlen(res[i].why) : 0)
++				+ (!res[i].ok && verbose ? strlen(res[i].out) : 0);
++
++			if (shown && emitted + need > budget) {
++				truncated = 1;
++				break;
++			}
++			emitted += need;
++			shown++;
++			last = res[i].name;
+ 			printf("%s %s", res[i].ok ? "ok  " : "FAIL", res[i].name);
+ 			if (!res[i].ok && res[i].why)
+ 				printf(": %s", res[i].why);
+@@ -248,7 +377,11 @@ int check_main_main(int argc UNUSED_PARAM, char **argv)
+ 			if (!res[i].ok && verbose)
+ 				printf("--- output ---\n%s---\n", res[i].out);
+ 		}
+-		printf("total=%u passed=%u failed=%u\n", n, passed, failed);
++		printf("total=%u passed=%u failed=%u", n, passed, failed);
++		if (truncated) {
++			printf(" shown=%u truncated=true next=--after %s", shown, last);
++		}
++		putchar('\n');
+ 	}
+ 	for (i = 0; i < n; i++) {
+ 		free(res[i].name);
+diff --git a/src/miscutils/files.c b/src/miscutils/files.c
+index bd8530e..7236395 100644
+--- a/src/miscutils/files.c
++++ b/src/miscutils/files.c
+@@ -36,6 +36,7 @@
+ 
+ #include "libbb.h"
+ #include "json_write.h"
++#include "output_budget.h"
+ #include "gitignore.h"
+ #include <fnmatch.h>
+ 
+@@ -241,6 +242,7 @@ int files_main(int argc UNUSED_PARAM, char **argv)
+ 	unsigned opts;
+ 	int fmt = 0; /* 0 text, 1 json, 2 ndjson */
+ 	size_t budget = 65536, used = 0;
++	const char *budget_src = "default";
+ 	unsigned i, printed = 0;
+ 	int truncated = 0;
+ 	const char *last;
+@@ -296,8 +298,8 @@ int files_main(int argc UNUSED_PARAM, char **argv)
+ 		since = parse_since(opt_c);
+ 		have_since = 1;
+ 	}
+-	if (opt_B)
+-		budget = (size_t)strtoul(opt_B, NULL, 10);
++	budget = (size_t)bb_obudget_apply(opt_B != NULL,
++			opt_B ? strtoull(opt_B, NULL, 10) : 0, 65536, &budget_src);
+ 	fmt = bb_parse_fmt(opt_f, 1);
+ 
+ 	if (!no_ignore)
+@@ -368,7 +370,9 @@ int files_main(int argc UNUSED_PARAM, char **argv)
+ 		} else {
+ 			fputs("null", stdout);
+ 		}
+-		printf(",\"errors\":%d}\n", had_error);
++		printf(",\"errors\":%d", had_error);
++		bb_obudget_json(budget, budget_src);
++		fputs("}\n", stdout);
+ 	} else if (fmt == 2) {
+ 		printf("{\"schema\":1,\"status\":\"%s\",\"count\":%u,\"truncated\":%s,\"next\":",
+ 				had_error ? "error" : "ok", printed, truncated ? "true" : "false");
+@@ -379,9 +383,13 @@ int files_main(int argc UNUSED_PARAM, char **argv)
+ 		} else {
+ 			fputs("null", stdout);
+ 		}
+-		printf(",\"errors\":%d}\n", had_error);
++		printf(",\"errors\":%d", had_error);
++		bb_obudget_json(budget, budget_src);
++		fputs("}\n", stdout);
+ 	} else if (truncated) {
+-		fprintf(stderr, "files: truncated=true next=--after %s\n", last ? last : "");
++		/* stdout, not stderr: a text-mode harness reads its cursor from
++	 * the same stream as the records */
++		printf("truncated=true next=--after %s\n", last ? last : "");
+ 	}
+ 
+ #if ENABLE_FEATURE_CLEAN_UP
+diff --git a/src/miscutils/job.c b/src/miscutils/job.c
+index 5641685..170abb2 100644
+--- a/src/miscutils/job.c
++++ b/src/miscutils/job.c
+@@ -31,6 +31,7 @@
+ 
+ #include "libbb.h"
+ #include "json_write.h"
++#include "output_budget.h"
+ #include <regex.h>
+ #include <sys/socket.h>
+ #include <sys/un.h>
+@@ -181,6 +182,8 @@ static int read_meta_field(const char *dir, const char *key, char *out, size_t c
+ 
+ #define job_group_cpu_ms(pgid) bb_pgid_cpu_ms((pgid), 0)
+ 
++static const char *job_budget_src = "default";
++
+ static char *read_stream_tail(const char *path, size_t from_byte, size_t budget,
+ 		size_t *total_out, int *trunc_out)
+ {
+@@ -607,6 +610,7 @@ static int emit_job_status(const char *id, const char *jdir, size_t from_byte,
+ 		bb_json_write_str(stdout, out_view);
+ 		fputs(",\"stderr\":", stdout);
+ 		bb_json_write_str(stdout, err_view);
++		bb_obudget_json(budget, job_budget_src);
+ 		fputs("}\n", stdout);
+ 	} else {
+ 		printf("job=%s state=%s running=%s exit_code=%s",
+@@ -791,6 +795,7 @@ int job_main(int argc UNUSED_PARAM, char **argv)
+ 		unsigned n_wait_fors = 0;
+ 		double wait_s = 0.0;
+ 		size_t from_byte = 0, from_err_byte = 0, budget = 6000;
++		int have_B = 0;
+ 		char *jdir;
+ 		struct stat st;
+ 		int wr = WAIT_NONE;
+@@ -804,12 +809,16 @@ int job_main(int argc UNUSED_PARAM, char **argv)
+ 			else if (strcmp(argv[k], "--wait-s") == 0 && argv[k + 1]) wait_s = strtod(argv[++k], NULL);
+ 			else if (strcmp(argv[k], "--from-byte") == 0 && argv[k + 1]) from_byte = (size_t)strtoull(argv[++k], NULL, 10);
+ 			else if (strcmp(argv[k], "--from-stderr-byte") == 0 && argv[k + 1]) from_err_byte = (size_t)strtoull(argv[++k], NULL, 10);
+-			else if ((strcmp(argv[k], "-B") == 0 || strcmp(argv[k], "--max-bytes") == 0) && argv[k + 1]) budget = (size_t)strtoull(argv[++k], NULL, 10);
++			else if ((strcmp(argv[k], "-B") == 0 || strcmp(argv[k], "--max-bytes") == 0) && argv[k + 1]) {
++				budget = (size_t)strtoull(argv[++k], NULL, 10);
++				have_B = 1;
++			}
+ 			else if ((strcmp(argv[k], "-F") == 0 || strcmp(argv[k], "--format") == 0) && argv[k + 1]) json = (strcmp(argv[++k], "json") == 0);
+ 			else if (!id && argv[k][0] != '-') id = argv[k];
+ 			else bb_error_msg_and_die("unknown option '%s'", argv[k]);
+ 		}
+ 		if (!id) bb_show_usage();
++		budget = (size_t)bb_obudget_apply(have_B, budget, 6000, &job_budget_src);
+ 		validate_job_id(id);
+ 		jdir = xasprintf("%s/%s", root, id);
+ 		if (stat(jdir, &st) != 0) {
+diff --git a/src/miscutils/search.c b/src/miscutils/search.c
+index 28782ce..2ee709c 100644
+--- a/src/miscutils/search.c
++++ b/src/miscutils/search.c
+@@ -16,7 +16,7 @@
+ //kbuild:lib-$(CONFIG_SEARCH) += search.o
+ 
+ //usage:#define search_trivial_usage
+-//usage:       "[-FPilc] [-C N] [--glob PAT] [--replace STR [--dry-run]] [--max-matches N] [--max-bytes N] [-f FMT] PATTERN [PATH...]"
++//usage:       "[-FPilc] [-C N] [--glob PAT] [--replace STR [--dry-run]] [--max-matches N] [--max-bytes N] [-A PATH:LINE] [-f FMT] PATTERN [PATH...]"
+ //usage:#define search_full_usage "\n\n"
+ //usage:       "Search (or guardedly replace across) files for PATTERN (POSIX ERE unless -F or -P)"
+ //usage:     "\n	-F	PATTERN is literal"
+@@ -32,11 +32,13 @@
+ //usage:     "\n	--no-ignore	Do not apply .gitignore rules"
+ //usage:     "\n	-m, --max-matches N	Stop after N matches (default 1000)"
+ //usage:     "\n	-B, --max-bytes N	Output budget (default 65536)"
++//usage:     "\n	-A, --after PATH:LINE	Resume after this file and line (from a truncated report)"
+ //usage:     "\n	-f, --format FMT	text (default) or json (NDJSON)"
+ //usage:     "\nExit: 0 match, 1 no match, 2 usage"
+ 
+ #include "libbb.h"
+ #include "json_write.h"
++#include "output_budget.h"
+ #include "gitignore.h"
+ #include <fnmatch.h>
+ #include <fcntl.h>
+@@ -57,6 +59,22 @@ static long nfiles_changed;
+ static long ctx = 0;
+ static long max_matches = DEF_MAX_MATCHES;
+ static size_t max_bytes = DEF_MAX_BYTES;
++static const char *budget_src = "default";
++static const char *opt_after;      /* --after PATH:LINE */
++static int after_state;            /* 0 = seeking the cursor file, 1 = in it, 2 = past it */
++static const char *after_path;
++static long after_line;
++static char *cursor_path;        /* last record emitted, for the resume cursor (owned copy: the walk's path buffer does not outlive search_buf) */
++static long cursor_line;
++
++static void set_cursor(const char *path, long line)
++{
++	if (!cursor_path || strcmp(cursor_path, path) != 0) {
++		free(cursor_path);
++		cursor_path = xstrdup(path);
++	}
++	cursor_line = line;
++}
+ static size_t max_file = DEF_MAX_FILE;
+ static long nmatch;
+ static size_t out_bytes;
+@@ -231,21 +249,11 @@ static int replace_buf_file(const char *path, const char *data, size_t len)
+ 		free(out);
+ 		return 0;
+ 	}
+-	if (!dry_run) {
+-		struct stat st;
+-		mode_t mode = (stat(path, &st) == 0) ? (st.st_mode & 07777) : 0644;
+-		char *tmp = xasprintf("%s.bbtmp.%d", path, (int)getpid());
+-		int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, mode);
+-		if (fd < 0 || full_write(fd, out, out_len) != (ssize_t)out_len || close(fd) != 0 || rename(tmp, path) != 0) {
+-			if (fd >= 0) close(fd);
+-			unlink(tmp);
+-			free(tmp);
+-			free(out);
+-			bb_perror_msg("%s", path);
+-			had_error = 1;
+-			return 0;
+-		}
+-		free(tmp);
++	if (!dry_run && bb_write_file_atomic(path, out, out_len, 0, 0) != 0) {
++		free(out);
++		bb_perror_msg("%s", path);
++		had_error = 1;
++		return 0;
+ 	}
+ 	free(out);
+ 	nmatch += count;
+@@ -269,6 +277,21 @@ static int search_buf(const char *path, const char *data, size_t len)
+ 	long last_printed = -1;
+ 	int printed_any = 0;
+ 
++	if (opt_after) {
++		if (after_state == 0) {
++			/* Every record before the cursor file was reported last
++			 * time: skip the whole file without even matching it. */
++			if (strcmp(path, after_path) != 0)
++				return 0;
++			after_state = 1;
++			if (only_files || only_count)
++				return 0;   /* the cursor file was itself the record */
++		} else if (after_state == 1) {
++			/* Past the cursor file: report normally from here on. */
++			after_state = 2;
++		}
++	}
++
+ 	if (len && memchr(data, '\0', len < 4096 ? len : 4096))
+ 		return 0; /* binary */
+ 
+@@ -304,6 +327,14 @@ static int search_buf(const char *path, const char *data, size_t len)
+ 				size_t ls = starts[k];
+ 				size_t le = (k + 1 < nlines) ? starts[k + 1] - 1 : len;
+ 				int is_match = (k == i);
++
++				if (after_state == 1) {
++					/* In the cursor file: records at or above the
++					 * cursor line were reported last time. */
++					if ((long)(k + 1) <= after_line)
++						continue;
++					after_state = 2;
++				}
+ 				while (le > ls && (data[le - 1] == '\n' || data[le - 1] == '\r'))
+ 					le--;
+ 				if ((long)k <= last_printed)
+@@ -322,12 +353,15 @@ static int search_buf(const char *path, const char *data, size_t len)
+ 							is_match ? ':' : '-', (int)(le - ls), data + ls);
+ 				}
+ 				last_printed = k;
++				set_cursor(path, (long)(k + 1));
+ 				printed_any = 1;
+-				out_bytes += (le - ls) + strlen(path) + 32;
+-				if (out_bytes > max_bytes) {
++				/* Precheck, not postcheck: a record that would cross the ceiling
++				 * is not emitted, so total output never exceeds the budget. */
++				if (out_bytes + 6 * strlen(path) + (le - ls) + 64 > max_bytes) {
+ 					truncated = 1;
+ 					break;
+ 				}
++				out_bytes += (le - ls) + strlen(path) + 32;
+ 			}
+ 		}
+ 		if (truncated || nmatch >= max_matches) {
+@@ -338,6 +372,7 @@ static int search_buf(const char *path, const char *data, size_t len)
+ 	}
+ 	free(starts);
+ 	if (only_files && file_matches) {
++		set_cursor(path, 0);
+ 		if (json) {
+ 			fputs("{\"schema\":1,\"path\":", stdout);
+ 			json_str(path, strlen(path));
+@@ -347,6 +382,7 @@ static int search_buf(const char *path, const char *data, size_t len)
+ 		}
+ 	}
+ 	if (only_count) {
++		set_cursor(path, 0);
+ 		if (json) {
+ 			fputs("{\"schema\":1,\"path\":", stdout);
+ 			json_str(path, strlen(path));
+@@ -527,6 +563,7 @@ int search_main(int argc UNUSED_PARAM, char **argv)
+ 		"exclude\0"     Required_argument "X"
+ 		"max-matches\0" Required_argument "m"
+ 		"max-bytes\0"   Required_argument "B"
++		"after\0"      Required_argument "A"
+ 		"format\0"      Required_argument "f"
+ 		;
+ 
+@@ -550,8 +587,8 @@ int search_main(int argc UNUSED_PARAM, char **argv)
+ 		}
+ 		argv[j] = NULL;
+ 	}
+-	opts = getopt32long(argv, "FPilcC:G:X:m:B:f:", search_longopts,
+-			&opt_c, &opt_g, &opt_x, &opt_m, &opt_B, &opt_f);
++	opts = getopt32long(argv, "FPilcC:G:X:m:B:f:A:", search_longopts,
++			&opt_c, &opt_g, &opt_x, &opt_m, &opt_B, &opt_f, &opt_after);
+ 	literal = (opts & (1 << 0)) != 0;   /* F */
+ 	use_pcre = (opts & (1 << 1)) != 0;  /* P */
+ 	icase = (opts & (1 << 2)) != 0;     /* i */
+@@ -564,9 +601,19 @@ int search_main(int argc UNUSED_PARAM, char **argv)
+ 	opt_excl = opt_x;
+ 	if (opt_m)
+ 		max_matches = atol(opt_m);
+-	if (opt_B)
+-		max_bytes = (size_t)strtoul(opt_B, NULL, 10);
++	max_bytes = (size_t)bb_obudget_apply(opt_B != NULL,
++			opt_B ? strtoull(opt_B, NULL, 10) : 0,
++			DEF_MAX_BYTES, &budget_src);
+ 	json = bb_parse_fmt(opt_f, 0);
++	if (opt_after) {
++		const char *colon = strrchr(opt_after, ':');
++
++		if (!colon || !colon[1] || !isdigit((unsigned char)colon[1]))
++			bb_error_msg_and_die("--after wants PATH:LINE");
++		after_path = xstrndup(opt_after, colon - opt_after);
++		after_line = atol(colon + 1);
++		after_state = 0;
++	}
+ 	argv += optind;
+ 	pattern = argv[0];
+ 	if (!pattern)
+@@ -622,12 +669,35 @@ int search_main(int argc UNUSED_PARAM, char **argv)
+ 	if (pcre_md) { pcre2_match_data_free(pcre_md); pcre_md = NULL; }
+ 	if (pcre_re) { pcre2_code_free(pcre_re); pcre_re = NULL; }
+ #endif
++	if (opt_after && after_state == 0) {
++		if (json) {
++			printf("{\"schema\":1,\"status\":\"error\",\"code\":\"STALE_INPUT\",\"message\":");
++			json_str("cursor file not found", strlen("cursor file not found"));
++			fputs("}\n", stdout);
++		} else {
++			bb_error_msg("cursor file not found: %s", after_path);
++		}
++		return 1;
++	}
+ 	if (json) {
+-		printf("{\"schema\":1,\"status\":\"%s\",\"matches\":%ld,\"truncated\":%s,\"errors\":%d}\n",
++		printf("{\"schema\":1,\"status\":\"%s\",\"matches\":%ld,\"truncated\":%s,\"errors\":%d",
+ 				had_error ? "error" : "ok", nmatch,
+ 				truncated ? "true" : "false", had_error);
++		fputs(",\"next\":", stdout);
++		if (truncated && cursor_path) {
++			fputs("{\"path\":", stdout);
++			json_str(cursor_path, strlen(cursor_path));
++			printf(",\"line\":%ld}", cursor_line);
++		} else
++			fputs("null", stdout);
++		bb_obudget_json(max_bytes, budget_src);
++		fputs("}\n", stdout);
+ 	} else if (truncated) {
+-		fprintf(stderr, "search: truncated=true matches=%ld\n", nmatch);
++		if (cursor_path)
++			printf("search: truncated=true matches=%ld next=--after %s:%ld\n",
++					nmatch, cursor_path, cursor_line);
++		else
++			printf("search: truncated=true matches=%ld\n", nmatch);
+ 	}
+ 	return nmatch ? EXIT_SUCCESS : EXIT_FAILURE;
+ }
+diff --git a/src/miscutils/sqlite_applet.c b/src/miscutils/sqlite_applet.c
+index 4a6efb9..0bfc820 100644
+--- a/src/miscutils/sqlite_applet.c
++++ b/src/miscutils/sqlite_applet.c
+@@ -34,6 +34,7 @@
+ #include "libbb.h"
+ #include "json_read.h"
+ #include "json_write.h"
++#include "output_budget.h"
+ 
+ #ifdef BB_VENDOR_SQLITE
+ #include "sqlite3.h"
+@@ -42,6 +43,8 @@ enum { FMT_TEXT = 0, FMT_JSON = 1, FMT_NDJSON = 2, FMT_CSV = 3, FMT_LINE = 4 };
+ 
+ #define csv_write_field(s, n) bb_csv_write_field_n(stdout, (s), (n), ',')
+ 
++static const char *budget_src = "default";
++
+ static size_t emit_json_cell(sqlite3_stmt *st, int col)
+ {
+ 	int t = sqlite3_column_type(st, col);
+@@ -532,8 +535,10 @@ static int sqlite_run_sql(sqlite3 *db, const char *sql, int *fmt_p, int *show_hd
+ 			}
+ 
+ 			if (fmt == FMT_JSON) {
+-				printf("],\"row_count\":%lu,\"truncated\":%s,\"changes\":%d}\n",
++				printf("],\"row_count\":%lu,\"truncated\":%s,\"changes\":%d",
+ 						nrows, truncated ? "true" : "false", *total_changes_p);
++				bb_obudget_json(max_bytes, budget_src);
++				fputs("}\n", stdout);
+ 			} else if (truncated && fmt != FMT_NDJSON) {
+ 				fprintf(stderr, "sqlite: truncated=true rows=%lu\n", nrows);
+ 			}
+@@ -565,6 +570,7 @@ int sqlite_main(int argc UNUSED_PARAM, char **argv)
+ 	sqlite3 *db = NULL;
+ 	int flags, end_opts = 0, rc = 0;
+ 	int k;
++	int have_B = 0;
+ 
+ 	xfunc_error_retval = 2;
+ 	for (k = 1; argv[k]; k++) {
+@@ -585,6 +591,7 @@ int sqlite_main(int argc UNUSED_PARAM, char **argv)
+ 			sql_file = argv[++k];
+ 		} else if (!end_opts && (strcmp(argv[k], "-B") == 0 || strcmp(argv[k], "--max-bytes") == 0) && argv[k + 1]) {
+ 			max_bytes = (size_t)strtoull(argv[++k], NULL, 10);
++			have_B = 1;
+ 		} else if (!end_opts && strcmp(argv[k], "--max-rows") == 0 && argv[k + 1]) {
+ 			max_rows = strtoul(argv[++k], NULL, 10);
+ 		} else if (!end_opts && (strcmp(argv[k], "-F") == 0 || strcmp(argv[k], "--format") == 0) && argv[k + 1]) {
+@@ -634,6 +641,12 @@ int sqlite_main(int argc UNUSED_PARAM, char **argv)
+ 		}
+ 	}
+ 
++	/* The env ceiling applies after argv parsing: the -B flag keeps its
++	 * sqlite3-compatible "0 means no limit" semantics, and a ceiling set
++	 * in the environment still caps an unlimited default. */
++	max_bytes = (size_t)bb_obudget_apply(have_B, max_bytes,
++			(unsigned long long)(is_sqlite3 ? 0 : 65536), &budget_src);
++
+ 	if (!db_path)
+ 		bb_show_usage();
+ 
+@@ -715,8 +728,10 @@ int sqlite_main(int argc UNUSED_PARAM, char **argv)
+ 		}
+ 
+ 		if (rc == 0 && fmt == FMT_JSON && !emitted_json_result) {
+-			printf("{\"schema\":1,\"status\":\"ok\",\"columns\":[],\"rows\":[],\"row_count\":%lu,\"truncated\":false,\"changes\":%d}\n",
++			printf("{\"schema\":1,\"status\":\"ok\",\"columns\":[],\"rows\":[],\"row_count\":%lu,\"truncated\":false,\"changes\":%d",
+ 					total_rows, total_changes);
++			bb_obudget_json(max_bytes, budget_src);
++			fputs("}\n", stdout);
+ 		}
+ 	}
+ 
+diff --git a/src/networking/http.c b/src/networking/http.c
+index 7c186ef..333af12 100644
+--- a/src/networking/http.c
++++ b/src/networking/http.c
+@@ -44,6 +44,7 @@
+ # include <netinet/tcp.h>
+ #endif
+ #include "json_write.h"
++#include "output_budget.h"
+ 
+ static int opt_tls_insecure;
+ static const char *opt_ca_bundle;
+@@ -53,6 +54,14 @@ static int opt_tls_min;
+ static int opt_tls_max;
+ static const char *opt_unix_sock;
+ static const char *opt_proxy_url;
++static int opt_http2; /* 0=off, 1=ALPN h2, 2=prior-knowledge (h2c/h2) */
++static const struct bb_http_sink *g_sink;
++static unsigned g_connect_ms;		/* 0: the overall deadline only */
++static unsigned g_idle_ms;		/* 0: no bound on a silent connection */
++
++#define HEAD_MAX (1024 * 1024)		/* no end of head in 1 MiB: hostile */
++#define BODY_MAX (64 * 1024 * 1024)	/* buffered bodies only; a sink is unlimited */
++#define RBUF_SZ  (256 * 1024)
+ 
+ struct url_parts {
+ 	int is_https;
+@@ -61,6 +70,455 @@ struct url_parts {
+ 	char *path;
+ };
+ 
++struct host_override {
++	char host[128];
++	int port;
++	char target_host[128];
++	int target_port;
++};
++#define MAX_OVERRIDES 16
++static struct host_override g_overrides[MAX_OVERRIDES];
++static unsigned g_noverrides;
++
++static void add_override_entry(const char *host, int port, const char *thost, int tport)
++{
++	if (g_noverrides >= MAX_OVERRIDES) return;
++	safe_strncpy(g_overrides[g_noverrides].host, host, sizeof(g_overrides[0].host));
++	g_overrides[g_noverrides].port = port;
++	safe_strncpy(g_overrides[g_noverrides].target_host, thost, sizeof(g_overrides[0].target_host));
++	g_overrides[g_noverrides].target_port = tport;
++	g_noverrides++;
++}
++
++static int lookup_override(const char *host, int port, const char **out_host, int *out_port)
++{
++	for (unsigned i = 0; i < g_noverrides; i++) {
++		int hmatch = (g_overrides[i].host[0] == '\0' || strcmp(g_overrides[i].host, "*") == 0
++			|| strcasecmp(g_overrides[i].host, host) == 0);
++		int pmatch = (g_overrides[i].port == 0 || g_overrides[i].port == port);
++		if (hmatch && pmatch) {
++			*out_host = g_overrides[i].target_host[0] ? g_overrides[i].target_host : host;
++			*out_port = g_overrides[i].target_port > 0 ? g_overrides[i].target_port : port;
++			return 1;
++		}
++	}
++	return 0;
++}
++
++static void record_sock_endpoints(int fd, struct bb_http_resp *resp)
++{
++	struct sockaddr_storage ss;
++	socklen_t sl = sizeof(ss);
++	if (getpeername(fd, (struct sockaddr *)&ss, &sl) == 0) {
++		if (ss.ss_family == AF_INET) {
++			const struct sockaddr_in *s = (const struct sockaddr_in *)&ss;
++			inet_ntop(AF_INET, &s->sin_addr, resp->remote_ip, sizeof(resp->remote_ip));
++			resp->remote_port = ntohs(s->sin_port);
++		} else if (ss.ss_family == AF_INET6) {
++			const struct sockaddr_in6 *s = (const struct sockaddr_in6 *)&ss;
++			inet_ntop(AF_INET6, &s->sin6_addr, resp->remote_ip, sizeof(resp->remote_ip));
++			resp->remote_port = ntohs(s->sin6_port);
++		}
++	}
++	sl = sizeof(ss);
++	if (getsockname(fd, (struct sockaddr *)&ss, &sl) == 0) {
++		if (ss.ss_family == AF_INET) {
++			const struct sockaddr_in *s = (const struct sockaddr_in *)&ss;
++			inet_ntop(AF_INET, &s->sin_addr, resp->local_ip, sizeof(resp->local_ip));
++			resp->local_port = ntohs(s->sin_port);
++		} else if (ss.ss_family == AF_INET6) {
++			const struct sockaddr_in6 *s = (const struct sockaddr_in6 *)&ss;
++			inet_ntop(AF_INET6, &s->sin6_addr, resp->local_ip, sizeof(resp->local_ip));
++			resp->local_port = ntohs(s->sin6_port);
++		}
++	}
++}
++
++/* --------------------- Minimal RFC 9113 HTTP/2 (h2 / h2c) client --------------------- */
++struct h2_io {
++	int fd;
++#ifdef BB_VENDOR_MBEDTLS
++	bb_tls_conn *tls;
++#endif
++};
++
++static int h2_write_all(struct h2_io *io, const void *buf, size_t len)
++{
++	const unsigned char *p = buf;
++	while (len > 0) {
++		ssize_t n;
++#ifdef BB_VENDOR_MBEDTLS
++		if (io->tls) n = bb_tls_write(io->tls, p, len);
++		else
++#endif
++		n = write(io->fd, p, len);
++		if (n <= 0) return -1;
++		p += (size_t)n;
++		len -= (size_t)n;
++	}
++	return 0;
++}
++
++static int h2_read_exact(struct h2_io *io, void *buf, size_t len)
++{
++	unsigned char *p = buf;
++	while (len > 0) {
++		ssize_t n;
++#ifdef BB_VENDOR_MBEDTLS
++		if (io->tls) n = bb_tls_read(io->tls, p, len);
++		else
++#endif
++		n = read(io->fd, p, len);
++		if (n <= 0) return -1;
++		p += (size_t)n;
++		len -= (size_t)n;
++	}
++	return 0;
++}
++
++static int h2_send_frame(struct h2_io *io, uint8_t type, uint8_t flags, uint32_t sid,
++		const unsigned char *payload, uint32_t len)
++{
++	unsigned char hdr[9];
++	hdr[0] = (len >> 16) & 0xff;
++	hdr[1] = (len >> 8) & 0xff;
++	hdr[2] = len & 0xff;
++	hdr[3] = type;
++	hdr[4] = flags;
++	hdr[5] = (sid >> 24) & 0x7f;
++	hdr[6] = (sid >> 16) & 0xff;
++	hdr[7] = (sid >> 8) & 0xff;
++	hdr[8] = sid & 0xff;
++	if (h2_write_all(io, hdr, 9) != 0) return -1;
++	if (len > 0 && h2_write_all(io, payload, len) != 0) return -1;
++	return 0;
++}
++
++/* Append HPACK literal header without indexing (RFC 7541 6.2.2) */
++static size_t hpack_put_int(unsigned char *out, size_t cap, size_t pos, uint8_t prefix_bits, uint8_t first_mask, unsigned val)
++{
++	unsigned max_p = (1U << prefix_bits) - 1;
++	if (pos >= cap) return pos;
++	if (val < max_p) {
++		out[pos++] = (unsigned char)(first_mask | val);
++		return pos;
++	}
++	out[pos++] = (unsigned char)(first_mask | max_p);
++	val -= max_p;
++	while (val >= 128 && pos < cap) {
++		out[pos++] = (unsigned char)((val & 0x7f) | 0x80);
++		val >>= 7;
++	}
++	if (pos < cap) out[pos++] = (unsigned char)val;
++	return pos;
++}
++
++static size_t hpack_put_str(unsigned char *out, size_t cap, size_t pos, const char *s, size_t slen)
++{
++	pos = hpack_put_int(out, cap, pos, 7, 0x00, (unsigned)slen);
++	if (pos + slen <= cap) {
++		memcpy(out + pos, s, slen);
++		pos += slen;
++	}
++	return pos;
++}
++
++static size_t hpack_put_hdr(unsigned char *out, size_t cap, size_t pos, const char *name, const char *val)
++{
++	if (pos >= cap) return pos;
++	out[pos++] = 0x00; /* Literal Header Field without Indexing - New Name */
++	pos = hpack_put_str(out, cap, pos, name, strlen(name));
++	pos = hpack_put_str(out, cap, pos, val, strlen(val));
++	return pos;
++}
++
++/* Minimal RFC 7541 static table subset for common HTTP/2 response headers */
++static void hpack_static_lookup(unsigned idx, const char **name, const char **val)
++{
++	static const struct { unsigned id; const char *k; const char *v; } tbl[] = {
++		{ 8, ":status", "200" }, { 9, ":status", "204" }, { 10, ":status", "206" },
++		{ 11, ":status", "304" }, { 12, ":status", "400" }, { 13, ":status", "404" },
++		{ 14, ":status", "500" }, { 24, "cache-control", "" }, { 28, "content-length", "" },
++		{ 31, "content-type", "" }, { 33, "date", "" }, { 34, "etag", "" },
++		{ 46, "location", "" }, { 54, "server", "" }, { 55, "set-cookie", "" },
++	};
++	*name = NULL; *val = NULL;
++	for (unsigned i = 0; i < ARRAY_SIZE(tbl); i++) {
++		if (tbl[i].id == idx) { *name = tbl[i].k; *val = tbl[i].v; return; }
++	}
++}
++
++static unsigned hpack_get_int(const unsigned char *p, size_t len, size_t *pos, uint8_t prefix_bits)
++{
++	unsigned max_p = (1U << prefix_bits) - 1;
++	unsigned val;
++	unsigned shift = 0;
++	if (*pos >= len) return 0;
++	val = p[(*pos)++] & max_p;
++	if (val < max_p) return val;
++	while (*pos < len && shift < 28) {
++		unsigned b = p[(*pos)++];
++		val += (b & 0x7f) << shift;
++		shift += 7;
++		if (!(b & 0x80)) break;
++	}
++	return val;
++}
++
++static int hpack_get_str(const unsigned char *p, size_t len, size_t *pos, char *out, size_t outsz)
++{
++	int huff;
++	unsigned slen;
++	if (*pos >= len) return -1;
++	huff = (p[*pos] & 0x80) != 0;
++	slen = hpack_get_int(p, len, pos, 7);
++	if (slen > len - *pos) return -1;
++	if (!huff) {
++		size_t c = slen < outsz - 1 ? slen : outsz - 1;
++		memcpy(out, p + *pos, c);
++		out[c] = '\0';
++	} else {
++		/* Non-plain Huffman string: record placeholder if unexpanded */
++		snprintf(out, outsz, "(huff:%u)", slen);
++	}
++	*pos += slen;
++	return 0;
++}
++
++static void h2_append_hdr(char **hraw, size_t *hlen, size_t *hcap, const char *k, const char *v, struct bb_http_resp *resp)
++{
++	if (strcmp(k, ":status") == 0) {
++		resp->status = atoi(v);
++		snprintf(resp->status_line, sizeof(resp->status_line), "HTTP/2 %s", v);
++		return;
++	}
++	if (strcasecmp(k, "location") == 0) {
++		free(resp->location);
++		resp->location = xstrdup(v);
++	} else if (strcasecmp(k, "grpc-status") == 0) {
++		safe_strncpy(resp->grpc_status, v, sizeof(resp->grpc_status));
++	}
++	{
++		size_t need = strlen(k) + 2 + strlen(v) + 2;
++		while (*hlen + need + 1 > *hcap) {
++			*hcap = *hcap ? *hcap * 2 : 1024;
++			*hraw = xrealloc(*hraw, *hcap);
++		}
++		*hlen += (size_t)snprintf(*hraw + *hlen, *hcap - *hlen, "%s: %s\r\n", k, v);
++	}
++}
++
++static void h2_decode_hblock(const unsigned char *p, size_t len, char **hraw, size_t *hlen, size_t *hcap, struct bb_http_resp *resp)
++{
++	size_t pos = 0;
++	while (pos < len) {
++		unsigned char b = p[pos];
++		char k[128] = "", v[512] = "";
++		if (b & 0x80) {
++			unsigned idx = hpack_get_int(p, len, &pos, 7);
++			const char *sk, *sv;
++			hpack_static_lookup(idx, &sk, &sv);
++			if (sk && sv) h2_append_hdr(hraw, hlen, hcap, sk, sv, resp);
++		} else if ((b & 0xc0) == 0x40 || (b & 0xf0) == 0x00 || (b & 0xf0) == 0x10) {
++			uint8_t pbits = ((b & 0xc0) == 0x40) ? 6 : 4;
++			unsigned idx = hpack_get_int(p, len, &pos, pbits);
++			if (idx == 0) {
++				if (hpack_get_str(p, len, &pos, k, sizeof(k)) != 0) break;
++			} else {
++				const char *sk, *sv;
++				hpack_static_lookup(idx, &sk, &sv);
++				if (sk) safe_strncpy(k, sk, sizeof(k));
++				else snprintf(k, sizeof(k), "hdr-%u", idx);
++			}
++			if (hpack_get_str(p, len, &pos, v, sizeof(v)) != 0) break;
++			if (k[0]) h2_append_hdr(hraw, hlen, hcap, k, v, resp);
++		} else if ((b & 0xe0) == 0x20) {
++			/* Dynamic table size update */
++			(void)hpack_get_int(p, len, &pos, 5);
++		} else {
++			break;
++		}
++	}
++}
++
++static int do_http2_exchange(struct h2_io *io, const struct url_parts *u, const char *method,
++		char **req_hdrs, unsigned n_req_hdrs, const char *req_body, size_t req_body_len,
++		unsigned long long t_start, struct bb_http_resp *resp)
++{
++	static const char preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
++	/* Advertise SETTINGS_HEADER_TABLE_SIZE=0 so server sends plain/static HPACK */
++	static const unsigned char client_settings[] = { 0x00, 0x01, 0x00, 0x00, 0x00, 0x00 };
++	unsigned char hblk[4096];
++	size_t hpos = 0;
++	char auth[256];
++	char *hraw = NULL;
++	size_t hlen = 0, hcap = 0;
++	char *body = NULL;
++	size_t blen = 0, bcap = 0;
++	int got_first = 0, done = 0, headers_notified = 0, stream_ok = 0;
++
++	safe_strncpy(resp->http_version, "2", sizeof(resp->http_version));
++	if (h2_write_all(io, preface, sizeof(preface) - 1) != 0) return -1;
++	if (h2_send_frame(io, 0x04, 0x00, 0, client_settings, sizeof(client_settings)) != 0) return -1;
++
++	if ((u->is_https && u->port != 443) || (!u->is_https && u->port != 80))
++		snprintf(auth, sizeof(auth), "%s:%d", u->host, u->port);
++	else
++		safe_strncpy(auth, u->host, sizeof(auth));
++
++	hpos = hpack_put_hdr(hblk, sizeof(hblk), hpos, ":method", method);
++	hpos = hpack_put_hdr(hblk, sizeof(hblk), hpos, ":scheme", u->is_https ? "https" : "http");
++	hpos = hpack_put_hdr(hblk, sizeof(hblk), hpos, ":authority", auth);
++	hpos = hpack_put_hdr(hblk, sizeof(hblk), hpos, ":path", u->path);
++	for (unsigned i = 0; i < n_req_hdrs; i++) {
++		const char *col = strchr(req_hdrs[i], ':');
++		char lk[128];
++		const char *val;
++		size_t kl;
++		if (!col) continue;
++		kl = (size_t)(col - req_hdrs[i]);
++		if (kl == 0 || kl >= sizeof(lk)) continue;
++		for (size_t j = 0; j < kl; j++) lk[j] = (char)tolower((unsigned char)req_hdrs[i][j]);
++		lk[kl] = '\0';
++		if (strcmp(lk, "host") == 0 || strcmp(lk, "connection") == 0) continue;
++		val = col + 1;
++		while (*val == ' ' || *val == '\t') val++;
++		hpos = hpack_put_hdr(hblk, sizeof(hblk), hpos, lk, val);
++	}
++	{
++		uint8_t hflags = 0x04 | ((req_body && req_body_len > 0) ? 0x00 : 0x01); /* END_HEADERS [| END_STREAM] */
++		if (h2_send_frame(io, 0x01, hflags, 1, hblk, (uint32_t)hpos) != 0) return -1;
++	}
++	if (req_body && req_body_len > 0) {
++		size_t off = 0;
++		while (off < req_body_len) {
++			size_t chunk = req_body_len - off;
++			uint8_t dflags;
++			if (chunk > 16384) chunk = 16384;
++			dflags = (off + chunk == req_body_len) ? 0x01 : 0x00;
++			if (h2_send_frame(io, 0x00, dflags, 1, (const unsigned char *)req_body + off, (uint32_t)chunk) != 0)
++				return -1;
++			off += chunk;
++		}
++	}
++
++	while (!done) {
++		unsigned char fh[9];
++		uint32_t flen, fsid;
++		uint8_t ftype, fflags;
++		unsigned char *pay = NULL;
++
++		if (h2_read_exact(io, fh, 9) != 0) break;
++		if (!got_first) {
++			resp->starttransfer_us = monotonic_us() - t_start;
++			got_first = 1;
++		}
++		flen = ((uint32_t)fh[0] << 16) | ((uint32_t)fh[1] << 8) | fh[2];
++		ftype = fh[3];
++		fflags = fh[4];
++		fsid = (((uint32_t)fh[5] & 0x7f) << 24) | ((uint32_t)fh[6] << 16)
++			| ((uint32_t)fh[7] << 8) | fh[8];
++		if (flen > (16U << 20)) break;
++		if (flen > 0) {
++			pay = xmalloc(flen);
++			if (h2_read_exact(io, pay, flen) != 0) { free(pay); break; }
++		}
++		if (ftype == 0x04) {
++			/* SETTINGS: send ACK unless this is already an ACK */
++			if (!(fflags & 0x01))
++				h2_send_frame(io, 0x04, 0x01, 0, NULL, 0);
++		} else if (ftype == 0x06 && flen == 8 && !(fflags & 0x01)) {
++			/* PING: echo ACK */
++			h2_send_frame(io, 0x06, 0x01, 0, pay, 8);
++		} else if (ftype == 0x01 && fsid == 1) {
++			/* HEADERS (initial or trailers) */
++			const unsigned char *hp = pay;
++			size_t hl = flen;
++			if ((fflags & 0x08) && hl >= 1) { /* PADDED */
++				unsigned pad = hp[0];
++				hp++; hl--;
++				if (pad <= hl) hl -= pad;
++			}
++			if ((fflags & 0x20) && hl >= 5) { hp += 5; hl -= 5; } /* PRIORITY */
++			h2_decode_hblock(hp, hl, &hraw, &hlen, &hcap, resp);
++			if (!headers_notified && resp->status > 0 && (fflags & 0x04)) {
++				char *full_h = xasprintf("%s\r\n%s",
++					resp->status_line[0] ? resp->status_line : "HTTP/2 000",
++					hraw ? hraw : "");
++				free(resp->headers_raw);
++				resp->headers_raw = full_h;
++				resp->headers_len = strlen(full_h);
++				headers_notified = 1;
++				if (g_sink && g_sink->on_headers) {
++					stream_ok = (g_sink->on_headers(g_sink->ctx, resp) == 0);
++					resp->streamed = stream_ok;
++				}
++			}
++			if (fflags & 0x01) done = 1;
++		} else if (ftype == 0x00 && fsid == 1) {
++			/* DATA */
++			const unsigned char *dp = pay;
++			size_t dl = flen;
++			if ((fflags & 0x08) && dl >= 1) {
++				unsigned pad = dp[0];
++				dp++; dl--;
++				if (pad <= dl) dl -= pad;
++			}
++			if (dl > 0) {
++				if (stream_ok && g_sink && g_sink->write_cb) {
++					if (g_sink->write_cb(g_sink->ctx, (const char *)dp, dl) < 0)
++						resp->sink_failed = 1;
++					resp->body_len += dl;
++				} else if (blen + dl <= BODY_MAX) {
++					while (blen + dl + 1 > bcap) {
++						bcap = bcap ? bcap * 2 : 4096;
++						body = xrealloc(body, bcap);
++					}
++					memcpy(body + blen, dp, dl);
++					blen += dl;
++					body[blen] = '\0';
++				}
++				/* Send WINDOW_UPDATE for connection and stream */
++				{
++					unsigned char wu[4] = {
++						(unsigned char)((dl >> 24) & 0x7f), (unsigned char)((dl >> 16) & 0xff),
++						(unsigned char)((dl >> 8) & 0xff), (unsigned char)(dl & 0xff)
++					};
++					h2_send_frame(io, 0x08, 0, 0, wu, 4);
++					h2_send_frame(io, 0x08, 0, 1, wu, 4);
++				}
++			}
++			if (fflags & 0x01) done = 1;
++		} else if (ftype == 0x03 && fsid == 1) {
++			/* RST_STREAM */
++			done = 1;
++		} else if (ftype == 0x07) {
++			/* GOAWAY */
++			done = 1;
++		}
++		free(pay);
++	}
++
++	{
++		char *full_h = xasprintf("%s\r\n%s",
++			resp->status_line[0] ? resp->status_line : "HTTP/2 000",
++			hraw ? hraw : "");
++		free(hraw);
++		free(resp->headers_raw);
++		resp->headers_raw = full_h;
++		resp->headers_len = strlen(full_h);
++	}
++	if (!resp->streamed) {
++		resp->body = body ? body : xstrdup("");
++		resp->body_len = blen;
++	} else {
++		free(body);
++	}
++	if (!headers_notified && g_sink && g_sink->on_headers)
++		g_sink->on_headers(g_sink->ctx, resp);
++	return resp->status > 0 ? 0 : -1;
++}
++
+ static int parse_url(const char *url, struct url_parts *u)
+ {
+ 	const char *p, *slash, *colon, *bracket;
+@@ -116,14 +574,6 @@ static void free_url(struct url_parts *u)
+ 	free(u->path);
+ }
+ 
+-static const struct bb_http_sink *g_sink;
+-static unsigned g_connect_ms;		/* 0: the overall deadline only */
+-static unsigned g_idle_ms;		/* 0: no bound on a silent connection */
+-
+-#define HEAD_MAX (1024 * 1024)		/* no end of head in 1 MiB: hostile */
+-#define BODY_MAX (64 * 1024 * 1024)	/* buffered bodies only; a sink is unlimited */
+-#define RBUF_SZ  (256 * 1024)
+-
+ /* Incremental chunked decoder (RFC 9112 7.1): wire bytes go in as they
+  * arrive and de-chunked data comes out through emit(), so a chunked body can
+  * be streamed without ever being held whole. */
+@@ -236,7 +686,7 @@ static int body_emit(void *ctx, const char *d, size_t n)
+ 	struct body_state *bs = ctx;
+ 
+ 	if (bs->stream) {
+-		if (n && g_sink->write(g_sink->ctx, d, n) < 0) {
++		if (n && g_sink->write_cb(g_sink->ctx, d, n) < 0) {
+ 			bs->resp->sink_failed = 1;
+ 			return -1;
+ 		}
+@@ -512,9 +962,11 @@ static int do_one_request_on(const char *url, const char *method,
+ 	size_t hdr_end;
+ 
+ 	int using_http_proxy = 0;
++	unsigned long long t_start = monotonic_us();
+ 
+ 	g_http_last_err[0] = '\0';
+ 	memset(resp, 0, sizeof(*resp));
++	safe_strncpy(resp->http_version, "1.1", sizeof(resp->http_version));
+ 	if (parse_url(url, &u) != 0)
+ 		return -2;
+ #if !ENABLE_TLS && !defined(BB_VENDOR_MBEDTLS)
+@@ -572,8 +1024,12 @@ static int do_one_request_on(const char *url, const char *method,
+ 		free_url(&pu);
+ 		using_http_proxy = 1;
+ 	} else {
+-		lsa = host2sockaddr(u.host, u.port);
++		const char *chost = u.host;
++		int cport = u.port;
++		lookup_override(u.host, u.port, &chost, &cport);
++		lsa = host2sockaddr(chost, cport);
+ 	}
++	resp->namelookup_us = monotonic_us() - t_start;
+ 	if (!lsa) {
+ 		free_url(&u);
+ 		return -1;
+@@ -620,6 +1076,8 @@ static int do_one_request_on(const char *url, const char *method,
+ 		}
+ 	}
+ 	free(lsa);
++	resp->connect_us = monotonic_us() - t_start;
++	record_sock_endpoints(fd, resp);
+ 	fcntl(fd, F_SETFL, flags);
+ 	/* no Nagle delay on the request (this connect bypasses xconnect_stream,
+ 	 * which sets it for every other client); a no-op on a UNIX socket */
+@@ -649,6 +1107,69 @@ static int do_one_request_on(const char *url, const char *method,
+ 		using_http_proxy = 0; /* tunnel established */
+ 	}
+  connected:
++	if (opt_http2 == 2 && !u.is_https) {
++		struct h2_io io;
++		int h2rc;
++		memset(&io, 0, sizeof(io));
++		io.fd = fd;
++		h2rc = do_http2_exchange(&io, &u, method, req_hdrs, n_req_hdrs,
++			req_body, req_body_len, t_start, resp);
++		close(fd);
++		free_url(&u);
++		free(ckey);
++		return h2rc;
++	}
++#ifdef BB_VENDOR_MBEDTLS
++	if (u.is_https && opt_http2) {
++		bb_tls_opts topts;
++		bb_tls_conn *tc;
++		char errbuf[256] = "";
++		memset(&topts, 0, sizeof(topts));
++		topts.host = u.host;
++		topts.ca_file = opt_ca_bundle;
++		topts.cert_file = opt_client_cert;
++		topts.key_file = opt_client_key;
++		topts.insecure = opt_tls_insecure;
++		topts.min_version = opt_tls_min;
++		topts.max_version = opt_tls_max;
++		topts.alpn = (opt_http2 == 2) ? "h2" : "h2,http/1.1";
++		tc = bb_tls_client_handshake(fd, &topts, errbuf, sizeof(errbuf));
++		if (!tc) {
++			resp->ssl_verify_result = 1;
++			safe_strncpy(g_http_last_err, errbuf, sizeof(g_http_last_err));
++			close(fd);
++			free_url(&u);
++			free(ckey);
++			return -1;
++		}
++		resp->appconnect_us = monotonic_us() - t_start;
++		resp->ssl_verify_result = (int)bb_tls_verify_result(tc);
++		{
++			const char *ap = bb_tls_alpn(tc);
++			if (opt_http2 == 2 || (ap && strcmp(ap, "h2") == 0)) {
++				struct h2_io io;
++				int h2rc;
++				io.fd = fd;
++				io.tls = tc;
++				h2rc = do_http2_exchange(&io, &u, method, req_hdrs, n_req_hdrs,
++					req_body, req_body_len, t_start, resp);
++				bb_tls_close(tc);
++				close(fd);
++				free_url(&u);
++				free(ckey);
++				return h2rc;
++			}
++			/* Server selected http/1.1: close and fall back cleanly or run direct h1? */
++			bb_tls_close(tc);
++			close(fd);
++			opt_http2 = 0;
++			free_url(&u);
++			free(ckey);
++			return do_one_request_on(url, method, req_hdrs, n_req_hdrs,
++				req_body, req_body_len, deadline_ms, resp, timed_out_out, 0);
++		}
++	}
++#endif
+ 
+ #if ENABLE_TLS || defined(BB_VENDOR_MBEDTLS)
+ 	if (u.is_https) {
+@@ -814,6 +1335,11 @@ static int do_one_request_on(const char *url, const char *method,
+ 				deadline_ms, timed_out_out);
+ 		if (r <= 0)
+ 			break;
++		if (raw_len == 0) {
++			resp->starttransfer_us = monotonic_us() - t_start;
++			if (u.is_https && resp->appconnect_us == 0)
++				resp->appconnect_us = resp->starttransfer_us;
++		}
+ 		raw_len += (size_t)r;
+ 		raw[raw_len] = '\0';
+ 		a = memmem(raw, raw_len, "\r\n\r\n", 4);
+@@ -1014,6 +1540,52 @@ void FAST_FUNC bb_http_set_transport(const char *unix_sock, const char *proxy_ur
+ 	opt_proxy_url = proxy_url;
+ }
+ 
++void FAST_FUNC bb_http_add_resolve(const char *spec)
++{
++	/* Format: HOST:PORT:IP (also supports [IPv6] or HOST:PORT:[IPv6]) */
++	char *copy = xstrdup(spec);
++	char *c1 = strchr(copy, ':');
++	char *c2;
++	if (c1) {
++		*c1 = '\0';
++		c2 = strchr(c1 + 1, ':');
++		if (c2) {
++			char *ip = c2 + 1;
++			*c2 = '\0';
++			if (ip[0] == '[') {
++				char *rb = strchr(ip, ']');
++				if (rb) { *rb = '\0'; ip++; }
++			}
++			add_override_entry(copy, atoi(c1 + 1), ip, 0);
++		}
++	}
++	free(copy);
++}
++
++void FAST_FUNC bb_http_add_connect_to(const char *spec)
++{
++	/* Format: HOST1:PORT1:HOST2:PORT2 */
++	char *copy = xstrdup(spec);
++	char *p1 = strchr(copy, ':');
++	if (p1) {
++		*p1 = '\0';
++		char *h2 = strchr(p1 + 1, ':');
++		if (h2) {
++			*h2 = '\0';
++			char *p2 = strrchr(h2 + 1, ':');
++			int tport = 0;
++			if (p2) { *p2 = '\0'; tport = atoi(p2 + 1); }
++			add_override_entry(copy, atoi(p1 + 1), h2 + 1, tport);
++		}
++	}
++	free(copy);
++}
++
++void FAST_FUNC bb_http_set_http2(int mode)
++{
++	opt_http2 = mode;
++}
++
+ static int do_one_request(const char *url, const char *method,
+ 		char **req_hdrs, unsigned n_req_hdrs,
+ 		const char *req_body, size_t req_body_len,
+@@ -1143,6 +1715,7 @@ int http_main(int argc UNUSED_PARAM, char **argv)
+ 	int follow_redir = 0, include_hdrs = 0, fail_http = 0, json = 0;
+ 	double timeout_s = 30.0;
+ 	size_t max_bytes = 65536;
++	const char *budget_src = "default";
+ 	char *body_buf = NULL;
+ 	size_t body_len = 0;
+ 	const char *method;
+@@ -1188,6 +1761,18 @@ int http_main(int argc UNUSED_PARAM, char **argv)
+ 				opt_client_cert = argv[++i];
+ 				continue;
+ 			}
++			if (strcmp(argv[i], "--unix-socket") == 0 && argv[i + 1]) {
++				opt_unix_sock = argv[++i];
++				continue;
++			}
++			if (strcmp(argv[i], "--http2") == 0) {
++				opt_http2 = 1;
++				continue;
++			}
++			if (strcmp(argv[i], "--http2-prior-knowledge") == 0) {
++				opt_http2 = 2;
++				continue;
++			}
+ 			if (strcmp(argv[i], "--key") == 0 && argv[i + 1]) {
+ 				opt_client_key = argv[++i];
+ 				continue;
+@@ -1223,6 +1808,8 @@ int http_main(int argc UNUSED_PARAM, char **argv)
+ 	}
+ 	if (opt_bytes)
+ 		max_bytes = (size_t)strtoul(opt_bytes, NULL, 10);
++	max_bytes = (size_t)bb_obudget_apply(opt_bytes != NULL,
++			opt_bytes ? strtoull(opt_bytes, NULL, 10) : 0, 65536, &budget_src);
+ 	if (!argv[0] || argv[1])
+ 		bb_show_usage();
+ 
+@@ -1325,6 +1912,18 @@ int http_main(int argc UNUSED_PARAM, char **argv)
+ 				bb_json_write_str(stdout, method);
+ 				fputs(",\"url\":", stdout);
+ 				bb_json_write_str(stdout, cur_url);
++				if (resp.http_version[0]) {
++					fputs(",\"http_version\":", stdout);
++					bb_json_write_str(stdout, resp.http_version);
++				}
++				if (resp.remote_ip[0]) {
++					fputs(",\"remote_ip\":", stdout);
++					bb_json_write_str(stdout, resp.remote_ip);
++					printf(",\"remote_port\":%d", resp.remote_port);
++				}
++				printf(",\"time_namelookup\":%.6f,\"time_connect\":%.6f,\"time_appconnect\":%.6f,\"time_starttransfer\":%.6f",
++					resp.namelookup_us / 1e6, resp.connect_us / 1e6,
++					resp.appconnect_us / 1e6, resp.starttransfer_us / 1e6);
+ 				printf(",\"duration_ms\":%llu,\"headers\":{", dur_ms);
+ 				if (p) {
+ 					const char *nl = strchr(p, '\n');
+@@ -1352,6 +1951,7 @@ int http_main(int argc UNUSED_PARAM, char **argv)
+ 						resp.body_len, shown, trunc ? "true" : "false",
+ 						incomplete ? "false" : "true");
+ 				bb_json_write_str_n(stdout, resp.body ? resp.body : "", shown);
++				bb_obudget_json(max_bytes, budget_src);
+ 				fputs("}\n", stdout);
+ 			} else {
+ 				if (include_hdrs && resp.headers_raw) {
+diff --git a/test.sh b/test.sh
+index 3df0233..80b66aa 100644
+--- a/test.sh
++++ b/test.sh
+@@ -364,6 +364,48 @@ if "$BB" --list | "$BB" grep -qx peek; then
+ 
+ 	ck "doctor: platform"        "1" "$("$BB" doctor | "$BB" grep -c '^platform=')"
+ 	ck "doctor: no env dump"     "0" "$("$BB" doctor | "$BB" grep -c '^PATH=' || true)"
++
++	# ---- output ceiling and budget objects (patch 0220) ----
++	printf 'a\nb\nc\nd\n' > ceil.txt
++	ck "ceiling caps flag"       "64"   "$(BUSYBOX_MAX_OUTPUT_BYTES=64 "$BB" peek --max-bytes 9999 ceil.txt | sed -n 's/.*budget=\([0-9]*\).*/\1/p')"
++	ck "ceiling never raises"     "40"   "$(BUSYBOX_MAX_OUTPUT_BYTES=999999 "$BB" peek --max-bytes 40 ceil.txt | sed -n 's/.*budget=\([0-9]*\).*/\1/p')"
++	ck "ceiling alone applies"    "64"   "$(BUSYBOX_MAX_OUTPUT_BYTES=64 "$BB" peek ceil.txt | sed -n 's/.*budget=\([0-9]*\).*/\1/p')"
++	ck "ceiling junk ignored"     "16384" "$(BUSYBOX_MAX_OUTPUT_BYTES=junk "$BB" peek ceil.txt | sed -n 's/.*budget=\([0-9]*\).*/\1/p')"
++	ck "budget obj env source"    "1"    "$(BUSYBOX_MAX_OUTPUT_BYTES=64 "$BB" peek --format json --max-bytes 9999 ceil.txt | "$BB" grep -cF '"budget":{"bytes":64,"source":"env"}')"
++	ck "budget obj flag source"   "1"    "$("$BB" search --max-bytes 3 --format json a ceil.txt | "$BB" grep -cF '"budget":{"bytes":3,"source":"flag"}')"
++	ck "budget obj default src"   "1"    "$("$BB" run --format json -- true | "$BB" grep -cF '"budget":{"bytes":12000,"source":"default"}')"
++	ck "tools peek row truthful" "1"    "$("$BB" --caps --tools | "$BB" grep -c '\"name\":\"peek\".*\"next\":\"from_byte\",\"budget\":true')"
++	ck "tools rg row truthful"    "1"    "$("$BB" --caps --tools | "$BB" grep -c '\"name\":\"rg\".*\"budget\":false')"
++	ck "tools outline truthful"  "1"    "$("$BB" --caps --tools | "$BB" grep -c '\"name\":\"outline\".*\"budget\":false')"
++
++	# ---- check table contract (patch 0220) ----
++	printf 'c1 | true | 0 |\nc2 | true | 0 |\nc3 | true | 0 |\n' > ok.tbl
++	printf 'good | true | 0 |\nno pipe here\n' > bad.tbl
++	ck "check ok exit"            "0"    "$("$BB" check --file ok.tbl --format json >/dev/null 2>&1; echo $?)"
++	ck "check budget object"      "1"    "$("$BB" check --file ok.tbl --format json | "$BB" grep -cF '"budget":{"bytes":65536,"source":"default"}')"
++	ck "check preflight exit"     "1"    "$("$BB" check --file bad.tbl --format json >/dev/null 2>&1; echo $?)"
++	ck "check preflight code"     "1"    "$("$BB" check --file bad.tbl --format json | "$BB" grep -c 'INVALID_ARGUMENT')"
++	ck "check preflight line"     "1"    "$("$BB" check --file bad.tbl --format json | "$BB" grep -c '\"line\":2')"
++	ck "check truncates"          "1"    "$("$BB" check --file ok.tbl --format json --max-output-bytes 200 | "$BB" grep -c '\"truncated\":true')"
++	ck "check cursor after"       "1"    "$("$BB" check --file ok.tbl --format json --max-output-bytes 200 | "$BB" grep -cF '"next":{"after":"c1"}')"
++	ck "check resume skips"       "0"    "$("$BB" check --file ok.tbl --format json --after c1 | "$BB" grep -cF '"name":"c1"')"
++	ck "check resume shows rest"  "1"    "$("$BB" check --file ok.tbl --format json --after c1 | "$BB" grep -cF '"total":2')"
++	ck "check stale exit"         "1"    "$("$BB" check --file ok.tbl --format json --after nosuch >/dev/null 2>&1; echo $?)"
++	ck "check stale code"         "1"    "$("$BB" check --file ok.tbl --format json --after nosuch | "$BB" grep -c 'STALE_INPUT')"
++	ck "check ceiling applies"    "1"    "$(BUSYBOX_MAX_OUTPUT_BYTES=250 "$BB" check --file ok.tbl --format json | "$BB" grep -cF '"budget":{"bytes":250,"source":"env"}')"
++
++	# ---- search continuation cursor (patch 0223) ----
++	mkdir -p sdir
++	printf 'a\nb\nb\nb\nc\n' > sdir/f1.txt
++	printf 'b\nz\n' > sdir/f2.txt
++	ck "search cursor json"      "1"    "$("$BB" search --max-bytes 120 --format json b sdir | "$BB" grep -cF '"next":{"path":"sdir/f1.txt","line":2}')"
++	ck "search resume skips"     "0"    "$("$BB" search --format json --after sdir/f1.txt:2 b sdir | "$BB" grep -cF '"line":2,')"
++	ck "search resume next"      "1"    "$("$BB" search --format json --after sdir/f1.txt:2 b sdir | "$BB" grep -cF '"line":3,')"
++	ck "search resume f2"        "1"    "$("$BB" search --format json --after sdir/f1.txt:2 b sdir | "$BB" grep -cF '"path":"sdir/f2.txt","line":1')"
++	ck "search stale exit"       "1"    "$("$BB" search --format json --after sdir/nope.txt:1 b sdir >/dev/null 2>&1; echo $?)"
++	ck "search stale code"       "1"    "$("$BB" search --format json --after sdir/nope.txt:1 b sdir | "$BB" grep -cF 'STALE_INPUT')"
++	ck "search text notice"     "1"    "$("$BB" search --max-bytes 60 b sdir 2>/dev/null | "$BB" grep -c 'next=--after sdir/f1.txt:2')"
++	ck "tools search cursor"    "1"    "$("$BB" --caps --tools | "$BB" grep -c '"name":"search".*"next":"after_path"')"
+ else
+ 	echo "skip: agent applets not in this build"
+ fi
+diff --git a/tests/agent-ops.sh b/tests/agent-ops.sh
+index 3de6e96..00f24a2 100644
+--- a/tests/agent-ops.sh
++++ b/tests/agent-ops.sh
+@@ -322,6 +322,56 @@ while [ "$b" -le 256 ]; do
+ 	b=$((b + 8))
+ done
+ 
++# ---------------------------------------------------------------- P. 0220 ceiling
++sec "P. output ceiling, budget objects, tools truth (patch 0220)"
++printf 'a\nb\nc\nd\n' > ceil.txt
++budfield() { sed -n "s/.*budget=\\([0-9]*\\).*/\\1/p" | head -1; }
++ck "ceil.caps.flag"       "64"    "$(BUSYBOX_MAX_OUTPUT_BYTES=64 "$BB" peek --max-bytes 9999 ceil.txt | budfield)"
++ck "ceil.never.raises"    "40"    "$(BUSYBOX_MAX_OUTPUT_BYTES=999999 "$BB" peek --max-bytes 40 ceil.txt | budfield)"
++ck "ceil.alone"           "64"    "$(BUSYBOX_MAX_OUTPUT_BYTES=64 "$BB" peek ceil.txt | budfield)"
++ck "ceil.junk.ignored"    "16384" "$(BUSYBOX_MAX_OUTPUT_BYTES=junk "$BB" peek ceil.txt | budfield)"
++ck "ceil.zero.still.caps"  "1"    "$(BUSYBOX_MAX_OUTPUT_BYTES=1 "$BB" peek ceil.txt | "$BB" grep -c 'truncated=true')"
++ck "obj.peek.env"         "1"    "$(BUSYBOX_MAX_OUTPUT_BYTES=64 "$BB" peek --format json --max-bytes 9999 ceil.txt | "$BB" grep -cF '"budget":{"bytes":64,"source":"env"}')"
++ck "obj.search.flag"      "1"    "$("$BB" search --max-bytes 3 --format json a ceil.txt | "$BB" grep -cF '"budget":{"bytes":3,"source":"flag"}')"
++ck "obj.search.env"       "1"    "$(BUSYBOX_MAX_OUTPUT_BYTES=2 "$BB" search --format json a ceil.txt | "$BB" grep -cF '"budget":{"bytes":2,"source":"env"}')"
++ck "obj.run.default"      "1"    "$("$BB" run --format json -- true | "$BB" grep -cF '"budget":{"bytes":12000,"source":"default"}')"
++ck "obj.replace.default"  "1"    "$("$BB" replace ceil.txt --old a --new z --dry-run --format json | "$BB" grep -cF '"budget":{"bytes":4096,"source":"default"}')"
++ck "tools.peek.next"      "1"    "$("$BB" --caps --tools | "$BB" grep -cF '"name":"peek"')"
++ck "tools.peek.cursor"    "1"    "$("$BB" --caps --tools | "$BB" grep -c '"name":"peek".*"next":"from_byte"')"
++ck "tools.check.cursor"   "1"    "$("$BB" --caps --tools | "$BB" grep -c '"name":"check".*"next":"after"')"
++ck "tools.rg.no.budget"   "1"    "$("$BB" --caps --tools | "$BB" grep -c '"name":"rg".*"budget":false')"
++ck "tools.box.no.budget"  "1"    "$("$BB" --caps --tools | "$BB" grep -c '"name":"box".*"budget":false')"
++
++# check table contract
++printf 'c1 | true | 0 |\nc2 | true | 0 |\nc3 | true | 0 |\n' > ok.tbl
++printf 'good | true | 0 |\nno pipe here\n' > bad.tbl
++ck "check.ok"             "0"    "$("$BB" check --file ok.tbl --format json >/dev/null 2>&1; echo $?)"
++ck "check.obj"            "1"    "$("$BB" check --file ok.tbl --format json | "$BB" grep -cF '"budget":{"bytes":65536,"source":"default"}')"
++ck "check.bad.exit"       "1"    "$("$BB" check --file bad.tbl --format json >/dev/null 2>&1; echo $?)"
++ck "check.bad.code"       "1"    "$("$BB" check --file bad.tbl --format json | "$BB" grep -cF 'INVALID_ARGUMENT')"
++ck "check.bad.line"      "1"    "$("$BB" check --file bad.tbl --format json | "$BB" grep -cF '"line":2')"
++ck "check.bad.text"      "1"    "$("$BB" check --file bad.tbl 2>&1 | "$BB" grep -c 'line 2:')"
++ck "check.trunc"          "1"    "$("$BB" check --file ok.tbl --format json --max-output-bytes 200 | "$BB" grep -cF '"truncated":true')"
++ck "check.cursor"         "1"    "$("$BB" check --file ok.tbl --format json --max-output-bytes 200 | "$BB" grep -cF '"next":{"after":"c1"}')"
++ck "check.resume.skip"    "0"    "$("$BB" check --file ok.tbl --format json --after c1 | "$BB" grep -cF '"name":"c1"')"
++ck "check.resume.total"   "1"    "$("$BB" check --file ok.tbl --format json --after c1 | "$BB" grep -cF '"total":2')"
++ck "check.stale.exit"     "1"    "$("$BB" check --file ok.tbl --format json --after nosuch >/dev/null 2>&1; echo $?)"
++ck "check.stale.code"     "1"    "$("$BB" check --file ok.tbl --format json --after nosuch | "$BB" grep -cF 'STALE_INPUT')"
++ck "check.text.trunc"     "1"    "$("$BB" check --file ok.tbl --max-output-bytes 60 | "$BB" grep -c 'truncated=true next=--after c1')"
++ck "check.ceil"           "1"    "$(BUSYBOX_MAX_OUTPUT_BYTES=250 "$BB" check --file ok.tbl --format json | "$BB" grep -cF '"budget":{"bytes":250,"source":"env"}')"
++
++mkdir -p sdir
++printf 'a\nb\nb\nb\nc\n' > sdir/f1.txt
++printf 'b\nz\n' > sdir/f2.txt
++ck "search.cursor.json"      "1"    "$("$BB" search --max-bytes 120 --format json b sdir | "$BB" grep -cF '"next":{"path":"sdir/f1.txt","line":2}')"
++ck "search.resume.skips"     "0"    "$("$BB" search --format json --after sdir/f1.txt:2 b sdir | "$BB" grep -cF '"line":2,')"
++ck "search.resume.next"      "1"    "$("$BB" search --format json --after sdir/f1.txt:2 b sdir | "$BB" grep -cF '"line":3,')"
++ck "search.resume.f2"        "1"    "$("$BB" search --format json --after sdir/f1.txt:2 b sdir | "$BB" grep -cF '"path":"sdir/f2.txt","line":1')"
++ck "search.stale.exit"       "1"    "$("$BB" search --format json --after sdir/nope.txt:1 b sdir >/dev/null 2>&1; echo $?)"
++ck "search.stale.code"       "1"    "$("$BB" search --format json --after sdir/nope.txt:1 b sdir | "$BB" grep -cF 'STALE_INPUT')"
++ck "search.text.notice"      "1"    "$("$BB" search --max-bytes 60 b sdir 2>/dev/null | "$BB" grep -c 'next=--after sdir/f1.txt:2')"
++ck "tools.search.cursor"     "1"    "$("$BB" --caps --tools | "$BB" grep -c '"name":"search".*"next":"after_path"')"
++
+ echo
+ echo "==== agent-ops: $pass passed, $fail failed, $skips skipped ===="
+ [ "$fail" -eq 0 ]

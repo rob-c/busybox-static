@@ -1372,7 +1372,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/util-linux.md`](../../reference/families/util-linux.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/util-linux.md`](../../reference/families/util-linux.md).
 
 ## `mkdosfs`
 
@@ -2051,7 +2051,7 @@ Shared components: only `libbb.h`. Platform conditionals: `_WIN32` (1).
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/gotchas/four-ways-a-coverage-measurement-silently-reports-nothing.md`](../../gotchas/four-ways-a-coverage-measurement-silently-reports-nothing.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/util-linux.md`](../../reference/families/util-linux.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/busybox-bd-and-prek-cover-a-subset-of-the-standalone-tools.md`](../../architecture/busybox-bd-and-prek-cover-a-subset-of-the-standalone-tools.md), [`docs/architecture/prek-golang-envs-and-bd-git-sync-complete-the-family.md`](../../architecture/prek-golang-envs-and-bd-git-sync-complete-the-family.md), [`docs/architecture/prek-try-repo-runs-hooks-completing-the-command-set.md`](../../architecture/prek-try-repo-runs-hooks-completing-the-command-set.md), [`docs/decisions/hook-language-family-complete-rust-docker-tryrepo-dolt-refused.md`](../../decisions/hook-language-family-complete-rust-docker-tryrepo-dolt-refused.md), [`docs/gotchas/four-ways-a-coverage-measurement-silently-reports-nothing.md`](../../gotchas/four-ways-a-coverage-measurement-silently-reports-nothing.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md).
 
 ## `scriptreplay`
 
@@ -2492,7 +2492,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/util-linux.md`](../../reference/families/util-linux.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/util-linux.md`](../../reference/families/util-linux.md).
 
 ## `wall`
 
@@ -2530,7 +2530,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 | config | `XXD` |
 | install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
 | fork patches | `0028-xxd-uppercase-seek-outfile.patch`, `0138-four-platform-test-parity.patch` |
-| tests | `tests/cov-applet-sweep.sh`, `tests/cov-archival-coreutils.sh`, `tests/cov-gap-fill.sh` |
+| tests | `tests/bt.sh`, `tests/cov-applet-sweep.sh`, `tests/cov-archival-coreutils.sh`, `tests/cov-gap-fill.sh` |
 | in this build | yes |
 
 **What it does.** Hex dump FILE (or stdin)

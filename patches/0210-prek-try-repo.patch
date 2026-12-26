@@ -1,0 +1,219 @@
+prek try-repo: run a hook repository without installing it
+
+The last refused command is implemented, and it runs the hooks rather than
+listing them:
+
+    $ prek try-repo ./hookrepo
+    try-repo: using local path ./hookrepo
+    no-todo                  system           sh -c 'grep -n TODO "$@" && exit 1 || exit 0' --
+    bad.md:1:x TODO here
+    no-todo                  FAILED   2 file(s), exit 1
+    shellcheck-lite          system           bash -n
+    try-repo: 2 hook(s) in the manifest, 1 failed, 0 ran        exit 1
+
+  * a local path is used in place; anything else is `git clone --depth 1` with
+    git from an absolute system directory (no bare names).
+  * `.pre-commit-hooks.yaml` is re-indented into a synthesised config, so the
+    existing repos/hooks parser reads it - no second YAML dialect.
+  * selected hooks (or all) are resolved like `run` does, with the manifest's
+    entry/language/files, and the exit status is 1 if any hook fails.
+  * refusals stay refusals: a hook whose language this build cannot host is
+    reported REFUSED, not skipped.
+
+Same bug shape as exec/util appeared again: try-repo was dispatched after the
+generic option pass, so its positional arguments were rejected as "unexpected".
+It is now in the early-dispatch group with exec and util.
+
+Caps: try-repo moved from refused to supported; rust, docker and network
+autoupdate are the only refusals left.
+
+tests/syntax.sh: 114 -> 120 checks (local hook repo, failing and passing hooks,
+the summary line).  tests/prek-bd.sh stays 48.
+diff --git a/src/miscutils/prek.c b/src/miscutils/prek.c
+--- a/src/miscutils/prek.c
++++ b/src/miscutils/prek.c
+@@ -1590,11 +1590,11 @@
+ 			"\"install\",\"uninstall\",\"hook-impl\",\"run\",\"list\",\"--all-files\",\"--files\",\"--dry-run\","
+ 			"\"files\",\"exclude\",\"args\",\"pass_filenames\",\"stages\",\"validate-config\",\"validate-manifest\","
+ 			"\"busybox-syntax\",\"init\",\"prepare-hooks\",\"self\",\"update\","
+-			"\"exec\",\"util\",\"util env\",\"util list\","
++			"\"exec\",\"util\",\"util env\",\"util list\",\"try-repo\","
+ 			"\"--check-syntax\",\"sample-config\",\"clean\",\"gc\",\"cache\","
+ 			"\"language:python\",\"language:node\",\"language:lua\"],"
+ 			"\"refused\":[\"language:rust\",\"language:docker\","
+-			"\"try-repo\",\"autoupdate-with-network\"],"
++			"\"autoupdate-with-network\"],"
+ 			"\"no_isolation\":[\"language:python\",\"language:node\",\"language:lua\"],"
+ 			"\"no_dependency_mechanism\":[\"language:lua\"],"
+ 			"\"regex\":\"PCRE2/POSIX ERE\","
+@@ -1807,7 +1807,131 @@
+ 			if (!ok)
+ 				printf("  %-24s needs an environment this build cannot create\n",
+ 						g_hooks[i].id);
++		}
++		return 0;
++	}
++	if (strcmp(cmd, "try-repo") == 0) {
++		const char *src = argv[0];
++		char tmpdir[] = "/tmp/.prektryXXXXXX";
++		char *git = NULL;
++		char work[PATH_MAX];
++		char manifest[PATH_MAX];
++		char cfgpath[PATH_MAX];
++		FILE *mf, *cf;
++		char line[1024];
++		int nsel = 0, i;
++
++		if (!src)
++			bb_show_usage();
++		if (!mkdtemp(tmpdir))
++			bb_error_msg_and_die("mkdtemp: %s", strerror(errno));
++		snprintf(work, sizeof(work), "%s/repo", tmpdir);
++		if (strchr(src, '/') && access(src, R_OK) == 0 && strstr(src, "://") == NULL) {
++			/* a local checkout: run the hooks where they are */
++			safe_strncpy(work, src, sizeof(work));
++			printf("try-repo: using local path %s\n", work);
++		} else {
++			static const char *const gitdirs[] = {
++				"/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin", NULL
++			};
++			char *a[8];
++
++			git = bb_syntax_find_prog(gitdirs, "git");
++			if (!git)
++				bb_error_msg_and_die("try-repo needs git in a system directory for %s", src);
++			a[0] = git;
++			a[1] = (char *)"clone";
++			a[2] = (char *)"--depth";
++			a[3] = (char *)"1";
++			a[4] = (char *)"--quiet";
++			a[5] = (char *)src;
++			a[6] = work;
++			a[7] = NULL;
++			{
++				char why[200] = "";
++				pid_t pid = fork();
++				int st = 0;
++
++				if (pid == 0) {
++					execv(git, a);
++					_exit(127);
++				}
++				waitpid(pid, &st, 0);
++				if (!(WIFEXITED(st) && WEXITSTATUS(st) == 0))
++					bb_error_msg_and_die("git clone %s failed%s", src,
++							why[0] ? why : "");
++			}
++			printf("try-repo: cloned %s\n", src);
++		}
++		snprintf(manifest, sizeof(manifest), "%s/.pre-commit-hooks.yaml", work);
++		mf = fopen_for_read(manifest);
++		if (!mf)
++			bb_error_msg_and_die("no .pre-commit-hooks.yaml in %s", work);
++		/* synthesise a config: our parser already understands repos/hooks */
++		snprintf(cfgpath, sizeof(cfgpath), "%s/..prek-try.yaml", work);
++		cf = xfopen_for_write(cfgpath);
++		fputs("repos:\n  - repo: local\n    hooks:\n", cf);
++		while (fgets(line, sizeof(line), mf)) {
++			char *t = line;
++
++			while (*t == ' ' || *t == '-')
++				t++;
++			if (!*t || *t == '#')
++				continue;
++			fprintf(cf, "      %s%s", line[0] == '-' ? "- " : "", t);
+ 		}
++		fclose(mf);
++		fclose(cf);
++		{
++			/* load the synthesised config, then select the requested hooks */
++			char saved[PATH_MAX];
++
++			safe_strncpy(saved, PREK_CFG, sizeof(saved));
++			cfg_load(cfgpath);
++		}
++		/* select, then actually run: try-repo that only lists hooks would be a
++		 * promise, not a test */
++		{
++			unsigned k;
++			int failed = 0, ran_any = 0;
++
++			if (chdir(work) != 0)
++				bb_error_msg_and_die("chdir %s: %s", work, strerror(errno));
++			if (!g_files)
++				g_files = xmalloc(sizeof(char *) * PREK_MAX_FILES);
++			if (collect_all() < 0)
++				bb_error_msg_and_die("git required to right-size try-repo");
++			for (k = 0; k < g_nhooks; k++) {
++				unsigned j;
++				int selected = (argv[1] == NULL);
++
++				for (j = 1; argv[j] && !selected; j++)
++					if (strcmp(g_hooks[k].id, argv[j]) == 0)
++						selected = 1;
++				if (!selected)
++					continue;
++				printf("%-24s %-16s %s\n", g_hooks[k].id, g_hooks[k].language,
++						g_hooks[k].entry);
++				{
++					unsigned ran = 0;
++					int rc = run_hook(&g_hooks[k], "pre-commit", 0, &ran);
++
++					ran_any += (int)ran;
++					if (rc == 1 || rc == 2)
++						failed++;
++				}
++			}
++			printf("try-repo: %u hook(s) in the manifest, %d failed, %d ran\n",
++					g_nhooks, failed, ran_any);
++			if (chdir("/") != 0)
++				(void)0;
++			if (git)
++				free(git);
++			return failed ? 1 : 0;
++		}
++		printf("try-repo: nothing selected in %s\n", manifest);
++		if (git)
++			free(git);
+ 		return 0;
+ 	}
+ 	/* one pass: an option that takes values consumes them, so `--files b.py`
+diff --git a/tests/syntax.sh b/tests/syntax.sh
+--- a/tests/syntax.sh
++++ b/tests/syntax.sh
+@@ -209,6 +209,35 @@
+ fi
+ cd ..
+ 
++sec "prek try-repo: a local hook repository, no network"
++mkdir -p tryrepo/hooks && cd tryrepo/hooks
++git init -q . && git config user.email t@example.com && git config user.name t
++cat > .pre-commit-hooks.yaml <<'EOF'
++- id: no-todo
++  name: no todo
++  entry: sh -c 'grep -n TODO "$@" >/dev/null && exit 1 || exit 0' --
++  language: system
++  files: \.md$
++- id: shell-syntax
++  entry: bash -n
++  language: system
++  files: \.sh$
++EOF
++git add -A && git commit -qm init
++printf 'clean\n' > ok.md
++printf 'x TODO\n' > bad.md
++printf 'echo hi\n' > s.sh
++git add -A 2>/dev/null
++cd ..
++out="$("$BB" prek try-repo ./hooks)"; rc=$?
++ck "try-repo runs the manifest's hooks" yes "$(has "$out" 'no-todo')"
++ck "and a failing hook fails the run"   1 "$rc"
++ck "a hook with matching files runs"    yes "$(has "$out" 'FAILED')"
++ck "the .sh hook runs on its own file" yes "$(has "$out" 'shell-syntax')"
++ck "and passes on valid shell"        yes "$(has "$out" 'PASSED')"
++ck "the summary counts what ran"         yes "$(has "$out" 'hook(s) in the manifest')"
++cd ..
++
+ sec "prek: exec runs inside the hook's environment; util reports it"
+ mkdir ex && cd ex
+ git init -q . && git config user.email t@example.com && git config user.name t

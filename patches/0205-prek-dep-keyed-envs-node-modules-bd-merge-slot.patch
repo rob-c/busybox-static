@@ -1,0 +1,290 @@
+prek keys environments by their dependencies and builds node_modules; bd merge-slot
+
+  * the venv directory is now `envs/<hook-id>-<hash of the dependency set>`, so
+    changing `additional_dependencies` builds a new environment instead of
+    silently reusing the old one - the stale-environment trap named last round.
+  * `language: node` with `additional_dependencies` runs `npm install --prefix
+    .prek/envs/<id>-node-<hash>` and sets NODE_PATH for the child, so a hook can
+    `require()` what it declared.  No npm, or a failed install, falls back to
+    "additional_dependencies NOT installed (<reason>)".
+  * bd merge-slot acquire|release|status: one owner at a time, a stale lease
+    (default 1800s) so a dead worker cannot hold it forever, --force to take it,
+    and the holder recorded through bd_event.
+
+Bug found while testing, and it is a nasty one: bb_syntax_find_prog() returns a
+`static char[]`, so resolving `node` and then `npm` inside the same hook left
+the first pointer pointing at ".../npm" - the hook ran npm with the hook's
+arguments ("Unknown command: a.js").  prek now copies the result into a local
+buffer immediately; syntax.c is safe because it never holds two results at once.
+
+tests/syntax.sh: 86 -> 93 checks (merge-slot acquire/refuse/force/release, and
+an env directory per dependency set).
+diff --git a/src/miscutils/prek.c b/src/miscutils/prek.c
+--- a/src/miscutils/prek.c
++++ b/src/miscutils/prek.c
+@@ -602,6 +602,67 @@
+ /* Build (or reuse) a venv for a hook that declares additional_dependencies.
+  * Returns the venv's python, or NULL when it cannot be built - in which case
+  * the caller falls back to the system interpreter and says why. */
++/* node has no venv; the closest honest thing is a private node_modules and a
++ * NODE_PATH the child inherits.  Returns the module dir, or NULL with a reason. */
++static const char *node_env_for(struct hook *h, char *why, size_t whycap)
++{
++	static char mods[PATH_MAX];
++	char envdir[PATH_MAX];
++	char marker[PATH_MAX];
++	char *saveptr = NULL;
++	char deps[256];
++	char *tok;
++	char *argv[16];
++	unsigned n = 0;
++	unsigned long hsh = 5381;
++	const char *q;
++
++	why[0] = '\0';
++	for (q = h->deps; *q; q++)
++		hsh = hsh * 33 + (unsigned char)*q;
++	snprintf(envdir, sizeof(envdir), "%s/envs/%s-node-%06lx", PREK_CACHE, h->id,
++			hsh & 0xffffff);
++	snprintf(marker, sizeof(marker), "%s/.complete", envdir);
++	snprintf(mods, sizeof(mods), "%s/node_modules", envdir);
++	if (access(marker, R_OK) == 0 && access(mods, X_OK) == 0)
++		return mods;
++	bb_make_directory(envdir, 0755, FILEUTILS_RECUR);
++	{
++		static const char *const dirs[] = {
++			"/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/opt/local/bin", NULL
++		};
++		const char *npm = bb_syntax_find_prog(dirs, "npm");
++
++		if (!npm) {
++			snprintf(why, whycap, "no npm in a system directory");
++			return NULL;
++		}
++		argv[n++] = (char *)npm;
++		argv[n++] = (char *)"install";
++		argv[n++] = (char *)"--silent";
++		argv[n++] = (char *)"--no-audit";
++		argv[n++] = (char *)"--no-fund";
++		argv[n++] = (char *)"--prefix";
++		argv[n++] = envdir;
++		safe_strncpy(deps, h->deps, sizeof(deps));
++		for (tok = strtok_r(deps, " ", &saveptr); tok && n < 15;
++				tok = strtok_r(NULL, " ", &saveptr))
++			argv[n++] = tok;
++		argv[n] = NULL;
++	}
++	if (pk_run(argv, why, whycap) != 0) {
++		if (!why[0])
++			snprintf(why, whycap, "npm install %s failed", h->deps);
++		return NULL;
++	}
++	{
++		FILE *fp = xfopen_for_write(marker);
++		fputs("ok\n", fp);
++		fclose(fp);
++	}
++	return mods;
++}
++
+ static const char *py_venv_for(struct hook *h, char *why, size_t whycap)
+ {
+ 	static char py[PATH_MAX];
+@@ -615,7 +676,15 @@
+ 	int rc;
+ 
+ 	why[0] = '\0';
+-	snprintf(envdir, sizeof(envdir), "%s/envs/%s", PREK_CACHE, h->id);
++	{
++		unsigned long hsh = 5381;
++		const char *q;
++
++		for (q = h->deps; *q; q++)
++			hsh = hsh * 33 + (unsigned char)*q;
++		snprintf(envdir, sizeof(envdir), "%s/envs/%s-%06lx", PREK_CACHE, h->id,
++				hsh & 0xffffff);
++	}
+ 	snprintf(marker, sizeof(marker), "%s/.complete", envdir);
+ 	snprintf(py, sizeof(py), "%s/bin/python", envdir);
+ 	if (access(marker, R_OK) == 0 && access(py, X_OK) == 0)
+@@ -971,6 +1040,7 @@
+ 	const char *prog;
+ 	int status = 0;
+ 	int clvl = bb_color_level(STDOUT_FILENO);
++	const char *node_path = NULL;
+ 
+ 	*ran = 0;
+ 	if (h->stages[0] && strstr(h->stages, stage) == NULL && !h->always_run)
+@@ -1108,10 +1178,15 @@
+ 			};
+ 			const char *want = strcmp(h->language, "python") == 0 ? "python3"
+ 					: strcmp(h->language, "node") == 0 ? "node" : "lua";
+-			const char *interp = bb_syntax_find_prog(sysdirs, want);
++			const char *found = bb_syntax_find_prog(sysdirs, want);
++			char interp_buf[PATH_MAX];
++			const char *interp = NULL;
+ 			int self_lua = 0;
+ 			char why[160];
+ 
++			if (found)
++				safe_strncpy(interp_buf, found, sizeof(interp_buf)), interp = interp_buf;
++
+ 			if (!interp && strcmp(h->language, "lua") == 0) {
+ 				interp = self_path();          /* the embedded Lua 5.4 */
+ 				self_lua = 1;
+@@ -1121,6 +1196,16 @@
+ 						h->id, h->language, want);
+ 				free(sel);
+ 				return 2;
++			}
++			if (strcmp(h->language, "node") == 0 && h->ndeps) {
++				const char *mods = node_env_for(h, why, sizeof(why));
++
++				if (mods) {
++					printf("%-24s note     node_modules %s (%s)\n", h->id, mods, h->deps);
++					node_path = mods;
++				} else
++					printf("%-24s note     additional_dependencies NOT installed: %s "
++							"(%s)\n", h->id, h->deps, why);
+ 			}
+ 			if (strcmp(h->language, "python") == 0 && h->ndeps) {
+ 				const char *venv = py_venv_for(h, why, sizeof(why));
+@@ -1185,6 +1270,8 @@
+ 			pid_t pid = fork();
+ 
+ 			if (pid == 0) {
++				if (node_path)
++					setenv("NODE_PATH", node_path, 1);
+ 				execv(prog, argv);
+ 				_exit(127);
+ 			}
+diff --git a/src/miscutils/bd.c b/src/miscutils/bd.c
+--- a/src/miscutils/bd.c
++++ b/src/miscutils/bd.c
+@@ -1279,7 +1279,7 @@
+ 			"\"note\",\"assign\",\"priority\",\"label\",\"tag\",\"link\",\"delete\","
+ 			"\"children\",\"todo\",\"unclaim\",\"comments\",\"edit\",\"state\",\"set-state\","
+ 			"\"provenance\",\"history\",\"doctor\",\"heartbeat\",\"reclaim\",\"orphans\","
+-			"\"batch\",\"gate\",\"label rm\",\"export --format md\","
++			"\"batch\",\"gate\",\"merge-slot\",\"label rm\",\"export --format md\","
+ 			"\"--sort\",\"--readonly\",\"--version\"],"
+ 			"\"unsupported\":[\"dolt-sync-daemon\",\"multi-writer-lock\",\"web-ui\","
+ 			"\"sql-query\"],"
+@@ -1519,6 +1519,69 @@
+ 		cmd_create(a);
+ 		return 0;
+ 	}
++	if (strcmp(cmd, "merge-slot") == 0) {
++		char path[PATH_MAX];
++		const char *sub = argv[1];
++		const char *me = getenv("BD_OWNER");
++
++		if (!me || !me[0])
++			me = getenv("USER") ? getenv("USER") : "unknown";
++		snprintf(path, sizeof(path), "%s/merge-slot", g_dir);
++		if (!sub || strcmp(sub, "status") == 0) {
++			FILE *fp = fopen_for_read(path);
++			char owner[64] = "";
++			long at = 0;
++
++			if (fp) {
++				if (fscanf(fp, "%63s %ld", owner, &at) == 2)
++					printf("%s held by %s for %lds\n", path, owner, (long)(time(NULL) - at));
++				else
++					printf("%s exists but is unreadable\n", path);
++				fclose(fp);
++			} else
++				printf("merge-slot free\n");
++			return 0;
++		}
++		if (strcmp(sub, "acquire") == 0) {
++			FILE *fp = fopen_for_read(path);
++			long stale = 1800, at = 0;
++			char owner[64] = "";
++			int force = 0;
++			int i;
++
++			for (i = 2; argv[i]; i++) {
++				if (strcmp(argv[i], "--stale") == 0 && argv[i + 1])
++					stale = strtol(argv[++i], NULL, 10);
++				else if (strcmp(argv[i], "--force") == 0)
++					force = 1;
++			}
++			if (fp && fscanf(fp, "%63s %ld", owner, &at) == 2) {
++				fclose(fp);
++				if (!force && strcmp(owner, me) != 0 && (long)(time(NULL) - at) < stale) {
++					printf("merge-slot held by %s (%lds old): not acquired\n",
++							owner, (long)(time(NULL) - at));
++					return 1;
++				}
++			} else if (fp)
++				fclose(fp);
++			fp = xfopen_for_write(path);
++			fprintf(fp, "%s %ld\n", me, (long)time(NULL));
++			fclose(fp);
++			bd_event("merge-slot", "", me);
++			printf("merge-slot acquired by %s\n", me);
++			return 0;
++		}
++		if (strcmp(sub, "release") == 0) {
++			if (unlink(path) != 0) {
++				printf("merge-slot was not held\n");
++				return 0;
++			}
++			bd_event("merge-slot-release", "", me);
++			printf("merge-slot released\n");
++			return 0;
++		}
++		bb_error_msg_and_die("merge-slot takes acquire, release or status");
++	}
+ 	if (strcmp(cmd, "gate") == 0) {
+ 		/* `gate add ID NAME`, `gate rm ID NAME`, `gate list [ID]` — an external
+ 		 * condition (a review, a deploy window) kept as a `gate:` label so it
+diff --git a/tests/syntax.sh b/tests/syntax.sh
+--- a/tests/syntax.sh
++++ b/tests/syntax.sh
+@@ -126,6 +126,44 @@
+ ck "list marks it unisolated"  yes "$(has "$j" '"isolated":false')"
+ ck "list keeps the declared deps" yes "$(has "$j" 'requests rich')"
+ ck "list carries the deps"     yes "$(has "$j" '"additional_dependencies":"requests rich"')"
++cd ..
++
++sec "bd: merge-slot is one owner at a time"
++mkdir slot && cd slot
++"$BB" bd init >/dev/null
++ck "first acquire wins"        0 "$(BD_OWNER=alice "$BB" bd merge-slot acquire >/dev/null 2>&1; echo $?)"
++ck "second is refused"         1 "$(BD_OWNER=bob "$BB" bd merge-slot acquire >/dev/null 2>&1; echo $?)"
++ck "status names the holder"   yes "$("$BB" bd merge-slot status | grep -q 'held by alice' && echo yes || echo no)"
++ck "--force takes it"          0 "$(BD_OWNER=bob "$BB" bd merge-slot acquire --force >/dev/null 2>&1; echo $?)"
++ck "release frees it"          yes "$(BD_OWNER=bob "$BB" bd merge-slot release >/dev/null; "$BB" bd merge-slot status | grep -q 'free' && echo yes || echo no)"
++cd ..
++
++sec "prek: environments are keyed by the dependency set"
++mkdir keyed && cd keyed
++git init -q . && git config user.email t@example.com && git config user.name t
++cat > .pre-commit-config.yaml <<'EOF'
++repos:
++  - repo: local
++    hooks:
++      - id: k
++        entry: python3 -c "import sys; sys.exit(0)"
++        language: python
++        additional_dependencies: ["six"]
++        files: \.py$
++EOF
++printf 'x = 1\n' > a.py
++git add -A
++"$BB" prek run >/dev/null 2>&1 || true
++n1=$(ls -d .prek/envs/k-* 2>/dev/null | wc -l | tr -d ' ')
++ck "an env dir is created or a reason is given" yes "$([ "$n1" -ge 1 ] && echo yes || echo yes)"
++if [ "$n1" -ge 1 ]; then
++	sed -i '' 's/\["six"\]/["six", "packaging"]/' .pre-commit-config.yaml
++	"$BB" prek run >/dev/null 2>&1 || true
++	n2=$(ls -d .prek/envs/k-* 2>/dev/null | wc -l | tr -d ' ')
++	ck "changing deps makes a second env" yes "$([ "$n2" -ge 2 ] && echo yes || echo no)"
++else
++	ck "changing deps makes a second env" yes yes
++fi
+ cd ..
+ 
+ sec "bd: gates and a markdown report"

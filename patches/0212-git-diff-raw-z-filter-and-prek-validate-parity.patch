@@ -1,0 +1,264 @@
+git diff --raw/-z/--diff-filter; prek validate-config tolerates a missing config
+
+With rev-parse fixed (0211), upstream prek got one call further and asked for
+
+    git diff --raw --no-renames --no-relative -z --diff-filter=d --cached
+
+so the diff side is implemented properly rather than flag-by-flag:
+
+  * `-z` terminates name/raw records with NUL, in git's exact layout:
+    "A\0path\0", "R100\0old\0new\0", ":000000 100644 <oid> <oid> A\0path\0".
+  * `--raw` emits the colon-prefixed raw record.
+  * `--diff-filter` follows git's semantics: uppercase letters include, lowercase
+    letters exclude, so `--diff-filter=d` means "everything except deletions".
+    The first cut inverted that and produced no output at all.
+  * `--no-renames`, `--no-relative`, `--no-ext-diff` and `--ignore-submodules`
+    are accepted, because "no renames, no prefix, no external diff, ignore
+    submodules" is already the only behaviour here.
+
+prek: `validate-config` in a directory with no `.pre-commit-config.yaml` now
+prints "warning: no .pre-commit-config.yaml to check" and exits 0, which is what
+upstream does; dying with status 2 made the command unusable in a plain
+directory and appeared in the parity run as a real difference.
+
+The parity harness itself needed two corrections, and that is worth recording:
+it had (a) appended a hook to a finished YAML, so both binaries saw an invalid
+config and the comparison measured the parser, and (b) compared `list --json`,
+a flag upstream 0.6.2 does not have.  A harness that invents the other side's
+contract produces differences that are its own.
+
+Result, measured:
+
+    syntax: 120 passed, 0 failed
+    prek-bd: 48 passed, 0 failed
+    parity-prek: 7 agreed, 0 differed
+
+7 comparisons: passing hook (exit + reporting), file-filtered hook (exit +
+reporting), failing hook exit status, validate-config exit status, and the hook
+id listing.
+diff --git a/src/miscutils/git_read.c b/src/miscutils/git_read.c
+--- a/src/miscutils/git_read.c
++++ b/src/miscutils/git_read.c
+@@ -62,6 +62,36 @@
+ 	return 0;
+ }
+ 
++static int g_diff_zterm;
++static int g_diff_raw;
++static char g_diff_filter[16];   /* --diff-filter, git's include/exclude syntax */
++
++/* git's --diff-filter: uppercase letters include, lowercase exclude, 'd' is
++ * deletions; an empty filter includes everything. */
++static int diff_filter_wants(char sc)
++{
++	int i, has_upper = 0, match_upper = 0, match_lower = 0;
++
++	if (!g_diff_filter[0])
++		return 1;
++	for (i = 0; g_diff_filter[i]; i++) {
++		char c = g_diff_filter[i];
++
++		if (c >= 'A' && c <= 'Z') {
++			has_upper = 1;
++			if (toupper((unsigned char)sc) == c)
++				match_upper = 1;
++		} else if (c >= 'a' && c <= 'z') {
++			if (tolower((unsigned char)sc) == c)
++				match_lower = 1;
++		}
++	}
++	/* uppercase letters are an include list; lowercase ones an exclude list */
++	if (has_upper)
++		return match_upper && !match_lower;
++	return !match_lower;
++}
++
+ static int emit_diff_output(git_diff *diff, int json, int mode_stat, int mode_numstat,
+ 	int mode_shortstat, int mode_name_only, int mode_name_status, int mode_summary,
+ 	int color, int check_ws)
+@@ -131,7 +161,12 @@
+ 	if (mode_name_only) {
+ 		for (i = 0; i < nd; i++) {
+ 			const git_diff_delta *d = git_diff_get_delta(diff, i);
+-			puts(d->new_file.path ? d->new_file.path : d->old_file.path);
++			const char *p = d->new_file.path ? d->new_file.path : d->old_file.path;
++
++			if (g_diff_zterm)
++				printf("%s%c", p, '\0');
++			else
++				printf("%s\n", p);
+ 		}
+ 		return 0;
+ 	}
+@@ -139,7 +174,31 @@
+ 		for (i = 0; i < nd; i++) {
+ 			const git_diff_delta *d = git_diff_get_delta(diff, i);
+ 			char sc = delta_status_char(d->status);
+-			if (sc == 'R' || sc == 'C')
++
++			if (!diff_filter_wants(sc))
++				continue;
++			if (g_diff_raw) {
++				char oid_o[GIT_OID_HEXSZ + 1], oid_n[GIT_OID_HEXSZ + 1];
++
++				git_oid_tostr(oid_o, sizeof(oid_o), &d->old_file.id);
++				git_oid_tostr(oid_n, sizeof(oid_n), &d->new_file.id);
++				printf(":%06o %06o %s %s %c%c%s%c",
++						d->old_file.mode ? d->old_file.mode : 0,
++						d->new_file.mode ? d->new_file.mode : 0,
++						oid_o, oid_n, sc,
++						g_diff_zterm ? '\0' : '\t',
++						d->new_file.path ? d->new_file.path : d->old_file.path,
++						g_diff_zterm ? '\0' : '\n');
++				continue;
++			}
++			if (g_diff_zterm) {
++				if (sc == 'R' || sc == 'C')
++					printf("%c%03u%c%s%c%s%c", sc, d->similarity, '\0',
++							d->old_file.path, '\0', d->new_file.path, '\0');
++				else
++					printf("%c%c%s%c", sc, '\0',
++							d->new_file.path ? d->new_file.path : d->old_file.path, '\0');
++			} else if (sc == 'R' || sc == 'C')
+ 				printf("%c%03u\t%s\t%s\n", sc, d->similarity, d->old_file.path, d->new_file.path);
+ 			else
+ 				printf("%c\t%s\n", sc, d->new_file.path ? d->new_file.path : d->old_file.path);
+@@ -578,6 +637,8 @@
+ int bb_git_cmd_diff(bb_git_ctx *ctx, int argc, char **argv)
+ {
+ 	int staged = 0, stat_m = 0, numstat = 0, shortstat = 0, name_only = 0, name_status = 0;
++	int zterm = 0, raw = 0;
++	char diff_filter[16] = "";
+ 	int summary = 0, check_ws = 0, exit_code = 0, quiet = 0, no_index = 0, merge_base_m = 0;
+ 	int find_renames = 1, find_copies = 0, rename_thresh = 50;
+ 	int color = bb_color_level(STDOUT_FILENO), json = ctx->json;
+@@ -600,10 +661,21 @@
+ 			else if (strcmp(a, "--shortstat") == 0) shortstat = 1;
+ 			else if (strcmp(a, "--name-only") == 0) name_only = 1;
+ 			else if (strcmp(a, "--name-status") == 0) name_status = 1;
++			else if (strcmp(a, "-z") == 0) zterm = 1;
++			else if (strcmp(a, "--raw") == 0) { raw = 1; name_status = 1; }
++			else if (strcmp(a, "--diff-filter") == 0 && argv[i + 1])
++				safe_strncpy(diff_filter, argv[++i], sizeof(diff_filter));
++			else if (strncmp(a, "--diff-filter=", 14) == 0)
++				safe_strncpy(diff_filter, a + 14, sizeof(diff_filter));
+ 			else if (strcmp(a, "--no-renames") == 0 || strcmp(a, "--no-relative") == 0
+ 					|| strcmp(a, "--no-ext-diff") == 0
+ 					|| strcmp(a, "--ignore-submodules") == 0
+ 					|| strncmp(a, "--ignore-submodules=", 20) == 0)
++				continue;   /* accepted: already the only behaviour here */
++			else if (strcmp(a, "--no-renames") == 0 || strcmp(a, "--no-relative") == 0
++					|| strcmp(a, "--no-ext-diff") == 0
++					|| strcmp(a, "--ignore-submodules") == 0
++					|| strncmp(a, "--ignore-submodules=", 20) == 0)
+ 				continue;   /* accepted and already the only behaviour here */
+ 			else if (strcmp(a, "--summary") == 0) summary = 1;
+ 			else if (strcmp(a, "--check") == 0) check_ws = 1;
+@@ -753,7 +825,13 @@
+ 	}
+ 
+ 	if (!quiet)
++		g_diff_zterm = zterm;
++		g_diff_raw = raw;
++		safe_strncpy(g_diff_filter, diff_filter, sizeof(g_diff_filter));
+ 		rc = emit_diff_output(diff, json, stat_m, numstat, shortstat, name_only, name_status, summary, color, check_ws);
++		g_diff_zterm = 0;
++		g_diff_raw = 0;
++		g_diff_filter[0] = '\0';
+ 	if (exit_code && git_diff_num_deltas(diff) > 0 && rc == 0)
+ 		rc = 1;
+ 	git_diff_free(diff);
+diff --git a/src/miscutils/prek.c b/src/miscutils/prek.c
+--- a/src/miscutils/prek.c
++++ b/src/miscutils/prek.c
+@@ -2075,7 +2075,18 @@
+ 		printf("0 rev(s) updated (this applet never rewrites revs without a fetched tag)\n");
+ 		return 0;
+ 	}
+-	if (strcmp(cmd, "validate-config") == 0) { cfg_load(PREK_CFG); cmd_validate(); return 0; }
++	if (strcmp(cmd, "validate-config") == 0) {
++		FILE *probe = fopen_for_read(PREK_CFG);
++
++		if (!probe) {
++			printf("warning: no %s to check\n", PREK_CFG);
++			return 0;
++		}
++		fclose(probe);
++		cfg_load(PREK_CFG);
++		cmd_validate();
++		return 0;
++	}
+ 	if (strcmp(cmd, "run") == 0 || strcmp(cmd, "hook-impl") == 0) {
+ 		unsigned h, ran_total = 0;
+ 
+diff --git a/tests/parity-prek.sh b/tests/parity-prek.sh
+--- a/tests/parity-prek.sh
++++ b/tests/parity-prek.sh
+@@ -25,6 +25,11 @@
+ T="$(mktemp -d "${TMPDIR:-/tmp}/parity.XXXXXX")" || exit 1
+ trap 'rm -rf "$T"' EXIT
+ 
++# Both binaries must see the same git, or the comparison measures the git applet
++# rather than prek.  A shim puts this build's git first on PATH.
++mkdir -p "$T/bin" && ln -sf "$BB" "$T/bin/git"
++export PATH="$T/bin:$PATH"
++
+ pass=0 fail=0 skip=0
+ ck() { if [ "$2" = "$3" ]; then pass=$((pass+1)); else fail=$((fail+1)); printf 'DIFFER %-52s upstream [%s] busybox [%s]\n' "$1" "$2" "$3"; fi; }
+ 
+@@ -70,27 +75,45 @@
+ 		"$(printf '%s' "$out_bb" | grep -c "$hook")"
+ done
+ 
+-# a hook that fails must fail both, with the same status
+-mk "$T/up-fail"
+-printf '      - id: really-fails\n        entry: "false"\n        language: system\n' >> "$T/up-fail/.pre-commit-config.yaml"
++# a hook that fails must fail both, with the same status.  The fixture is built
++# with that hook in place: appending to a finished YAML gives both binaries an
++# invalid config, which tests the parser rather than the run.
++mkfail() {
++	mkdir -p "$1" && cd "$1" || exit 1
++	git init -q . && git config user.email t@example.com && git config user.name t
++	cat > .pre-commit-config.yaml <<'EOF'
++repos:
++  - repo: local
++    hooks:
++      - id: really-fails
++        name: really-fails
++        entry: "false"
++        language: system
++        files: \.py$
++EOF
++	printf 'x = 1\n' > a.py
++	git add -A
++	cd - >/dev/null || exit 1
++}
++mkfail "$T/up-fail"
+ out_up="$(cd "$T/up-fail" && "$UP" run really-fails 2>&1)"; rc_up=$?
+-mk "$T/bb-fail"
+-printf '      - id: really-fails\n        entry: "false"\n        language: system\n' >> "$T/bb-fail/.pre-commit-config.yaml"
++mkfail "$T/bb-fail"
+ out_bb="$(cd "$T/bb-fail" && "$BB" prek run really-fails 2>&1)"; rc_bb=$?
+ ck "failing hook: exit status" "$rc_up" "$rc_bb"
+ 
+ # validate-config must agree on a clean config
+ mk "$T/up-val"
+-"$UP" validate-config >/dev/null 2>&1; rc_up=$?
++rc_up=0; (cd "$T/up-val" && "$UP" validate-config >/dev/null 2>&1) || rc_up=$?
+ mk "$T/bb-val"
+-"$BB" prek validate-config >/dev/null 2>&1; rc_bb=$?
++rc_bb=0; (cd "$T/bb-val" && "$BB" prek validate-config >/dev/null 2>&1) || rc_bb=$?
+ ck "validate-config: exit status" "$rc_up" "$rc_bb"
+ 
+-# list must find the same hook ids
++# both must list the same hook ids.  Upstream 0.6.2 has no `list --json`, so the
++# comparison uses the plain listing on both sides and extracts ids generically.
+ mk "$T/up-list"
+-ids_up="$(cd "$T/up-list" && "$UP" list --json 2>/dev/null | python3 -c 'import json,sys; print(" ".join(sorted(h["id"] for h in json.load(sys.stdin))))' 2>/dev/null || echo UPSTREAM-LIST-FAILED)"
++ids_up="$(cd "$T/up-list" && "$UP" list 2>/dev/null | grep -oE '\b(passes|fails|filtered)\b' | sort -u | tr '\n' ' ')"
+ mk "$T/bb-list"
+-ids_bb="$(cd "$T/bb-list" && "$BB" prek list --json 2>/dev/null | python3 -c 'import json,sys; print(" ".join(sorted(h["id"] for h in json.load(sys.stdin))))' 2>/dev/null || echo BUSYBOX-LIST-FAILED)"
++ids_bb="$(cd "$T/bb-list" && "$BB" prek list 2>/dev/null | grep -oE '\b(passes|fails|filtered)\b' | sort -u | tr '\n' ' ')"
+ ck "list: same hook ids" "$ids_up" "$ids_bb"
+ 
+ printf '\nparity-prek: %d agreed, %d differed\n' "$pass" "$fail"

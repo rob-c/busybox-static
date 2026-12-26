@@ -1,0 +1,556 @@
+wifi monitor: say whether this host can capture 802.11, and only then capture
+
+Darwin has no BSD monitor mode: no IFF_MONITOR, no media option (measured: en0
+advertises two 802.11 media entries and neither is monitor), and no /dev entry.
+Two things exist instead, and both are gated:
+
+  - a private Apple80211Set selector that puts the radio into monitor mode,
+    requiring root, and whose named helpers are GONE on macOS 27.2.1 --
+    Apple80211SetMonitorMode, Apple80211Sniff, Apple80211SetChannel and
+    Apple80211VirtualInterfaceCreate all dlsym to NULL while
+    Apple80211Open/Close/BindToInterface/Get/Set/GetPower still resolve;
+  - /dev/bpf*, which is crw------- root:wheel.
+
+So `wifi monitor` prints a five-rung ladder -- privilege, bpf, media,
+apple80211, monitor-mode -- each with a verdict and a reason, in text or JSON
+schema 2. When a rung is missing it captures nothing, prints what still works
+(`wifi ap -r CAP`, `wifi survey -r CAP` on a capture made elsewhere), and exits
+0 having told the truth. When every rung is present it captures through BPF into
+a pcap with the DLT the interface actually reports, and warns with MONITOR-DLT
+if that DLT is not 127, because a non-monitor interface yields Ethernet frames,
+not 802.11.
+
+Three bugs found while building it, all fixed:
+
+  - the refusal text emitted a literal backslash-n because the fputs/printf
+    strings arrived with doubled escapes;
+  - the bpf rung reported the last /dev/bpfN errno (ENOENT from bpf15) instead
+    of the first, hiding EACCES on bpf0;
+  - closing a bpf descriptor with fclose() instead of close() (a FILE* / int
+    mix the compiler caught).
+
+tests/wifi.sh: 115 -> 126 checks (ladder rungs named, the gone helpers listed,
+JSON parses with exactly 5 rungs and a why, no capture file when a rung is
+missing, and `monitor` without -w exits 2).
+diff --git a/src/miscutils/wifi.c b/src/miscutils/wifi.c
+--- a/src/miscutils/wifi.c
++++ b/src/miscutils/wifi.c
+@@ -46,7 +46,7 @@
+ //usage:#define wifi_trivial_usage
+ //usage:       "[-J] ap|detect -r PCAP | doctor [-i IF] | frame KIND [OPTS] |"
+ //usage:       "\nlink [-i IF] | selftest [-i IF] | watch -M SEC [-T MS] | cf |"
+-//usage:       "\nsurvey -r PCAP | diagnose [-i IF] | scan [-i IF]"
++//usage:       "\nsurvey -r PCAP | diagnose [-i IF] | scan [-i IF] | monitor -w CAP [-M SEC]"
+ //usage:#define wifi_full_usage "\n\n"
+ //usage:       "Access-point facts, link-layer detection and AP health"
+ //usage:     "\n"
+@@ -70,12 +70,16 @@
+ //usage:     "\n	diagnose	The checks in dependency order (media, association,"
+ //usage:     "\n			address, gateway, DNS, portal) and one verdict"
+ //usage:     "\n	scan		Live BSS list from Apple80211Scan, if this macOS has it"
++//usage:     "\n	monitor -w CAP	Can this host capture 802.11?  Prints the privilege/bpf/media/"
++//usage:     "\n			framework/monitor-mode ladder; with every rung present it"
++//usage:     "\n			captures to CAP for -M seconds (needs root and a monitor-mode radio)"
+ //usage:     "\n	cf		Which Darwin framework symbols this build can see"
+ //usage:     "\n"
+ //usage:     "\n	-r,--read FILE	Capture to read (pcap: DLT 105, 127 or 1)"
+ //usage:     "\n	-i,--iface IF	Interface for doctor, and for frame --inject"
+ //usage:     "\n	-J,--json	JSON (schema 1 for captures, schema 2 for link/watch)"
+-//usage:     "\n	-M,--watch SEC	Seconds to sample (watch)"
++//usage:     "\n	-M,--watch SEC	Seconds to sample (watch), or to capture (monitor)"
++//usage:     "\n	-w,--write FILE	Capture file for monitor"
+ //usage:     "\n	-T,--interval MS	Milliseconds between samples (watch)"
+ //usage:     "\n	-q,--quiet	Only the findings, no table"
+ //usage:     "\n	-g,--gateway IP	Gateway address, for ARP-change detection"
+@@ -141,6 +145,7 @@
+ #if defined(__APPLE__) || defined(__FreeBSD__)
+ # include <sys/sysctl.h>
+ # include <net/if_media.h>
++# include <net/bpf.h>
+ # if defined(__APPLE__)
+ #  include <sys/sockio.h>     /* SIOCGIFMEDIA lives here on Darwin */
+ # endif
+@@ -3020,7 +3025,294 @@
+ 						"scan, so the air was not inventoried", rc));
+ }
+ #endif /* __APPLE__ */
++
++/* ------------------------------------------------------------------ */
++/* wifi monitor: can this host capture 802.11, and capture it if so   */
++/*                                                                    */
++/* Darwin has no BSD monitor mode: no IFF_MONITOR, no media option,   */
++/* no /dev entry.  What exists is (a) the private Apple80211Set       */
++/* selector to put the radio into monitor mode, which needs root and  */
++/* whose named helpers (SetMonitorMode, Sniff, SetChannel,            */
++/* VirtualInterfaceCreate) are all ABSENT on macOS 27, and (b)        */
++/* /dev/bpf*, which is crw------- root only.  So this verb reports    */
++/* the ladder instead of pretending, and captures only when every     */
++/* rung is genuinely there.                                           */
++/* ------------------------------------------------------------------ */
++
++struct monrung {
++	const char *name;
++	int ok;            /* 1 yes, 0 no, -1 unknown */
++	char why[120];
++};
++
++static void mon_ladder(struct monrung *r, const char *iface)
++{
++	int i;
++
++	for (i = 0; i < 5; i++) {
++		r[i].ok = -1;
++		r[i].why[0] = '\0';
++	}
++	r[0].name = "privilege";
++	r[1].name = "bpf";
++	r[2].name = "media";
++	r[3].name = "apple80211";
++	r[4].name = "monitor-mode";
++
++	/* 1. root: /dev/bpf* is crw-------, and the driver refuses the
++	 *    monitor-mode user client to anyone else. */
++	if (geteuid() == 0) {
++		r[0].ok = 1;
++		snprintf(r[0].why, sizeof(r[0].why), "euid 0");
++	} else {
++		r[0].ok = 0;
++		snprintf(r[0].why, sizeof(r[0].why), "euid %u: /dev/bpf* is crw------- root:wheel",
++				(unsigned)geteuid());
++	}
++
++	/* 2. a usable bpf device */
++	{
++		char path[32];
++		unsigned k;
++		int fd = -1;
++		int err = 0;
++
++		for (k = 0; k < 16; k++) {
++			snprintf(path, sizeof(path), "/dev/bpf%u", k);
++			fd = open(path, O_RDWR);
++			if (fd >= 0) {
++				r[1].ok = 1;
++				snprintf(r[1].why, sizeof(r[1].why), "%s opened", path);
++				close(fd);
++				break;
++			}
++			if (!err)
++				err = errno;
++		}
++		if (fd < 0) {
++			r[1].ok = 0;
++			snprintf(r[1].why, sizeof(r[1].why), "no /dev/bpfN openable: %s", strerror(err));
++		}
++	}
++
++	/* 3. is the interface 802.11 at all, and what media does it offer? */
++	{
++		int s = socket(AF_INET, SOCK_DGRAM, 0);
++		struct ifmediareq ifmr;
++		int ulist[32];
++
++		if (s < 0) {
++			snprintf(r[2].why, sizeof(r[2].why), "socket: %s", strerror(errno));
++		} else {
++			memset(&ifmr, 0, sizeof(ifmr));
++			strlcpy(ifmr.ifm_name, iface, sizeof(ifmr.ifm_name));
++			ifmr.ifm_ulist = ulist;
++			ifmr.ifm_count = 32;
++			if (ioctl(s, SIOCGIFMEDIA, &ifmr) < 0) {
++				snprintf(r[2].why, sizeof(r[2].why), "SIOCGIFMEDIA: %s", strerror(errno));
++			} else if (IFM_TYPE(ifmr.ifm_current) != IFM_IEEE80211) {
++				snprintf(r[2].why, sizeof(r[2].why), "%s is not 802.11", iface);
++			} else {
++				r[2].ok = 1;
++				snprintf(r[2].why, sizeof(r[2].why),
++						"802.11, %d media entr%s advertised (none is monitor)",
++						ifmr.ifm_count, ifmr.ifm_count == 1 ? "y" : "ies");
++			}
++			close(s);
++		}
++	}
++
++	/* 4. the private framework, and whether the entry points that older
++	 *    tools used still exist on this release. */
++#if defined(__APPLE__)
++	{
++		const char *const gone[] = {
++			"Apple80211SetMonitorMode", "Apple80211Sniff",
++			"Apple80211SetChannel", "Apple80211VirtualInterfaceCreate", NULL
++		};
++		char missing[96] = "";
++		int n_missing = 0, have_set = 0, k;
++
++		if (bb_darwin_group(BB_LDG_A80211) != 0) {
++			snprintf(r[3].why, sizeof(r[3].why), "Apple80211 framework absent");
++			r[4].why[0] = '\0';
++		} else {
++			have_set = bb_darwin_optional_sym(BB_LDG_A80211, "Apple80211Set") != NULL;
++			for (k = 0; gone[k]; k++)
++				if (!bb_darwin_optional_sym(BB_LDG_A80211, gone[k])) {
++					if (strlen(missing) + strlen(gone[k]) + 2 < sizeof(missing))
++						snprintf(missing + strlen(missing),
++								sizeof(missing) - strlen(missing),
++								"%s%s", n_missing ? "," : "", gone[k]);
++					n_missing++;
++				}
++			r[3].ok = have_set ? 1 : 0;
++			if (have_set)
++				snprintf(r[3].why, sizeof(r[3].why),
++						"Apple80211Set present; %d of the named monitor helpers are gone (%s)",
++						n_missing, n_missing ? missing : "none");
++			else
++				snprintf(r[3].why, sizeof(r[3].why), "Apple80211Set absent");
++			r[4].ok = -1;
++			snprintf(r[4].why, sizeof(r[4].why),
++					"monitor mode would need a private Apple80211Set selector whose number is "
++					"not in any shippable header; %d helper(s) that used to do it are absent",
++					n_missing);
++		}
++	}
++#else
++	snprintf(r[3].why, sizeof(r[3].why), "Apple80211 is a Darwin facility");
++	snprintf(r[4].why, sizeof(r[4].why), "monitor mode is a Darwin question");
++#endif
++}
++
++static const char *tri(int v)
++{
++	return v == 1 ? "yes" : v == 0 ? "no" : "unknown";
++}
++
++static int cmd_monitor(const char *iface_s, const char *out_path, unsigned secs, int json)
++{
++	const char *iface = iface_s ? iface_s : "en0";
++	struct monrung r[5];
++	int i, ok_all = 1;
++
++	mon_ladder(r, iface);
++	for (i = 0; i < 5; i++)
++		if (r[i].ok != 1)
++			ok_all = 0;
+ 
++	if (json)
++		printf("{\"schema\":2,\"command\":\"monitor\",\"iface\":\"%.32s\",\"rungs\":[", iface);
++	for (i = 0; i < 5; i++) {
++		if (json) {
++			printf("%s{\"rung\":", i ? "," : "");
++			bb_json_write_str(stdout, r[i].name);
++			printf(",\"ok\":%s,\"why\":", r[i].ok == 1 ? "true" : r[i].ok == 0 ? "false" : "null");
++			bb_json_write_str(stdout, r[i].why);
++			printf("}");
++		} else {
++			printf("%-12s %-8s %s\n", r[i].name, tri(r[i].ok), r[i].why);
++		}
++	}
++	if (json)
++		fputs("]", stdout);
++
++	if (!ok_all) {
++		wifi_add(WF_UNKNOWN, "MONITOR-NOT-POSSIBLE", iface,
++				w_fmt("MONITOR_NOT_POSSIBLE monitor capture is not available here: %s",
++						r[0].ok != 1 ? r[0].why : r[1].ok != 1 ? r[1].why : r[3].why));
++		if (json)
++			fputs(",\"captured\":0,\"state\":\"unknown\"}\n", stdout);
++		else {
++			printf("capture not attempted: the rungs above are the reason\n");
++			printf("what still works: `wifi ap -r CAP` and `wifi survey -r CAP` read a capture made "
++					"elsewhere; put the radio in monitor mode with another tool, then feed its pcap here\n");
++		}
++		return 0;
++	}
++
++	/* Every rung is there: capture with bpf and write a DLT-127 pcap. */
++#if defined(__APPLE__)
++	{
++		char path[32];
++		unsigned k, blen = 0, dlt = 0;
++		int fd = -1, err = 0, one = 1;
++		struct ifreq ifr;
++		unsigned char *buf;
++		FILE *out = NULL;
++		unsigned long long deadline;
++		unsigned long npkts = 0;
++
++		for (k = 0; k < 16; k++) {
++			snprintf(path, sizeof(path), "/dev/bpf%u", k);
++			fd = open(path, O_RDWR);
++			if (fd >= 0)
++				break;
++			err = errno;
++		}
++		if (fd < 0) {
++			wifi_add(WF_BAD, "MONITOR-BPF", iface, w_fmt("MONITOR_BPF open: %s", strerror(err)));
++			if (json) fputs(",\"captured\":0,\"state\":\"bad\"}\n", stdout);
++			return 0;
++		}
++		if (ioctl(fd, BIOCGBLEN, &blen) < 0 || blen == 0)
++			blen = 4096;
++		ioctl(fd, BIOCSBLEN, &blen);
++		memset(&ifr, 0, sizeof(ifr));
++		strlcpy(ifr.ifr_name, iface, sizeof(ifr.ifr_name));
++		if (ioctl(fd, BIOCSETIF, &ifr) < 0) {
++			wifi_add(WF_BAD, "MONITOR-BIND", iface,
++					w_fmt("MONITOR_BIND BIOCSETIF %s: %s", iface, strerror(errno)));
++			close(fd);
++			if (json) fputs(",\"captured\":0,\"state\":\"bad\"}\n", stdout);
++			return 0;
++		}
++		ioctl(fd, BIOCIMMEDIATE, &one);
++		ioctl(fd, BIOCSHDRCMPLT, &one);
++		ioctl(fd, BIOCGDLT, &dlt);
++
++		out = fopen_for_write(out_path);
++		{
++			unsigned char gh[24];
++			unsigned v;
++			v = 0xa1b2c3d4; memcpy(gh, &v, 4);
++			v = 2; memcpy(gh + 4, &v, 2);
++			v = 4; memcpy(gh + 6, &v, 2);
++			v = 0; memcpy(gh + 8, &v, 4);
++			v = 0; memcpy(gh + 12, &v, 4);
++			v = blen; memcpy(gh + 16, &v, 4);
++			v = dlt; memcpy(gh + 20, &v, 4);
++			fwrite(gh, 1, sizeof(gh), out);
++		}
++		buf = xmalloc(blen);
++		deadline = monotonic_ms() + (unsigned long long)(secs ? secs : 10) * 1000;
++		while (monotonic_ms() < deadline) {
++			ssize_t n = read(fd, buf, blen);
++			unsigned off;
++
++			if (n <= 0) {
++				if (errno == EINTR)
++					continue;
++				break;
++			}
++			for (off = 0; off + sizeof(struct bpf_hdr) <= (unsigned)n; ) {
++				struct bpf_hdr *bh = (struct bpf_hdr *)(buf + off);
++				unsigned caplen = bh->bh_caplen, hdrlen = bh->bh_hdrlen;
++				unsigned char rh[16];
++				unsigned v;
++
++				if (off + hdrlen + caplen > (unsigned)n)
++					break;
++				v = (unsigned)bh->bh_tstamp.tv_sec; memcpy(rh, &v, 4);
++				v = (unsigned)bh->bh_tstamp.tv_usec; memcpy(rh + 4, &v, 4);
++				v = caplen; memcpy(rh + 8, &v, 4);
++				v = caplen; memcpy(rh + 12, &v, 4);
++				fwrite(rh, 1, sizeof(rh), out);
++				fwrite(buf + off + hdrlen, 1, caplen, out);
++				npkts++;
++				off += BPF_WORDALIGN(hdrlen + caplen);
++			}
++		}
++		free(buf);
++		close(fd);
++		fclose(out);
++		if (json)
++			printf(",\"captured\":%lu,\"dlt\":%u,\"file\":", npkts, dlt),
++				bb_json_write_str(stdout, out_path), fputs(",\"state\":\"ok\"}\n", stdout);
++		else
++			printf("wrote %lu packet(s), DLT %u to %s\n", npkts, dlt, out_path);
++		if (dlt != 127)
++			wifi_add(WF_WARN, "MONITOR-DLT", iface,
++					w_fmt("MONITOR_DLT the capture is DLT %u, not 127 (radiotap): the interface was "
++							"not in monitor mode, so these are not 802.11 frames", dlt));
++	}
++#else
++	if (json) fputs(",\"captured\":0,\"state\":\"unknown\"}\n", stdout);
++#endif
++	return 0;
++}
++
+ static void cmd_frame(const char *kind, const char *bssid_s, const char *sta_s,
+ 		const char *ssid, int channel, int reason, const char *iface, int inject)
+ {
+@@ -3111,7 +3403,7 @@
+ 	const char *cmd;
+ 	unsigned opts;
+ 	int json;
+-	const char *watch_s = NULL, *interval_s = NULL;
++	const char *watch_s = NULL, *interval_s = NULL, *write_path = NULL;
+ 
+ 	static const char wifi_longopts[] ALIGN1 =
+ 		"read\0"    Required_argument "r"
+@@ -3129,13 +3421,15 @@
+ 		"ssid\0"    Required_argument "E"
+ 		"channel\0" Required_argument "C"
+ 		"inject\0"  No_argument       "I"
++		"write\0"   Required_argument "w"
+ 		"watch\0"   Required_argument "M"
+ 		"interval\0" Required_argument "T"
+ 		;
+ 	xfunc_error_retval = 2;
+-	opts = getopt32long(argv, "r:i:Jqg:l:u:n:F:B:S:R:E:C:IM:T:", wifi_longopts,
++	opts = getopt32long(argv, "r:i:Jqg:l:u:n:F:B:S:R:E:C:IM:T:w:", wifi_longopts,
+ 			&read_path, &iface, &gw, &lease, &url, &dns, &fmt,
+-			&bssid, &sta, &reason, &ssid, &channel, &watch_s, &interval_s);
++			&bssid, &sta, &reason, &ssid, &channel, &watch_s, &interval_s,
++			&write_path);
+ 	if ((opts & OPT_F) && fmt && strcmp(fmt, "json") == 0)
+ 		opts |= OPT_J;
+ 	json = (opts & OPT_J) != 0;
+@@ -3222,6 +3516,20 @@
+ #endif
+ 		return 0;
+ 	}
++	if (strcmp(cmd, "monitor") == 0) {
++		unsigned secs = 10;
++		const char *e2 = NULL;
++
++		if (watch_s) {
++			secs = (unsigned)strtoul(watch_s, (char **)&e2, 10);
++			if (!secs || (e2 && *e2))
++				bb_error_msg_and_die("-M takes a positive number of seconds, not '%s'", watch_s);
++		}
++		if (!write_path)
++			bb_error_msg_and_die("monitor needs -w FILE to write the capture");
++		cmd_monitor(iface, write_path, secs, json);
++		return wifi_max() == WF_BAD ? 1 : 0;
++	}
+ 	if (strcmp(cmd, "cf") == 0) {
+ 		/* Report, never fail: a missing private framework is a capability,
+ 		 * not an error, and the same binary has to answer on every macOS. */
+diff --git a/tests/wifi.sh b/tests/wifi.sh
+--- a/tests/wifi.sh
++++ b/tests/wifi.sh
+@@ -327,6 +327,22 @@
+ j="$("$BB" wifi scan -J)"
+ ck "scan json parses"           yes "$(printf '%s' "$j" | python3 -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null && echo yes || echo no)"
+ ck "scan json schema 2"         yes "$(has "$j" '"schema":2')"
++
++sec "wifi monitor: the monitor-mode ladder, measured not assumed"
++out="$("$BB" wifi monitor -w mon.pcap)"; rc=$?
++ck "monitor reports instead of failing" 0 "$rc"
++ck "privilege rung named"    yes "$(has "$out" 'privilege')"
++ck "bpf rung named"          yes "$(has "$out" 'bpf')"
++ck "media rung named"        yes "$(has "$out" 'media')"
++ck "the gone helpers are listed" yes "$(printf '%s' "$out" | grep -qE 'Apple80211SetMonitorMode|named monitor helpers' && echo yes || echo no)"
++ck "it says what still works" yes "$(has "$out" 'wifi ap -r CAP')"
++[ -f mon.pcap ] && ck "no capture file when a rung is missing" no yes || ck "no capture file when a rung is missing" no no
++j="$("$BB" wifi monitor -w mon.pcap -J)"
++ck "monitor json parses"     yes "$(printf '%s' "$j" | python3 -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null && echo yes || echo no)"
++ck "monitor json has 5 rungs" yes "$(printf '%s' "$j" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("yes" if len(d["rungs"])==5 else "no")' 2>/dev/null)"
++ck "monitor json carries the reason" yes "$(has "$j" '"why":')"
++"$BB" wifi monitor >/dev/null 2>&1
++ck "monitor without -w exits 2" 2 $?
+ 
+ sec "doctor refuses what it cannot see"
+ "$BB" wifi doctor --gateway not-an-ip >/dev/null 2>&1
+diff --git a/scripts/reference-notes.json b/scripts/reference-notes.json
+--- a/scripts/reference-notes.json
++++ b/scripts/reference-notes.json
+@@ -588,9 +588,9 @@
+   }
+  },
+  "wifi": {
+-  "what": "Debug a Wi-Fi association from both sides, on the host and on the air. `ap` enumerates BSSIDs from a capture; `detect` reads the same capture for deauth floods, ARP spoofing, a second DHCP server, an evil twin and open/WEP/TKIP/WPS/no-PMF networks; `doctor` checks the live link (lease, gateway, gateway MAC, DNS, reserved-name hijack, captive portal, MTU, latency); `frame` builds deauth/disassoc/probe/beacon bytes for a test or an injector; `link` prints the live link with the reason and Apple80211 selector return code for every field it cannot read; `selftest` sweeps Apple80211Get selectors 1..32 so private-API numbers are discovered rather than guessed; `watch -M SEC` samples the link and calls a BSSID change a roam, reporting min/mean/max RSSI and weak-sample counts; `survey -r PCAP` aggregates the beacons by channel (APs, best dBm, beacon count, SSIDs, the 2.4/5/6 GHz split) and flags APs off the 1/6/11 plan; `diagnose` runs media, association, address, lease, gateway ARP, DNS and portal in dependency order and prints one verdict; `scan` asks the private Apple80211Scan for a live BSS list and reports the refusal code when the build or a sandbox declines; `cf` reports which Darwin framework symbols this build can see.",
++  "what": "Debug a Wi-Fi association from both sides, on the host and on the air. `ap` enumerates BSSIDs from a capture; `detect` reads the same capture for deauth floods, ARP spoofing, a second DHCP server, an evil twin and open/WEP/TKIP/WPS/no-PMF networks; `doctor` checks the live link (lease, gateway, gateway MAC, DNS, reserved-name hijack, captive portal, MTU, latency); `frame` builds deauth/disassoc/probe/beacon bytes for a test or an injector; `link` prints the live link with the reason and Apple80211 selector return code for every field it cannot read; `selftest` sweeps Apple80211Get selectors 1..32 so private-API numbers are discovered rather than guessed; `watch -M SEC` samples the link and calls a BSSID change a roam, reporting min/mean/max RSSI and weak-sample counts; `survey -r PCAP` aggregates the beacons by channel (APs, best dBm, beacon count, SSIDs, the 2.4/5/6 GHz split) and flags APs off the 1/6/11 plan; `diagnose` runs media, association, address, lease, gateway ARP, DNS and portal in dependency order and prints one verdict; `scan` asks the private Apple80211Scan for a live BSS list and reports the refusal code when the build or a sandbox declines; `monitor -w CAP` prints the privilege/bpf/media/apple80211/monitor-mode ladder that says whether this host can capture 802.11 at all, and captures to CAP only when every rung is present; `cf` reports which Darwin framework symbols this build can see.",
+   "how": "A small pcap reader (both byte orders, µs and ns, DLT 105/127/1) feeds an 802.11 parser with strict length checks per IE: RSN (id 48) is decoded into group/pairwise ciphers and AKM suites (PSK, 802.1X, SAE) plus the PMF capability bits, the WPA/WPS vendor IE by OUI and type, DS parameter for the channel, radiotap for dBm. `detect` keeps per-BSSID deauth counters, an ARP IP→MAC map (a second MAC for an address is a spoofer), the DHCP server identifiers from BOOTREPLY option 54 (more than one is a rogue server), and an SSID→BSSID map for twins. `doctor` reads the lease file, the default route ([/proc/net/route] or a Darwin PF_ROUTE dump), the ARP table, `/etc/resolv.conf`, then does a real DNS query, a reserved-name query, an HTTP 204 canary and TCP handshakes; every probe is bounded by a timeout and an unanswered probe is UNKNOWN, never OK. On Darwin the live half is layered: `SIOCGIFMEDIA` for media and up/down, the SystemConfiguration dynamic store (`State:/Network/Interface/<if>/AirPort`, CFData SSID/BSSID, CFNumber channel) for the association, and Apple80211's generic `Get(handle, selector, buf, len)` for RSSI/noise/rate/power -- all three reached through dlopen()'d, symbol-probed frameworks, so a missing symbol is one more UNKNOWN with its return code. `watch` polls `link` and records BSSID changes.",
+   "why": "A Wi-Fi problem is almost never the radio: it is a lease with no router, a DNS server that answers everything (a portal), an MTU that swallows large packets, a second DHCP server, or a twin BSSID with weaker security. Those are L2/L3 facts, and they can be read from a capture and from the files the kernel already keeps — which means the tool works on a laptop with no monitor mode, no root and no vendor utilities, and the parts that do need privileges say so instead of guessing.",
+-  "caveat": "Capture files are pcap only (DLT 105, 127 or 1): a pcapng needs `tcpdump -r`/`-w` first. Live radio facts come from the driver: on Linux from `/proc/net/wireless`, on Darwin from the private Apple80211 framework, whose selectors are probed per build and whose per-field getters no longer exist (only the generic Get/Set selector API remains). An idle radio reports SSID as one 0x00 byte and BSSID as 02:00:00:00:00:00; both are placeholders and print as UNKNOWN/--:--. A failed Apple80211Get leaves its length untouched, so a refused field is reported with its rc and no length. `--inject` needs root and a monitor interface on Linux; elsewhere the frame is printed for another tool to send. `wifi link` on Linux was compiled but not exercised on a Linux host in this tree's test suite. `wifi scan` needs Apple80211Scan, which is resolved as an optional symbol (never in a required set) and is absent or refused on many installs: the verb then says so with the return code rather than printing an empty list, and `wifi ap -r CAP` on a capture remains the way to inventory the air."
++  "caveat": "Capture files are pcap only (DLT 105, 127 or 1): a pcapng needs `tcpdump -r`/`-w` first. Live radio facts come from the driver: on Linux from `/proc/net/wireless`, on Darwin from the private Apple80211 framework, whose selectors are probed per build and whose per-field getters no longer exist (only the generic Get/Set selector API remains). An idle radio reports SSID as one 0x00 byte and BSSID as 02:00:00:00:00:00; both are placeholders and print as UNKNOWN/--:--. A failed Apple80211Get leaves its length untouched, so a refused field is reported with its rc and no length. `--inject` needs root and a monitor interface on Linux; elsewhere the frame is printed for another tool to send. `wifi link` on Linux was compiled but not exercised on a Linux host in this tree's test suite. Monitor mode on Darwin has no BSD interface at all: enabling it needs a private Apple80211Set selector (whose named helpers SetMonitorMode/Sniff/SetChannel/VirtualInterfaceCreate are absent on macOS 27) plus root for /dev/bpf*, which is why `wifi monitor` reports the ladder instead of assuming. `wifi scan` needs Apple80211Scan, which is resolved as an optional symbol (never in a required set) and is absent or refused on many installs: the verb then says so with the return code rather than printing an empty list, and `wifi ap -r CAP` on a capture remains the way to inventory the air."
+  }
+ }
+diff --git a/docs/reference/families/miscutils.md b/docs/reference/families/miscutils.md
+--- a/docs/reference/families/miscutils.md
++++ b/docs/reference/families/miscutils.md
+@@ -157,6 +157,7 @@
+ - [`waitfor`](#waitfor) — Blocks until a condition holds — a file exists, a line appears in a log, a port answers — or a timeout expires
+ - [`watchdog`](#watchdog) — Periodically write to watchdog device DEV
+ - [`why`](#why) — Explains one error id or code: what it means, where it comes from, what to do.
++- [`wifi`](#wifi) — Debug a Wi-Fi association from both sides, on the host and on the air. `ap` enumerates BSSIDs from a capture; 
+ - [`xml`](#xml) — Query, convert and edit XML, with namespaces and attributes addressable.
+ - [`yq`](#yq) — A yq-compatible path query and edit tool for YAML and JSON.
+ - [`zdiff`](#zdiff) — Compare possibly compressed files
+@@ -5511,7 +5512,77 @@
+ **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
+ 
+ **Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/agent-features-section-14-further-developments.md`](../../architecture/agent-features-section-14-further-developments.md), [`docs/architecture/how-this-busybox-differs-on-linux-and-macos.md`](../../architecture/how-this-busybox-differs-on-linux-and-macos.md), [`docs/architecture/what-still-differs-between-the-linux-and-darwin-builds-measured.md`](../../architecture/what-still-differs-between-the-linux-and-darwin-builds-measured.md). Links the same components as `asn1`, `ast`, `ast-grep`.
++
++## `wifi`
+ 
++| | |
++|---|---|
++| source | `src/miscutils/wifi.c` |
++| ownership | stock busybox |
++| config | `WIFI` |
++| install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
++| tests | `tests/wifi.sh` |
++| in this build | yes |
++
++**What it does.** Debug a Wi-Fi association from both sides, on the host and on the air. `ap` enumerates BSSIDs from a capture; `detect` reads the same capture for deauth floods, ARP spoofing, a second DHCP server, an evil twin and open/WEP/TKIP/WPS/no-PMF networks; `doctor` checks the live link (lease, gateway, gateway MAC, DNS, reserved-name hijack, captive portal, MTU, latency); `frame` builds deauth/disassoc/probe/beacon bytes for a test or an injector; `link` prints the live link with the reason and Apple80211 selector return code for every field it cannot read; `selftest` sweeps Apple80211Get selectors 1..32 so private-API numbers are discovered rather than guessed; `watch -M SEC` samples the link and calls a BSSID change a roam, reporting min/mean/max RSSI and weak-sample counts; `survey -r PCAP` aggregates the beacons by channel (APs, best dBm, beacon count, SSIDs, the 2.4/5/6 GHz split) and flags APs off the 1/6/11 plan; `diagnose` runs media, association, address, lease, gateway ARP, DNS and portal in dependency order and prints one verdict; `scan` asks the private Apple80211Scan for a live BSS list and reports the refusal code when the build or a sandbox declines; `monitor -w CAP` prints the privilege/bpf/media/apple80211/monitor-mode ladder that says whether this host can capture 802.11 at all, and captures to CAP only when every rung is present; `cf` reports which Darwin framework symbols this build can see.
++
++```
++[-J] ap|detect -r PCAP | doctor [-i IF] | frame KIND [OPTS] |
++link [-i IF] | selftest [-i IF] | watch -M SEC [-T MS] | cf |
++survey -r PCAP | diagnose [-i IF] | scan [-i IF] | monitor -w CAP [-M SEC]
++Access-point facts, link-layer detection and AP health
++ap -r PCAP	Every BSSID a beacon or probe response reveals:
++SSID, channel, RSN/WPA, ciphers, PMF, WPS, vendor, signal
++detect -r PCAP	Deauth/disassoc floods, ARP spoofing, a second DHCP
++server, an evil twin, open/WEP/TKIP/no-PMF networks
++doctor		Lease, gateway, DNS, captive portal, MTU and latency of
++the association this host is on
++frame KIND	Build an 802.11 frame as hex: deauth, disassoc,
++probe, beacon
++link		The live link: media, association, SSID, BSSID, channel,
++RSSI, noise, SNR, rate, IPv4, gateway, DNS -- with the
++reason and selector return code for every field it cannot read
++selftest	Which Apple80211Get selectors answer on this macOS build
++(private numbers move between releases: this finds them)
++watch -M SEC	Sample the link for SEC seconds; a BSSID change is a roam,
++then min/mean/max RSSI and how many samples were below -75 dBm
++survey -r PCAP	Channel plan: BSSIDs and best signal per channel, the
++2.4/5/6 GHz split, and which APs sit off the 1/6/11 plan
++diagnose	The checks in dependency order (media, association,
++address, gateway, DNS, portal) and one verdict
++scan		Live BSS list from Apple80211Scan, if this macOS has it
++monitor -w CAP	Can this host capture 802.11?  Prints the privilege/bpf/media/
++framework/monitor-mode ladder; with every rung present it
++captures to CAP for -M seconds (needs root and a monitor-mode radio)
++cf		Which Darwin framework symbols this build can see
++-r,--read FILE	Capture to read (pcap: DLT 105, 127 or 1)
++-i,--iface IF	Interface for doctor, and for frame --inject
++-J,--json	JSON (schema 1 for captures, schema 2 for link/watch)
++-M,--watch SEC	Seconds to sample (watch), or to capture (monitor)
++-w,--write FILE	Capture file for monitor
++-T,--interval MS	Milliseconds between samples (watch)
++-q,--quiet	Only the findings, no table
++-g,--gateway IP	Gateway address, for ARP-change detection
++--bssid MAC	Target BSSID for frame
++--sta MAC	Target station for frame
++--reason N	Deauth reason code (default 7)
++--ssid NAME	SSID for beacon
++--channel N	Channel for beacon
++--inject	Send the frame on -i (needs root and a monitor iface)
++-F,--format FMT	text (default) or json
++Exit: 0 nothing wrong, 1 a finding, 2 usage error
++```
++
++**How it does it.** A small pcap reader (both byte orders, µs and ns, DLT 105/127/1) feeds an 802.11 parser with strict length checks per IE: RSN (id 48) is decoded into group/pairwise ciphers and AKM suites (PSK, 802.1X, SAE) plus the PMF capability bits, the WPA/WPS vendor IE by OUI and type, DS parameter for the channel, radiotap for dBm. `detect` keeps per-BSSID deauth counters, an ARP IP→MAC map (a second MAC for an address is a spoofer), the DHCP server identifiers from BOOTREPLY option 54 (more than one is a rogue server), and an SSID→BSSID map for twins. `doctor` reads the lease file, the default route ([/proc/net/route] or a Darwin PF_ROUTE dump), the ARP table, `/etc/resolv.conf`, then does a real DNS query, a reserved-name query, an HTTP 204 canary and TCP handshakes; every probe is bounded by a timeout and an unanswered probe is UNKNOWN, never OK. On Darwin the live half is layered: `SIOCGIFMEDIA` for media and up/down, the SystemConfiguration dynamic store (`State:/Network/Interface/<if>/AirPort`, CFData SSID/BSSID, CFNumber channel) for the association, and Apple80211's generic `Get(handle, selector, buf, len)` for RSSI/noise/rate/power -- all three reached through dlopen()'d, symbol-probed frameworks, so a missing symbol is one more UNKNOWN with its return code. `watch` polls `link` and records BSSID changes.
++
++Shared components: `json_write.h`, `darwin_lazy.h`. Platform conditionals: `_WIN32` (2), `__linux__` (10), `__APPLE__/darwin` (35), `__FreeBSD__` (3). JSON it emits declares schema 1, 2.
++
++**Why that is useful.** A Wi-Fi problem is almost never the radio: it is a lease with no router, a DNS server that answers everything (a portal), an MTU that swallows large packets, a second DHCP server, or a twin BSSID with weaker security. Those are L2/L3 facts, and they can be read from a capture and from the files the kernel already keeps — which means the tool works on a laptop with no monitor mode, no root and no vendor utilities, and the parts that do need privileges say so instead of guessing.
++
++**How it fails.** Exit codes the source returns: `0`, `1`, `24`, `26`, `5`, `6`. Capture files are pcap only (DLT 105, 127 or 1): a pcapng needs `tcpdump -r`/`-w` first. Live radio facts come from the driver: on Linux from `/proc/net/wireless`, on Darwin from the private Apple80211 framework, whose selectors are probed per build and whose per-field getters no longer exist (only the generic Get/Set selector API remains). An idle radio reports SSID as one 0x00 byte and BSSID as 02:00:00:00:00:00; both are placeholders and print as UNKNOWN/--:--. A failed Apple80211Get leaves its length untouched, so a refused field is reported with its rc and no length. `--inject` needs root and a monitor interface on Linux; elsewhere the frame is printed for another tool to send. `wifi link` on Linux was compiled but not exercised on a Linux host in this tree's test suite. Monitor mode on Darwin has no BSD interface at all: enabling it needs a private Apple80211Set selector (whose named helpers SetMonitorMode/Sniff/SetChannel/VirtualInterfaceCreate are absent on macOS 27) plus root for /dev/bpf*, which is why `wifi monitor` reports the ladder instead of assuming. `wifi scan` needs Apple80211Scan, which is resolved as an optional symbol (never in a required set) and is absent or refused on many installs: the verb then says so with the return code rather than printing an empty list, and `wifi ap -r CAP` on a capture remains the way to inventory the air.
++
++**Where it fits.** Notes that use it as a command: [`docs/architecture/darwin-frameworks-are-dlopened-and-probed-never-linked.md`](../../architecture/darwin-frameworks-are-dlopened-and-probed-never-linked.md), [`docs/architecture/debugging-a-wi-fi-association-from-the-files-the-kernel-already.md`](../../architecture/debugging-a-wi-fi-association-from-the-files-the-kernel-already.md), [`docs/architecture/wifi-link-selftest-and-watch-on-darwin-with-no-airport.md`](../../architecture/wifi-link-selftest-and-watch-on-darwin-with-no-airport.md), [`docs/architecture/wifi-survey-diagnose-and-live-scan-on-darwin.md`](../../architecture/wifi-survey-diagnose-and-live-scan-on-darwin.md), [`docs/discoveries/darwin-wi-fi-has-no-kernel-api-below-apple80211-measured.md`](../../discoveries/darwin-wi-fi-has-no-kernel-api-below-apple80211-measured.md), [`docs/discoveries/no-nl80211-no-arp-cache-plan-wi-fi-probing-around-captures.md`](../../discoveries/no-nl80211-no-arp-cache-plan-wi-fi-probing-around-captures.md). Links the same components as `asn1`, `ast`, `ast-grep`.
++
+ ## `xml`
+ 
+ | | |
+diff --git a/docs/reference/applets/README.md b/docs/reference/applets/README.md
+--- a/docs/reference/applets/README.md
++++ b/docs/reference/applets/README.md
+@@ -356,6 +356,7 @@
+ | [`waitfor`](../families/miscutils.md#waitfor) | Blocks until a condition holds — a file exists, a line appears in a log, a port answers — or a timeo | miscutils | yes |
+ | [`watchdog`](../families/miscutils.md#watchdog) | Periodically write to watchdog device DEV | miscutils | stock |
+ | [`why`](../families/miscutils.md#why) | Explains one error id or code: what it means, where it comes from, what to do. | miscutils | yes |
++| [`wifi`](../families/miscutils.md#wifi) | Debug a Wi-Fi association from both sides, on the host and on the air. `ap` enumerates BSSIDs from a | miscutils | stock |
+ | [`xml`](../families/miscutils.md#xml) | Query, convert and edit XML, with namespaces and attributes addressable. | miscutils | yes |
+ | [`yq`](../families/miscutils.md#yq) | A yq-compatible path query and edit tool for YAML and JSON. | miscutils | yes |
+ | [`zdiff`](../families/miscutils.md#zdiff) | Compare possibly compressed files | miscutils | yes |

@@ -1,14 +1,14 @@
 ---
 title: "Reference — every applet, component and concept"
 kind: "instruction"
-summary: "The reference set: 566 applet names across 22 family pages, 20 components and 8 concepts, each answering what it does, how and why."
+summary: "The reference set: 592 applet names across 22 family pages, 20 components and 8 concepts, each answering what it does, how and why."
 tags: [reference, applets, components, concepts]
 ---
 
 
 # Index
 
-566 applet names, 245 of them this fork's, in 22 family pages.
+592 applet names, 262 of them this fork's, in 22 family pages.
 
 ## Families
 
@@ -26,9 +26,9 @@ tags: [reference, applets, components, concepts]
 | libbb | 2 | 1 | [`families/libbb.md`](families/libbb.md) |
 | loginutils | 15 | 2 | [`families/loginutils.md`](families/loginutils.md) |
 | mailutils | 4 | 0 | [`families/mailutils.md`](families/mailutils.md) |
-| miscutils | 139 | 76 | [`families/miscutils.md`](families/miscutils.md) |
+| miscutils | 151 | 77 | [`families/miscutils.md`](families/miscutils.md) |
 | modutils | 6 | 0 | [`families/modutils.md`](families/modutils.md) |
-| networking | 82 | 59 | [`families/networking.md`](families/networking.md) |
+| networking | 96 | 75 | [`families/networking.md`](families/networking.md) |
 | printutils | 3 | 1 | [`families/printutils.md`](families/printutils.md) |
 | procps | 27 | 20 | [`families/procps.md`](families/procps.md) |
 | runit | 11 | 5 | [`families/runit.md`](families/runit.md) |

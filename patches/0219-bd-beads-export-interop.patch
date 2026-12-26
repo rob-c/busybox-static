@@ -1,0 +1,159 @@
+bd interop: read a beads export, and write one with --compat beads
+
+A real beads repository is not reachable as a JSONL file unless the two sides
+agree on field names, and they did not: upstream writes `_type`, `issue_type`
+and `owner`, while this store wrote `type` and `assignee`.  Both directions now
+work and are measured:
+
+    upstream bd export | busybox bd import     -> imported N, type preserved
+    busybox bd export --compat beads | upstream bd import -> N issues, same titles
+
+  * the importer accepts either spelling (`issue_type`/`type`, `owner`/`assignee`)
+    and ignores `_type`, so a beads export needs no preprocessing;
+  * `bd export --compat beads` emits `{"_type":"issue", ... "issue_type": ...,
+    "owner": ...}` - the shape upstream imports without complaint.
+
+tests/parity-bd.sh gains four interop checks: the exported line count arrives
+intact in our store, the issue type survives the field mapping, the compat export
+uses beads' names, and upstream imports our export with the same count.
+
+Measured:
+    parity-bd: 10 agreed, 0 differed
+    parity-prek: 10 agreed, 0 differed
+    parity-shellcheck: 137 agreed, 3 known gaps, 0 differed
+    syntax: 125 passed, 0 failed
+    prek-bd: 48 passed, 0 failed
+diff --git a/src/miscutils/bd.c b/src/miscutils/bd.c
+--- a/src/miscutils/bd.c
++++ b/src/miscutils/bd.c
+@@ -458,7 +458,11 @@
+ 		js_str_field(line, "description", &is->desc);
+ 		js_str_field(line, "status", &is->status);
+ 		js_str_field(line, "type", &is->type);
++		if (!is->type)
++			js_str_field(line, "issue_type", &is->type);   /* beads export */
+ 		js_str_field(line, "assignee", &is->assignee);
++		if (!is->assignee)
++			js_str_field(line, "owner", &is->assignee);    /* beads export */
+ 		js_str_field(line, "notes", &is->notes);
+ 		js_str_field(line, "created_at", &is->created_at);
+ 		js_str_field(line, "updated_at", &is->updated_at);
+@@ -476,18 +480,26 @@
+ 	fclose(fp);
+ }
+ 
++static smallint g_emit_compat;
++
+ static void emit_issue(FILE *fp, const struct bd_issue *is)
+ {
+ 	unsigned i;
+ 
+-	fputs("{\"id\":", fp); bb_json_write_str(fp, is->id);
++	if (g_emit_compat)
++		fputs("{\"_type\":\"issue\",", fp);
++	else
++		putc('{', fp);
++	fputs("\"id\":", fp); bb_json_write_str(fp, is->id);
+ 	fputs(",\"title\":", fp); bb_json_write_str(fp, is->title ? is->title : "");
+ 	fputs(",\"description\":", fp); bb_json_write_str(fp, is->desc ? is->desc : "");
+ 	fputs(",\"status\":", fp); bb_json_write_str(fp, is->status ? is->status : "open");
+ 	fprintf(fp, ",\"priority\":%d", is->priority);
+-	fputs(",\"type\":", fp); bb_json_write_str(fp, is->type ? is->type : "task");
++	fputs(g_emit_compat ? ",\"issue_type\":" : ",\"type\":", fp);
++	bb_json_write_str(fp, is->type ? is->type : "task");
+ 	if (is->assignee && is->assignee[0]) {
+-		fputs(",\"assignee\":", fp); bb_json_write_str(fp, is->assignee);
++		fputs(g_emit_compat ? ",\"owner\":" : ",\"assignee\":", fp);
++		bb_json_write_str(fp, is->assignee);
+ 	}
+ 	fputs(",\"created_at\":", fp); bb_json_write_str(fp, is->created_at ? is->created_at : "");
+ 	fputs(",\"updated_at\":", fp); bb_json_write_str(fp, is->updated_at ? is->updated_at : "");
+@@ -1135,7 +1147,11 @@
+ 		js_str_field(line, "description", &is->desc);
+ 		js_str_field(line, "status", &is->status);
+ 		js_str_field(line, "type", &is->type);
++		if (!is->type)
++			js_str_field(line, "issue_type", &is->type);
+ 		js_str_field(line, "assignee", &is->assignee);
++		if (!is->assignee)
++			js_str_field(line, "owner", &is->assignee);
+ 		js_str_field(line, "created_at", &is->created_at);
+ 		js_str_field(line, "updated_at", &is->updated_at);
+ 		is->priority = js_int_field(line, "priority", 2);
+@@ -1384,6 +1400,7 @@
+ 			"\"provenance\",\"history\",\"doctor\",\"heartbeat\",\"reclaim\",\"orphans\","
+ 			"\"batch\",\"gate\",\"merge-slot\",\"close --require-slot\",\"list --label\","
+ 			"\"sync --via git\",\"label rm\",\"export --format md\",\"export --format csv\","
++			"\"export --compat beads\",\"import (beads field names)\","
+ 			"\"stats -J\",\"ready -J\",\"blocked -J\",\"list --since\","
+ 			"\"--sort\",\"--readonly\",\"--version\"],"
+ 			"\"unsupported\":[\"dolt-sync-daemon\",\"multi-writer-lock\",\"web-ui\","
+@@ -1976,7 +1993,7 @@
+ 		return 0;
+ 	}
+ 	if (strcmp(cmd, "export") == 0)  {
+-		const char *out = NULL, *fmt = "jsonl";
++		const char *out = NULL, *fmt = "jsonl", *compat = NULL;
+ 		int i;
+ 
+ 		for (i = 1; argv[i]; i++) {
+@@ -1984,7 +2001,11 @@
+ 				out = argv[++i];
+ 			else if (strcmp(argv[i], "--format") == 0 && argv[i + 1])
+ 				fmt = argv[++i];
++			else if (strcmp(argv[i], "--compat") == 0 && argv[i + 1])
++				compat = argv[++i];
+ 		}
++		if (compat && strcmp(compat, "beads") == 0)
++			g_emit_compat = 1;
+ 		if (strcmp(fmt, "md") == 0)
+ 			cmd_export_md(out);
+ 		else if (strcmp(fmt, "csv") == 0)
+diff --git a/tests/parity-bd.sh b/tests/parity-bd.sh
+--- a/tests/parity-bd.sh
++++ b/tests/parity-bd.sh
+@@ -122,5 +122,44 @@
+ 	ck "$f" "$(field "$T/up.txt" "$f")" "$(field "$T/bb.txt" "$f")"
+ done
+ 
++# ---- interop: an export from one store must import into the other ----------
++# upstream writes `issue_type`/`owner`/`_type`; this build reads both spellings
++# and can emit beads' spelling with --compat beads.
++mkdir -p "$T/iop-up" && cd "$T/iop-up" || exit 1
++git init -q . 2>/dev/null; git config user.email t@example.com 2>/dev/null
++$UPTO "$UP" init </dev/null >/dev/null 2>&1
++$UPTO "$UP" create "interop one" -t bug -p 1 >/dev/null 2>&1
++$UPTO "$UP" create "interop two" >/dev/null 2>&1
++$UPTO "$UP" export > "$T/up.jsonl" 2>/dev/null
++up_lines=$(grep -c . "$T/up.jsonl" 2>/dev/null || echo 0)
++cd - >/dev/null || exit 1
++
++mkdir -p "$T/iop-bb" && cd "$T/iop-bb" || exit 1
++git init -q . 2>/dev/null; git config user.email t@example.com 2>/dev/null
++"$BB" bd init >/dev/null 2>&1
++"$BB" bd import "$T/up.jsonl" > "$T/import.out" 2>&1
++our_imported=$(grep -oE 'imported [0-9]+' "$T/import.out" | awk '{print $2}')
++ck "upstream export imports into busybox bd" "$up_lines" "${our_imported:-0}"
++ck "and keeps the issue type" bug \
++	"$("$BB" bd list -J | python3 -c 'import json,sys
++d=json.load(sys.stdin)
++i=[x for x in d["issues"] if x["title"]=="interop one"]
++print(i[0]["type"] if i else "missing")' 2>/dev/null || echo '?')"
++
++"$BB" bd export --compat beads > "$T/bb.jsonl" 2>/dev/null
++ck "compat export uses beads field names" yes \
++	"$(grep -q '"issue_type"' "$T/bb.jsonl" && grep -q '"_type":"issue"' "$T/bb.jsonl" && echo yes || echo no)"
++cd - >/dev/null || exit 1
++
++mkdir -p "$T/iop-up2" && cd "$T/iop-up2" || exit 1
++git init -q . 2>/dev/null; git config user.email t@example.com 2>/dev/null
++$UPTO "$UP" init </dev/null >/dev/null 2>&1
++$UPTO "$UP" import "$T/bb.jsonl" >/dev/null 2>&1
++ck "busybox export imports into upstream bd" "$up_lines" \
++	"$($UPTO "$UP" list --json 2>/dev/null | python3 -c 'import json,sys
++d=json.load(sys.stdin)
++print(len(d if isinstance(d,list) else d.get("issues",[])))' 2>/dev/null || echo '?')"
++cd - >/dev/null || exit 1
++
+ printf '\nparity-bd: %d agreed, %d differed\n' "$pass" "$fail"
+ [ "$fail" -eq 0 ]

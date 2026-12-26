@@ -364,8 +364,63 @@ if "$BB" --list | "$BB" grep -qx peek; then
 
 	ck "doctor: platform"        "1" "$("$BB" doctor | "$BB" grep -c '^platform=')"
 	ck "doctor: no env dump"     "0" "$("$BB" doctor | "$BB" grep -c '^PATH=' || true)"
+
+	# ---- output ceiling and budget objects (patch 0220) ----
+	printf 'a\nb\nc\nd\n' > ceil.txt
+	ck "ceiling caps flag"       "64"   "$(BUSYBOX_MAX_OUTPUT_BYTES=64 "$BB" peek --max-bytes 9999 ceil.txt | sed -n 's/.*budget=\([0-9]*\).*/\1/p')"
+	ck "ceiling never raises"     "40"   "$(BUSYBOX_MAX_OUTPUT_BYTES=999999 "$BB" peek --max-bytes 40 ceil.txt | sed -n 's/.*budget=\([0-9]*\).*/\1/p')"
+	ck "ceiling alone applies"    "64"   "$(BUSYBOX_MAX_OUTPUT_BYTES=64 "$BB" peek ceil.txt | sed -n 's/.*budget=\([0-9]*\).*/\1/p')"
+	ck "ceiling junk ignored"     "16384" "$(BUSYBOX_MAX_OUTPUT_BYTES=junk "$BB" peek ceil.txt | sed -n 's/.*budget=\([0-9]*\).*/\1/p')"
+	ck "budget obj env source"    "1"    "$(BUSYBOX_MAX_OUTPUT_BYTES=64 "$BB" peek --format json --max-bytes 9999 ceil.txt | "$BB" grep -cF '"budget":{"bytes":64,"source":"env"}')"
+	ck "budget obj flag source"   "1"    "$("$BB" search --max-bytes 3 --format json a ceil.txt | "$BB" grep -cF '"budget":{"bytes":3,"source":"flag"}')"
+	ck "budget obj default src"   "1"    "$("$BB" run --format json -- true | "$BB" grep -cF '"budget":{"bytes":12000,"source":"default"}')"
+	ck "tools peek row truthful" "1"    "$("$BB" --caps --tools | "$BB" grep -c '\"name\":\"peek\".*\"next\":\"from_byte\",\"budget\":true')"
+	ck "tools rg row truthful"    "1"    "$("$BB" --caps --tools | "$BB" grep -c '\"name\":\"rg\".*\"budget\":false')"
+	ck "tools outline truthful"  "1"    "$("$BB" --caps --tools | "$BB" grep -c '\"name\":\"outline\".*\"budget\":false')"
+
+	# ---- check table contract (patch 0220) ----
+	printf 'c1 | true | 0 |\nc2 | true | 0 |\nc3 | true | 0 |\n' > ok.tbl
+	printf 'good | true | 0 |\nno pipe here\n' > bad.tbl
+	ck "check ok exit"            "0"    "$("$BB" check --file ok.tbl --format json >/dev/null 2>&1; echo $?)"
+	ck "check budget object"      "1"    "$("$BB" check --file ok.tbl --format json | "$BB" grep -cF '"budget":{"bytes":65536,"source":"default"}')"
+	ck "check preflight exit"     "1"    "$("$BB" check --file bad.tbl --format json >/dev/null 2>&1; echo $?)"
+	ck "check preflight code"     "1"    "$("$BB" check --file bad.tbl --format json | "$BB" grep -c 'INVALID_ARGUMENT')"
+	ck "check preflight line"     "1"    "$("$BB" check --file bad.tbl --format json | "$BB" grep -c '\"line\":2')"
+	ck "check truncates"          "1"    "$("$BB" check --file ok.tbl --format json --max-output-bytes 200 | "$BB" grep -c '\"truncated\":true')"
+	ck "check cursor after"       "1"    "$("$BB" check --file ok.tbl --format json --max-output-bytes 200 | "$BB" grep -cF '"next":{"after":"c1"}')"
+	ck "check resume skips"       "0"    "$("$BB" check --file ok.tbl --format json --after c1 | "$BB" grep -cF '"name":"c1"')"
+	ck "check resume shows rest"  "1"    "$("$BB" check --file ok.tbl --format json --after c1 | "$BB" grep -cF '"total":2')"
+	ck "check stale exit"         "1"    "$("$BB" check --file ok.tbl --format json --after nosuch >/dev/null 2>&1; echo $?)"
+	ck "check stale code"         "1"    "$("$BB" check --file ok.tbl --format json --after nosuch | "$BB" grep -c 'STALE_INPUT')"
+	ck "check ceiling applies"    "1"    "$(BUSYBOX_MAX_OUTPUT_BYTES=250 "$BB" check --file ok.tbl --format json | "$BB" grep -cF '"budget":{"bytes":250,"source":"env"}')"
+
+	# ---- search continuation cursor (patch 0223) ----
+	mkdir -p sdir
+	printf 'a\nb\nb\nb\nc\n' > sdir/f1.txt
+	printf 'b\nz\n' > sdir/f2.txt
+	ck "search cursor json"      "1"    "$("$BB" search --max-bytes 120 --format json b sdir | "$BB" grep -cF '"next":{"path":"sdir/f1.txt","line":2}')"
+	ck "search resume skips"     "0"    "$("$BB" search --format json --after sdir/f1.txt:2 b sdir | "$BB" grep -cF '"line":2,')"
+	ck "search resume next"      "1"    "$("$BB" search --format json --after sdir/f1.txt:2 b sdir | "$BB" grep -cF '"line":3,')"
+	ck "search resume f2"        "1"    "$("$BB" search --format json --after sdir/f1.txt:2 b sdir | "$BB" grep -cF '"path":"sdir/f2.txt","line":1')"
+	ck "search stale exit"       "1"    "$("$BB" search --format json --after sdir/nope.txt:1 b sdir >/dev/null 2>&1; echo $?)"
+	ck "search stale code"       "1"    "$("$BB" search --format json --after sdir/nope.txt:1 b sdir | "$BB" grep -cF 'STALE_INPUT')"
+	ck "search text notice"     "1"    "$("$BB" search --max-bytes 60 b sdir 2>/dev/null | "$BB" grep -c 'next=--after sdir/f1.txt:2')"
+	ck "tools search cursor"    "1"    "$("$BB" --caps --tools | "$BB" grep -c '"name":"search".*"next":"after_path"')"
 else
 	echo "skip: agent applets not in this build"
+fi
+
+# ---- lua surface + shell agent options (patch 0224) ----
+if "$BB" --list | "$BB" grep -qx lua; then
+	ck "api smoke"          "1"    "$("$BB" lua --api | "$BB" grep -c '^	bb\.applet(name')"
+	ck "api exit"           "0"    "$("$BB" lua --api >/dev/null 2>&1; echo $?)"
+	ck "api bad format"     "2"    "$("$BB" lua --api --format yaml >/dev/null 2>&1; echo $?)"
+	ck "api json schema"    "1"    "$("$BB" lua --api --format json | "$BB" grep -cF '"schema":1,"count":')"
+fi
+if "$BB" --list | "$BB" grep -qx sh; then
+	ck "sh json budget"     "1"    "$("$BB" sh --format json -c 'echo x' | "$BB" grep -cF '"budget":{')"
+	ck "sh tools row"       "1"    "$("$BB" --caps --tools | "$BB" grep -cF '"name":"sh"')"
+	ck "sh help format"     "1"    "$("$BB" sh --help 2>&1 | "$BB" grep -c -- '--format text')"
 fi
 
 echo

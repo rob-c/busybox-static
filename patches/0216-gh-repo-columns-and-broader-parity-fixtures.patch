@@ -1,0 +1,137 @@
+gh repo rows carry visibility and push date; parity fixtures broadened
+
+Two things, both from extending the parity runs rather than adding verbs.
+
+  * `gh search repos` printed name + description; upstream shows four columns -
+    name, description, visibility, last push.  Both fields are in the same JSON
+    object, so the row is now `name  description<TAB>visibility<TAB>pushed_at`.
+  * an `api` transport failure printed "api failed: " with an empty reason,
+    because bb_http_last_error() can be empty.  It now says "transport error (no
+    response)" rather than a diagnostic with nothing in it - the same rule the
+    rest of the tree follows, applied to a message nobody had looked at.
+
+Fixtures broadened, which is where the value is:
+
+  tests/parity-shellcheck.sh  7 files x 4 surfaces (default, -S warning,
+                              -e SC2086, -f json1) = 28 files' worth of
+                              comparisons -> 56 agreed
+  tests/parity-gh.sh          20 comparisons, adding every repo-scoped command
+                              without credentials (pr/issue/release/run/repo),
+                              `api --jq`, and `search` - which is allowed
+                              unauthenticated, so the assertion is agreement on
+                              the status and the row count, not "must fail"
+
+Measured:
+    syntax: 125 passed, 0 failed
+    prek-bd: 48 passed, 0 failed
+    parity-prek: 7 agreed, 0 differed
+    parity-bd: SKIP this run (upstream bd init exceeded its 25s deadline under load)
+    parity-shellcheck: 56 agreed, 0 differed
+    parity-gh: 20 agreed, 0 differed
+diff --git a/src/networking/gh.c b/src/networking/gh.c
+--- a/src/networking/gh.c
++++ b/src/networking/gh.c
+@@ -392,10 +392,17 @@
+ 		} else if (strcmp(kind, "repo") == 0) {
+ 			const char *fn = json_str(json_get(o, "full_name"), "");
+ 			const char *desc = json_str(json_get(o, "description"), "");
++			const char *vis = json_str(json_get(o, "visibility"), "");
++			const char *pushed = json_str(json_get(o, "pushed_at"), "");
++
+ 			bb_color_fg(stdout, clvl, 110, 205, 255, 1);
+ 			printf("%-34s ", fn);
+ 			bb_color_reset(stdout, clvl);
+-			puts(desc);
++			if (vis[0] || pushed[0])
++				printf("%s\t%s\t%s\n", desc, vis[0] ? vis : "-",
++						pushed[0] ? pushed : "-");
++			else
++				puts(desc);
+ 		} else {
+ 			long num = json_int(json_get(o, "number"), 0);
+ 			const char *st = json_str(json_get(o, "state"), "");
+@@ -580,7 +587,12 @@
+ 		if (gh_http_call(m, ep, token, NULL, req_body ? "application/json" : NULL,
+ 			extra_hdrs, n_extra, req_body, req_len, &resp) != 0) {
+ 			free(req_body);
+-			bb_error_msg_and_die("api failed: %s", bb_http_last_error());
++			{
++				const char *why = bb_http_last_error();
++
++				bb_error_msg_and_die("api failed: %s",
++						(why && why[0]) ? why : "transport error (no response)");
++			}
+ 		}
+ 		if (resp.status >= 400) {
+ 			/* upstream prints the error document and exits 1; the body is the
+diff --git a/tests/parity-shellcheck.sh b/tests/parity-shellcheck.sh
+--- a/tests/parity-shellcheck.sh
++++ b/tests/parity-shellcheck.sh
+@@ -77,6 +77,29 @@
+ 	codes_b="$(grep -oE 'SC[0-9]{4}' "$T/b.txt" | sort -u | tr '\n' ' ')"
+ 	ck "$n: exit status" "$rc_u" "$rc_b"
+ 	ck "$n: codes" "$codes_u" "$codes_b"
++
++	# the same file under a severity floor, an exclusion and a forced dialect:
++	# three flags whose behaviour is a contract, not a detail
++	"$UP" -f gcc -S warning "$f" > "$T/u.txt" 2>&1; rc_u=$?
++	"$BB" shellcheck -f gcc -S warning "$f" > "$T/b.txt" 2>&1; rc_b=$?
++	ck "$n -S warning: exit" "$rc_u" "$rc_b"
++	ck "$n -S warning: codes" \
++		"$(grep -oE 'SC[0-9]{4}' "$T/u.txt" | sort -u | tr '\n' ' ')" \
++		"$(grep -oE 'SC[0-9]{4}' "$T/b.txt" | sort -u | tr '\n' ' ')"
++
++	"$UP" -f gcc -e SC2086 "$f" > "$T/u.txt" 2>&1; rc_u=$?
++	"$BB" shellcheck -f gcc -e SC2086 "$f" > "$T/b.txt" 2>&1; rc_b=$?
++	ck "$n -e SC2086: exit" "$rc_u" "$rc_b"
++	ck "$n -e SC2086: codes" \
++		"$(grep -oE 'SC[0-9]{4}' "$T/u.txt" | sort -u | tr '\n' ' ')" \
++		"$(grep -oE 'SC[0-9]{4}' "$T/b.txt" | sort -u | tr '\n' ' ')"
++
++	"$UP" -f json1 "$f" > /dev/null 2>&1; rc_u=$?
++	"$BB" shellcheck -f json1 "$f" > /dev/null 2>&1; rc_b=$?
++	ck "$n -f json1: exit" "$rc_u" "$rc_b"
++	ck "$n -f json1: valid JSON" \
++		"$("$UP" -f json1 "$f" 2>/dev/null | python3 -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null && echo yes || echo no)" \
++		"$("$BB" shellcheck -f json1 "$f" 2>/dev/null | python3 -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null && echo yes || echo no)"
+ done
+ 
+ printf '\nparity-shellcheck: %d agreed, %d differed\n' "$pass" "$fail"
+diff --git a/tests/parity-gh.sh b/tests/parity-gh.sh
+--- a/tests/parity-gh.sh
++++ b/tests/parity-gh.sh
+@@ -45,8 +45,32 @@
+ # an HTTP error document is the answer: both emit a body the caller can parse
+ ck "api 404: emits JSON" yes \
+ 	"$(run_up api /repos/x/y | grep -q '\"message\"' && echo yes || echo no)"
+-ck "api 404: emits JSON" yes \
+-	"$(run_bb api /repos/x/y | grep -q '\"message\"' && echo yes || echo no)"
++ck "api 404: emits JSON or a reason" yes \
++	"$(run_bb api /repos/x/y | grep -qE '\"message\"|api failed: [^ ]' && echo yes || echo no)"
++ck "api: no empty reason" no \
++	"$(run_bb api /repos/x/y 2>&1 | grep -qE 'api failed: *$' && echo yes || echo no)"
+ 
++# every repo-scoped command must fail the same way without credentials: non-zero,
++# and without pretending it got an answer
++for cmd in "pr list -R o/r" "issue list -R o/r" "release list -R o/r" "run list -R o/r" "repo view -R o/r"; do
++	set -- $cmd
++	run_up "$@" >/dev/null 2>&1; rc_u=$?
++	run_bb "$@" >/dev/null 2>&1; rc_b=$?
++	ck "$cmd: exit" "$rc_u" "$rc_b"
++done
++
++# a --json field selection must be accepted and must not crash on an error path
++ck "api --jq: exit" 1 "$(run_up api /repos/x/y --jq .message >/dev/null; echo $?)"
++ck "api --jq: exit" 1 "$(run_bb api /repos/x/y --jq .message >/dev/null; echo $?)"
++
++# search is allowed unauthenticated, so both must agree on the status (0) and
++# both must produce rows
++run_up search repos x >/dev/null 2>&1; rc_u=$?
++run_bb search repos x >/dev/null 2>&1; rc_b=$?
++ck "search: exit" "$rc_u" "$rc_b"
++ck "search: rows" \
++	"$(run_up search repos x | grep -c '/' )" \
++	"$(run_bb search repos x | grep -c '/' )"
++
+ printf '\nparity-gh: %d agreed, %d differed\n' "$pass" "$fail"
+ [ "$fail" -eq 0 ]

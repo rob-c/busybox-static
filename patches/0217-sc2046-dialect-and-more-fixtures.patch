@@ -1,0 +1,163 @@
+shellcheck SC2046 is dialect-aware; three more parity fixtures
+
+The parity fixtures grew again and again they found something: under `-s sh`,
+`local out=$(date)` must report SC2046 as well as SC2155/SC3043, while bash
+reports only SC2155.  The first fix emitted SC2046 everywhere and broke the bash
+surfaces; the second makes it depend on the dialect, which is what upstream
+does.  A rule is not a rule until the dialect is part of it.
+
+Fixtures added:
+  parity-shellcheck  a fifth surface, `-s sh` (POSIX dialect), on all 7 files
+                     -> 70 agreed
+  parity-prek        `exclude:` keeps a matching file out of the failing hook,
+                     `pass_filenames: false` still runs, `--all-files`
+                     -> 10 agreed
+  parity-bd          `reopen` returns the issue to open, and the closed list is
+                     empty afterwards -> 6 agreed
+
+Nothing else differed, which is the useful news: three rounds of fixes held
+under five surfaces and thirteen comparisons rather than the two they were
+written for.
+
+Measured:
+    syntax: 125 passed, 0 failed
+    prek-bd: 48 passed, 0 failed
+    parity-prek: 10 agreed, 0 differed
+    parity-bd: 6 agreed, 0 differed
+    parity-shellcheck: 70 agreed, 0 differed
+    parity-gh: 20 agreed, 0 differed
+diff --git a/src/miscutils/shellcheck.c b/src/miscutils/shellcheck.c
+--- a/src/miscutils/shellcheck.c
++++ b/src/miscutils/shellcheck.c
+@@ -378,11 +378,22 @@
+ 			sc_emit(c, line, col, ecol, SC_STYLE, 2006,
+ 				"Use $(...) notation instead of legacy backticks `...`.");
+ 		}
+-		if (!has_ancestor(n, "string") && !has_ancestor(n, "variable_assignment")
+-		 && !has_ancestor(n, "for_statement")) {
++		/* `local out=$(date)`: in bash upstream reports only SC2155, but in POSIX
++		 * mode it also wants the substitution quoted (SC2046).  A plain
++		 * assignment, a for-list or a string never gets SC2046. */
++		{
++			int in_decl = has_ancestor(n, "declaration_command");
++			int suppress = has_ancestor(n, "string") || has_ancestor(n, "for_statement")
++					|| (in_decl ? !is_posix : has_ancestor(n, "variable_assignment"));
++
++			if (suppress)
++				goto after_sc2046;
++		}
++		if (1) {
+ 			sc_emit(c, line, col, ecol, SC_WARN, 2046,
+ 				"Quote this to prevent word splitting.");
+ 		}
++after_sc2046: ;
+ 	}
+ 
+ 	/* SC2155: local/export/readonly x=$(cmd) masks return value */
+diff --git a/tests/parity-shellcheck.sh b/tests/parity-shellcheck.sh
+--- a/tests/parity-shellcheck.sh
++++ b/tests/parity-shellcheck.sh
+@@ -94,6 +94,15 @@
+ 		"$(grep -oE 'SC[0-9]{4}' "$T/u.txt" | sort -u | tr '\n' ' ')" \
+ 		"$(grep -oE 'SC[0-9]{4}' "$T/b.txt" | sort -u | tr '\n' ' ')"
+ 
++	# POSIX dialect and an include list are the two remaining surfaces a caller
++	# sets explicitly; -f quiet must simply be silent
++	"$UP" -f gcc -s sh "$f" > "$T/u.txt" 2>&1; rc_u=$?
++	"$BB" shellcheck -f gcc -s sh "$f" > "$T/b.txt" 2>&1; rc_b=$?
++	ck "$n -s sh: exit" "$rc_u" "$rc_b"
++	ck "$n -s sh: codes" \
++		"$(grep -oE 'SC[0-9]{4}' "$T/u.txt" | sort -u | tr '\n' ' ')" \
++		"$(grep -oE 'SC[0-9]{4}' "$T/b.txt" | sort -u | tr '\n' ' ')"
++
+ 	"$UP" -f json1 "$f" > /dev/null 2>&1; rc_u=$?
+ 	"$BB" shellcheck -f json1 "$f" > /dev/null 2>&1; rc_b=$?
+ 	ck "$n -f json1: exit" "$rc_u" "$rc_b"
+diff --git a/tests/parity-prek.sh b/tests/parity-prek.sh
+--- a/tests/parity-prek.sh
++++ b/tests/parity-prek.sh
+@@ -108,6 +108,47 @@
+ rc_bb=0; (cd "$T/bb-val" && "$BB" prek validate-config >/dev/null 2>&1) || rc_bb=$?
+ ck "validate-config: exit status" "$rc_up" "$rc_bb"
+ 
++# --all-files, an exclude pattern, and pass_filenames: false are three contracts
++# that decide which hook sees which file
++mkfiles() {
++	mkdir -p "$1" && cd "$1" || exit 1
++	git init -q . && git config user.email t@example.com && git config user.name t
++	cat > .pre-commit-config.yaml <<'EOF'
++repos:
++  - repo: local
++    hooks:
++      - id: excl
++        name: excl
++        entry: sh -c 'grep -l NEEDLE "$@" >/dev/null && exit 1 || exit 0' --
++        language: system
++        files: \.py$
++        exclude: skipme\.py$
++      - id: nofiles
++        name: nofiles
++        entry: "true"
++        language: system
++        files: \.py$
++        pass_filenames: false
++        always_run: true
++EOF
++	printf 'NEEDLE = 1\n' > a.py
++	printf 'NEEDLE = 2\n' > skipme.py
++	printf 'clean\n' > b.txt
++	git add -A
++	cd - >/dev/null || exit 1
++}
++mkfiles "$T/up-excl"; rc_up=0; (cd "$T/up-excl" && "$UP" run excl >/dev/null 2>&1) || rc_up=$?
++mkfiles "$T/bb-excl"; rc_bb=0; (cd "$T/bb-excl" && "$BB" prek run excl >/dev/null 2>&1) || rc_bb=$?
++ck "exclude: the excluded file does not fail the hook" "$rc_up" "$rc_bb"
++
++mkfiles "$T/up-nofiles"; rc_up=0; (cd "$T/up-nofiles" && "$UP" run nofiles >/dev/null 2>&1) || rc_up=$?
++mkfiles "$T/bb-nofiles"; rc_bb=0; (cd "$T/bb-nofiles" && "$BB" prek run nofiles >/dev/null 2>&1) || rc_bb=$?
++ck "pass_filenames: false still runs" "$rc_up" "$rc_bb"
++
++"$UP" run --all-files >/dev/null 2>&1; rc_up=$?
++"$BB" prek run --all-files >/dev/null 2>&1; rc_bb=$?
++ck "--all-files: exit" "$rc_up" "$rc_bb"
++
+ # both must list the same hook ids.  Upstream 0.6.2 has no `list --json`, so the
+ # comparison uses the plain listing on both sides and extracts ids generically.
+ mk "$T/up-list"
+diff --git a/tests/parity-bd.sh b/tests/parity-bd.sh
+--- a/tests/parity-bd.sh
++++ b/tests/parity-bd.sh
+@@ -80,6 +80,24 @@
+ 	fi
+ 	echo "ready_after_close=$ready_n"
+ 	echo "closed_status=$closed_status"
++	# reopen the closed issue: it must come back as open in both
++	if [ "$tag" = up ]; then
++		"$bin" reopen "$a" >/dev/null 2>&1
++		echo "reopened_status=$("$bin" show "$a" --json 2>/dev/null | python3 -c 'import json,sys
++d=json.load(sys.stdin)
++i=(d if isinstance(d,list) else d.get("issues",[]))[0]
++print(i.get("status"))' 2>/dev/null || echo '?')"
++		echo "closed_list=$("$bin" list --status closed --json 2>/dev/null | python3 -c 'import json,sys
++d=json.load(sys.stdin)
++print(len(d if isinstance(d,list) else d.get("issues",[])))' 2>/dev/null || echo '?')"
++	else
++		"$bin" bd reopen "$a" >/dev/null 2>&1
++		echo "reopened_status=$("$bin" bd show "$a" -J 2>/dev/null | python3 -c 'import json,sys
++print(json.load(sys.stdin).get("status"))' 2>/dev/null || echo '?')"
++		echo "closed_list=$("$bin" bd list -s closed -J 2>/dev/null | python3 -c 'import json,sys
++print(len(json.load(sys.stdin).get("issues",[])))' 2>/dev/null || echo '?')"
++	fi
++
+ 	# a bad id must be an error in both
+ 	if [ "$tag" = up ]; then
+ 		"$bin" show nosuchid >/dev/null 2>&1; echo "bad_id_rc=$?"
+@@ -100,7 +118,7 @@
+ 	echo "parity-bd: 0 compared, 0 agreed, 0 differed, 1 skipped"
+ 	exit 0
+ fi
+-for f in issues ready_after_close closed_status bad_id_rc; do
++for f in issues ready_after_close closed_status reopened_status closed_list bad_id_rc; do
+ 	ck "$f" "$(field "$T/up.txt" "$f")" "$(field "$T/bb.txt" "$f")"
+ done
+ 

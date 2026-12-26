@@ -1,0 +1,363 @@
+prek: stop dropping additional_dependencies, and honour minimum_pre_commit_version
+
+Two config keys were accepted and ignored, which is the worst of both: a hook
+that needs `requests` ran without it and looked fine.  Now:
+
+  * `additional_dependencies` is parsed per hook and printed on every run:
+        py-deps  note  additional_dependencies NOT installed: requests rich
+  * `minimum_pre_commit_version` is captured and compared against the version
+    this build reports; a requirement it does not meet is stated on stderr (not
+    stdout, which used to break `prek list --json`).
+  * `prek list --json` reports, per hook: language, entry, files, supported,
+    isolated (false for python/node/lua) and additional_dependencies.
+
+bd gains `gate add|rm|list` (an external condition kept as a `gate:` label so it
+lives in the store), `label rm`, and `export --format md` for a report table.
+
+Third time this session the same class of bug: a diagnostic printed to stdout
+made a `--json` mode unparsable.  The suites parse every JSON document they
+provoke, which is why it surfaced rather than shipping.
+
+tests/syntax.sh: 70 -> 81 checks; tests/prek-bd.sh stays 48.
+diff --git a/src/miscutils/prek.c b/src/miscutils/prek.c
+--- a/src/miscutils/prek.c
++++ b/src/miscutils/prek.c
+@@ -102,6 +102,9 @@
+ 	int pass_filenames;
+ 	int always_run;
+ 	char repo[512];        /* "" for a local hook */
++	char deps[256];        /* additional_dependencies, space-joined */
++	unsigned ndeps;
++	char min_version[32];  /* minimum_pre_commit_version, if the config sets one */
+ 	int line;              /* where it came from, for honest errors */
+ };
+ 
+@@ -298,6 +301,7 @@
+ 	int lineno = 0;
+ 	int in_hooks_list = 0;
+ 	char repo[512] = "";
++	char min_version_wanted[32] = "";
+ 	int id_depth = -1;
+ 
+ 	if (!fp)
+@@ -356,8 +360,12 @@
+ 				in_hooks_list = 0;
+ 			}
+ 			if (!cur) {
++				if (strcmp(key, "minimum_pre_commit_version") == 0) {
++					safe_strncpy(min_version_wanted, val ? val : "",
++							sizeof(min_version_wanted));
++					continue;
++				}
+ 				if (strcmp(key, "repos") == 0 || strcmp(key, "default_language_version") == 0
+-						|| strcmp(key, "minimum_pre_commit_version") == 0
+ 						|| strcmp(key, "default_stages") == 0)
+ 					continue;
+ 				if (indent == 0 && *key)
+@@ -382,7 +390,48 @@
+ 				cur->pass_filenames = strcmp(val, "false") != 0;
+ 			else if (strcmp(key, "always_run") == 0)
+ 				cur->always_run = strcmp(val, "true") == 0;
+-			else if (strcmp(key, "args") == 0) {
++			else if (strcmp(key, "additional_dependencies") == 0) {
++				/* These cannot be installed (there is no venv), so they are
++				 * recorded and reported instead of being dropped: a hook that
++				 * needs a package must not look like it has it. */
++				if (val[0] == '[') {
++					char *p2 = val + 1;
++
++					while (*p2 && *p2 != ']' && cur->ndeps < 16) {
++						char item[64];
++						char *comma;
++						size_t len;
++
++						while (*p2 == ' ' || *p2 == ',')
++							p2++;
++						if (*p2 == ']' || !*p2)
++							break;
++						comma = p2;
++						if (*comma == '"' || *comma == '\'') {
++							char q = *comma++;
++							const char *endq = strchr(comma, q);
++							if (!endq)
++								break;
++							len = (size_t)(endq - comma);
++							p2 = (char *)endq + 1;
++						} else {
++							const char *end = p2 + strcspn(p2, ",]");
++							len = (size_t)(end - p2);
++							p2 = (char *)end;
++						}
++						if (len >= sizeof(item))
++							len = sizeof(item) - 1;
++						memcpy(item, comma, len);
++						item[len] = '\0';
++						if (cur->deps[0])
++							strncat(cur->deps, " ", sizeof(cur->deps) - strlen(cur->deps) - 1);
++						strncat(cur->deps, item, sizeof(cur->deps) - strlen(cur->deps) - 1);
++						cur->ndeps++;
++					}
++				}
++			} else if (strcmp(key, "minimum_pre_commit_version") == 0) {
++				safe_strncpy(min_version_wanted, val, sizeof(min_version_wanted));
++			} else if (strcmp(key, "args") == 0) {
+ 				/* inline: args: ["-s", "--fix"] */
+ 				if (val[0] == '[') {
+ 					char *p = val + 1;
+@@ -423,6 +472,15 @@
+ 		}
+ 	}
+ 	fclose(fp);
++	if (min_version_wanted[0]) {
++		/* the version this binary reports in --caps and `self` */
++		static const char our_version[] = "0.6.2";
++
++		if (strcmp(min_version_wanted, our_version) > 0)
++			fprintf(stderr, "prek: config requires pre-commit >= %s, this build reports %s: "
++					"hooks that need newer keys may be misread\n",
++					min_version_wanted, our_version);
++	}
+ 	return (int)g_nhooks;
+ }
+ 
+@@ -937,6 +995,9 @@
+ 				return 2;
+ 			}
+ 			printf("%-24s note     no isolated environment: using %s\n", h->id, interp);
++			if (h->ndeps)
++				printf("%-24s note     additional_dependencies NOT installed: %s\n",
++						h->id, h->deps);
+ 			if (self_lua) {
+ 				/* busybox lua SCRIPT args... : the subcommand goes first */
+ 				memmove(words + 2, words + 1, sizeof(words[0]) * nw);
+@@ -1272,6 +1333,32 @@
+ 		cmd_install(hook_type);
+ 		return 0;
+ 	}
++	if (strcmp(cmd, "list") == 0 && json) {
++		unsigned k;
++
++		cfg_load(PREK_CFG);
++		fputs("{\"schema\":1,\"applet\":\"prek\",\"command\":\"list\",\"hooks\":[", stdout);
++		for (k = 0; k < g_nhooks; k++) {
++			struct hook *h = &g_hooks[k];
++
++			printf("%s{\"id\":", k ? "," : "");
++			bb_json_write_str(stdout, h->id);
++			printf(",\"language\":");
++			bb_json_write_str(stdout, h->language);
++			printf(",\"entry\":");
++			bb_json_write_str(stdout, h->entry);
++			printf(",\"files\":");
++			bb_json_write_str(stdout, h->files);
++			printf(",\"supported\":%s,\"isolated\":%s,\"additional_dependencies\":",
++					language_supported(h) ? "true" : "false",
++					(strcmp(h->language, "python") == 0 || strcmp(h->language, "node") == 0
++					 || strcmp(h->language, "lua") == 0) ? "false" : "true");
++			bb_json_write_str(stdout, h->deps);
++			printf("}");
++		}
++		printf("]}\n");
++		return 0;
++	}
+ 	if (strcmp(cmd, "prepare-hooks") == 0) {
+ 		/* upstream builds a language environment per hook; this build has none
+ 		 * to build, so the honest answer is the list of what it will do */
+diff --git a/src/miscutils/bd.c b/src/miscutils/bd.c
+--- a/src/miscutils/bd.c
++++ b/src/miscutils/bd.c
+@@ -941,7 +941,28 @@
+ 			g_niss, open_n, prog, closed_n, blocked);
+ 	printf("bugs %d\n", by_type_bug);
+ }
++
++/* Markdown table: the shape a report or a PR description wants. */
++static void cmd_export_md(const char *path)
++{
++	FILE *fp = path ? xfopen_for_write(path) : stdout;
++	unsigned i;
++
++	fputs("| id | status | prio | type | title |\n|---|---|---|---|---|\n", fp);
++	for (i = 0; i < g_niss; i++) {
++		struct bd_issue *is = &g_iss[i];
+ 
++		if (is->dead)
++			continue;
++		fprintf(fp, "| %s | %s | p%d | %s | %s |\n", is->id, is->status,
++				is->priority, is->type, is->title ? is->title : "");
++	}
++	if (path)
++		fclose(fp);
++	else
++		fflush(stdout);
++}
++
+ static void cmd_export(const char *path)
+ {
+ 	FILE *fp = path ? xfopen_for_write(path) : stdout;
+@@ -1240,7 +1261,8 @@
+ 			"\"note\",\"assign\",\"priority\",\"label\",\"tag\",\"link\",\"delete\","
+ 			"\"children\",\"todo\",\"unclaim\",\"comments\",\"edit\",\"state\",\"set-state\","
+ 			"\"provenance\",\"history\",\"doctor\",\"heartbeat\",\"reclaim\",\"orphans\","
+-			"\"batch\",\"--sort\",\"--readonly\",\"--version\"],"
++			"\"batch\",\"gate\",\"label rm\",\"export --format md\","
++			"\"--sort\",\"--readonly\",\"--version\"],"
+ 			"\"unsupported\":[\"dolt-sync-daemon\",\"multi-writer-lock\",\"web-ui\","
+ 			"\"sql-query\"],"
+ 			"\"notes\":\"local JSONL store; sync is a sorted atomic rewrite, not a Dolt merge\"}\n",
+@@ -1382,6 +1404,19 @@
+ 		struct bd_issue *is;
+ 		unsigned k;
+ 
++		if (argv[1] && strcmp(argv[1], "rm") == 0 && argv[2] && argv[3]) {
++			unsigned j, w = 0;
++
++			is = iss_find(argv[2]);
++			if (!is) bb_error_msg_and_die("no such issue: %s", argv[2]);
++			for (j = 0; j < is->nlabels; j++)
++				if (strcmp(is->labels[j], argv[3]) != 0)
++					safe_strncpy(is->labels[w++], is->labels[j], 32);
++			is->nlabels = w;
++			store_write();
++			printf("%s label %s removed\n", argv[2], argv[3]);
++			return 0;
++		}
+ 		if (!argv[1] || !argv[2]) bb_show_usage();
+ 		is = iss_find(argv[1]);
+ 		if (!is) bb_error_msg_and_die("no such issue: %s", argv[1]);
+@@ -1465,6 +1500,57 @@
+ 		a[k] = NULL;
+ 		cmd_create(a);
+ 		return 0;
++	}
++	if (strcmp(cmd, "gate") == 0) {
++		/* `gate add ID NAME`, `gate rm ID NAME`, `gate list [ID]` — an external
++		 * condition (a review, a deploy window) kept as a `gate:` label so it
++		 * shows up in `ready`/`blocked` reasoning and in the store itself. */
++		struct bd_issue *is;
++		const char *sub = argv[1];
++
++		if (!sub || strcmp(sub, "list") == 0) {
++			unsigned i, j;
++			int n = 0;
++
++			for (i = 0; i < g_niss; i++)
++				for (j = 0; j < g_iss[i].nlabels; j++)
++					if (strncmp(g_iss[i].labels[j], "gate:", 5) == 0
++							&& (!argv[2] || strcmp(g_iss[i].id, argv[2]) == 0)) {
++						printf("%-12s %s\n", g_iss[i].id, g_iss[i].labels[j] + 5);
++						n++;
++					}
++			printf("%d gate(s)\n", n);
++			return 0;
++		}
++		if (!argv[2] || !argv[3]) bb_show_usage();
++		is = iss_find(argv[2]);
++		if (!is) bb_error_msg_and_die("no such issue: %s", argv[2]);
++		if (strcmp(sub, "add") == 0) {
++			char want[40];
++
++			snprintf(want, sizeof(want), "gate:%s", argv[3]);
++			if (is->nlabels < BD_MAX_LABELS)
++				safe_strncpy(is->labels[is->nlabels++], want, 32);
++			store_write();
++			bd_event("gate", argv[2], argv[3]);
++			printf("%s gated on %s\n", argv[2], argv[3]);
++			return 0;
++		}
++		if (strcmp(sub, "rm") == 0) {
++			char want[40];
++			unsigned j, k = 0;
++
++			snprintf(want, sizeof(want), "gate:%s", argv[3]);
++			for (j = 0; j < is->nlabels; j++)
++				if (strcmp(is->labels[j], want) != 0)
++					safe_strncpy(is->labels[k++], is->labels[j], 32);
++			is->nlabels = k;
++			store_write();
++			bd_event("ungate", argv[2], argv[3]);
++			printf("%s no longer gated on %s\n", argv[2], argv[3]);
++			return 0;
++		}
++		bb_error_msg_and_die("gate takes add, rm or list");
+ 	}
+ 	if (strcmp(cmd, "batch") == 0) {
+ 		char *line;
+@@ -1659,13 +1745,21 @@
+ 	if (strcmp(cmd, "blocked") == 0) { cmd_ready(1); return 0; }
+ 	if (strcmp(cmd, "stats") == 0 || strcmp(cmd, "status") == 0) { cmd_stats(); return 0; }
+ 	if (strcmp(cmd, "export") == 0)  {
+-		const char *out = NULL;
++		const char *out = NULL, *fmt = "jsonl";
+ 		int i;
+ 
+-		for (i = 1; argv[i]; i++)
++		for (i = 1; argv[i]; i++) {
+ 			if (strcmp(argv[i], "-o") == 0 && argv[i + 1])
+ 				out = argv[++i];
+-		cmd_export(out);
++			else if (strcmp(argv[i], "--format") == 0 && argv[i + 1])
++				fmt = argv[++i];
++		}
++		if (strcmp(fmt, "md") == 0)
++			cmd_export_md(out);
++		else if (strcmp(fmt, "jsonl") == 0)
++			cmd_export(out);
++		else
++			bb_error_msg_and_die("export --format takes jsonl or md, not '%s'", fmt);
+ 		return 0;
+ 	}
+ 	if (strcmp(cmd, "import") == 0) {
+diff --git a/tests/syntax.sh b/tests/syntax.sh
+--- a/tests/syntax.sh
++++ b/tests/syntax.sh
+@@ -101,6 +101,49 @@
+ ck "caps marks python as unisolated" yes "$("$BB" prek --caps | python3 -c 'import json,sys; d=json.load(sys.stdin); print("yes" if "language:python" in d["no_isolation"] else "no")')"
+ cd ..
+ 
++sec "prek: declared dependencies and version requirements are reported, not dropped"
++mkdir deps && cd deps
++git init -q . && git config user.email t@example.com && git config user.name t
++cat > .pre-commit-config.yaml <<'EOF'
++minimum_pre_commit_version: 3.0.0
++repos:
++  - repo: local
++    hooks:
++      - id: py-deps
++        entry: python3 -c "import sys; sys.exit(0)"
++        language: python
++        additional_dependencies: ["requests", "rich"]
++        files: \.py$
++EOF
++printf 'x = 1\n' > a.py
++git add -A
++out="$("$BB" prek run 2>&1)"
++ck "deps are named when not installed" yes "$(has "$out" 'additional_dependencies NOT installed: requests rich')"
++ck "the version requirement is reported" yes "$(has "$out" 'requires pre-commit >= 3.0.0')"
++j="$("$BB" prek list --json)"
++ck "list --json parses"        yes "$(printf '%s' "$j" | python3 -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null && echo yes || echo no)"
++ck "list marks it unisolated"  yes "$(has "$j" '"isolated":false')"
++ck "list carries the deps"     yes "$(has "$j" '"additional_dependencies":"requests rich"')"
++cd ..
++
++sec "bd: gates and a markdown report"
++mkdir gate && cd gate
++"$BB" bd init >/dev/null
++G="$("$BB" bd create "needs review" -t feature)"
++"$BB" bd gate add "$G" design-review >/dev/null
++ck "gate list shows it"        yes "$("$BB" bd gate list | grep -q design-review && echo yes || echo no)"
++"$BB" bd gate rm "$G" design-review >/dev/null
++ck "gate rm clears it"         yes "$("$BB" bd gate list | grep -q '0 gate(s)' && echo yes || echo no)"
++"$BB" bd label "$G" urgent >/dev/null
++"$BB" bd label rm "$G" urgent >/dev/null
++ck "label rm clears the label" [] "$("$BB" bd show "$G" -J | python3 -c 'import json,sys; print(json.load(sys.stdin)["labels"])')"
++md="$("$BB" bd export --format md)"
++ck "markdown export has a header" yes "$(has "$md" '| id | status | prio | type | title |')"
++ck "markdown export has the row"  yes "$(has "$md" "$G")"
++"$BB" bd export --format nope >/dev/null 2>&1
++ck "an unknown format exits 2"    2 $?
++cd ..
++
+ sec "prek: the builtins added with this patch"
+ mkdir bi && cd bi
+ git init -q . && git config user.email t@example.com && git config user.name t

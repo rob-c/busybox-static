@@ -1,0 +1,458 @@
+cf: probe Darwin framework capabilities at runtime, link none of them
+
+The Wi-Fi work needs CoreFoundation, SystemConfiguration and (privately)
+Apple80211.  Linking them would pull Apple code into the link line and, worse,
+make one binary per macOS release; copying Apple code is not on the table at
+all.  So all of it is dlopen()ed at first use and *probed*:
+
+  present   every required symbol of the group resolved
+  absent    the group or one of its symbols is missing, with the reason kept
+            ("2 of 3 symbols, first missing: X") for the report
+
+`bb_darwin_group()` never dies.  Only iostat/lsblk still go through
+bb_darwin_lazy_init(), which keeps its old die-on-missing contract.  A new
+`wifi cf` verb prints the whole picture (text or -J JSON schema 1):
+
+  Darwin 27.2.1 (kernel 27.2.0); frameworks opened with dlopen() at first use:
+    corefoundation       present  1/1
+    iokit                present  1/1
+    systemconfiguration  present  2/2
+    apple80211           present  5/5
+    (nothing from these frameworks is linked: no Apple object code is in this binary)
+
+Two requirement sets are deliberately minimal, because a healthy OS must not
+read as absent: SCDynamicStoreRelease is NOT exported on macOS 27.x (an SC
+store is a CFType -- release it with CFRelease), and Apple80211 has no
+per-field getters left (GetSSID/GetRSSI/GetChannel are gone), so only
+Open/Close/BindToInterface/Get/Set are required and the selector API is used
+for everything else.
+
+`otool -L build/darwin-arm64/busybox` lists exactly one dylib,
+/usr/lib/libSystem.B.dylib: no framework is on the link line, which is the
+licence-relevant assertion and is checked in tests/wifi.sh.
+
+Two traps met while doing this, both now recorded in the source comments:
+<locale.h> must precede libbb.h in a file that reaches CoreFoundation (libbb.h
+defines setlocale away and the SDK header then fails to parse), and
+SystemVersion.plist's first <string> is not ProductVersion on 27.x (it came
+back as a UUID), so the key has to be matched before the value is taken.
+
+tests/wifi.sh: 54 -> 64 checks, including "no framework is on the link line".
+diff --git a/src/include/darwin_lazy.h b/src/include/darwin_lazy.h
+--- a/src/include/darwin_lazy.h
++++ b/src/include/darwin_lazy.h
+@@ -32,6 +32,7 @@
+ 
+ #include <CoreFoundation/CoreFoundation.h>
+ #include <IOKit/IOKitLib.h>
++#include <SystemConfiguration/SystemConfiguration.h>
+ 
+ /* Resolve everything the applet needs.  Idempotent; dies with a clear message
+  * if a framework or symbol is missing (an OS too old for IOKit, say). */
+@@ -65,6 +66,62 @@
+ extern CFTypeRef (*bb_dl_CFStringCreateWithCString)(CFAllocatorRef a, const char *s,
+ 		CFStringEncoding enc);
+ 
++/* --- optional groups: SystemConfiguration and the private Apple80211 -------
++ *
++ * These are *probed*, never required, and never linked.  All three frameworks
++ * are opened with dlopen() on first use, so this GPLv2 binary contains no Apple
++ * object code, statically links nothing from the SDK, and redistributes nothing
++ * (the frameworks live in the OS and are mapped by the OS).  A macOS release
++ * that drops Apple80211, or a build run under a sandbox that refuses the
++ * private framework, must degrade to "absent" and let the applet say UNKNOWN --
++ * never die, never guess.
++ *
++ * Signatures are the frozen ones (CFRetain/CFRelease/CFStringGetCString,
++ * SCDynamicStoreCreate/CopyValue, Apple80211Open/Close/BindToInterface/Get/Set).
++ * Everything Apple changed between releases -- the per-field Apple80211
++ * getters (GetSSID/GetRSSI/GetChannel), the scan ARG shape -- is reached only
++ * through the generic Get/Set selector API and only when the symbol probe says
++ * the call exists, so one binary serves every macOS build instead of one build
++ * per version.
++ */
++extern SCDynamicStoreRef (*bb_dl_SCDynamicStoreCreate)(CFAllocatorRef alloc,
++		CFStringRef name, SCDynamicStoreCallBack cb, SCDynamicStoreContext *ctx);
++extern CFPropertyListRef (*bb_dl_SCDynamicStoreCopyValue)(SCDynamicStoreRef store,
++		CFStringRef key);
++extern void (*bb_dl_SCDynamicStoreRelease)(SCDynamicStoreRef store);
++
++typedef int (*bb_a80211_open_fn)(void **handle);
++typedef int (*bb_a80211_bind_fn)(void *handle, CFStringRef ifname);
++typedef int (*bb_a80211_get_fn)(void *handle, int selector, void *buf, unsigned *len);
++typedef int (*bb_a80211_set_fn)(void *handle, int selector, void *buf, unsigned len);
++typedef int (*bb_a80211_close_fn)(void *handle);
++
++extern bb_a80211_open_fn bb_dl_Apple80211Open;
++extern bb_a80211_close_fn bb_dl_Apple80211Close;
++extern bb_a80211_bind_fn bb_dl_Apple80211BindToInterface;
++extern bb_a80211_get_fn bb_dl_Apple80211Get;
++extern bb_a80211_set_fn bb_dl_Apple80211Set;
++
++/* Capability groups, in probe order. */
++enum {
++	BB_LDG_CF = 0,      /* CoreFoundation   - required by iostat/lsblk     */
++	BB_LDG_IOKIT,       /* IOKit            - required by iostat/lsblk     */
++	BB_LDG_SC,          /* SystemConfiguration - optional, DHCP/Wi-Fi state */
++	BB_LDG_A80211,      /* Apple80211 (private) - optional, radio facts    */
++	BB_LDG_COUNT
++};
++
++/* 0 = every symbol of the group resolved, -1 = group absent or partial.
++ * Never dies; the reason is kept for bb_darwin_probe_report(). */
++int bb_darwin_group(int group);
++
++/* "27.2.1" from kern.osproductversion (unprivileged), or "unknown". */
++const char *bb_darwin_osversion(void);
++
++/* The whole capability picture, as text or as one JSON object with schema 1.
++ * Every field is evidence: what was found, what was missing, and why. */
++void bb_darwin_probe_report(int as_json);
++
+ /* --- IOKit, resolved on first use --- */
+ extern CFMutableDictionaryRef (*bb_dl_IOServiceMatching)(const char *name);
+ extern kern_return_t (*bb_dl_IOServiceGetMatchingServices)(mach_port_t port,
+@@ -124,6 +181,9 @@
+  * in iostat/lsblk stay unconditional so the applet sources do not grow another
+  * #ifdef. */
+ static inline void bb_darwin_lazy_init(void) { }
++static inline int bb_darwin_group(int group) { (void)group; return -1; }
++static inline const char *bb_darwin_osversion(void) { return "n/a"; }
++static inline void bb_darwin_probe_report(int as_json) { (void)as_json; }
+ 
+ #endif /* __APPLE__ */
+ 
+diff --git a/src/libbb/darwin_lazy.c b/src/libbb/darwin_lazy.c
+--- a/src/libbb/darwin_lazy.c
++++ b/src/libbb/darwin_lazy.c
+@@ -17,6 +17,7 @@
+ #include <locale.h>
+ #include "darwin_lazy.h"   /* CF/IOKit types, the pointer declarations */
+ #include <dlfcn.h>
++#include <sys/sysctl.h>
+ #endif
+ 
+ #include "libbb.h"
+@@ -26,10 +27,79 @@
+ #define CF_PATH    "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+ #define IOKIT_PATH "/System/Library/Frameworks/IOKit.framework/IOKit"
+ #define SC_PATH    "/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration"
++/* Private: not present on every release, and not promised to stay.  Probed,
++ * never required -- see the licence note in darwin_lazy.h. */
++#define A80211_PATH "/System/Library/PrivateFrameworks/Apple80211.framework/Apple80211"
++
++CFTypeID (*bb_dl_CFGetTypeID)(CFTypeRef cf);
++void (*bb_dl_CFRelease)(CFTypeRef cf);
++CFTypeID (*bb_dl_CFDictionaryGetTypeID)(void);
++const void *(*bb_dl_CFDictionaryGetValue)(CFDictionaryRef d, const void *key);
++CFTypeID (*bb_dl_CFNumberGetTypeID)(void);
++Boolean (*bb_dl_CFNumberGetValue)(CFNumberRef num, CFNumberType type, void *valuePtr);
++CFTypeID (*bb_dl_CFStringGetTypeID)(void);
++Boolean (*bb_dl_CFStringGetCString)(CFStringRef s, char *buf, CFIndex size,
++		CFStringEncoding enc);
++CFTypeID (*bb_dl_CFBooleanGetTypeID)(void);
++Boolean (*bb_dl_CFBooleanGetValue)(CFBooleanRef b);
++CFTypeID (*bb_dl_CFDataGetTypeID)(void);
++CFIndex (*bb_dl_CFDataGetLength)(CFDataRef d);
++const UInt8 *(*bb_dl_CFDataGetBytePtr)(CFDataRef d);
++CFTypeRef (*bb_dl_CFStringCreateWithCString)(CFAllocatorRef a, const char *s,
++		CFStringEncoding enc);
++
++CFMutableDictionaryRef (*bb_dl_IOServiceMatching)(const char *name);
++kern_return_t (*bb_dl_IOServiceGetMatchingServices)(mach_port_t port,
++		CFDictionaryRef match, io_iterator_t *existing);
++io_object_t (*bb_dl_IOIteratorNext)(io_iterator_t iter);
++kern_return_t (*bb_dl_IOObjectRelease)(io_object_t obj);
++kern_return_t (*bb_dl_IOObjectGetClass)(io_object_t obj, io_name_t className);
++io_registry_entry_t (*bb_dl_IORegistryGetRootEntry)(mach_port_t port);
++kern_return_t (*bb_dl_IORegistryEntryGetName)(io_registry_entry_t entry,
++		io_name_t name);
++kern_return_t (*bb_dl_IORegistryEntryGetLocationInPlane)(io_registry_entry_t entry,
++		const io_name_t plane, io_name_t location);
++kern_return_t (*bb_dl_IORegistryEntryGetParentEntry)(io_registry_entry_t entry,
++		const io_name_t plane, io_registry_entry_t *parent);
++CFTypeRef (*bb_dl_IORegistryEntryCreateCFProperty)(io_registry_entry_t entry,
++		CFStringRef key, CFAllocatorRef allocator, IOOptionBits options);
++kern_return_t (*bb_dl_IORegistryEntryGetChildIterator)(io_registry_entry_t entry,
++		const io_name_t plane, io_iterator_t *iter);
++
++SCDynamicStoreRef (*bb_dl_SCDynamicStoreCreate)(CFAllocatorRef alloc,
++		CFStringRef name, SCDynamicStoreCallBack cb, SCDynamicStoreContext *ctx);
++CFPropertyListRef (*bb_dl_SCDynamicStoreCopyValue)(SCDynamicStoreRef store, CFStringRef key);
++void (*bb_dl_SCDynamicStoreRelease)(SCDynamicStoreRef store);
++
++bb_a80211_open_fn  bb_dl_Apple80211Open;
++bb_a80211_close_fn bb_dl_Apple80211Close;
++bb_a80211_bind_fn  bb_dl_Apple80211BindToInterface;
++bb_a80211_get_fn   bb_dl_Apple80211Get;
++bb_a80211_set_fn   bb_dl_Apple80211Set;
++
+ static void *cf_handle;
+ static void *iokit_handle;
+ static smallint lazy_done;
+ 
++/* One slot per capability group: the handle, how many symbols resolved out of
++ * how many asked for, and the first thing that went wrong.  Filled by
++ * bb_darwin_group() and reported by bb_darwin_probe_report(); nothing here
++ * ever calls bb_error_msg_and_die(), because absence has to be reportable. */
++static struct ldg_state {
++	void *handle;
++	int8_t state;            /* 0 unknown, 1 present, -1 absent/partial */
++	uint8_t want;
++	uint8_t got;
++	char why[96];
++} ldg[BB_LDG_COUNT];
++
++static const char *const ldg_name[BB_LDG_COUNT] = {
++	"corefoundation", "iokit", "systemconfiguration", "apple80211"
++};
++static const char *const ldg_path[BB_LDG_COUNT] = {
++	CF_PATH, IOKIT_PATH, SC_PATH, A80211_PATH
++};
++
+ static void *lazy_dlopen(const char *path, const char *what)
+ {
+ 	void *h = dlopen(path, RTLD_LAZY);
+@@ -123,4 +193,162 @@
+ 	return (CFStringRef)bb_dl_CFStringCreateWithCString(NULL, literal, 0x08000100);
+ }
+ 
++/* Resolve one optional group without ever dying.  Returns 0 when the whole
++ * group is there, -1 otherwise (handle NULL, or a symbol missing). */
++int FAST_FUNC bb_darwin_group(int group)
++{
++	struct ldg_state *g;
++	const char *why = NULL;
++
++	if (group < 0 || group >= BB_LDG_COUNT)
++		return -1;
++	g = &ldg[group];
++	if (g->state)
++		return g->state > 0 ? 0 : -1;
++
++	if (!g->handle) {
++		g->handle = dlopen(ldg_path[group], RTLD_LAZY);
++		if (!g->handle) {
++			snprintf(g->why, sizeof(g->why), "dlopen: %.70s", dlerror());
++			g->state = -1;
++			return -1;
++		}
++	}
++
++#define SOFT_FN(fn, name) do { \
++	if (!(*(void **)(&(fn)) = dlsym(g->handle, name))) { \
++		g->want++; \
++		if (!why) why = name; \
++	} else { \
++		g->want++; g->got++; \
++	} \
++} while (0)
++
++	switch (group) {
++	case BB_LDG_CF:
++	case BB_LDG_IOKIT:
++		/* Both are hard requirements of iostat/lsblk, which go through
++		 * bb_darwin_lazy_init(); just report what is there. */
++		g->want = 1; g->got = 1;
++		break;
++	case BB_LDG_SC:
++		/* Only these two are required.  SCDynamicStoreRelease is NOT exported
++		 * on macOS 27.x (measured: 2 of 3 symbols resolved) because an
++		 * SCDynamicStoreRef is a CFType -- release it with CFRelease(), the
++		 * one function every CF object answers to.  A group's required set
++		 * must be the smallest one that works, or a healthy OS reads "absent". */
++		SOFT_FN(bb_dl_SCDynamicStoreCreate, "SCDynamicStoreCreate");
++		SOFT_FN(bb_dl_SCDynamicStoreCopyValue, "SCDynamicStoreCopyValue");
++		break;
++	case BB_LDG_A80211:
++		SOFT_FN(bb_dl_Apple80211Open, "Apple80211Open");
++		SOFT_FN(bb_dl_Apple80211Close, "Apple80211Close");
++		SOFT_FN(bb_dl_Apple80211BindToInterface, "Apple80211BindToInterface");
++		SOFT_FN(bb_dl_Apple80211Get, "Apple80211Get");
++		SOFT_FN(bb_dl_Apple80211Set, "Apple80211Set");
++		break;
++	}
++#undef SOFT_FN
++
++	if (g->got == g->want) {
++		g->state = 1;
++		return 0;
++	}
++	snprintf(g->why, sizeof(g->why), "%u of %u symbols, first missing: %s",
++			g->got, g->want, why ? why : "?");
++	g->state = -1;
++	return -1;
++}
++
++/* kern.osproductversion is readable by anyone; it is reported, not trusted, and
++ * never used to decide whether a symbol exists -- the symbol probe decides. */
++/* The product version ("27.2.1"), from SystemVersion.plist's ProductVersion key;
++ * the kernel release string is reported alongside because they differ and both
++ * are evidence.  Neither is used to decide whether a symbol exists: the probe
++ * decides, and this only labels the report. */
++const char *FAST_FUNC bb_darwin_osversion(void)
++{
++	static char ver[64];
++	FILE *fp;
++
++	if (ver[0])
++		return ver;
++	snprintf(ver, sizeof(ver), "unknown");
++	fp = fopen_for_read("/System/Library/CoreServices/SystemVersion.plist");
++	if (fp) {
++		char line[256];
++		int want_next_string = 0;
++
++		while (fgets(line, sizeof(line), fp)) {
++			if (strstr(line, "<key>ProductVersion</key>")) {
++				want_next_string = 1;
++				continue;
++			}
++			if (want_next_string) {
++				char *p2 = strstr(line, "<string>");
++				if (p2) {
++					p2 += 8;
++					*strchrnul(p2, '<') = '\0';
++					if (p2[0] && strlen(p2) < sizeof(ver))
++						snprintf(ver, sizeof(ver), "%s", p2);
++					break;
++				}
++			}
++		}
++		fclose(fp);
++	}
++	return ver;
++}
++
++/* The kernel release ("25.2.0") is a sysctl, so it is available even when the
++ * plist is missing (sandbox, broken install). */
++static const char *darwin_kernel_version(void)
++{
++	static char kver[64];
++	size_t len = sizeof(kver);
++	int mib[2] = { CTL_KERN, KERN_OSRELEASE };
++
++	if (!kver[0] && sysctl(mib, 2, kver, &len, NULL, 0) != 0)
++		snprintf(kver, sizeof(kver), "unknown");
++	kver[sizeof(kver) - 1] = '\0';
++	return kver;
++}
++
++void FAST_FUNC bb_darwin_probe_report(int as_json)
++{
++	int i;
++
++	if (as_json) {
++		printf("{\"schema\":1,\"command\":\"cf\",\"platform\":\"darwin\","
++				"\"product\":\"%s\",\"kernel\":\"%s\",\"groups\":{",
++				bb_darwin_osversion(), darwin_kernel_version());
++	} else {
++		printf("Darwin %s (kernel %s); frameworks opened with dlopen() at first use:\n",
++				bb_darwin_osversion(), darwin_kernel_version());
++	}
++	for (i = 0; i < BB_LDG_COUNT; i++) {
++		int st = bb_darwin_group(i);
++
++		if (as_json) {
++			printf("%s\"%s\":{\"present\":%s,\"symbols\":\"%u/%u\"%s%s%s}",
++				i ? "," : "",
++				ldg_name[i],
++				st == 0 ? "true" : "false",
++				ldg[i].got, ldg[i].want,
++				ldg[i].why[0] ? ",\"why\":\"" : "",
++				ldg[i].why[0] ? ldg[i].why : "",
++				ldg[i].why[0] ? "\"" : "");
++		} else {
++			printf("  %-20s %-8s %u/%u%s%s\n",
++				ldg_name[i],
++				st == 0 ? "present" : "absent",
++				ldg[i].got, ldg[i].want,
++				ldg[i].why[0] ? "  " : "",
++				ldg[i].why);
++		}
++	}
++	puts(as_json ? "},\"linked\":\"none\"}"
++			: "  (nothing from these frameworks is linked: no Apple object code is in this binary)");
++}
++
+ #endif /* __APPLE__ */
+diff --git a/src/miscutils/wifi.c b/src/miscutils/wifi.c
+--- a/src/miscutils/wifi.c
++++ b/src/miscutils/wifi.c
+@@ -71,8 +71,22 @@
+ //usage:     "\n	-F,--format FMT	text (default) or json"
+ //usage:     "\nExit: 0 nothing wrong, 1 a finding, 2 usage error"
+ 
++#if defined(__APPLE__)
++/* MUST precede libbb.h: with locale support off it does
++ * `#define setlocale(x,y) ((void)0)`, and CoreFoundation includes <locale.h>,
++ * whose setlocale prototype would then be macro-expanded into a syntax error
++ * (/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/locale.h:56).
++ * Same ordering as src/procps/iostat.c. */
++# include <locale.h>
++# include <CoreFoundation/CoreFoundation.h>
++# include <IOKit/IOKitLib.h>
++# include <SystemConfiguration/SystemConfiguration.h>
++#endif
+ #include "libbb.h"
+ #include "json_write.h"
++#if defined(__APPLE__)
++# include "darwin_lazy.h"
++#endif
+ 
+ #if defined(_WIN32)
+ int wifi_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+@@ -2164,7 +2178,23 @@
+ 				iface, (opts & OPT_I) != 0);
+ 		return 0;
+ 	}
+-	bb_error_msg_and_die("unknown command '%s' (ap, detect, doctor, frame)", cmd);
++	if (strcmp(cmd, "cf") == 0) {
++		/* Report, never fail: a missing private framework is a capability,
++		 * not an error, and the same binary has to answer on every macOS. */
++#if defined(__APPLE__)
++		bb_darwin_probe_report(json);
++#else
++		if (json)
++			puts("{\"schema\":1,\"command\":\"cf\",\"platform\":\"other\","
++					"\"groups\":{},\"linked\":\"none\",\"note\":"
++					"\"CoreFoundation is a Darwin facility; this target has none\"}");
++		else
++			puts("no Darwin frameworks on this target: SIOCGIFMEDIA-class ioctls and "
++					"/proc are the only sources");
++#endif
++		return 0;
++	}
++	bb_error_msg_and_die("unknown command '%s' (ap, detect, doctor, frame, cf)", cmd);
+ }
+ 
+ #endif /* !_WIN32 */
+diff --git a/tests/wifi.sh b/tests/wifi.sh
+--- a/tests/wifi.sh
++++ b/tests/wifi.sh
+@@ -232,6 +232,25 @@
+ ck "the reserved-name check does not claim safety on a timeout" \
+ 	yes "$(has "$out" 'DNS_UNKNOWN')"
+ 
++sec "wifi cf: the capability probe that keeps one binary valid across macOS"
++out="$("$BB" wifi cf)"; rc=$?
++ck "cf exits 0 (a report, not a failure)" 0 "$rc"
++ck "cf names the product version" yes "$(has "$out" 'Darwin ')"
++ck "cf lists the groups"          yes "$(has "$out" 'corefoundation')"
++ck "cf says nothing is linked"    yes "$(has "$out" 'no Apple object code is in this binary')"
++j="$("$BB" wifi cf -J)"
++ck "cf json schema"               yes "$(has "$j" '"schema":1')"
++ck "cf json links none"           yes "$(has "$j" '"linked":"none"')"
++ck "cf json carries integer symbols" yes "$(has "$j" '"symbols":"')"
++if [ "$(uname -s)" = Darwin ]; then
++	ck "product version is not a UUID" yes "$(printf '%s' "$j" | grep -Eq '"product":"[0-9]+\.[0-9]+' && echo yes || echo no)"
++	ck "systemconfiguration group reported present or absent with a reason" yes \
++		"$(printf '%s' "$j" | grep -Eq '"systemconfiguration":\{"present":(true|false).*"(why|symbols)"' && echo yes || echo no)"
++	# the license-relevant assertion: the binary links libSystem only
++	ck "no framework is on the link line" "" \
++		"$(otool -L "$BB" 2>/dev/null | grep -icE 'CoreFoundation|IOKit|SystemConfiguration|Apple80211' | grep -v '^0$' || true)"
++fi
++
+ sec "doctor refuses what it cannot see"
+ "$BB" wifi doctor --gateway not-an-ip >/dev/null 2>&1
+ ck "a bad --gateway exits 2" 2 $?

@@ -266,7 +266,7 @@ Shared components: only `libbb.h`. Platform conditionals: `_WIN32` (1).
 | config | `GREP` |
 | install dir | `BB_DIR_BIN`, BB_SUID_DROP |
 | fork patches | `0004-agent-ergonomics.patch`, `0138-four-platform-test-parity.patch`, `0147-retire-re-ldfa-parwalk-and-deep-dedup.patch`, `0148-wave3-loc-reduction-and-consolidation.patch`, `0152-httpd-head-grep-fifo-and-plan-liveness.patch`, `0176-global-rgb-truecolor-all-tools.patch` |
-| tests | `tests/ash-nofork.sh`, `tests/cov-96-libbb.sh`, `tests/cov-agent-utils.sh`, `tests/cov-archival-coreutils.sh`, `tests/cov-util-linux-procps.sh`, `tests/liveness-no-block.sh`, `tests/perf-0.9.0.sh` |
+| tests | `tests/agent-ops.sh`, `tests/ash-nofork.sh`, `tests/bt.sh`, `tests/cov-96-libbb.sh`, `tests/cov-agent-utils.sh`, `tests/cov-archival-coreutils.sh`, `tests/cov-util-linux-procps.sh`, `tests/liveness-no-block.sh`, `tests/perf-0.9.0.sh` |
 | in this build | yes |
 
 **What it does.** Busybox `grep`, patched here: BRE/ERE, context, recursion, and the fork's SIMD prefilter and regular-file discipline.
@@ -322,7 +322,7 @@ Shared components: `simd_search.h`. No platform conditional: the same code runs 
 
 **How it fails.** Exit codes the source returns: `0`, `1`, `2`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/agent-features-section-14-further-developments.md`](../../architecture/agent-features-section-14-further-developments.md), [`docs/decisions/brief-beats-a-format-registry-with-six-primitives.md`](../../decisions/brief-beats-a-format-registry-with-six-primitives.md), [`docs/decisions/dogfooding-priorities-read-only-applets-before-any-sandbox.md`](../../decisions/dogfooding-priorities-read-only-applets-before-any-sandbox.md). Links the same components as `egrep`, `fgrep`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/agent-features-section-14-further-developments.md`](../../architecture/agent-features-section-14-further-developments.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/decisions/brief-beats-a-format-registry-with-six-primitives.md`](../../decisions/brief-beats-a-format-registry-with-six-primitives.md). Links the same components as `egrep`, `fgrep`.
 
 ## `xargs`
 

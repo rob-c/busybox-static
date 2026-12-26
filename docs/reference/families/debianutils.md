@@ -184,4 +184,4 @@ Shared components: only `libbb.h`. Platform conditionals: `_WIN32` (2).
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/debianutils.md`](../../reference/families/debianutils.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/debianutils.md`](../../reference/families/debianutils.md).

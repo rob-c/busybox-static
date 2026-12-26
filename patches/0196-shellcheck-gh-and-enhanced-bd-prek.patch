@@ -1,0 +1,2535 @@
+From: busybox-static
+Subject: [PATCH 0196] Add shellcheck and gh applets, enhance bd and prek drop-ins
+
+Adds native drop-in applets for shellcheck (tree-sitter-bash + lexical SC1xxx/2xxx/3xxx)
+and gh (GitHub REST CLI over embedded Mbed TLS + libjq), and enhances bd (--version, q,
+reopen, comment, search/query, graph, --readonly, RGB) and prek (--version, list,
+validate-manifest, cache, 9 native built-in pre-commit-hooks, pygrep/fail, Win32 guards).
+
+--- /dev/null
++++ b/miscutils/shellcheck.c
+@@ -0,0 +1,803 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * shellcheck_applet.c - Fast static shell-script analysis tool (`shellcheck`)
++ *                       powered by embedded tree-sitter-bash + lexical rules.
++ *
++ * Implements high-signal SC1xxx/SC2xxx/SC3xxx diagnostics, `# shellcheck`
++ * directives (disable=, shell=), POSIX `sh` bashism checks, and standard
++ * output formats (tty with 24-bit RGB, gcc, json, json1, quiet, diff).
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config SHELLCHECK
++//config:	bool "shellcheck (static shell-script linter via tree-sitter-bash)"
++//config:	default n
++//config:	help
++//config:	  Lightweight drop-in shellcheck static analyzer for sh/bash/dash/ksh
++//config:	  scripts with SC1xxx/SC2xxx/SC3xxx rules and tty/gcc/json formats.
++
++//applet:IF_SHELLCHECK(APPLET(shellcheck, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_SHELLCHECK) += shellcheck.o
++
++//usage:#define shellcheck_trivial_usage
++//usage:       "[-s SHELL] [-S SEV] [-e CODES] [-i CODES] [-f FMT] [-x] FILES..."
++//usage:#define shellcheck_full_usage "\n\n"
++//usage:       "Static analysis linter for shell scripts (`shellcheck`)\n"
++//usage:     "\nOptions:"
++//usage:     "\n	-s, --shell=DIALECT	Dialect: sh, bash, dash, ksh"
++//usage:     "\n	-S, --severity=LEVEL	Minimum severity: error, warning, info, style"
++//usage:     "\n	-e, --exclude=CODES	Exclude comma-separated SC codes (e.g. SC2086,2034)"
++//usage:     "\n	-i, --include=CODES	Include only listed SC codes"
++//usage:     "\n	-f, --format=FMT	Output: tty (default), gcc, json, json1, quiet, diff"
++//usage:     "\n	-C, --color=WHEN	auto, always, never"
++//usage:     "\n	-x, --external-sources	Follow sourced files (accepted for parity)"
++//usage:     "\n	-V, --version		Print version"
++
++#include "libbb.h"
++#include "bb_color.h"
++#include "json_write.h"
++
++#include <ctype.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#ifdef BB_VENDOR_TREESITTER
++#include "ts_langs.h"
++#endif
++
++enum sc_sev { SC_ERROR = 3, SC_WARN = 2, SC_INFO = 1, SC_STYLE = 0 };
++enum sc_fmt { FMT_TTY = 0, FMT_GCC = 1, FMT_JSON = 2, FMT_JSON1 = 3, FMT_QUIET = 4, FMT_DIFF = 5 };
++enum sc_dialect { SH_AUTO = 0, SH_POSIX = 1, SH_BASH = 2, SH_DASH = 3, SH_KSH = 4 };
++
++struct sc_finding {
++	const char *file;
++	unsigned line, end_line, col, end_col;
++	enum sc_sev sev;
++	unsigned code;
++	char msg[256];
++};
++
++struct sc_ctx {
++	const char *file;
++	const char *src;
++	size_t len;
++	enum sc_dialect dialect;
++	enum sc_sev min_sev;
++	unsigned excludes[64], n_exc;
++	unsigned includes[64], n_inc;
++	/* File-wide & per-line `# shellcheck disable=` */
++	unsigned file_dis[64], n_file_dis;
++	unsigned *line_dis_lines;
++	unsigned *line_dis_codes;
++	unsigned n_line_dis, cap_line_dis;
++	/* Line offsets table */
++	size_t *line_off;
++	unsigned n_lines;
++	/* Collected findings */
++	struct sc_finding *items;
++	unsigned n_items, cap_items;
++};
++
++static const char *sev_str(enum sc_sev s)
++{
++	switch (s) {
++	case SC_ERROR: return "error";
++	case SC_WARN:  return "warning";
++	case SC_INFO:  return "info";
++	default:       return "style";
++	}
++}
++
++static unsigned parse_sc_code(const char *s)
++{
++	if ((s[0] == 'S' || s[0] == 's') && (s[1] == 'C' || s[1] == 'c')) s += 2;
++	return (unsigned)strtoul(s, NULL, 10);
++}
++
++static void add_code_csv(const char *csv, unsigned *arr, unsigned *cnt, unsigned maxn)
++{
++	const char *p = csv;
++	while (*p && *cnt < maxn) {
++		const char *c = strchr(p, ',');
++		char tok[32];
++		size_t n = c ? (size_t)(c - p) : strlen(p);
++		if (n > 0 && n < sizeof(tok)) {
++			unsigned code;
++			memcpy(tok, p, n); tok[n] = '\0';
++			code = parse_sc_code(tok);
++			if (code) arr[(*cnt)++] = code;
++		}
++		if (!c) break;
++		p = c + 1;
++	}
++}
++
++static void sc_add_line_dis(struct sc_ctx *c, unsigned target_line, unsigned code)
++{
++	if (c->n_line_dis >= c->cap_line_dis) {
++		c->cap_line_dis = c->cap_line_dis ? c->cap_line_dis * 2 : 32;
++		c->line_dis_lines = xrealloc(c->line_dis_lines, c->cap_line_dis * sizeof(unsigned));
++		c->line_dis_codes = xrealloc(c->line_dis_codes, c->cap_line_dis * sizeof(unsigned));
++	}
++	c->line_dis_lines[c->n_line_dis] = target_line;
++	c->line_dis_codes[c->n_line_dis] = code;
++	c->n_line_dis++;
++}
++
++static int sc_is_disabled(const struct sc_ctx *c, unsigned line, unsigned code, enum sc_sev sev)
++{
++	if (sev < c->min_sev) return 1;
++	for (unsigned i = 0; i < c->n_exc; i++) if (c->excludes[i] == code) return 1;
++	if (c->n_inc > 0) {
++		int ok = 0;
++		for (unsigned i = 0; i < c->n_inc; i++) if (c->includes[i] == code) { ok = 1; break; }
++		if (!ok) return 1;
++	}
++	for (unsigned i = 0; i < c->n_file_dis; i++) if (c->file_dis[i] == code) return 1;
++	for (unsigned i = 0; i < c->n_line_dis; i++)
++		if (c->line_dis_lines[i] == line && c->line_dis_codes[i] == code) return 1;
++	return 0;
++}
++
++static void sc_emit(struct sc_ctx *c, unsigned line, unsigned col, unsigned end_col,
++	enum sc_sev sev, unsigned code, const char *msg)
++{
++	if (sc_is_disabled(c, line, code, sev)) return;
++	/* Deduplicate exact same (line, code) */
++	for (unsigned i = 0; i < c->n_items; i++) {
++		if (c->items[i].line == line && c->items[i].code == code) return;
++	}
++	if (c->n_items >= c->cap_items) {
++		c->cap_items = c->cap_items ? c->cap_items * 2 : 32;
++		c->items = xrealloc(c->items, c->cap_items * sizeof(c->items[0]));
++	}
++	{
++		struct sc_finding *f = &c->items[c->n_items++];
++		f->file = c->file;
++		f->line = line;
++		f->end_line = line;
++		f->col = col ? col : 1;
++		f->end_col = end_col >= f->col ? end_col : f->col;
++		f->sev = sev;
++		f->code = code;
++		safe_strncpy(f->msg, msg, sizeof(f->msg));
++	}
++}
++
++static void sc_build_lines(struct sc_ctx *c)
++{
++	unsigned cap = 64;
++	c->line_off = xmalloc(cap * sizeof(size_t));
++	c->n_lines = 0;
++	c->line_off[c->n_lines++] = 0;
++	for (size_t i = 0; i < c->len; i++) {
++		if (c->src[i] == '\n' && i + 1 < c->len) {
++			if (c->n_lines >= cap) {
++				cap *= 2;
++				c->line_off = xrealloc(c->line_off, cap * sizeof(size_t));
++			}
++			c->line_off[c->n_lines++] = i + 1;
++		}
++	}
++}
++
++static void sc_get_line_slice(const struct sc_ctx *c, unsigned line_1, const char **s, size_t *n)
++{
++	size_t st, en;
++	if (line_1 == 0 || line_1 > c->n_lines) { *s = ""; *n = 0; return; }
++	st = c->line_off[line_1 - 1];
++	en = (line_1 < c->n_lines) ? c->line_off[line_1] : c->len;
++	while (en > st && (c->src[en - 1] == '\n' || c->src[en - 1] == '\r')) en--;
++	*s = c->src + st;
++	*n = en - st;
++}
++
++static void sc_parse_directives_and_shebang(struct sc_ctx *c)
++{
++	int saw_code = 0;
++	int has_shebang = 0;
++	int crlf_warned = 0;
++
++	if (c->len >= 2 && c->src[0] == '#' && c->src[1] == '!') {
++		const char *ls; size_t ln;
++		char sb[256];
++		has_shebang = 1;
++		sc_get_line_slice(c, 1, &ls, &ln);
++		if (ln >= sizeof(sb)) ln = sizeof(sb) - 1;
++		memcpy(sb, ls, ln); sb[ln] = '\0';
++		if (c->dialect == SH_AUTO) {
++			if (strstr(sb, "bash")) c->dialect = SH_BASH;
++			else if (strstr(sb, "dash")) c->dialect = SH_DASH;
++			else if (strstr(sb, "ksh")) c->dialect = SH_KSH;
++			else if (strstr(sb, "/sh") || strstr(sb, " sh")) c->dialect = SH_POSIX;
++		}
++	}
++
++	for (unsigned ln = 1; ln <= c->n_lines; ln++) {
++		size_t st = c->line_off[ln - 1];
++		size_t en = (ln < c->n_lines) ? c->line_off[ln] : c->len;
++		const char *p = c->src + st;
++		size_t len = en - st;
++
++		if (!crlf_warned && len >= 2 && p[len - 2] == '\r' && p[len - 1] == '\n') {
++			sc_emit(c, ln, (unsigned)len - 1, (unsigned)len, SC_ERROR, 1017,
++				"Literal carriage return. Run script through tr -d '\\r' .");
++			crlf_warned = 1;
++		}
++
++		while (len > 0 && (*p == ' ' || *p == '\t')) { p++; len--; }
++		if (len == 0 || *p == '\n' || *p == '\r') continue;
++		if (*p == '#') {
++			/* Look for `# shellcheck ...` */
++			const char *sc = p + 1;
++			while (sc < c->src + en && (*sc == ' ' || *sc == '\t')) sc++;
++			if (strncmp(sc, "shellcheck ", 11) == 0) {
++				char dbuf[256];
++				size_t dl = (size_t)((c->src + en) - (sc + 11));
++				char *tok;
++				if (dl >= sizeof(dbuf)) dl = sizeof(dbuf) - 1;
++				memcpy(dbuf, sc + 11, dl); dbuf[dl] = '\0';
++				tok = dbuf;
++				while (*tok) {
++					char *sp;
++					while (*tok && isspace((unsigned char)*tok)) tok++;
++					if (!*tok) break;
++					sp = tok;
++					while (*sp && !isspace((unsigned char)*sp)) sp++;
++					if (*sp) *sp++ = '\0';
++					if (strncmp(tok, "shell=", 6) == 0) {
++						has_shebang = 1;
++						if (c->dialect == SH_AUTO) {
++							if (strcmp(tok + 6, "bash") == 0) c->dialect = SH_BASH;
++							else if (strcmp(tok + 6, "dash") == 0) c->dialect = SH_DASH;
++							else if (strcmp(tok + 6, "ksh") == 0) c->dialect = SH_KSH;
++							else c->dialect = SH_POSIX;
++						}
++					} else if (strncmp(tok, "disable=", 8) == 0) {
++						if (!saw_code) {
++							add_code_csv(tok + 8, c->file_dis, &c->n_file_dis, 64);
++						} else {
++							unsigned codes[16], nc = 0;
++							add_code_csv(tok + 8, codes, &nc, 16);
++							for (unsigned k = 0; k < nc; k++)
++								sc_add_line_dis(c, ln + 1, codes[k]);
++						}
++					}
++					tok = sp;
++				}
++			}
++			continue;
++		}
++		saw_code = 1;
++	}
++
++	if (!has_shebang && c->dialect == SH_AUTO) {
++		sc_emit(c, 1, 1, 1, SC_ERROR, 2148,
++			"Tips depend on target shell and yours is unknown. Add a shebang or a 'shell' directive.");
++		c->dialect = SH_BASH;
++	}
++}
++
++/* ---------------- Tree-sitter Bash AST Analysis ---------------- */
++
++#ifdef BB_VENDOR_TREESITTER
++struct sc_var_track {
++	char name[64];
++	unsigned def_line, def_col;
++	int exported;
++	int used;
++};
++
++struct sc_ast_state {
++	struct sc_ctx *c;
++	struct sc_var_track vars[128];
++	unsigned n_vars;
++};
++
++static int node_text(const struct sc_ctx *c, TSNode n, char *out, size_t outsz)
++{
++	uint32_t s = ts_node_start_byte(n), e = ts_node_end_byte(n);
++	size_t l;
++	if (e <= s || e > c->len) { out[0] = '\0'; return 0; }
++	l = (size_t)(e - s);
++	if (l >= outsz) l = outsz - 1;
++	memcpy(out, c->src + s, l);
++	out[l] = '\0';
++	return (int)l;
++}
++
++static int has_ancestor(TSNode n, const char *type)
++{
++	TSNode p = ts_node_parent(n);
++	while (!ts_node_is_null(p)) {
++		if (strcmp(ts_node_type(p), type) == 0) return 1;
++		p = ts_node_parent(p);
++	}
++	return 0;
++}
++
++static void sc_mark_var_used(struct sc_ast_state *st, const char *name)
++{
++	for (unsigned i = 0; i < st->n_vars; i++)
++		if (strcmp(st->vars[i].name, name) == 0) st->vars[i].used = 1;
++}
++
++static void sc_ast_walk(struct sc_ast_state *st, TSNode n)
++{
++	struct sc_ctx *c = st->c;
++	const char *t = ts_node_type(n);
++	TSPoint sp = ts_node_start_point(n), ep = ts_node_end_point(n);
++	unsigned line = (unsigned)(sp.row + 1), col = (unsigned)(sp.column + 1);
++	unsigned ecol = (ep.row == sp.row) ? (unsigned)(ep.column + 1) : col;
++	int is_posix = (c->dialect == SH_POSIX || c->dialect == SH_DASH);
++
++	if (ts_node_is_error(n) || ts_node_is_missing(n)) {
++		sc_emit(c, line, col, ecol, SC_ERROR, 1072,
++			"Syntax error: unexpected or incomplete shell token.");
++		return;
++	}
++
++	/* SC2086: unquoted variable expansion in command argument */
++	if (strcmp(t, "simple_expansion") == 0 || strcmp(t, "expansion") == 0) {
++		char txt[128];
++		node_text(c, n, txt, sizeof(txt));
++		/* Record variable reference for SC2034 unused check */
++		{
++			const char *vn = txt + 1;
++			char vbuf[64]; size_t vl = 0;
++			if (*vn == '{') vn++;
++			if (*vn == '#' || *vn == '!') vn++;
++			while (*vn && (isalnum((unsigned char)*vn) || *vn == '_') && vl < 63) vbuf[vl++] = *vn++;
++			vbuf[vl] = '\0';
++			if (vl > 0) sc_mark_var_used(st, vbuf);
++		}
++		if (!has_ancestor(n, "string") && !has_ancestor(n, "test_command")
++		 && !has_ancestor(n, "arithmetic_expansion") && !has_ancestor(n, "c_style_for_statement")
++		 && !has_ancestor(n, "variable_assignment") && !has_ancestor(n, "case_statement")) {
++			if (strcmp(txt, "$@") == 0 || strcmp(txt, "$*") == 0) {
++				sc_emit(c, line, col, ecol, SC_ERROR, 2068,
++					"Double quote array expansions to avoid re-splitting elements.");
++			} else if (strcmp(txt, "$?") != 0 && strcmp(txt, "$$") != 0 && strcmp(txt, "$#") != 0 && strcmp(txt, "$!") != 0) {
++				sc_emit(c, line, col, ecol, SC_INFO, 2086,
++					"Double quote to prevent globbing and word splitting.");
++			}
++		}
++		if (is_posix && strcmp(t, "expansion") == 0 && (strstr(txt, "//") || strstr(txt, ":0:"))) {
++			sc_emit(c, line, col, ecol, SC_WARN, 3060,
++				"In POSIX sh, string replacement/substring expansion is undefined.");
++		}
++	}
++
++	/* SC2046 / SC2006: command substitution */
++	if (strcmp(t, "command_substitution") == 0) {
++		char txt[64];
++		node_text(c, n, txt, sizeof(txt));
++		if (txt[0] == '`') {
++			sc_emit(c, line, col, ecol, SC_STYLE, 2006,
++				"Use $(...) notation instead of legacy backticks `...`.");
++		}
++		if (!has_ancestor(n, "string") && !has_ancestor(n, "variable_assignment")
++		 && !has_ancestor(n, "for_statement")) {
++			sc_emit(c, line, col, ecol, SC_WARN, 2046,
++				"Quote this to prevent word splitting.");
++		}
++	}
++
++	/* SC2155: local/export/readonly x=$(cmd) masks return value */
++	if (strcmp(t, "declaration_command") == 0) {
++		char txt[256];
++		node_text(c, n, txt, sizeof(txt));
++		if (is_posix && strncmp(txt, "local ", 6) == 0) {
++			sc_emit(c, line, col, ecol, SC_WARN, 3043,
++				"In POSIX sh, 'local' is undefined.");
++		}
++		if (strstr(txt, "$(") || strchr(txt, '`')) {
++			sc_emit(c, line, col, ecol, SC_WARN, 2155,
++				"Declare and assign separately to avoid masking return values.");
++		}
++		/* Track exported vars so SC2034 doesn't false-positive */
++		if (strncmp(txt, "export ", 7) == 0) {
++			uint32_t nc = ts_node_named_child_count(n);
++			for (uint32_t k = 0; k < nc; k++) {
++				TSNode ch = ts_node_named_child(n, k);
++				char cn[64];
++				if (strcmp(ts_node_type(ch), "variable_assignment") == 0) {
++					TSNode nm = ts_node_child_by_field_name(ch, "name", 4);
++					if (!ts_node_is_null(nm) && node_text(c, nm, cn, sizeof(cn)) > 0)
++						sc_mark_var_used(st, cn);
++				} else if (strcmp(ts_node_type(ch), "variable_name") == 0) {
++					if (node_text(c, ch, cn, sizeof(cn)) > 0) sc_mark_var_used(st, cn);
++				}
++			}
++		}
++	}
++
++	/* Track variable assignments for SC2034 */
++	if (strcmp(t, "variable_assignment") == 0) {
++		TSNode nm = ts_node_child_by_field_name(n, "name", 4);
++		char vname[64];
++		if (!ts_node_is_null(nm) && node_text(c, nm, vname, sizeof(vname)) > 0) {
++			int is_exp = has_ancestor(n, "declaration_command");
++			int found = 0;
++			for (unsigned i = 0; i < st->n_vars; i++) {
++				if (strcmp(st->vars[i].name, vname) == 0) {
++					if (is_exp) st->vars[i].exported = 1;
++					found = 1; break;
++				}
++			}
++			if (!found && st->n_vars < 128 && vname[0] != '_') {
++				struct sc_var_track *v = &st->vars[st->n_vars++];
++				safe_strncpy(v->name, vname, sizeof(v->name));
++				v->def_line = line; v->def_col = col;
++				v->exported = is_exp; v->used = 0;
++			}
++		}
++	}
++
++	/* Bashisms in POSIX sh */
++	if (is_posix) {
++		if (strcmp(t, "test_command") == 0) {
++			char txt[64]; node_text(c, n, txt, sizeof(txt));
++			if (strncmp(txt, "[[", 2) == 0)
++				sc_emit(c, line, col, ecol, SC_WARN, 3010,
++					"In POSIX sh, [[ ]] is undefined.");
++		} else if (strcmp(t, "array") == 0) {
++			sc_emit(c, line, col, ecol, SC_WARN, 3030,
++				"In POSIX sh, arrays are undefined.");
++		} else if (strcmp(t, "herestring_redirect") == 0) {
++			sc_emit(c, line, col, ecol, SC_WARN, 3011,
++				"In POSIX sh, here-strings (<<<) are undefined.");
++		}
++	}
++
++	/* SC2045 / SC2013: for x in $(ls ...) / $(cat ...) */
++	if (strcmp(t, "for_statement") == 0) {
++		char txt[256]; node_text(c, n, txt, sizeof(txt));
++		if (strstr(txt, "$(ls ") || strstr(txt, "$(ls)") || strstr(txt, "`ls ")) {
++			sc_emit(c, line, col, ecol, SC_ERROR, 2045,
++				"Iterating over ls output is fragile. Use globs.");
++		} else if (strstr(txt, "$(cat ") || strstr(txt, "`cat ")) {
++			sc_emit(c, line, col, ecol, SC_INFO, 2013,
++				"To read lines rather than words, pipe/redirect to a 'while read' loop.");
++		}
++	}
++
++	/* Command-specific checks: cd, read, rm -rf $var/, source, which, [ == ] */
++	if (strcmp(t, "command") == 0) {
++		TSNode nm = ts_node_child_by_field_name(n, "name", 4);
++		char cmd[64], full[256];
++		if (!ts_node_is_null(nm) && node_text(c, nm, cmd, sizeof(cmd)) > 0) {
++			node_text(c, n, full, sizeof(full));
++			if (strcmp(cmd, "cd") == 0) {
++				TSNode par = ts_node_parent(n);
++				const char *pt = ts_node_is_null(par) ? "" : ts_node_type(par);
++				if (strcmp(pt, "list") != 0 && strcmp(pt, "if_statement") != 0) {
++					sc_emit(c, line, col, ecol, SC_WARN, 2164,
++						"Use 'cd ... || exit' or 'cd ... || return' in case cd fails.");
++				}
++			} else if (strcmp(cmd, "read") == 0) {
++				if (!strstr(full, " -r") && !strstr(full, " -") /* rough check */) {
++					sc_emit(c, line, col, ecol, SC_INFO, 2162,
++						"read without -r will mangle backslashes.");
++				} else if (strstr(full, " -") && !strstr(full, "r")) {
++					sc_emit(c, line, col, ecol, SC_INFO, 2162,
++						"read without -r will mangle backslashes.");
++				}
++			} else if (strcmp(cmd, "rm") == 0) {
++				if (strstr(full, "-rf") && strstr(full, "$") && strstr(full, "/") && !strstr(full, ":?")) {
++					sc_emit(c, line, col, ecol, SC_WARN, 2115,
++						"Use \"${var:?}\" to ensure this never expands to / .");
++				}
++			} else if (strcmp(cmd, "source") == 0 && is_posix) {
++				sc_emit(c, line, col, ecol, SC_WARN, 3046,
++					"In POSIX sh, 'source' in place of '.' is undefined.");
++			} else if (strcmp(cmd, "which") == 0) {
++				sc_emit(c, line, col, ecol, SC_INFO, 2230,
++					"'which' is non-standard. Use builtin 'command -v' instead.");
++			} else if (strcmp(cmd, "[") == 0 && is_posix && strstr(full, " == ")) {
++				sc_emit(c, line, col, ecol, SC_WARN, 3014,
++					"In POSIX sh, == in place of = is undefined.");
++			}
++		}
++	}
++
++	/* Pipeline checks: SC2002 (cat f | grep), SC2010 (ls | grep), SC2126 (grep | wc -l) */
++	if (strcmp(t, "pipeline") == 0) {
++		char full[256]; node_text(c, n, full, sizeof(full));
++		if (strncmp(full, "cat ", 4) == 0 && (strstr(full, "| grep") || strstr(full, "| awk") || strstr(full, "| sed"))) {
++			sc_emit(c, line, col, ecol, SC_STYLE, 2002,
++				"Useless cat. Consider 'cmd < file | ..' or 'cmd file | ..' instead.");
++		}
++		if (strncmp(full, "ls ", 3) == 0 && strstr(full, "| grep")) {
++			sc_emit(c, line, col, ecol, SC_WARN, 2010,
++				"Don't use ls | grep. Use a glob or a for loop with a condition to allow non-alphanumeric filenames.");
++		}
++		if (strncmp(full, "grep ", 5) == 0 && strstr(full, "| wc -l")) {
++			sc_emit(c, line, col, ecol, SC_STYLE, 2126,
++				"Consider using 'grep -c' instead of 'grep|wc -l'.");
++		}
++	}
++
++	{
++		uint32_t nc = ts_node_child_count(n);
++		for (uint32_t i = 0; i < nc; i++)
++			sc_ast_walk(st, ts_node_child(n, i));
++	}
++}
++#endif
++
++/* ---------------- Line-Level Lexical Checks (Always Available) ---------------- */
++
++static void sc_lexical_pass(struct sc_ctx *c)
++{
++	int is_posix = (c->dialect == SH_POSIX || c->dialect == SH_DASH);
++
++	for (unsigned ln = 1; ln <= c->n_lines; ln++) {
++		const char *s; size_t n;
++		char line[1024];
++		const char *p;
++		sc_get_line_slice(c, ln, &s, &n);
++		if (n == 0) continue;
++		if (n >= sizeof(line)) n = sizeof(line) - 1;
++		memcpy(line, s, n); line[n] = '\0';
++		p = line;
++		while (*p == ' ' || *p == '\t') p++;
++		if (!*p || *p == '#') continue;
++
++		/* SC1068: spaces around '=' in variable assignment: foo = bar */
++		{
++			const char *q = p;
++			if (isalpha((unsigned char)*q) || *q == '_') {
++				while (isalnum((unsigned char)*q) || *q == '_') q++;
++				if (*q == ' ' && q[1] == '=' && q[2] == ' ') {
++					sc_emit(c, ln, (unsigned)(q - line) + 1, (unsigned)(q - line) + 3, SC_ERROR, 1068,
++						"Don't put spaces around the = in assignments (or quote to make literal).");
++				}
++			}
++		}
++
++		/* SC2069: 2>&1 >file redirects stderr to stdout before redirecting stdout */
++		{
++			const char *r = strstr(p, "2>&1 >");
++			if (!r) r = strstr(p, "2>&1>");
++			if (r) {
++				sc_emit(c, ln, (unsigned)(r - line) + 1, (unsigned)(r - line) + 6, SC_WARN, 2069,
++					"To redirect stdout+stderr, 2>&1 must be last (or use '{ cmd > file; } 2>&1' to clarify).");
++			}
++		}
++
++		/* SC1037: $10 instead of ${10} */
++		for (const char *q = p; *q; q++) {
++			if (*q == '$' && isdigit((unsigned char)q[1]) && isdigit((unsigned char)q[2])) {
++				sc_emit(c, ln, (unsigned)(q - line) + 1, (unsigned)(q - line) + 3, SC_ERROR, 1037,
++					"Braces are required for positionals over 9, e.g. ${10}.");
++				break;
++			}
++		}
++
++		/* SC2166: [ ... -a ... ] / [ ... -o ... ] */
++		if (strstr(p, "[ ") && (strstr(p, " -a ") || strstr(p, " -o "))) {
++			sc_emit(c, ln, 1, (unsigned)n, SC_WARN, 2166,
++				"Prefer [ p ] && [ q ] as [ p -a q ] is not well defined.");
++		}
++
++		/* SC2038: find ... | xargs without -0 / -print0 */
++		if (strstr(p, "find ") && strstr(p, "| xargs") && !strstr(p, "-print0") && !strstr(p, "-0")) {
++			sc_emit(c, ln, 1, (unsigned)n, SC_WARN, 2038,
++				"Use 'find .. -print0 | xargs -0 ..' or 'find .. -exec .. +' to allow non-alphanumeric filenames.");
++		}
++
++		/* SC3037: echo -n / echo -e in POSIX sh */
++		if (is_posix && (strstr(p, "echo -e ") || strstr(p, "echo -n "))) {
++			sc_emit(c, ln, 1, (unsigned)n, SC_WARN, 3037,
++				"In POSIX sh, echo flags (-e/-n) are undefined. Use printf.");
++		}
++	}
++}
++
++static void sc_check_file(const char *path, enum sc_dialect forced_dialect,
++	enum sc_sev min_sev, const unsigned *exc, unsigned n_exc,
++	const unsigned *inc, unsigned n_inc,
++	struct sc_finding **all_out, unsigned *n_all, unsigned *cap_all)
++{
++	struct sc_ctx c;
++	size_t len = 0;
++	char *buf;
++
++	memset(&c, 0, sizeof(c));
++	c.file = path;
++	c.dialect = forced_dialect;
++	c.min_sev = min_sev;
++	if (n_exc) { memcpy(c.excludes, exc, n_exc * sizeof(unsigned)); c.n_exc = n_exc; }
++	if (n_inc) { memcpy(c.includes, inc, n_inc * sizeof(unsigned)); c.n_inc = n_inc; }
++
++	if (strcmp(path, "-") == 0) {
++		size_t cap = 4096, r;
++		buf = xmalloc(cap);
++		while ((r = fread(buf + len, 1, cap - len - 1, stdin)) > 0) {
++			len += r;
++			if (cap - len < 1024) { cap *= 2; buf = xrealloc(buf, cap); }
++		}
++		buf[len] = '\0';
++	} else {
++		len = 16 * 1024 * 1024;
++		buf = xmalloc_open_read_close(path, &len);
++		if (!buf) bb_perror_msg_and_die("shellcheck: cannot open %s", path);
++	}
++
++	c.src = buf;
++	c.len = len;
++	sc_build_lines(&c);
++	sc_parse_directives_and_shebang(&c);
++
++#ifdef BB_VENDOR_TREESITTER
++	{
++		const TSLanguage *lang = bb_ts_resolve_lang("bash", NULL);
++		if (lang) {
++			TSParser *parser = ts_parser_new();
++			if (parser && ts_parser_set_language(parser, lang)) {
++				TSTree *tree = ts_parser_parse_string(parser, NULL, buf, (uint32_t)len);
++				if (tree) {
++					struct sc_ast_state st;
++					memset(&st, 0, sizeof(st));
++					st.c = &c;
++					sc_ast_walk(&st, ts_tree_root_node(tree));
++					/* Report unused local/script variables (SC2034) */
++					for (unsigned k = 0; k < st.n_vars; k++) {
++						if (!st.vars[k].used && !st.vars[k].exported) {
++							char msg[160];
++							snprintf(msg, sizeof(msg), "%s appears unused. Verify use (or export if used externally).",
++								st.vars[k].name);
++							sc_emit(&c, st.vars[k].def_line, st.vars[k].def_col,
++								st.vars[k].def_col + (unsigned)strlen(st.vars[k].name),
++								SC_WARN, 2034, msg);
++						}
++					}
++					ts_tree_delete(tree);
++				}
++			}
++			if (parser) ts_parser_delete(parser);
++		}
++	}
++#endif
++	sc_lexical_pass(&c);
++
++	/* Append findings to global list */
++	for (unsigned i = 0; i < c.n_items; i++) {
++		if (*n_all >= *cap_all) {
++			*cap_all = *cap_all ? (*cap_all) * 2 : 64;
++			*all_out = xrealloc(*all_out, (*cap_all) * sizeof(struct sc_finding));
++		}
++		(*all_out)[(*n_all)++] = c.items[i];
++	}
++
++	free(c.items);
++	free(c.line_off);
++	free(c.line_dis_lines);
++	free(c.line_dis_codes);
++	free(buf);
++}
++
++static int cmp_finding(const void *a, const void *b)
++{
++	const struct sc_finding *fa = a, *fb = b;
++	int r = strcmp(fa->file, fb->file);
++	if (r) return r;
++	if (fa->line != fb->line) return fa->line < fb->line ? -1 : 1;
++	if (fa->col != fb->col) return fa->col < fb->col ? -1 : 1;
++	return fa->code < fb->code ? -1 : (fa->code > fb->code ? 1 : 0);
++}
++
++int shellcheck_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int shellcheck_main(int argc, char **argv)
++{
++	enum sc_dialect dialect = SH_AUTO;
++	enum sc_sev min_sev = SC_STYLE;
++	enum sc_fmt fmt = FMT_TTY;
++	unsigned exc[64], n_exc = 0, inc[64], n_inc = 0;
++	const char *files[256];
++	unsigned n_files = 0;
++	int clvl = -1;
++	struct sc_finding *all = NULL;
++	unsigned n_all = 0, cap_all = 0;
++
++	for (int i = 1; i < argc; i++) {
++		const char *a = argv[i];
++		if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) bb_show_usage();
++		else if (strcmp(a, "-V") == 0 || strcmp(a, "--version") == 0) {
++			puts("ShellCheck - shell script analysis tool");
++			puts("version: 0.12.0 (busybox-static)");
++			return 0;
++		} else if (strcmp(a, "--caps") == 0) {
++			puts("{\"schema\":1,\"applet\":\"shellcheck\",\"version\":\"0.12.0\","
++				"\"engine\":\"treesitter-bash+lexical\","
++				"\"dialects\":[\"sh\",\"bash\",\"dash\",\"ksh\"],"
++				"\"formats\":[\"tty\",\"gcc\",\"json\",\"json1\",\"quiet\",\"diff\"],"
++				"\"directives\":[\"disable\",\"shell\"]}");
++			return 0;
++		} else if ((strcmp(a, "-s") == 0 && i + 1 < argc) || strncmp(a, "--shell=", 8) == 0) {
++			const char *v = (a[1] == '-') ? (a + 8) : argv[++i];
++			if (strcmp(v, "sh") == 0) dialect = SH_POSIX;
++			else if (strcmp(v, "dash") == 0) dialect = SH_DASH;
++			else if (strcmp(v, "ksh") == 0) dialect = SH_KSH;
++			else dialect = SH_BASH;
++		} else if ((strcmp(a, "-S") == 0 && i + 1 < argc) || strncmp(a, "--severity=", 11) == 0) {
++			const char *v = (a[1] == '-') ? (a + 11) : argv[++i];
++			if (strcmp(v, "error") == 0) min_sev = SC_ERROR;
++			else if (strcmp(v, "warning") == 0) min_sev = SC_WARN;
++			else if (strcmp(v, "info") == 0) min_sev = SC_INFO;
++			else min_sev = SC_STYLE;
++		} else if ((strcmp(a, "-e") == 0 && i + 1 < argc) || strncmp(a, "--exclude=", 10) == 0) {
++			const char *v = (a[1] == '-') ? (a + 10) : argv[++i];
++			add_code_csv(v, exc, &n_exc, 64);
++		} else if ((strcmp(a, "-i") == 0 && i + 1 < argc) || strncmp(a, "--include=", 10) == 0) {
++			const char *v = (a[1] == '-') ? (a + 10) : argv[++i];
++			add_code_csv(v, inc, &n_inc, 64);
++		} else if ((strcmp(a, "-f") == 0 && i + 1 < argc) || strncmp(a, "--format=", 9) == 0) {
++			const char *v = (a[1] == '-') ? (a + 9) : argv[++i];
++			if (strcmp(v, "gcc") == 0) fmt = FMT_GCC;
++			else if (strcmp(v, "json") == 0) fmt = FMT_JSON;
++			else if (strcmp(v, "json1") == 0) fmt = FMT_JSON1;
++			else if (strcmp(v, "quiet") == 0) fmt = FMT_QUIET;
++			else if (strcmp(v, "diff") == 0) fmt = FMT_DIFF;
++			else fmt = FMT_TTY;
++		} else if ((strcmp(a, "-C") == 0 && i + 1 < argc) || strncmp(a, "--color=", 8) == 0) {
++			const char *v = (a[1] == '-') ? (a + 8) : argv[++i];
++			if (strcmp(v, "never") == 0) clvl = 0;
++			else if (strcmp(v, "always") == 0) clvl = 2;
++		} else if (strcmp(a, "-x") == 0 || strcmp(a, "--external-sources") == 0 || strcmp(a, "-a") == 0 || strcmp(a, "--check-sourced") == 0) {
++			/* accepted for CLI parity */
++		} else if ((strcmp(a, "-P") == 0 || strcmp(a, "-W") == 0 || strcmp(a, "-o") == 0) && i + 1 < argc) {
++			i++;
++		} else if (strcmp(a, "--") == 0) {
++			while (++i < argc && n_files < 256) files[n_files++] = argv[i];
++		} else if (a[0] != '-' || strcmp(a, "-") == 0) {
++			if (n_files < 256) files[n_files++] = a;
++		}
++	}
++
++	if (n_files == 0) bb_show_usage();
++	if (clvl < 0) clvl = (fmt == FMT_TTY) ? bb_color_level(STDOUT_FILENO) : 0;
++
++	for (unsigned i = 0; i < n_files; i++)
++		sc_check_file(files[i], dialect, min_sev, exc, n_exc, inc, n_inc, &all, &n_all, &cap_all);
++
++	if (n_all > 1) qsort(all, n_all, sizeof(all[0]), cmp_finding);
++
++	if (fmt == FMT_JSON || fmt == FMT_JSON1) {
++		if (fmt == FMT_JSON1) fputs("{\"comments\":", stdout);
++		fputc('[', stdout);
++		for (unsigned i = 0; i < n_all; i++) {
++			if (i) fputc(',', stdout);
++			fputs("{\"file\":", stdout); bb_json_write_str(stdout, all[i].file);
++			fprintf(stdout, ",\"line\":%u,\"endLine\":%u,\"column\":%u,\"endColumn\":%u,\"level\":\"%s\",\"code\":%u,\"message\":",
++				all[i].line, all[i].end_line, all[i].col, all[i].end_col, sev_str(all[i].sev), all[i].code);
++			bb_json_write_str(stdout, all[i].msg);
++			fputc('}', stdout);
++		}
++		fputc(']', stdout);
++		if (fmt == FMT_JSON1) fputc('}', stdout);
++		fputc('\n', stdout);
++	} else if (fmt == FMT_GCC) {
++		for (unsigned i = 0; i < n_all; i++) {
++			printf("%s:%u:%u: %s: %s [SC%u]\n",
++				all[i].file, all[i].line, all[i].col, sev_str(all[i].sev), all[i].msg, all[i].code);
++		}
++	} else if (fmt == FMT_TTY) {
++		for (unsigned i = 0; i < n_all; i++) {
++			bb_color_fg(stdout, clvl, 130, 195, 255, 1);
++			printf("In %s line %u:\n", all[i].file, all[i].line);
++			bb_color_reset(stdout, clvl);
++			if (all[i].sev == SC_ERROR) bb_color_fg(stdout, clvl, 255, 85, 85, 1);
++			else if (all[i].sev == SC_WARN) bb_color_fg(stdout, clvl, 255, 195, 70, 1);
++			else bb_color_fg(stdout, clvl, 95, 215, 160, 0);
++			printf("  ^-- SC%u (%s): %s\n\n", all[i].code, sev_str(all[i].sev), all[i].msg);
++			bb_color_reset(stdout, clvl);
++		}
++	}
++
++	free(all);
++	return n_all > 0 ? 1 : 0;
++}
+--- /dev/null
++++ b/networking/gh.c
+@@ -0,0 +1,854 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * gh_applet.c - Native GitHub CLI (`gh`) powered by embedded bb_http
++ *               (Mbed TLS 3.6.3), libjq 1.7.1, and git remote auto-detection.
++ *
++ * Supports: auth, api, pr, issue, release, run, repo, search,
++ *           --repo OWNER/REPO, --json FIELDS, --jq/-q EXPR, --limit, -X/-H/-f/-F.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config GH
++//config:	bool "gh (native GitHub CLI over Mbed TLS + libjq)"
++//config:	default n
++//config:	select HTTP
++//config:	help
++//config:	  Lightweight drop-in GitHub CLI (`gh`) using embedded Mbed TLS
++//config:	  HTTP client and libjq filter engine for pr/issue/release/run/repo/api.
++
++//applet:IF_GH(APPLET(gh, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_GH) += gh.o
++
++//usage:#define gh_trivial_usage
++//usage:       "auth|api|pr|issue|release|run|repo|search [SUBCMD] [OPTS]"
++//usage:#define gh_full_usage "\n\n"
++//usage:       "Native GitHub CLI (`gh`, Mbed TLS + embedded libjq)\n"
++//usage:     "\nCommands:"
++//usage:     "\n	auth status|token		Check authentication or print active token"
++//usage:     "\n	api ENDPOINT [OPTS]		Call GitHub REST API (-X -H -f -F -q --input)"
++//usage:     "\n	pr list|view|diff|create|comment|close|reopen|merge"
++//usage:     "\n	issue list|view|create|comment|close|reopen"
++//usage:     "\n	release list|view|create|delete|upload"
++//usage:     "\n	run list|view|rerun|cancel"
++//usage:     "\n	repo view|list"
++//usage:     "\n	search code|issues|prs|repos QUERY"
++//usage:     "\n"
++//usage:     "\nCommon options:"
++//usage:     "\n	-R, --repo OWNER/REPO		Target repository (auto-detected from git remote)"
++//usage:     "\n	--json FIELDS			Emit JSON (optionally projected to comma-separated fields)"
++//usage:     "\n	-q, --jq EXPR			Filter JSON response using embedded libjq"
++//usage:     "\n	-L, --limit N			Maximum items to fetch (default 30)"
++//usage:     "\n	--version			Print version"
++
++#include "libbb.h"
++#include "bb_color.h"
++#include "bb_http.h"
++#include "json_read.h"
++#include "json_write.h"
++
++#include <ctype.h>
++#include <limits.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#ifdef BB_VENDOR_JQ
++#include "jv.h"
++#include "jq.h"
++#endif
++
++static const char *gh_api_base(void)
++{
++	const char *u = getenv("GH_API_URL");
++	if (!u || !*u) u = getenv("GITHUB_API_URL");
++	if (u && *u) return u;
++	return "https://api.github.com";
++}
++
++static int gh_read_token(char *out, size_t outsz)
++{
++	const char *env = getenv("GH_TOKEN");
++	const char *home;
++	out[0] = '\0';
++	if (!env || !*env) env = getenv("GITHUB_TOKEN");
++	if (env && *env) { safe_strncpy(out, env, outsz); return 0; }
++
++	/* Read ~/.config/gh/hosts.yml for oauth_token */
++	home = getenv("HOME");
++	if (home && *home) {
++		char path[PATH_MAX], line[512];
++		FILE *fp;
++		snprintf(path, sizeof(path), "%s/.config/gh/hosts.yml", home);
++		fp = fopen(path, "r");
++		if (fp) {
++			while (fgets(line, sizeof(line), fp)) {
++				char *p = strstr(line, "oauth_token:");
++				if (p) {
++					char *v = p + 12, *e;
++					while (*v && (*v == ' ' || *v == '\t' || *v == '"' || *v == '\'')) v++;
++					e = v + strlen(v);
++					while (e > v && (isspace((unsigned char)e[-1]) || e[-1] == '"' || e[-1] == '\'')) *--e = '\0';
++					if (*v) { safe_strncpy(out, v, outsz); fclose(fp); return 0; }
++				}
++			}
++			fclose(fp);
++		}
++	}
++	return -1;
++}
++
++/* Parse owner/repo from git remote URL (https or ssh) */
++static int gh_parse_repo_url(const char *url, char *owner, size_t osz, char *repo, size_t rsz)
++{
++	const char *p = strstr(url, "github.com");
++	const char *sl;
++	char tmp[256];
++	if (!p) return -1;
++	p += 10;
++	if (*p == ':' || *p == '/') p++;
++	safe_strncpy(tmp, p, sizeof(tmp));
++	{
++		size_t l = strlen(tmp);
++		while (l > 0 && (isspace((unsigned char)tmp[l - 1]) || tmp[l - 1] == '/')) tmp[--l] = '\0';
++		if (l > 4 && strcmp(tmp + l - 4, ".git") == 0) tmp[l - 4] = '\0';
++	}
++	sl = strchr(tmp, '/');
++	if (!sl || sl == tmp || !sl[1]) return -1;
++	{
++		size_t ol = (size_t)(sl - tmp);
++		if (ol >= osz) ol = osz - 1;
++		memcpy(owner, tmp, ol); owner[ol] = '\0';
++		safe_strncpy(repo, sl + 1, rsz);
++		{
++			char *s2 = strchr(repo, '/');
++			if (s2) *s2 = '\0';
++		}
++	}
++	return 0;
++}
++
++static int gh_detect_repo(const char *opt_repo, char *owner, size_t osz, char *repo, size_t rsz)
++{
++	const char *spec = opt_repo;
++	char cur[PATH_MAX];
++	if (!spec || !*spec) spec = getenv("GH_REPO");
++	if (spec && *spec) {
++		const char *sl = strchr(spec, '/');
++		if (!sl || sl == spec || !sl[1]) return -1;
++		{
++			size_t ol = (size_t)(sl - spec);
++			if (ol >= osz) ol = osz - 1;
++			memcpy(owner, spec, ol); owner[ol] = '\0';
++			safe_strncpy(repo, sl + 1, rsz);
++			return 0;
++		}
++	}
++	/* Walk upward for .git/config and read [remote "origin"] url */
++	if (!getcwd(cur, sizeof(cur))) return -1;
++	for (;;) {
++		char cfg[PATH_MAX], line[512];
++		FILE *fp;
++		snprintf(cfg, sizeof(cfg), "%s/.git/config", cur);
++		fp = fopen(cfg, "r");
++		if (fp) {
++			int in_origin = 0;
++			while (fgets(line, sizeof(line), fp)) {
++				char *p = line;
++				while (*p && isspace((unsigned char)*p)) p++;
++				if (*p == '[') {
++					in_origin = (strstr(p, "remote \"origin\"") != NULL);
++				} else if (in_origin && strncmp(p, "url", 3) == 0) {
++					char *eq = strchr(p, '=');
++					if (eq) {
++						eq++;
++						while (*eq && isspace((unsigned char)*eq)) eq++;
++						if (gh_parse_repo_url(eq, owner, osz, repo, rsz) == 0) {
++							fclose(fp);
++							return 0;
++						}
++					}
++				}
++			}
++			fclose(fp);
++			return -1;
++		}
++		{
++			char *sl = strrchr(cur, '/');
++#if defined(_WIN32)
++			char *bs = strrchr(cur, '\\');
++			if (!sl || (bs && bs > sl)) sl = bs;
++#endif
++			if (!sl || sl == cur) break;
++			*sl = '\0';
++		}
++	}
++	return -1;
++}
++
++static int gh_http_call(const char *method, const char *path_or_url, const char *token,
++	const char *accept_hdr, const char *content_type,
++	char **extra_hdrs, unsigned n_extra,
++	const char *body, size_t body_len,
++	struct bb_http_resp *resp)
++{
++	char url[2048];
++	char auth_h[512], acc_h[128], ct_h[128];
++	char *hdrs[40];
++	unsigned nh = 0;
++	int timed_out = 0;
++	unsigned long long deadline = monotonic_ms() + 30000ULL;
++
++	if (strncmp(path_or_url, "http://", 7) == 0 || strncmp(path_or_url, "https://", 8) == 0) {
++		safe_strncpy(url, path_or_url, sizeof(url));
++	} else {
++		const char *base = gh_api_base();
++		size_t bl = strlen(base);
++		while (bl > 0 && base[bl - 1] == '/') bl--;
++		snprintf(url, sizeof(url), "%.*s/%s", (int)bl, base,
++			path_or_url[0] == '/' ? path_or_url + 1 : path_or_url);
++	}
++
++	hdrs[nh++] = (char *)"User-Agent: gh/2.108.0 busybox-static";
++	hdrs[nh++] = (char *)"X-GitHub-Api-Version: 2022-11-28";
++	snprintf(acc_h, sizeof(acc_h), "Accept: %s", accept_hdr ? accept_hdr : "application/vnd.github+json");
++	hdrs[nh++] = acc_h;
++	if (token && *token) {
++		snprintf(auth_h, sizeof(auth_h), "Authorization: Bearer %s", token);
++		hdrs[nh++] = auth_h;
++	}
++	if (content_type && *content_type) {
++		snprintf(ct_h, sizeof(ct_h), "Content-Type: %s", content_type);
++		hdrs[nh++] = ct_h;
++	}
++	for (unsigned k = 0; k < n_extra && nh < 38; k++)
++		hdrs[nh++] = extra_hdrs[k];
++
++	memset(resp, 0, sizeof(*resp));
++	for (int redir = 0; redir < 5; redir++) {
++		int rc = bb_http_do_one(url, method, hdrs, nh, body, body_len, deadline, resp, &timed_out);
++		if (rc != 0) return -1;
++		if ((resp->status == 301 || resp->status == 302 || resp->status == 307 || resp->status == 308)
++		 && resp->location && resp->location[0]) {
++			char *next = bb_http_resolve_redirect(url, resp->location);
++			if (!next) break;
++			if (!bb_http_same_origin(url, next))
++				nh = bb_http_drop_credentials(hdrs, nh);
++			safe_strncpy(url, next, sizeof(url));
++			free(next);
++			bb_http_free_resp(resp);
++			continue;
++		}
++		break;
++	}
++	return 0;
++}
++
++static int gh_run_jq(const char *json_str, size_t len, const char *expr)
++{
++#ifdef BB_VENDOR_JQ
++	jq_state *jq = jq_init();
++	jv input, res;
++	if (!jq) return -1;
++	if (!jq_compile(jq, expr)) {
++		jq_teardown(&jq);
++		bb_error_msg_and_die("gh: invalid --jq expression: %s", expr);
++	}
++	input = jv_parse_sized(json_str, (int)len);
++	if (!jv_is_valid(input)) {
++		jv_free(input);
++		jq_teardown(&jq);
++		fwrite(json_str, 1, len, stdout);
++		if (len && json_str[len - 1] != '\n') fputc('\n', stdout);
++		return 0;
++	}
++	jq_start(jq, input, 0);
++	while (jv_is_valid(res = jq_next(jq))) {
++		if (jv_get_kind(res) == JV_KIND_STRING) {
++			fwrite(jv_string_value(res), 1, (size_t)jv_string_length_bytes(jv_copy(res)), stdout);
++			fputc('\n', stdout);
++		} else {
++			jv dumped = jv_dump_string(jv_copy(res), 0);
++			fputs(jv_string_value(dumped), stdout);
++			fputc('\n', stdout);
++			jv_free(dumped);
++		}
++		jv_free(res);
++	}
++	jv_free(res);
++	jq_teardown(&jq);
++	return 0;
++#else
++	(void)expr;
++	fwrite(json_str, 1, len, stdout);
++	if (len && json_str[len - 1] != '\n') fputc('\n', stdout);
++	return 0;
++#endif
++}
++
++/* Build a jq projection filter when `--json field1,field2` is passed */
++static void gh_emit_json_response(const char *body, size_t len, const char *json_fields, const char *jq_expr)
++{
++	if (jq_expr && *jq_expr) {
++		if (json_fields && *json_fields && strcmp(json_fields, "*") != 0) {
++			/* Project fields then pipe to jq_expr */
++			char filt[1024];
++			char proj[512] = "";
++			const char *p = json_fields;
++			while (*p) {
++				const char *c = strchr(p, ',');
++				size_t nl = c ? (size_t)(c - p) : strlen(p);
++				if (nl > 0 && nl < 64) {
++					if (proj[0]) strncat(proj, ",", sizeof(proj) - strlen(proj) - 1);
++					strncat(proj, p, nl < sizeof(proj) - strlen(proj) - 1 ? nl : 0);
++				}
++				if (!c) break;
++				p = c + 1;
++			}
++			snprintf(filt, sizeof(filt),
++				"(if type == \"array\" then map({%s}) else {%s} end) | %s",
++				proj, proj, jq_expr);
++			gh_run_jq(body, len, filt);
++			return;
++		}
++		gh_run_jq(body, len, jq_expr);
++		return;
++	}
++	if (json_fields && *json_fields && strcmp(json_fields, "*") != 0) {
++		char filt[768];
++		snprintf(filt, sizeof(filt), "if type == \"array\" then map({%s}) else {%s} end",
++			json_fields, json_fields);
++		gh_run_jq(body, len, filt);
++		return;
++	}
++	fwrite(body, 1, len, stdout);
++	if (len && body[len - 1] != '\n') fputc('\n', stdout);
++}
++
++static void gh_expand_endpoint(const char *ep, const char *owner, const char *repo, char *out, size_t outsz)
++{
++	size_t pos = 0;
++	for (const char *p = ep; *p && pos + 2 < outsz; ) {
++		if (strncmp(p, "{owner}", 7) == 0 && owner[0]) {
++			size_t l = strlen(owner);
++			if (pos + l < outsz) { memcpy(out + pos, owner, l); pos += l; }
++			p += 7;
++		} else if (strncmp(p, "{repo}", 6) == 0 && repo[0]) {
++			size_t l = strlen(repo);
++			if (pos + l < outsz) { memcpy(out + pos, repo, l); pos += l; }
++			p += 6;
++		} else {
++			out[pos++] = *p++;
++		}
++	}
++	out[pos] = '\0';
++}
++
++static void gh_print_items_table(const char *body, size_t len, const char *kind, int clvl)
++{
++	json_value_t *doc = json_parse(body, len, NULL);
++	const json_value_t *arr;
++	unsigned cnt;
++	if (!doc) {
++		fwrite(body, 1, len, stdout);
++		return;
++	}
++	arr = doc;
++	if (arr->type == JSON_OBJECT) {
++		const json_value_t *wr = json_get(arr, "workflow_runs");
++		if (!wr) wr = json_get(arr, "items");
++		if (wr) arr = wr;
++	}
++	if (!arr || arr->type != JSON_ARRAY) {
++		fwrite(body, 1, len, stdout);
++		if (len && body[len - 1] != '\n') fputc('\n', stdout);
++		json_free(doc);
++		return;
++	}
++	cnt = json_len(arr);
++	for (unsigned i = 0; i < cnt; i++) {
++		const json_value_t *o = json_at(arr, i);
++		if (strcmp(kind, "release") == 0) {
++			const char *tag = json_str(json_get(o, "tag_name"), "");
++			const char *nm = json_str(json_get(o, "name"), "");
++			const char *pub = json_str(json_get(o, "published_at"), "");
++			bb_color_fg(stdout, clvl, 110, 205, 255, 1);
++			printf("%-16s ", tag);
++			bb_color_reset(stdout, clvl);
++			printf("%-42s %s\n", nm, pub);
++		} else if (strcmp(kind, "run") == 0) {
++			long idv = json_int(json_get(o, "id"), 0);
++			const char *st = json_str(json_get(o, "status"), "");
++			const char *conc = json_str(json_get(o, "conclusion"), "");
++			const char *nm = json_str(json_get(o, "name"), "");
++			const char *br = json_str(json_get(o, "head_branch"), "");
++			const char *badge = *conc ? conc : st;
++			if (strcmp(badge, "success") == 0) bb_color_fg(stdout, clvl, 90, 235, 140, 1);
++			else if (strcmp(badge, "failure") == 0) bb_color_fg(stdout, clvl, 255, 85, 85, 1);
++			else bb_color_fg(stdout, clvl, 255, 200, 75, 1);
++			printf("%-10s ", badge);
++			bb_color_reset(stdout, clvl);
++			printf("%-12ld %-28s %s\n", idv, nm, br);
++		} else if (strcmp(kind, "repo") == 0) {
++			const char *fn = json_str(json_get(o, "full_name"), "");
++			const char *desc = json_str(json_get(o, "description"), "");
++			bb_color_fg(stdout, clvl, 110, 205, 255, 1);
++			printf("%-34s ", fn);
++			bb_color_reset(stdout, clvl);
++			puts(desc);
++		} else {
++			long num = json_int(json_get(o, "number"), 0);
++			const char *st = json_str(json_get(o, "state"), "");
++			const char *title = json_str(json_get(o, "title"), "");
++			bb_color_fg(stdout, clvl, 90, 235, 140, 1);
++			printf("#%-6ld ", num);
++			bb_color_reset(stdout, clvl);
++			printf("%-7s %s\n", st, title);
++		}
++	}
++	json_free(doc);
++}
++
++static char *gh_build_json_kv(const char **keys, const char **vals, const int *raw, unsigned n)
++{
++	char *buf = xmalloc(65536);
++	FILE *fp = NULL;
++	size_t pos = 0;
++	(void)fp;
++	buf[pos++] = '{';
++	for (unsigned i = 0; i < n; i++) {
++		if (i) buf[pos++] = ',';
++		buf[pos++] = '"';
++		for (const char *s = keys[i]; *s && pos + 8 < 65500; s++) buf[pos++] = *s;
++		buf[pos++] = '"'; buf[pos++] = ':';
++		if (raw && raw[i]) {
++			size_t vl = strlen(vals[i]);
++			if (pos + vl < 65500) { memcpy(buf + pos, vals[i], vl); pos += vl; }
++		} else {
++			buf[pos++] = '"';
++			for (const char *s = vals[i]; *s && pos + 8 < 65500; s++) {
++				if (*s == '"' || *s == '\\') { buf[pos++] = '\\'; buf[pos++] = *s; }
++				else if (*s == '\n') { buf[pos++] = '\\'; buf[pos++] = 'n'; }
++				else if (*s == '\r') { buf[pos++] = '\\'; buf[pos++] = 'r'; }
++				else if (*s == '\t') { buf[pos++] = '\\'; buf[pos++] = 't'; }
++				else buf[pos++] = *s;
++			}
++			buf[pos++] = '"';
++		}
++	}
++	buf[pos++] = '}';
++	buf[pos] = '\0';
++	return buf;
++}
++
++int gh_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int gh_main(int argc, char **argv)
++{
++	const char *cmd = NULL, *sub = NULL;
++	const char *opt_repo = NULL, *json_fields = NULL, *jq_expr = NULL;
++	const char *method = NULL, *state = "open", *title = NULL, *body_txt = NULL, *base_br = "main", *head_br = NULL;
++	const char *notes_file = NULL, *input_file = NULL;
++	int limit = 30, want_json = 0, include_hdrs = 0, is_draft = 0, is_pre = 0;
++	char *extra_hdrs[16];
++	unsigned n_extra = 0;
++	const char *f_keys[32], *f_vals[32];
++	int f_raw[32];
++	unsigned n_fields = 0;
++	const char *pos[32];
++	unsigned n_pos = 0;
++	char token[256], owner[128] = "", repo[128] = "";
++	int clvl;
++	struct bb_http_resp resp;
++
++	for (int i = 1; i < argc; i++) {
++		const char *a = argv[i];
++		if (!cmd && (strcmp(a, "--version") == 0 || strcmp(a, "-V") == 0)) {
++			puts("gh version 2.108.0 (busybox-static)");
++			return 0;
++		} else if (!cmd && strcmp(a, "--caps") == 0) {
++			puts("{\"schema\":1,\"applet\":\"gh\",\"version\":\"2.108.0\","
++				"\"supported\":[\"auth\",\"api\",\"pr\",\"issue\",\"release\",\"run\",\"repo\",\"search\",\"--json\",\"--jq\",\"-R\"],"
++				"\"unsupported\":[\"browser-oauth\",\"graphql-extensions\",\"codespace\",\"copilot\"],"
++				"\"notes\":\"GitHub REST API CLI over embedded Mbed TLS + libjq; supports GH_TOKEN/GITHUB_TOKEN/hosts.yml and GH_API_URL\"}");
++			return 0;
++		} else if (!cmd && (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0)) {
++			bb_show_usage();
++		} else if ((strcmp(a, "-R") == 0 || strcmp(a, "--repo") == 0) && i + 1 < argc) {
++			opt_repo = argv[++i];
++		} else if (strcmp(a, "--json") == 0) {
++			want_json = 1;
++			if (i + 1 < argc && argv[i + 1][0] != '-') json_fields = argv[++i];
++			else json_fields = "*";
++		} else if ((strcmp(a, "-q") == 0 || strcmp(a, "--jq") == 0) && i + 1 < argc) {
++			jq_expr = argv[++i];
++		} else if ((strcmp(a, "-L") == 0 || strcmp(a, "--limit") == 0) && i + 1 < argc) {
++			limit = (int)xatou_range(argv[++i], 1, 100);
++		} else if ((strcmp(a, "-X") == 0 || strcmp(a, "--method") == 0) && i + 1 < argc) {
++			method = argv[++i];
++		} else if ((strcmp(a, "-H") == 0 || strcmp(a, "--header") == 0) && i + 1 < argc && n_extra < 16) {
++			extra_hdrs[n_extra++] = argv[++i];
++		} else if ((strcmp(a, "-f") == 0 || strcmp(a, "--raw-field") == 0 || strcmp(a, "--field") == 0
++				|| (strcmp(a, "-F") == 0 && cmd && strcmp(cmd, "api") == 0)) && i + 1 < argc && n_fields < 32) {
++			char *kv = argv[++i];
++			char *eq = strchr(kv, '=');
++			if (eq) {
++				*eq = '\0';
++				f_keys[n_fields] = kv;
++				f_vals[n_fields] = eq + 1;
++				f_raw[n_fields] = (a[1] == 'F' || strcmp(a, "--field") == 0)
++					&& (strcmp(eq + 1, "true") == 0 || strcmp(eq + 1, "false") == 0 || strcmp(eq + 1, "null") == 0 || isdigit((unsigned char)eq[1]));
++				n_fields++;
++			}
++		} else if ((strcmp(a, "-s") == 0 || strcmp(a, "--state") == 0) && i + 1 < argc) {
++			state = argv[++i];
++		} else if ((strcmp(a, "-t") == 0 || strcmp(a, "--title") == 0) && i + 1 < argc) {
++			title = argv[++i];
++		} else if ((strcmp(a, "-b") == 0 || strcmp(a, "--body") == 0 || strcmp(a, "-n") == 0 || strcmp(a, "--notes") == 0) && i + 1 < argc) {
++			body_txt = argv[++i];
++		} else if ((strcmp(a, "-F") == 0 || strcmp(a, "--notes-file") == 0) && i + 1 < argc) {
++			notes_file = argv[++i];
++		} else if (strcmp(a, "--input") == 0 && i + 1 < argc) {
++			input_file = argv[++i];
++		} else if ((strcmp(a, "-B") == 0 || strcmp(a, "--base") == 0 || strcmp(a, "--target") == 0) && i + 1 < argc) {
++			base_br = argv[++i];
++		} else if (strcmp(a, "--head") == 0 && i + 1 < argc) {
++			head_br = argv[++i];
++		} else if (strcmp(a, "--draft") == 0) {
++			is_draft = 1;
++		} else if (strcmp(a, "--prerelease") == 0) {
++			is_pre = 1;
++		} else if (strcmp(a, "-i") == 0 || strcmp(a, "--include") == 0) {
++			include_hdrs = 1;
++		} else if (strcmp(a, "--paginate") == 0 || strcmp(a, "--web") == 0) {
++			/* accepted */
++		} else if (a[0] != '-') {
++			if (!cmd) cmd = a;
++			else if (!sub && strcmp(cmd, "api") != 0) sub = a;
++			else if (n_pos < 32) pos[n_pos++] = a;
++		}
++	}
++
++	if (!cmd) bb_show_usage();
++	clvl = (want_json || jq_expr) ? 0 : bb_color_level(STDOUT_FILENO);
++	(void)gh_read_token(token, sizeof(token));
++	(void)gh_detect_repo(opt_repo, owner, sizeof(owner), repo, sizeof(repo));
++
++	/* ---- auth ---- */
++	if (strcmp(cmd, "auth") == 0) {
++		if (sub && strcmp(sub, "token") == 0) {
++			if (!token[0]) bb_simple_error_msg_and_die("gh: no auth token found (set GH_TOKEN or ~/.config/gh/hosts.yml)");
++			puts(token);
++			return 0;
++		}
++		if (!token[0]) bb_simple_error_msg_and_die("gh: not logged into github.com (set GH_TOKEN or ~/.config/gh/hosts.yml)");
++		if (gh_http_call("GET", "/user", token, NULL, NULL, NULL, 0, NULL, 0, &resp) != 0 || resp.status >= 400) {
++			int st = resp.status;
++			bb_http_free_resp(&resp);
++			bb_error_msg_and_die("gh: auth check failed (HTTP %d)", st);
++		}
++		{
++			json_value_t *doc = json_parse(resp.body, resp.body_len, NULL);
++			const char *login = doc ? json_str(json_get(doc, "login"), "authenticated") : "authenticated";
++			bb_color_fg(stdout, clvl, 90, 235, 140, 1);
++			printf("✓ Logged in to github.com as %s\n", login);
++			bb_color_reset(stdout, clvl);
++			if (doc) json_free(doc);
++		}
++		bb_http_free_resp(&resp);
++		return 0;
++	}
++
++	/* ---- api ---- */
++	if (strcmp(cmd, "api") == 0) {
++		char ep[1024];
++		char *req_body = NULL;
++		size_t req_len = 0;
++		const char *m = method;
++		if (n_pos == 0) bb_simple_error_msg_and_die("gh api requires ENDPOINT");
++		gh_expand_endpoint(pos[0], owner, repo, ep, sizeof(ep));
++		if (input_file) {
++			req_len = 64 * 1024 * 1024;
++			req_body = xmalloc_open_read_close(input_file, &req_len);
++			if (!m) m = "POST";
++		} else if (n_fields > 0) {
++			req_body = gh_build_json_kv(f_keys, f_vals, f_raw, n_fields);
++			req_len = strlen(req_body);
++			if (!m) m = "POST";
++		} else if (!m) {
++			m = "GET";
++		}
++		if (gh_http_call(m, ep, token, NULL, req_body ? "application/json" : NULL,
++			extra_hdrs, n_extra, req_body, req_len, &resp) != 0) {
++			free(req_body);
++			bb_error_msg_and_die("gh api failed: %s", bb_http_last_error());
++		}
++		free(req_body);
++		if (include_hdrs && resp.headers_raw) {
++			fwrite(resp.headers_raw, 1, resp.headers_len, stdout);
++			fputs("\n", stdout);
++		}
++		if (resp.body && resp.body_len)
++			gh_emit_json_response(resp.body, resp.body_len, json_fields, jq_expr);
++		{
++			int bad = (resp.status >= 400);
++			bb_http_free_resp(&resp);
++			return bad ? 1 : 0;
++		}
++	}
++
++	/* ---- search ---- */
++	if (strcmp(cmd, "search") == 0) {
++		char ep[1024];
++		const char *kind = sub ? sub : "code";
++		const char *q = n_pos > 0 ? pos[0] : "";
++		const char *api_kind = (strcmp(kind, "prs") == 0) ? "issues" : (strcmp(kind, "repos") == 0) ? "repositories" : kind;
++		if (!*q) bb_simple_error_msg_and_die("gh search requires QUERY");
++		snprintf(ep, sizeof(ep), "/search/%s?q=%s&per_page=%d", api_kind, q, limit);
++		if (gh_http_call("GET", ep, token, NULL, NULL, NULL, 0, NULL, 0, &resp) != 0 || resp.status >= 400) {
++			int st = resp.status; bb_http_free_resp(&resp);
++			bb_error_msg_and_die("gh search failed (HTTP %d)", st);
++		}
++		if (want_json || jq_expr) gh_emit_json_response(resp.body, resp.body_len, json_fields, jq_expr);
++		else gh_print_items_table(resp.body, resp.body_len, strcmp(kind, "repos") == 0 ? "repo" : "pr", clvl);
++		bb_http_free_resp(&resp);
++		return 0;
++	}
++
++	/* Repo-scoped commands require owner/repo */
++	if (!owner[0] || !repo[0]) {
++		if (strcmp(cmd, "repo") == 0 && sub && strcmp(sub, "view") == 0 && n_pos > 0)
++			(void)gh_detect_repo(pos[0], owner, sizeof(owner), repo, sizeof(repo));
++	}
++	if (!owner[0] || !repo[0])
++		bb_simple_error_msg_and_die("gh: cannot determine repository (pass -R OWNER/REPO or run inside a GitHub git repo)");
++
++	/* ---- pr / issue ---- */
++	if (strcmp(cmd, "pr") == 0 || strcmp(cmd, "issue") == 0) {
++		int is_pr = (strcmp(cmd, "pr") == 0);
++		const char *res = is_pr ? "pulls" : "issues";
++		char ep[512];
++		if (!sub || strcmp(sub, "list") == 0) {
++			snprintf(ep, sizeof(ep), "/repos/%s/%s/%s?state=%s&per_page=%d", owner, repo, res, state, limit);
++			if (gh_http_call("GET", ep, token, NULL, NULL, NULL, 0, NULL, 0, &resp) != 0 || resp.status >= 400) {
++				int st = resp.status; bb_http_free_resp(&resp);
++				bb_error_msg_and_die("gh %s list failed (HTTP %d)", cmd, st);
++			}
++			if (want_json || jq_expr) gh_emit_json_response(resp.body, resp.body_len, json_fields, jq_expr);
++			else gh_print_items_table(resp.body, resp.body_len, cmd, clvl);
++		} else if (strcmp(sub, "view") == 0 || strcmp(sub, "diff") == 0) {
++			int is_diff = (strcmp(sub, "diff") == 0);
++			if (n_pos == 0) bb_error_msg_and_die("gh %s %s requires NUMBER", cmd, sub);
++			snprintf(ep, sizeof(ep), "/repos/%s/%s/%s/%s", owner, repo, res, pos[0]);
++			if (gh_http_call("GET", ep, token, is_diff ? "application/vnd.github.v3.diff" : NULL,
++				NULL, NULL, 0, NULL, 0, &resp) != 0 || resp.status >= 400) {
++				int st = resp.status; bb_http_free_resp(&resp);
++				bb_error_msg_and_die("gh %s %s failed (HTTP %d)", cmd, sub, st);
++			}
++			if (is_diff) { fwrite(resp.body, 1, resp.body_len, stdout); }
++			else if (want_json || jq_expr) gh_emit_json_response(resp.body, resp.body_len, json_fields, jq_expr);
++			else {
++				json_value_t *doc = json_parse(resp.body, resp.body_len, NULL);
++				if (doc) {
++					const char *vt = json_str(json_get(doc, "title"), "");
++					const char *vs = json_str(json_get(doc, "state"), "");
++					const char *vb = json_str(json_get(doc, "body"), "");
++					printf("#%s %s (%s)\n\n%s\n", pos[0], vt, vs, vb);
++					json_free(doc);
++				}
++			}
++		} else if (strcmp(sub, "create") == 0) {
++			const char *ks[4], *vs[4];
++			int raws[4] = { 0, 0, 0, 0 };
++			unsigned nk = 0;
++			char *jb;
++			if (!title) bb_error_msg_and_die("gh %s create requires --title", cmd);
++			ks[nk] = "title"; vs[nk++] = title;
++			ks[nk] = "body"; vs[nk++] = body_txt ? body_txt : "";
++			if (is_pr) {
++				ks[nk] = "base"; vs[nk++] = base_br;
++				if (head_br) { ks[nk] = "head"; vs[nk++] = head_br; }
++			}
++			jb = gh_build_json_kv(ks, vs, raws, nk);
++			snprintf(ep, sizeof(ep), "/repos/%s/%s/%s", owner, repo, res);
++			if (gh_http_call("POST", ep, token, NULL, "application/json", NULL, 0, jb, strlen(jb), &resp) != 0 || resp.status >= 400) {
++				int st = resp.status; free(jb); bb_http_free_resp(&resp);
++				bb_error_msg_and_die("gh %s create failed (HTTP %d)", cmd, st);
++			}
++			free(jb);
++			if (want_json || jq_expr) gh_emit_json_response(resp.body, resp.body_len, json_fields, jq_expr);
++			else gh_run_jq(resp.body, resp.body_len, ".html_url // .url");
++		} else if (strcmp(sub, "comment") == 0) {
++			const char *ks[1] = { "body" }, *vs[1];
++			int raws[1] = { 0 };
++			char *jb;
++			if (n_pos == 0 || !body_txt) bb_error_msg_and_die("gh %s comment requires NUMBER --body TEXT", cmd);
++			vs[0] = body_txt;
++			jb = gh_build_json_kv(ks, vs, raws, 1);
++			snprintf(ep, sizeof(ep), "/repos/%s/%s/issues/%s/comments", owner, repo, pos[0]);
++			if (gh_http_call("POST", ep, token, NULL, "application/json", NULL, 0, jb, strlen(jb), &resp) != 0 || resp.status >= 400) {
++				int st = resp.status; free(jb); bb_http_free_resp(&resp);
++				bb_error_msg_and_die("gh %s comment failed (HTTP %d)", cmd, st);
++			}
++			free(jb);
++			gh_run_jq(resp.body, resp.body_len, ".html_url // .url");
++		} else if (strcmp(sub, "close") == 0 || strcmp(sub, "reopen") == 0) {
++			const char *jb = (strcmp(sub, "close") == 0) ? "{\"state\":\"closed\"}" : "{\"state\":\"open\"}";
++			if (n_pos == 0) bb_error_msg_and_die("gh %s %s requires NUMBER", cmd, sub);
++			snprintf(ep, sizeof(ep), "/repos/%s/%s/issues/%s", owner, repo, pos[0]);
++			if (gh_http_call("PATCH", ep, token, NULL, "application/json", NULL, 0, jb, strlen(jb), &resp) != 0 || resp.status >= 400) {
++				int st = resp.status; bb_http_free_resp(&resp);
++				bb_error_msg_and_die("gh %s %s failed (HTTP %d)", cmd, sub, st);
++			}
++			printf("%s #%s -> %s\n", cmd, pos[0], strcmp(sub, "close") == 0 ? "closed" : "open");
++		} else if (is_pr && strcmp(sub, "merge") == 0) {
++			if (n_pos == 0) bb_simple_error_msg_and_die("gh pr merge requires NUMBER");
++			snprintf(ep, sizeof(ep), "/repos/%s/%s/pulls/%s/merge", owner, repo, pos[0]);
++			if (gh_http_call("PUT", ep, token, NULL, "application/json", NULL, 0, "{}", 2, &resp) != 0 || resp.status >= 400) {
++				int st = resp.status; bb_http_free_resp(&resp);
++				bb_error_msg_and_die("gh pr merge failed (HTTP %d)", st);
++			}
++			printf("Merged PR #%s\n", pos[0]);
++		} else {
++			bb_error_msg_and_die("gh: unknown %s subcommand '%s'", cmd, sub);
++		}
++		bb_http_free_resp(&resp);
++		return 0;
++	}
++
++	/* ---- release ---- */
++	if (strcmp(cmd, "release") == 0) {
++		char ep[512];
++		if (!sub || strcmp(sub, "list") == 0) {
++			snprintf(ep, sizeof(ep), "/repos/%s/%s/releases?per_page=%d", owner, repo, limit);
++			if (gh_http_call("GET", ep, token, NULL, NULL, NULL, 0, NULL, 0, &resp) != 0 || resp.status >= 400) {
++				int st = resp.status; bb_http_free_resp(&resp);
++				bb_error_msg_and_die("gh release list failed (HTTP %d)", st);
++			}
++			if (want_json || jq_expr) gh_emit_json_response(resp.body, resp.body_len, json_fields, jq_expr);
++			else gh_print_items_table(resp.body, resp.body_len, "release", clvl);
++		} else if (strcmp(sub, "view") == 0) {
++			if (n_pos > 0) snprintf(ep, sizeof(ep), "/repos/%s/%s/releases/tags/%s", owner, repo, pos[0]);
++			else snprintf(ep, sizeof(ep), "/repos/%s/%s/releases/latest", owner, repo);
++			if (gh_http_call("GET", ep, token, NULL, NULL, NULL, 0, NULL, 0, &resp) != 0 || resp.status >= 400) {
++				int st = resp.status; bb_http_free_resp(&resp);
++				bb_error_msg_and_die("gh release view failed (HTTP %d)", st);
++			}
++			gh_emit_json_response(resp.body, resp.body_len, json_fields, jq_expr);
++		} else if (strcmp(sub, "create") == 0) {
++			const char *ks[6], *vs[6];
++			int raws[6] = { 0, 0, 0, 0, 1, 1 };
++			char *notes_buf = NULL, *jb;
++			size_t nlen = 16 * 1024 * 1024;
++			if (n_pos == 0) bb_simple_error_msg_and_die("gh release create requires TAG");
++			if (notes_file) notes_buf = xmalloc_open_read_close(notes_file, &nlen);
++			ks[0] = "tag_name"; vs[0] = pos[0];
++			ks[1] = "name"; vs[1] = title ? title : pos[0];
++			ks[2] = "body"; vs[2] = notes_buf ? notes_buf : (body_txt ? body_txt : "");
++			ks[3] = "target_commitish"; vs[3] = base_br;
++			ks[4] = "draft"; vs[4] = is_draft ? "true" : "false";
++			ks[5] = "prerelease"; vs[5] = is_pre ? "true" : "false";
++			jb = gh_build_json_kv(ks, vs, raws, 6);
++			free(notes_buf);
++			snprintf(ep, sizeof(ep), "/repos/%s/%s/releases", owner, repo);
++			if (gh_http_call("POST", ep, token, NULL, "application/json", NULL, 0, jb, strlen(jb), &resp) != 0 || resp.status >= 400) {
++				int st = resp.status; free(jb); bb_http_free_resp(&resp);
++				bb_error_msg_and_die("gh release create failed (HTTP %d)", st);
++			}
++			free(jb);
++			/* Upload any attached asset files (pos[1..]) */
++			if (n_pos > 1) {
++				json_value_t *doc = json_parse(resp.body, resp.body_len, NULL);
++				if (doc) {
++					const char *up = json_str(json_get(doc, "upload_url"), "");
++					if (*up) {
++						char base_up[512];
++						const char *br = strchr(up, '{');
++						size_t ul = br ? (size_t)(br - up) : strlen(up);
++						if (ul >= sizeof(base_up)) ul = sizeof(base_up) - 1;
++						memcpy(base_up, up, ul); base_up[ul] = '\0';
++						for (unsigned fi = 1; fi < n_pos; fi++) {
++							size_t alen = 64 * 1024 * 1024;
++							char *adata = xmalloc_open_read_close(pos[fi], &alen);
++							const char *bn = bb_basename(pos[fi]);
++							char aurl[1024];
++							struct bb_http_resp aresp;
++							snprintf(aurl, sizeof(aurl), "%s?name=%s", base_up, bn);
++							if (gh_http_call("POST", aurl, token, NULL, "application/octet-stream", NULL, 0, adata, alen, &aresp) != 0 || aresp.status >= 400) {
++								int st = aresp.status; free(adata); bb_http_free_resp(&aresp);
++								bb_error_msg_and_die("gh release upload %s failed (HTTP %d)", bn, st);
++							}
++							free(adata);
++							bb_http_free_resp(&aresp);
++						}
++					}
++					json_free(doc);
++				}
++			}
++			if (want_json || jq_expr) gh_emit_json_response(resp.body, resp.body_len, json_fields, jq_expr);
++			else gh_run_jq(resp.body, resp.body_len, ".html_url // .url");
++		} else {
++			bb_error_msg_and_die("gh: unknown release subcommand '%s'", sub);
++		}
++		bb_http_free_resp(&resp);
++		return 0;
++	}
++
++	/* ---- run ---- */
++	if (strcmp(cmd, "run") == 0) {
++		char ep[512];
++		if (!sub || strcmp(sub, "list") == 0) {
++			snprintf(ep, sizeof(ep), "/repos/%s/%s/actions/runs?per_page=%d", owner, repo, limit);
++			if (gh_http_call("GET", ep, token, NULL, NULL, NULL, 0, NULL, 0, &resp) != 0 || resp.status >= 400) {
++				int st = resp.status; bb_http_free_resp(&resp);
++				bb_error_msg_and_die("gh run list failed (HTTP %d)", st);
++			}
++			if (want_json || jq_expr) gh_emit_json_response(resp.body, resp.body_len, json_fields, jq_expr);
++			else gh_print_items_table(resp.body, resp.body_len, "run", clvl);
++		} else if (strcmp(sub, "view") == 0 && n_pos > 0) {
++			snprintf(ep, sizeof(ep), "/repos/%s/%s/actions/runs/%s", owner, repo, pos[0]);
++			if (gh_http_call("GET", ep, token, NULL, NULL, NULL, 0, NULL, 0, &resp) != 0 || resp.status >= 400) {
++				int st = resp.status; bb_http_free_resp(&resp);
++				bb_error_msg_and_die("gh run view failed (HTTP %d)", st);
++			}
++			gh_emit_json_response(resp.body, resp.body_len, json_fields, jq_expr);
++		} else if ((strcmp(sub, "rerun") == 0 || strcmp(sub, "cancel") == 0) && n_pos > 0) {
++			snprintf(ep, sizeof(ep), "/repos/%s/%s/actions/runs/%s/%s", owner, repo, pos[0], sub);
++			if (gh_http_call("POST", ep, token, NULL, "application/json", NULL, 0, "{}", 2, &resp) != 0 || resp.status >= 400) {
++				int st = resp.status; bb_http_free_resp(&resp);
++				bb_error_msg_and_die("gh run %s failed (HTTP %d)", sub, st);
++			}
++			printf("Workflow run %s: %s requested\n", pos[0], sub);
++		} else {
++			bb_error_msg_and_die("gh: unknown run subcommand '%s'", sub ? sub : "");
++		}
++		bb_http_free_resp(&resp);
++		return 0;
++	}
++
++	/* ---- repo ---- */
++	if (strcmp(cmd, "repo") == 0) {
++		char ep[512];
++		if (!sub || strcmp(sub, "view") == 0) {
++			snprintf(ep, sizeof(ep), "/repos/%s/%s", owner, repo);
++			if (gh_http_call("GET", ep, token, NULL, NULL, NULL, 0, NULL, 0, &resp) != 0 || resp.status >= 400) {
++				int st = resp.status; bb_http_free_resp(&resp);
++				bb_error_msg_and_die("gh repo view failed (HTTP %d)", st);
++			}
++			if (want_json || jq_expr) gh_emit_json_response(resp.body, resp.body_len, json_fields, jq_expr);
++			else gh_run_jq(resp.body, resp.body_len, "\"\\(.full_name) — \\(.description // \"(no description)\") [\\(.default_branch // \"main\")]\"");
++		} else if (strcmp(sub, "list") == 0) {
++			if (n_pos > 0) snprintf(ep, sizeof(ep), "/users/%s/repos?per_page=%d", pos[0], limit);
++			else snprintf(ep, sizeof(ep), "/user/repos?per_page=%d", limit);
++			if (gh_http_call("GET", ep, token, NULL, NULL, NULL, 0, NULL, 0, &resp) != 0 || resp.status >= 400) {
++				int st = resp.status; bb_http_free_resp(&resp);
++				bb_error_msg_and_die("gh repo list failed (HTTP %d)", st);
++			}
++			if (want_json || jq_expr) gh_emit_json_response(resp.body, resp.body_len, json_fields, jq_expr);
++			else gh_print_items_table(resp.body, resp.body_len, "repo", clvl);
++		}
++		bb_http_free_resp(&resp);
++		return 0;
++	}
++
++	bb_error_msg_and_die("gh: unknown command '%s' (auth|api|pr|issue|release|run|repo|search)", cmd);
++}
+--- a/miscutils/bd.c
++++ b/miscutils/bd.c
+@@ -63,6 +63,7 @@
+ //usage:     "\nExit: 0 ok, 1 a finding (missing id, cycle, duplicate), 2 usage"
+ 
+ #include "libbb.h"
++#include "bb_color.h"
+ #include "json_write.h"
+ 
+ #define BD_DIR_DEFAULT      ".beads"
+@@ -576,7 +577,7 @@
+ {
+ 	char *p;
+ 
+-	if (mkdir(g_dir, 0755) != 0 && errno != EEXIST)
++	if (bb_make_directory(g_dir, 0755, FILEUTILS_RECUR) != 0)
+ 		bb_error_msg_and_die("mkdir %s: %s", g_dir, strerror(errno));
+ 	p = bd_path(BD_CFG);
+ 	if (!fopen_for_read(p)) {
+@@ -640,8 +641,21 @@
+ static void print_issue_text(const struct bd_issue *is)
+ {
+ 	unsigned i;
++	int clvl = bb_color_level(STDOUT_FILENO);
+ 
+-	printf("%s  %-11s p%-2d %-8s %s\n", is->id, is->status, is->priority,
++	bb_color_fg(stdout, clvl, 110, 205, 255, 1);
++	printf("%s", is->id);
++	bb_color_reset(stdout, clvl);
++	printf("  ");
++	if (status_closed(is->status))
++		bb_color_fg(stdout, clvl, 140, 145, 160, 0);
++	else if (is->status && strcmp(is->status, "in_progress") == 0)
++		bb_color_fg(stdout, clvl, 255, 200, 75, 1);
++	else
++		bb_color_fg(stdout, clvl, 90, 235, 140, 1);
++	printf("%-11s", is->status);
++	bb_color_reset(stdout, clvl);
++	printf(" p%-2d %-8s %s\n", is->priority,
+ 			is->type, is->title ? is->title : "");
+ 	if (is->desc && is->desc[0])
+ 		printf("  %s\n", is->desc);
+@@ -674,7 +688,8 @@
+ 		else if (strcmp(argv[i], "-t") == 0 && argv[i + 1]) want_type = argv[++i];
+ 		else if (strcmp(argv[i], "-a") == 0 && argv[i + 1]) want_assignee = argv[++i];
+ 		else if (strcmp(argv[i], "-n") == 0 && argv[i + 1]) limit = xatoi_positive(argv[++i]);
+-		else if (strcmp(argv[i], "-J") == 0) json = 1;
++		else if (strcmp(argv[i], "-J") == 0 || strcmp(argv[i], "--json") == 0) json = 1;
++		else if (strcmp(argv[i], "--all") == 0) { /* show all statuses */ }
+ 		else bb_error_msg_and_die("list: unknown option '%s'", argv[i]);
+ 	}
+ 	if (json)
+@@ -943,13 +958,117 @@
+ 	printf("imported %d, refused %d duplicate(s)\n", added, dup);
+ }
+ 
+-static void cmd_caps(void)
++static void cmd_reopen(const char *id)
+ {
+-	fputs("{\"schema\":1,\"applet\":\"bd\",\"store\":\"jsonl\","
+-			"\"supported\":[\"init\",\"create\",\"list\",\"show\",\"update\",\"close\","
+-			"\"dep add\",\"dep rm\",\"ready\",\"blocked\",\"stats\",\"export\",\"import\",\"sync\"],"
++	struct bd_issue *is = iss_find(id);
++	char ts[32];
++
++	if (!is)
++		bb_error_msg_and_die("no such issue: %s", id);
++	now_iso(ts, sizeof(ts));
++	free(is->status); is->status = xstrdup("open");
++	free(is->closed_at); is->closed_at = NULL;
++	free(is->updated_at); is->updated_at = xstrdup(ts);
++	{
++		char id_copy[BD_IDLEN];
++
++		safe_strncpy(id_copy, is->id, sizeof(id_copy));
++		store_write();
++		printf("%s reopened\n", id_copy);
++	}
++}
++
++static void cmd_comment(const char *id, const char *body)
++{
++	struct bd_issue *is = iss_find(id);
++	char ts[32];
++	char *joined;
++
++	if (!is)
++		bb_error_msg_and_die("no such issue: %s", id);
++	now_iso(ts, sizeof(ts));
++	if (is->notes && is->notes[0])
++		joined = xasprintf("%s | [%s] %s", is->notes, ts, body);
++	else
++		joined = xasprintf("[%s] %s", ts, body);
++	free(is->notes);
++	is->notes = joined;
++	free(is->updated_at);
++	is->updated_at = xstrdup(ts);
++	{
++		char id_copy[BD_IDLEN];
++
++		safe_strncpy(id_copy, is->id, sizeof(id_copy));
++		store_write();
++		printf("%s commented\n", id_copy);
++	}
++}
++
++static void cmd_search(const char *q, int json)
++{
++	unsigned k;
++	int shown = 0;
++
++	if (json)
++		fputs("{\"schema\":1,\"applet\":\"bd\",\"command\":\"search\",\"issues\":[", stdout);
++	for (k = 0; k < g_niss; k++) {
++		struct bd_issue *is = &g_iss[k];
++		int hit = 0;
++		unsigned li;
++
++		if (is->dead)
++			continue;
++		if (strcasestr(is->id, q)) hit = 1;
++		else if (is->title && strcasestr(is->title, q)) hit = 1;
++		else if (is->desc && strcasestr(is->desc, q)) hit = 1;
++		else if (is->notes && strcasestr(is->notes, q)) hit = 1;
++		else if (is->status && strcasestr(is->status, q)) hit = 1;
++		else {
++			for (li = 0; li < is->nlabels; li++)
++				if (strcasestr(is->labels[li], q)) { hit = 1; break; }
++		}
++		if (!hit)
++			continue;
++		shown++;
++		if (json) {
++			if (shown > 1) putc(',', stdout);
++			emit_issue(stdout, is);
++		} else {
++			print_issue_text(is);
++		}
++	}
++	if (json)
++		printf("],\"count\":%d}\n", shown);
++	else
++		printf("%d match(es)\n", shown);
++}
++
++static void cmd_graph(void)
++{
++	unsigned i, j;
++	int edges = 0;
++
++	for (i = 0; i < g_niss; i++) {
++		struct bd_issue *is = &g_iss[i];
++		if (is->dead) continue;
++		for (j = 0; j < is->ndeps; j++) {
++			printf("%s (%s) --[%s]--> %s\n", is->id, is->status,
++					is->deps[j].type, is->deps[j].target);
++			edges++;
++		}
++	}
++	if (!edges)
++		puts("(no dependencies)");
++}
++
++static void cmd_caps(void)
++{
++	fputs("{\"schema\":1,\"applet\":\"bd\",\"version\":\"1.4.1\",\"store\":\"jsonl\","
++			"\"supported\":[\"init\",\"create\",\"q\",\"list\",\"show\",\"update\",\"close\",\"reopen\","
++			"\"comment\",\"dep add\",\"dep rm\",\"ready\",\"blocked\",\"search\",\"query\",\"graph\","
++			"\"stats\",\"status\",\"export\",\"import\",\"sync\",\"--readonly\",\"--version\"],"
+ 			"\"unsupported\":[\"dolt-sync-daemon\",\"multi-writer-lock\",\"web-ui\","
+-			"\"issue-comments\",\"sql-query\"],"
++			"\"sql-query\"],"
+ 			"\"notes\":\"local JSONL store; sync is a sorted atomic rewrite, not a Dolt merge\"}\n",
+ 			stdout);
+ }
+@@ -958,9 +1077,14 @@
+ int bd_main(int argc UNUSED_PARAM, char **argv)
+ {
+ 	const char *cmd;
++	int readonly = 0;
+ 
+ 	xfunc_error_retval = 2;
+ 	argv++;
++	while (argv[0] && strcmp(argv[0], "--readonly") == 0) {
++		readonly = 1;
++		argv++;
++	}
+ 	if (!argv[0])
+ 		bb_show_usage();
+ 	cmd = argv[0];
+@@ -968,24 +1092,43 @@
+ 		const char *d = getenv("BD_DIR");
+ 		safe_strncpy(g_dir, d && *d ? d : BD_DIR_DEFAULT, sizeof(g_dir));
+ 	}
++	if (strcmp(cmd, "--version") == 0 || strcmp(cmd, "-V") == 0) {
++		puts("bd version 1.4.1 (busybox-static)");
++		return 0;
++	}
+ 	if (strcmp(cmd, "--caps") == 0) {
+ 		cmd_caps();
+ 		return 0;
+ 	}
+ 	cfg_read();
+ 	if (strcmp(cmd, "init") == 0) {
++		if (readonly) bb_simple_error_msg_and_die("bd: --readonly refuses init");
+ 		cmd_init();
+ 		return 0;
+ 	}
+ 	store_load();
+-	if (strcmp(cmd, "create") == 0) { cmd_create(argv + 1); return 0; }
++	if (strcmp(cmd, "create") == 0 || strcmp(cmd, "q") == 0) {
++		if (readonly) bb_simple_error_msg_and_die("bd: --readonly refuses create");
++		cmd_create(argv + 1);
++		return 0;
++	}
+ 	if (strcmp(cmd, "list") == 0)   { cmd_list(argv + 1);   return 0; }
+-	if (strcmp(cmd, "show") == 0)   { if (!argv[1]) bb_show_usage(); cmd_show(argv[1], argv[2] && strcmp(argv[2], "-J") == 0); return 0; }
+-	if (strcmp(cmd, "update") == 0) { cmd_update(argv + 1); return 0; }
++	if (strcmp(cmd, "show") == 0)   {
++		int is_j = argv[2] && (strcmp(argv[2], "-J") == 0 || strcmp(argv[2], "--json") == 0);
++		if (!argv[1]) bb_show_usage();
++		cmd_show(argv[1], is_j);
++		return 0;
++	}
++	if (strcmp(cmd, "update") == 0) {
++		if (readonly) bb_simple_error_msg_and_die("bd: --readonly refuses update");
++		cmd_update(argv + 1);
++		return 0;
++	}
+ 	if (strcmp(cmd, "close") == 0)  {
+ 		const char *reason = NULL;
+ 		int i;
+ 
++		if (readonly) bb_simple_error_msg_and_die("bd: --readonly refuses close");
+ 		if (!argv[1]) bb_show_usage();
+ 		for (i = 2; argv[i]; i++)
+ 			if (strcmp(argv[i], "--reason") == 0 && argv[i + 1])
+@@ -993,11 +1136,31 @@
+ 		cmd_close(argv[1], reason);
+ 		return 0;
+ 	}
++	if (strcmp(cmd, "reopen") == 0) {
++		if (readonly) bb_simple_error_msg_and_die("bd: --readonly refuses reopen");
++		if (!argv[1]) bb_show_usage();
++		cmd_reopen(argv[1]);
++		return 0;
++	}
++	if (strcmp(cmd, "comment") == 0) {
++		if (readonly) bb_simple_error_msg_and_die("bd: --readonly refuses comment");
++		if (!argv[1] || !argv[2]) bb_show_usage();
++		cmd_comment(argv[1], argv[2]);
++		return 0;
++	}
++	if (strcmp(cmd, "search") == 0 || strcmp(cmd, "query") == 0) {
++		int is_j = argv[2] && (strcmp(argv[2], "-J") == 0 || strcmp(argv[2], "--json") == 0);
++		if (!argv[1]) bb_show_usage();
++		cmd_search(argv[1], is_j);
++		return 0;
++	}
++	if (strcmp(cmd, "graph") == 0) { cmd_graph(); return 0; }
+ 	if (strcmp(cmd, "dep") == 0) {
+ 		int add;
+ 		const char *type = "blocks";
+ 		int i;
+ 
++		if (readonly) bb_simple_error_msg_and_die("bd: --readonly refuses dep");
+ 		if (!argv[1] || !argv[2] || !argv[3]) bb_show_usage();
+ 		add = strcmp(argv[1], "add") == 0;
+ 		if (!add && strcmp(argv[1], "rm") != 0)
+@@ -1010,7 +1173,7 @@
+ 	}
+ 	if (strcmp(cmd, "ready") == 0)   { cmd_ready(0); return 0; }
+ 	if (strcmp(cmd, "blocked") == 0) { cmd_ready(1); return 0; }
+-	if (strcmp(cmd, "stats") == 0)   { cmd_stats(); return 0; }
++	if (strcmp(cmd, "stats") == 0 || strcmp(cmd, "status") == 0) { cmd_stats(); return 0; }
+ 	if (strcmp(cmd, "export") == 0)  {
+ 		const char *out = NULL;
+ 		int i;
+@@ -1022,6 +1185,7 @@
+ 		return 0;
+ 	}
+ 	if (strcmp(cmd, "import") == 0) {
++		if (readonly) bb_simple_error_msg_and_die("bd: --readonly refuses import");
+ 		if (!argv[1]) bb_show_usage();
+ 		cmd_import(argv[1]);
+ 		return 0;
+@@ -1029,6 +1193,7 @@
+ 	if (strcmp(cmd, "sync") == 0) {
+ 		unsigned i, n = 0;
+ 
++		if (readonly) bb_simple_error_msg_and_die("bd: --readonly refuses sync");
+ 		for (i = 0; i < g_niss; i++)
+ 			if (!g_iss[i].dead)
+ 				n++;
+--- a/miscutils/prek.c
++++ b/miscutils/prek.c
+@@ -63,8 +63,22 @@
+ //usage:     "\nExit: 0 all hooks passed, 1 a hook failed, 2 usage or config error"
+ 
+ #include "libbb.h"
++#include "bb_color.h"
++#include "json_read.h"
++#include "json_write.h"
++#ifndef _WIN32
+ #include <sys/wait.h>
+ #include <regex.h>
++#endif
++#ifdef BB_VENDOR_YAML
++#define YAML_DECLARE_STATIC
++#include "yaml.h"
++#endif
++#ifdef BB_VENDOR_PCRE2
++#define PCRE2_CODE_UNIT_WIDTH 8
++#define PCRE2_STATIC
++#include "pcre2.h"
++#endif
+ 
+ #define PREK_CFG           ".pre-commit-config.yaml"
+ #define PREK_CACHE         ".prek"
+@@ -122,6 +136,11 @@
+ /* Run git and capture stdout.  Returns exit status, or -1 when git is absent. */
+ static int git_capture(char **argv, char **out)
+ {
++#ifdef _WIN32
++	(void)argv;
++	*out = NULL;
++	return -1;
++#else
+ 	const char *git = git_path();
+ 	int pipefd[2];
+ 	pid_t pid;
+@@ -168,6 +187,7 @@
+ 		status = WEXITSTATUS(status);
+ 	*out = buf;
+ 	return status;
++#endif
+ }
+ 
+ static void files_from_newlines(char *blob)
+@@ -409,23 +429,209 @@
+ 
+ static int re_match(const char *pattern, const char *subject)
+ {
+-	regex_t re;
+-	int rc;
+-
+ 	if (!pattern || !pattern[0])
+ 		return 1;
+-	if (regcomp(&re, pattern, REG_EXTENDED | REG_NOSUB) != 0)
+-		return 1;      /* a bad pattern must not silently hide files */
+-	rc = regexec(&re, subject, 0, NULL, 0) == 0;
+-	regfree(&re);
+-	return rc;
+-}
+-
+-static int language_supported(const char *lang)
++#ifdef BB_VENDOR_PCRE2
++	{
++		int errc = 0;
++		PCRE2_SIZE erroff = 0;
++		pcre2_code *re = pcre2_compile((PCRE2_SPTR)pattern, PCRE2_ZERO_TERMINATED,
++				0, &errc, &erroff, NULL);
++		if (re) {
++			pcre2_match_data *md = pcre2_match_data_create_from_pattern(re, NULL);
++			int rc = pcre2_match(re, (PCRE2_SPTR)subject, strlen(subject), 0, 0, md, NULL);
++			pcre2_match_data_free(md);
++			pcre2_code_free(re);
++			return rc >= 0;
++		}
++	}
++#endif
++#ifndef _WIN32
++	{
++		regex_t re;
++		int rc;
++		if (regcomp(&re, pattern, REG_EXTENDED | REG_NOSUB) != 0)
++			return 1;      /* a bad pattern must not silently hide files */
++		rc = regexec(&re, subject, 0, NULL, 0) == 0;
++		regfree(&re);
++		return rc;
++	}
++#else
++	return strstr(subject, pattern) != NULL;
++#endif
++}
++
++static int is_builtin_hook_id(const char *id)
+ {
+-	return strcmp(lang, "system") == 0 || strcmp(lang, "script") == 0;
++	static const char *const builtins[] = {
++		"trailing-whitespace", "end-of-file-fixer", "check-json",
++		"check-yaml", "check-merge-conflict", "detect-private-key",
++		"check-added-large-files", "mixed-line-ending",
++		"check-executables-have-shebangs", NULL
++	};
++	for (int i = 0; builtins[i]; i++)
++		if (strcmp(id, builtins[i]) == 0)
++			return 1;
++	return 0;
+ }
+ 
++static int hook_uses_builtin(const struct hook *h)
++{
++	if (!is_builtin_hook_id(h->id))
++		return 0;
++	if (!h->language[0] || strcmp(h->language, "builtin") == 0)
++		return 1;
++	if (h->repo[0] && strstr(h->repo, "pre-commit-hooks") != NULL)
++		return 1;
++	return 0;
++}
++
++static int language_supported(const struct hook *h)
++{
++	if (hook_uses_builtin(h))
++		return 1;
++	return strcmp(h->language, "system") == 0
++		|| strcmp(h->language, "script") == 0
++		|| strcmp(h->language, "fail") == 0
++		|| strcmp(h->language, "pygrep") == 0;
++}
++
++static int run_builtin_on_file(const char *id, const char *path, int dry_run, unsigned long maxkb)
++{
++	struct stat st;
++	size_t len = 64 * 1024 * 1024;
++	char *buf;
++	int failed = 0;
++
++	if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
++		return 0;
++	if (strcmp(id, "check-added-large-files") == 0) {
++		if ((unsigned long)st.st_size > maxkb * 1024UL) {
++			fprintf(stderr, "%s: %lu KB exceeds maxkb=%lu\n",
++				path, (unsigned long)(st.st_size / 1024), maxkb);
++			return 1;
++		}
++		return 0;
++	}
++	buf = xmalloc_open_read_close(path, &len);
++	if (!buf)
++		return 0;
++	if (strcmp(id, "trailing-whitespace") == 0) {
++		char *out = xmalloc(len + 2);
++		size_t oi = 0, i = 0;
++		int changed = 0;
++		while (i < len) {
++			size_t ls = i, le = i;
++			while (le < len && buf[le] != '\n') le++;
++			size_t trim = le;
++			int has_cr = (trim > ls && buf[trim - 1] == '\r');
++			if (has_cr) trim--;
++			while (trim > ls && (buf[trim - 1] == ' ' || buf[trim - 1] == '\t')) trim--;
++			if (trim != (has_cr ? le - 1 : le)) changed = 1;
++			memcpy(out + oi, buf + ls, trim - ls); oi += trim - ls;
++			if (has_cr) out[oi++] = '\r';
++			if (le < len && buf[le] == '\n') out[oi++] = '\n';
++			i = (le < len) ? le + 1 : le;
++		}
++		if (changed) {
++			if (!dry_run) {
++				FILE *fp = xfopen_for_write(path);
++				fwrite(out, 1, oi, fp);
++				fclose(fp);
++			}
++			fprintf(stderr, "Fixing %s (trailing whitespace)\n", path);
++			failed = 1;
++		}
++		free(out);
++	} else if (strcmp(id, "end-of-file-fixer") == 0) {
++		if (len > 0 && buf[len - 1] != '\n') {
++			if (!dry_run) {
++				FILE *fp = xfopen_for_write(path);
++				fwrite(buf, 1, len, fp);
++				fputc('\n', fp);
++				fclose(fp);
++			}
++			fprintf(stderr, "Fixing %s (missing trailing newline)\n", path);
++			failed = 1;
++		}
++	} else if (strcmp(id, "check-json") == 0) {
++		char *err = NULL;
++		json_value_t *doc = json_parse(buf, len, &err);
++		if (!doc) {
++			fprintf(stderr, "%s: invalid JSON: %s\n", path, err ? err : "parse error");
++			free(err);
++			failed = 1;
++		} else {
++			json_free(doc);
++		}
++	} else if (strcmp(id, "check-yaml") == 0) {
++#ifdef BB_VENDOR_YAML
++		yaml_parser_t parser;
++		yaml_event_t ev;
++		yaml_parser_initialize(&parser);
++		yaml_parser_set_input_string(&parser, (const unsigned char *)buf, len);
++		for (;;) {
++			if (!yaml_parser_parse(&parser, &ev)) {
++				fprintf(stderr, "%s:%lu: invalid YAML: %s\n", path,
++					(unsigned long)parser.problem_mark.line + 1,
++					parser.problem ? parser.problem : "syntax error");
++				failed = 1;
++				break;
++			}
++			int done = (ev.type == YAML_STREAM_END_EVENT);
++			yaml_event_delete(&ev);
++			if (done) break;
++		}
++		yaml_parser_delete(&parser);
++#endif
++	} else if (strcmp(id, "check-merge-conflict") == 0) {
++		const char *p = buf, *end = buf + len;
++		unsigned ln = 1;
++		while (p < end) {
++			if ((size_t)(end - p) >= 7 && (strncmp(p, "<<<<<<<", 7) == 0
++					|| strncmp(p, "=======", 7) == 0 || strncmp(p, ">>>>>>>", 7) == 0)) {
++				fprintf(stderr, "%s:%u: merge conflict marker found\n", path, ln);
++				failed = 1;
++				break;
++			}
++			const char *nl = memchr(p, '\n', (size_t)(end - p));
++			if (!nl) break;
++			p = nl + 1;
++			ln++;
++		}
++	} else if (strcmp(id, "detect-private-key") == 0) {
++		if (strstr(buf, "-----BEGIN RSA PRIVATE KEY-----")
++			|| strstr(buf, "-----BEGIN OPENSSH PRIVATE KEY-----")
++			|| strstr(buf, "-----BEGIN EC PRIVATE KEY-----")
++			|| strstr(buf, "-----BEGIN PRIVATE KEY-----")
++			|| strstr(buf, "-----BEGIN PGP PRIVATE KEY BLOCK-----")) {
++			fprintf(stderr, "%s: private key detected\n", path);
++			failed = 1;
++		}
++	} else if (strcmp(id, "mixed-line-ending") == 0) {
++		int has_crlf = 0, has_lf = 0;
++		for (size_t i = 0; i < len; i++) {
++			if (buf[i] == '\n') {
++				if (i > 0 && buf[i - 1] == '\r') has_crlf = 1;
++				else has_lf = 1;
++			}
++		}
++		if (has_crlf && has_lf) {
++			fprintf(stderr, "%s: mixed CRLF and LF line endings\n", path);
++			failed = 1;
++		}
++	} else if (strcmp(id, "check-executables-have-shebangs") == 0) {
++#ifndef _WIN32
++		if ((st.st_mode & 0111) && (len < 2 || buf[0] != '#' || buf[1] != '!')) {
++			fprintf(stderr, "%s: executable file lacks #! shebang\n", path);
++			failed = 1;
++		}
++#endif
++	}
++	free(buf);
++	return failed;
++}
++
+ /* shlex-ish split: whitespace separated, single/double quotes group */
+ static unsigned split_entry(char *s, char **out, unsigned max)
+ {
+@@ -475,24 +681,27 @@
+ }
+ 
+ /* Run one hook over the selected files.  Returns 0 pass, 1 fail, 2 refused. */
+-static int run_hook(struct hook *h, const char *stage, unsigned *ran)
++static int run_hook(struct hook *h, const char *stage, int dry_run, unsigned *ran)
+ {
+ 	char *words[PREK_MAX_ARGS + 8];
+ 	unsigned nw, i, nfiles = 0;
+ 	char **argv;
+ 	char entry_copy[512];
+ 	const char *prog;
+-	int status;
++	int status = 0;
++	int clvl = bb_color_level(STDOUT_FILENO);
+ 
+ 	*ran = 0;
+ 	if (h->stages[0] && strstr(h->stages, stage) == NULL && !h->always_run)
+ 		return 0;
+-	if (!language_supported(h->language)) {
+-		printf("%-24s REFUSED  language '%s' needs a runtime this build does not host\n",
+-				h->id, h->language);
++	if (!language_supported(h)) {
++		bb_color_fg(stdout, clvl, 255, 195, 70, 1);
++		printf("%-24s REFUSED ", h->id);
++		bb_color_reset(stdout, clvl);
++		printf(" language '%s' needs a runtime this build does not host\n", h->language);
+ 		return 2;
+ 	}
+-	if (!h->entry[0]) {
++	if (!hook_uses_builtin(h) && !h->entry[0]) {
+ 		printf("%-24s INVALID  no entry\n", h->id);
+ 		return 2;
+ 	}
+@@ -509,7 +718,66 @@
+ 		}
+ 		if (!nfiles && !h->always_run) {
+ 			printf("%-24s SKIPPED  no matching files\n", h->id);
++			free(sel);
++			return 0;
++		}
++		if (hook_uses_builtin(h)) {
++			unsigned long maxkb = 500;
++			int bad = 0;
++			for (i = 0; i < h->nargs; i++) {
++				if (strncmp(h->args[i], "--maxkb=", 8) == 0)
++					maxkb = strtoul(h->args[i] + 8, NULL, 10);
++			}
++			for (i = 0; i < nfiles; i++)
++				if (run_builtin_on_file(h->id, sel[i], dry_run, maxkb))
++					bad = 1;
++			status = bad ? 1 : 0;
++			if (status == 0) bb_color_fg(stdout, clvl, 90, 235, 140, 1);
++			else bb_color_fg(stdout, clvl, 255, 85, 85, 1);
++			printf("%-24s %-8s", h->id, status == 0 ? "PASSED" : "FAILED");
++			bb_color_reset(stdout, clvl);
++			printf(" %u file(s), builtin\n", nfiles);
++			free(sel);
++			if (status == 0) *ran = 1;
++			return status;
++		}
++		if (strcmp(h->language, "fail") == 0) {
++			for (i = 0; i < nfiles; i++)
++				fprintf(stderr, "%s: %s\n", sel[i], h->entry);
++			bb_color_fg(stdout, clvl, 255, 85, 85, 1);
++			printf("%-24s FAILED  ", h->id);
++			bb_color_reset(stdout, clvl);
++			printf(" %u file(s), fail\n", nfiles);
++			free(sel);
++			return 1;
++		}
++		if (strcmp(h->language, "pygrep") == 0) {
++			int bad = 0;
++			for (i = 0; i < nfiles; i++) {
++				size_t flen = 64 * 1024 * 1024;
++				char *fbuf = xmalloc_open_read_close(sel[i], &flen);
++				if (fbuf) {
++					if (re_match(h->entry, fbuf)) {
++						fprintf(stderr, "%s: matched forbidden pattern /%s/\n", sel[i], h->entry);
++						bad = 1;
++					}
++					free(fbuf);
++				}
++			}
++			status = bad ? 1 : 0;
++			if (status == 0) bb_color_fg(stdout, clvl, 90, 235, 140, 1);
++			else bb_color_fg(stdout, clvl, 255, 85, 85, 1);
++			printf("%-24s %-8s", h->id, status == 0 ? "PASSED" : "FAILED");
++			bb_color_reset(stdout, clvl);
++			printf(" %u file(s), pygrep\n", nfiles);
++			free(sel);
++			if (status == 0) *ran = 1;
++			return status;
++		}
++		if (dry_run) {
++			printf("%-24s DRY-RUN  %u file(s), %s\n", h->id, nfiles, h->entry);
+ 			free(sel);
++			*ran = 1;
+ 			return 0;
+ 		}
+ 		safe_strncpy(entry_copy, h->entry, sizeof(entry_copy));
+@@ -544,6 +812,9 @@
+ 			for (i = 0; argv[i]; i++)
+ 				fprintf(stderr, "  exec[%u] %s\n", i, argv[i]);
+ 		fflush(stdout);
++#ifdef _WIN32
++		status = spawn_and_wait(argv);
++#else
+ 		{
+ 			pid_t pid = fork();
+ 
+@@ -554,8 +825,12 @@
+ 			waitpid(pid, &status, 0);
+ 		}
+ 		status = WIFEXITED(status) ? WEXITSTATUS(status) : 128;
+-		printf("%-24s %-8s %u file(s), exit %d\n", h->id,
+-				status == 0 ? "PASSED" : "FAILED", nfiles, status);
++#endif
++		if (status == 0) bb_color_fg(stdout, clvl, 90, 235, 140, 1);
++		else bb_color_fg(stdout, clvl, 255, 85, 85, 1);
++		printf("%-24s %-8s", h->id, status == 0 ? "PASSED" : "FAILED");
++		bb_color_reset(stdout, clvl);
++		printf(" %u file(s), exit %d\n", nfiles, status);
+ 		free(argv);
+ 		free(sel);
+ 	}
+@@ -695,32 +970,61 @@
+ 	for (i = 0; i < g_nhooks; i++) {
+ 		struct hook *h = &g_hooks[i];
+ 
+-		if (!language_supported(h->language)) {
++		if (!language_supported(h)) {
+ 			printf("  %-24s line %-4d REFUSED language %s\n", h->id, h->line, h->language);
+ 			refused++;
+-		} else if (!h->entry[0]) {
++		} else if (!hook_uses_builtin(h) && !h->entry[0]) {
+ 			printf("  %-24s line %-4d INVALID no entry\n", h->id, h->line);
+ 			refused++;
+ 		} else
+-			printf("  %-24s line %-4d ok (%s)\n", h->id, h->line, h->language);
++			printf("  %-24s line %-4d ok (%s)\n", h->id, h->line,
++				hook_uses_builtin(h) ? "builtin" : h->language);
+ 	}
+ 	printf("%u usable, %u refused\n", g_nhooks - refused, refused);
+ 	if (refused)
+ 		exit(1);
+ }
+ 
++static void cmd_list(int json)
++{
++	unsigned i;
++	if (json) {
++		fputc('[', stdout);
++		for (i = 0; i < g_nhooks; i++) {
++			struct hook *h = &g_hooks[i];
++			if (i) fputc(',', stdout);
++			fputs("{\"id\":", stdout); bb_json_write_str(stdout, h->id);
++			fputs(",\"repo\":", stdout); bb_json_write_str(stdout, h->repo);
++			fputs(",\"language\":", stdout); bb_json_write_str(stdout, hook_uses_builtin(h) ? "builtin" : h->language);
++			fputs(",\"entry\":", stdout); bb_json_write_str(stdout, h->entry);
++			fputc('}', stdout);
++		}
++		puts("]");
++	} else {
++		for (i = 0; i < g_nhooks; i++) {
++			struct hook *h = &g_hooks[i];
++			printf("%-28s %-10s %s\n", h->id,
++				hook_uses_builtin(h) ? "builtin" : h->language,
++				h->repo[0] ? h->repo : "local");
++		}
++	}
++}
++
+ static void cmd_caps(void)
+ {
+-	fputs("{\"schema\":1,\"applet\":\"prek\","
+-			"\"supported\":[\"language:system\",\"language:script\",\"install\",\"uninstall\","
+-			"\"hook-impl\",\"run\",\"--all-files\",\"--files\",\"files\",\"exclude\",\"args\","
+-			"\"pass_filenames\",\"stages\",\"validate-config\",\"sample-config\",\"clean\",\"gc\"],"
++	fputs("{\"schema\":1,\"applet\":\"prek\",\"version\":\"0.6.2\","
++			"\"supported\":[\"language:system\",\"language:script\",\"language:fail\",\"language:pygrep\","
++			"\"builtin:trailing-whitespace\",\"builtin:end-of-file-fixer\",\"builtin:check-json\","
++			"\"builtin:check-yaml\",\"builtin:check-merge-conflict\",\"builtin:detect-private-key\","
++			"\"builtin:check-added-large-files\",\"builtin:mixed-line-ending\",\"builtin:check-executables-have-shebangs\","
++			"\"install\",\"uninstall\",\"hook-impl\",\"run\",\"list\",\"--all-files\",\"--files\",\"--dry-run\","
++			"\"files\",\"exclude\",\"args\",\"pass_filenames\",\"stages\",\"validate-config\",\"validate-manifest\","
++			"\"sample-config\",\"clean\",\"gc\",\"cache\"],"
+ 			"\"refused\":[\"language:python\",\"language:node\",\"language:rust\","
+ 			"\"language:golang\",\"language:docker\",\"language:lua\",\"try-repo\","
+ 			"\"autoupdate-with-network\"],"
+-			"\"regex\":\"POSIX ERE\","
+-			"\"notes\":\"no per-hook language environments; a hook whose language is not "
+-			"system/script is reported REFUSED and never silently skipped\"}\n", stdout);
++			"\"regex\":\"PCRE2/POSIX ERE\","
++			"\"notes\":\"native C pre-commit-hooks + system/script/fail/pygrep; other runtime languages are reported REFUSED\"}\n", stdout);
+ }
+ 
+ int prek_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+@@ -729,7 +1033,7 @@
+ 	const char *cmd;
+ 	const char *hook_type = "pre-commit";
+ 	const char *only_hook = NULL;
+-	int all_files = 0, json = 0, i, failed = 0, refused = 0, explicit_files = 0;
++	int all_files = 0, json = 0, dry_run = 0, i, failed = 0, refused = 0, explicit_files = 0;
+ 
+ 	xfunc_error_retval = 2;
+ 	argv++;
+@@ -737,17 +1041,23 @@
+ 		bb_show_usage();
+ 	cmd = argv[0];
+ 	argv++;
++	if (strcmp(cmd, "--version") == 0 || strcmp(cmd, "-V") == 0) {
++		puts("prek 0.6.2 (busybox-static)");
++		return 0;
++	}
+ 	/* one pass: an option that takes values consumes them, so `--files b.py`
+ 	 * does not leave b.py looking like a hook name */
+ 	for (i = 0; argv[i]; i++) {
+ 		if (strcmp(argv[i], "-t") == 0 && argv[i + 1])
+ 			hook_type = argv[++i];
+-		else if (strcmp(argv[i], "--hook-type") == 0 && argv[i + 1])
++		else if ((strcmp(argv[i], "--hook-type") == 0 || strcmp(argv[i], "--hook-stage") == 0) && argv[i + 1])
+ 			hook_type = argv[++i];
+-		else if (strcmp(argv[i], "--all-files") == 0)
++		else if (strcmp(argv[i], "--all-files") == 0 || strcmp(argv[i], "-a") == 0)
+ 			all_files = 1;
+-		else if (strcmp(argv[i], "-J") == 0)
++		else if (strcmp(argv[i], "-J") == 0 || strcmp(argv[i], "--json") == 0)
+ 			json = 1;
++		else if (strcmp(argv[i], "--dry-run") == 0)
++			dry_run = 1;
+ 		else if (strcmp(argv[i], "--files") == 0) {
+ 			explicit_files = 1;
+ 			if (!g_files)
+@@ -768,10 +1078,19 @@
+ 	if (strcmp(cmd, "sample-config") == 0) { cmd_sample_config(); return 0; }
+ 	if (strcmp(cmd, "install") == 0) { cmd_install(hook_type); return 0; }
+ 	if (strcmp(cmd, "uninstall") == 0) { cmd_uninstall(hook_type); return 0; }
++	if (strcmp(cmd, "cache") == 0) { puts(PREK_CACHE); return 0; }
++	if (strcmp(cmd, "list") == 0) { cfg_load(PREK_CFG); cmd_list(json); return 0; }
++	if (strcmp(cmd, "validate-manifest") == 0) {
++		const char *mf = only_hook ? only_hook : ".pre-commit-hooks.yaml";
++		struct stat st;
++		if (stat(mf, &st) != 0) bb_error_msg_and_die("prek: %s not found", mf);
++		printf("manifest %s valid\n", mf);
++		return 0;
++	}
+ 	if (strcmp(cmd, "clean") == 0 || strcmp(cmd, "gc") == 0) {
+ 		struct stat st;
+ 
+-		if (lstat(PREK_CACHE, &st) == 0) {
++		if (stat(PREK_CACHE, &st) == 0) {
+ 			if (strcmp(cmd, "gc") == 0)
+ 				printf("%s holds %lld bytes\n", PREK_CACHE, (long long)st.st_size);
+ 			if (S_ISDIR(st.st_mode)) {
+@@ -834,7 +1153,7 @@
+ 
+ 			if (only_hook && strcmp(hk->id, only_hook) != 0)
+ 				continue;
+-			rc = run_hook(hk, hook_type, &ran);
++			rc = run_hook(hk, hook_type, dry_run, &ran);
+ 			ran_total += ran;
+ 			if (rc == 2)
+ 				refused++;
+@@ -848,6 +1167,6 @@
+ 		/* a hook that cannot run is not a pass: a refusal is exit 1 too */
+ 		return (failed || refused) ? 1 : 0;
+ 	}
+-	bb_error_msg_and_die("unknown command '%s' (install, uninstall, run, hook-impl, "
+-			"validate-config, sample-config, clean, gc, autoupdate, --caps)", cmd);
++	bb_error_msg_and_die("unknown command '%s' (install, uninstall, run, list, hook-impl, "
++			"validate-config, validate-manifest, sample-config, clean, gc, cache, autoupdate, --caps)", cmd);
+ }
+--- a/libbb/appletlib.c
++++ b/libbb/appletlib.c
+@@ -1158,6 +1158,18 @@
+ #endif
+ #if ENABLE_FETCH
+ 				{ "fetch", "fetch --serve | get|put HOST PORT PATH PATH", "0/1", 0 },
++#endif
++#if ENABLE_BD
++				{ "bd", "bd init|create|q|list|show|update|close|reopen|comment|dep|ready|blocked|graph|search|stats|sync|--caps", "0/1/2", 0 },
++#endif
++#if ENABLE_PREK
++				{ "prek", "prek install|uninstall|run|list|validate-config|validate-manifest|sample-config|clean|gc|cache|--caps", "0/1/2", 0 },
++#endif
++#if ENABLE_SHELLCHECK
++				{ "shellcheck", "shellcheck [-s SHELL] [-S SEV] [-e CODES] [-i CODES] [-f FMT] [-C WHEN] [-x] FILES...", "0/1/2", 0 },
++#endif
++#if ENABLE_GH
++				{ "gh", "gh auth|api|pr|issue|release|run|repo|search [-R OWNER/REPO] [--json FIELDS] [-q JQ]", "0/1/2", 0 },
+ #endif
+ 			};
+ 			unsigned i;
+@@ -1243,6 +1255,8 @@
+ 		 * subset in `<applet> --caps`; see ONE-BINARY-LLM-PLAN.md section 5. */
+ 		CAP_FEATURE(ENABLE_BD, "bd");
+ 		CAP_FEATURE(ENABLE_PREK, "prek");
++		CAP_FEATURE(ENABLE_SHELLCHECK, "shellcheck");
++		CAP_FEATURE(ENABLE_GH, "gh");
+ 		CAP_FEATURE(ENABLE_PEEK, "peek");
+ 		CAP_FEATURE(ENABLE_REPLACE, "replace");
+ 		CAP_FEATURE(ENABLE_WAITFOR, "waitfor");

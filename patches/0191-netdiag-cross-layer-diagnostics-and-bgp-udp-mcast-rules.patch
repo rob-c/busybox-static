@@ -1,0 +1,1869 @@
+Unified cross-layer partial-failure network diagnostician & fixer
+(`netdiag` / `netfix`) and expanded BGP/UDP/Multicast tunnel rewrite rules.
+
+- New applet `networking/netdiag.c` (`netdiag` / `netfix`):
+  - 24-bit RGB component health scorecard with explicit `partial_failure`
+    detection, OS/server fix hints, and `--emit-rules FILE` auto-export
+    of ready-to-run `tunfix` / `wg --rule` workarounds:
+  - `dns`: resolv.conf audit (ndots amplification, .local mDNS conflict),
+    live per-server UDP/53 + TCP/53 + EDNS0 4096 vs 512 frag black-hole +
+    split-brain answer comparison, and PCAP DNS forensics (SERVFAIL, TC=1,
+    TTL=0).
+  - `bgp`: live TCP/179 + BGP-4 OPEN capability & RFC 4271 NOTIFICATION
+    error/subcode decoder, `--decode-hex`, and PCAP session forensics.
+  - `mcast`: multicast scope & 32:1 L2 Ethernet MAC alias calculator, host
+    IFF_MULTICAST & Linux rp_filter audit, and PCAP TTL=1 / link-local /
+    fragmentation forensics.
+  - `udp`: Linux kernel RcvbufErrors/InErrors audit and PCAP forensics
+    (ICMP Frag Needed, Port Unreachable, bad UDP checksums, one-way flows).
+  - `routing`: cross-platform OS routing table & `--routes-file` inspector
+    detecting missing default, dual equal-metric default conflicts,
+    off-subnet gateways, and Longest Prefix Match (`--target IP`) including
+    blackhole hits.
+  - `all`: unified cross-layer dashboard across Routing, DNS, Multicast,
+    and UDP.
+- Expanded `libbb/bb_pktfix.c` with BGP (`bgp:hold-time=N`,
+  `bgp:strip-cap=CODE`), Multicast (`mcast:to-unicast=IP`), and IP/UDP
+  (`ip:clear-df`, `ip:set-df`, `udp:clear-df`, `udp:zero-csum`) rewrite rules.
+
+diff --git a/networking/netdiag.c b/networking/netdiag.c
+new file mode 100644
+--- /dev/null
++++ b/networking/netdiag.c
+@@ -0,0 +1,1641 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * netdiag.c - Unified cross-layer partial-failure network diagnostician &
++ *             remediation/rule generator across DNS, BGP, Multicast, UDP,
++ *             Routing, and combined all-layer audits (`netdiag` / `netfix`).
++ *
++ * Designed to pinpoint complex real-world failures where SOME components work
++ * and others are subtly broken, and prescribe both OS/server fixes AND
++ * ready-to-run `tunfix` / `wg --rule` packet-rewrite workarounds.
++ *
++ * Applets: netdiag, netfix
++ *
++ * Licensed under GPLv2 or later, see file LICENSE in this source tree.
++ */
++//config:config NETDIAG
++//config:	bool "netdiag/netfix (DNS/BGP/Multicast/UDP/Routing diagnostics & fix)"
++//config:	default y
++//config:	help
++//config:	  Cross-layer partial-failure network diagnostician and fixer for
++//config:	  DNS, BGP, Multicast, UDP, and Routing with 24-bit RGB scorecards,
++//config:	  PCAP forensics, and automatic `tunfix` packet-rewrite rule export.
++
++//applet:IF_NETDIAG(APPLET(netdiag, BB_DIR_USR_BIN, BB_SUID_DROP))
++//applet:IF_NETDIAG(APPLET_ODDNAME(netfix, netdiag, BB_DIR_USR_BIN, BB_SUID_DROP, netdiag))
++
++//kbuild:lib-$(CONFIG_NETDIAG) += netdiag.o
++
++//usage:#define netdiag_trivial_usage
++//usage:       "dns|bgp|mcast|udp|routing|all [OPTS] [TARGET]"
++//usage:#define netdiag_full_usage "\n\n"
++//usage:       "Cross-layer partial-failure network diagnostician & `tunfix` rule prescriber\n"
++//usage:     "\nDomains:"
++//usage:     "\n	dns [HOST]		Audit resolv.conf, split-brain DNS, UDP vs TCP/53,"
++//usage:     "\n				EDNS0 frag black-holes, AAAA stalls, or --pcap"
++//usage:     "\n	bgp [HOST[:179]]	Live BGP-4 OPEN/NOTIFICATION/capability diagnosis,"
++//usage:     "\n				--decode-hex, or --pcap session forensics"
++//usage:     "\n	mcast [GROUP[:PORT]]	Multicast scope, 32:1 MAC aliasing, host IGMP/rp_filter,"
++//usage:     "\n				or --pcap TTL=1 / link-local / frag forensics"
++//usage:     "\n	udp [HOST:PORT]		UDP kernel drops, size-cliff/DF check, or --pcap"
++//usage:     "\n				asymmetric/unreachable/frag/checksum forensics"
++//usage:     "\n	routing [--target IP]	Routing table LPM, dual-default conflict, off-subnet GW,"
++//usage:     "\n				rp_filter asymmetric drop, or --routes-file"
++//usage:     "\n	all [TARGET]		Unified cross-layer dashboard across all domains"
++//usage:     "\n"
++//usage:     "\nOptions:"
++//usage:     "\n	-J, --json		Emit structured JSON (schema 1)"
++//usage:     "\n	--pcap FILE		Run offline PCAP forensics for selected domain"
++//usage:     "\n	--decode-hex HEX	Decode & diagnose raw BGP message hex"
++//usage:     "\n	--resolv FILE		Custom resolv.conf for dns domain"
++//usage:     "\n	--servers IP[,IP]	DNS servers to probe/compare (supports IP:PORT)"
++//usage:     "\n	--routes-file FILE	Offline routing table ('CIDR via GW dev IF [metric M]')"
++//usage:     "\n	--local-net CIDR	Local interface subnet for offline routing GW check"
++//usage:     "\n	--target IP		Target IP for routing LPM lookup"
++//usage:     "\n	--verify		Actively probe DNS servers (UDP+TCP+EDNS0) / BGP"
++//usage:     "\n	--emit-rules FILE	Write prescribed `tunfix` workaround rules to FILE"
++//usage:     "\n	-i IFACE		Target interface for host checks"
++
++#include "libbb.h"
++#include "bb_color.h"
++#include "json_write.h"
++
++#include <ctype.h>
++#include <errno.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#if defined(_WIN32)
++# include <win32_net_prelude.h>
++# ifndef VOID
++#  define VOID void
++# endif
++# ifndef FAR
++#  define FAR
++# endif
++# include <windows.h>
++# include <iphlpapi.h>
++# undef VOID
++# undef FAR
++# ifndef NO_ERROR
++#  define NO_ERROR 0L
++# endif
++#else
++# include <arpa/inet.h>
++# include <fcntl.h>
++# include <ifaddrs.h>
++# include <net/if.h>
++# include <netdb.h>
++# include <netinet/in.h>
++# include <poll.h>
++# include <sys/socket.h>
++# include <unistd.h>
++# if defined(__APPLE__) || defined(__FreeBSD__)
++#  include <net/route.h>
++#  include <sys/sysctl.h>
++# endif
++#endif
++
++/* ---------------- Shared Scorecard & Color Helpers ---------------- */
++
++static int G_nd_clvl;
++
++enum nd_st { ND_OK = 0, ND_WARN = 1, ND_BROKEN = 2, ND_MISSING = 3, ND_NA = 4 };
++
++struct nd_comp {
++	const char *name;
++	enum nd_st st;
++	char detail[192];
++};
++
++struct nd_finding {
++	enum nd_st sev;
++	char code[48];
++	char domain[24];
++	char summary[220];
++	char fix_hint[220];
++	char tunfix_rule[128];
++};
++
++struct nd_report {
++	const char *domain;
++	struct nd_comp comps[12];
++	unsigned n_comps;
++	struct nd_finding findings[24];
++	unsigned n_findings;
++	unsigned n_ok, n_warn, n_broken, n_missing;
++	int partial_failure;
++	char rules[16][128];
++	unsigned n_rules;
++};
++
++static const char *nd_st_name(enum nd_st s)
++{
++	switch (s) {
++	case ND_OK: return "ok"; case ND_WARN: return "warn";
++	case ND_BROKEN: return "broken"; case ND_MISSING: return "missing";
++	default: return "na";
++	}
++}
++
++static void nd_badge(const char *txt, uint8_t r, uint8_t g, uint8_t b)
++{
++	bb_color_fg(stdout, G_nd_clvl, r, g, b, 1);
++	printf("[%s]", txt);
++	bb_color_reset(stdout, G_nd_clvl);
++}
++
++static void nd_st_badge(enum nd_st s)
++{
++	switch (s) {
++	case ND_OK:      nd_badge("  OK   ", 105, 235, 145); break;
++	case ND_WARN:    nd_badge(" WARN  ", 255, 195, 75);  break;
++	case ND_BROKEN:  nd_badge("BROKEN ", 255, 90, 105);  break;
++	case ND_MISSING: nd_badge("MISSING", 230, 110, 255); break;
++	default:         nd_badge("  N/A  ", 130, 145, 165); break;
++	}
++}
++
++static void nd_init(struct nd_report *r, const char *domain)
++{
++	memset(r, 0, sizeof(*r));
++	r->domain = domain;
++}
++
++static void nd_add_comp(struct nd_report *r, const char *name, enum nd_st st, const char *fmt, ...)
++{
++	va_list ap;
++	struct nd_comp *c;
++	if (r->n_comps >= ARRAY_SIZE(r->comps)) return;
++	c = &r->comps[r->n_comps++];
++	c->name = name;
++	c->st = st;
++	va_start(ap, fmt);
++	vsnprintf(c->detail, sizeof(c->detail), fmt, ap);
++	va_end(ap);
++	if (st == ND_OK) r->n_ok++;
++	else if (st == ND_WARN) r->n_warn++;
++	else if (st == ND_BROKEN) r->n_broken++;
++	else if (st == ND_MISSING) r->n_missing++;
++}
++
++static void nd_add_rule(struct nd_report *r, const char *rule)
++{
++	if (!rule || !*rule) return;
++	for (unsigned k = 0; k < r->n_rules; k++)
++		if (strcmp(r->rules[k], rule) == 0) return;
++	if (r->n_rules < ARRAY_SIZE(r->rules))
++		safe_strncpy(r->rules[r->n_rules++], rule, sizeof(r->rules[0]));
++}
++
++static void nd_add_finding(struct nd_report *r, enum nd_st sev, const char *code,
++	const char *summary, const char *fix_hint, const char *tunfix_rule)
++{
++	struct nd_finding *f;
++	if (r->n_findings >= ARRAY_SIZE(r->findings)) return;
++	f = &r->findings[r->n_findings++];
++	memset(f, 0, sizeof(*f));
++	f->sev = sev;
++	safe_strncpy(f->code, code, sizeof(f->code));
++	safe_strncpy(f->domain, r->domain, sizeof(f->domain));
++	safe_strncpy(f->summary, summary, sizeof(f->summary));
++	if (fix_hint) safe_strncpy(f->fix_hint, fix_hint, sizeof(f->fix_hint));
++	if (tunfix_rule) {
++		safe_strncpy(f->tunfix_rule, tunfix_rule, sizeof(f->tunfix_rule));
++		nd_add_rule(r, tunfix_rule);
++	}
++}
++
++static void nd_finalize(struct nd_report *r)
++{
++	r->partial_failure = (r->n_ok > 0 && (r->n_broken > 0 || r->n_missing > 0));
++}
++
++static void nd_emit_rules_file(const struct nd_report *r, const char *path)
++{
++	FILE *fp;
++	if (!path || !*path) return;
++	fp = fopen(path, "w");
++	if (!fp) bb_perror_msg_and_die("cannot write rules file %s", path);
++	fprintf(fp, "# Auto-generated by busybox netdiag/netfix (%s)\n", r->domain);
++	for (unsigned k = 0; k < r->n_rules; k++)
++		fprintf(fp, "%s\n", r->rules[k]);
++	fclose(fp);
++}
++
++static void nd_print_report(const struct nd_report *r, int json, const char *emit_rules)
++{
++	if (emit_rules) nd_emit_rules_file(r, emit_rules);
++
++	if (json) {
++		fputs("{\"schema\":1,\"applet\":\"netdiag\",\"domain\":", stdout);
++		bb_json_write_str(stdout, r->domain);
++		fprintf(stdout, ",\"health\":%s,\"partial_failure\":%s,\"summary\":{\"ok\":%u,\"warn\":%u,\"broken\":%u,\"missing\":%u},\"components\":[",
++			(r->n_broken == 0 && r->n_missing == 0) ? (r->n_warn ? "\"warn\"" : "\"ok\"") : "\"fail\"",
++			r->partial_failure ? "true" : "false",
++			r->n_ok, r->n_warn, r->n_broken, r->n_missing);
++		for (unsigned k = 0; k < r->n_comps; k++) {
++			if (k) fputc(',', stdout);
++			fputs("{\"name\":", stdout); bb_json_write_str(stdout, r->comps[k].name);
++			fputs(",\"status\":", stdout); bb_json_write_str(stdout, nd_st_name(r->comps[k].st));
++			fputs(",\"detail\":", stdout); bb_json_write_str(stdout, r->comps[k].detail);
++			fputc('}', stdout);
++		}
++		fputs("],\"findings\":[", stdout);
++		for (unsigned k = 0; k < r->n_findings; k++) {
++			const struct nd_finding *f = &r->findings[k];
++			if (k) fputc(',', stdout);
++			fputs("{\"severity\":", stdout); bb_json_write_str(stdout, nd_st_name(f->sev));
++			fputs(",\"code\":", stdout); bb_json_write_str(stdout, f->code);
++			fputs(",\"summary\":", stdout); bb_json_write_str(stdout, f->summary);
++			fputs(",\"fix\":", stdout); bb_json_write_str(stdout, f->fix_hint);
++			fputs(",\"tunfix_rule\":", stdout); bb_json_write_str(stdout, f->tunfix_rule);
++			fputc('}', stdout);
++		}
++		fputs("],\"tunfix_rules\":[", stdout);
++		for (unsigned k = 0; k < r->n_rules; k++) {
++			if (k) fputc(',', stdout);
++			bb_json_write_str(stdout, r->rules[k]);
++		}
++		fputs("]}\n", stdout);
++		return;
++	}
++
++	bb_color_fg(stdout, G_nd_clvl, 110, 205, 255, 1);
++	printf("=== Network Diagnosis: %s ===\n", r->domain);
++	bb_color_reset(stdout, G_nd_clvl);
++
++	fputs("  Verdict: ", stdout);
++	if (r->n_broken == 0 && r->n_missing == 0 && r->n_warn == 0)
++		nd_badge("ALL COMPONENTS HEALTHY", 105, 235, 145);
++	else if (r->partial_failure)
++		nd_badge("PARTIAL FAILURE DETECTED", 255, 90, 105);
++	else if (r->n_broken > 0 || r->n_missing > 0)
++		nd_badge("FAILURE DETECTED", 255, 90, 105);
++	else
++		nd_badge("WARNINGS", 255, 195, 75);
++	printf("  (ok=%u warn=%u broken=%u missing=%u)\n", r->n_ok, r->n_warn, r->n_broken, r->n_missing);
++
++	for (unsigned k = 0; k < r->n_comps; k++) {
++		printf("    %-14s ", r->comps[k].name);
++		nd_st_badge(r->comps[k].st);
++		printf(" %s\n", r->comps[k].detail);
++	}
++	if (r->n_findings > 0) {
++		fputs("\n  Findings & Remediation:\n", stdout);
++		for (unsigned k = 0; k < r->n_findings; k++) {
++			const struct nd_finding *f = &r->findings[k];
++			fputs("    ", stdout);
++			nd_st_badge(f->sev);
++			bb_color_fg(stdout, G_nd_clvl, 120, 215, 255, 1);
++			printf(" %s", f->code);
++			bb_color_reset(stdout, G_nd_clvl);
++			printf(": %s\n", f->summary);
++			if (f->fix_hint[0]) {
++				bb_color_fg(stdout, G_nd_clvl, 105, 235, 145, 0);
++				fputs("            Fix:         ", stdout);
++				bb_color_reset(stdout, G_nd_clvl);
++				printf("%s\n", f->fix_hint);
++			}
++			if (f->tunfix_rule[0]) {
++				bb_color_fg(stdout, G_nd_clvl, 255, 200, 90, 0);
++				fputs("            Tunnel rule: ", stdout);
++				bb_color_reset(stdout, G_nd_clvl);
++				printf("--rule \"%s\"\n", f->tunfix_rule);
++			}
++		}
++	}
++	if (r->n_rules > 0) {
++		bb_color_fg(stdout, G_nd_clvl, 225, 140, 255, 1);
++		printf("\n  Prescribed `tunfix` Workaround Rules (%u)%s%s:\n",
++			r->n_rules, emit_rules ? " -> saved to " : "", emit_rules ? emit_rules : "");
++		bb_color_reset(stdout, G_nd_clvl);
++		for (unsigned k = 0; k < r->n_rules; k++)
++			printf("    --rule \"%s\"\n", r->rules[k]);
++	}
++}
++
++/* ---------------- Low-level Packet / Byte Helpers ---------------- */
++
++static uint16_t nd_be16(const uint8_t *p) { return (uint16_t)(((unsigned)p[0] << 8) | p[1]); }
++static uint32_t nd_be32(const uint8_t *p) { return ((uint32_t)p[0]<<24)|((uint32_t)p[1]<<16)|((uint32_t)p[2]<<8)|p[3]; }
++static uint32_t nd_u32(const uint8_t *p, int le)
++{
++	if (le) return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);
++	return nd_be32(p);
++}
++
++static void nd_fmt_ip4(uint32_t ip, char out[32])
++{
++	snprintf(out, 32, "%u.%u.%u.%u", (ip>>24)&0xFF, (ip>>16)&0xFF, (ip>>8)&0xFF, ip&0xFF);
++}
++
++static int nd_parse_ip4(const char *s, uint32_t *out)
++{
++	struct in_addr a;
++	if (!s || !*s || inet_pton(AF_INET, s, &a) != 1) return -1;
++	*out = ntohl(a.s_addr);
++	return 0;
++}
++
++static uint32_t nd_pfx_mask(int pfx)
++{
++	if (pfx <= 0) return 0;
++	if (pfx >= 32) return 0xFFFFFFFFU;
++	return ~((1U << (32 - pfx)) - 1U);
++}
++
++static size_t nd_parse_hex(const char *hex, uint8_t *out, size_t cap)
++{
++	size_t n = 0;
++	const char *p = hex;
++	while (*p && n < cap) {
++		if (*p == ' ' || *p == ':' || *p == '-' || *p == '\n') { p++; continue; }
++		if (!isxdigit((unsigned char)p[0]) || !isxdigit((unsigned char)p[1])) break;
++		{ char pair[3] = { p[0], p[1], '\0' }; out[n++] = (uint8_t)strtoul(pair, NULL, 16); }
++		p += 2;
++	}
++	return n;
++}
++
++/* Generic PCAP frame iterator */
++typedef void (*pcap_cb_t)(const uint8_t *ip, size_t iplen, uint16_t etype, void *ctx);
++
++static void nd_walk_pcap(const char *path, pcap_cb_t cb, void *ctx)
++{
++	FILE *fp = fopen(path, "rb");
++	uint8_t gh[24];
++	int le = 1;
++	uint32_t magic, dlt;
++
++	if (!fp) bb_perror_msg_and_die("cannot open pcap %s", path);
++	if (fread(gh, 1, 24, fp) != 24) bb_simple_error_msg_and_die("truncated pcap");
++	magic = nd_u32(gh, 1);
++	if (magic == 0xa1b2c3d4U || magic == 0xa1b23c4dU) le = 1;
++	else if (magic == 0xd4c3b2a1U || magic == 0x4d3cb2a1U) le = 0;
++	else bb_simple_error_msg_and_die("invalid pcap file");
++	dlt = nd_u32(gh + 20, le);
++
++	for (;;) {
++		uint8_t rh[16], pkt[4096];
++		uint32_t cl;
++		size_t l3 = 0;
++		uint16_t et = 0;
++		if (fread(rh, 1, 16, fp) != 16) break;
++		cl = nd_u32(rh + 8, le);
++		if (cl > sizeof(pkt)) { if (fseek(fp, (long)cl, SEEK_CUR) != 0) break; continue; }
++		if (fread(pkt, 1, cl, fp) != cl) break;
++		if (dlt == 1 && cl >= 14) {
++			et = nd_be16(pkt + 12); l3 = 14;
++			while ((et == 0x8100 || et == 0x88a8) && l3 + 4 <= cl) { et = nd_be16(pkt + l3 + 2); l3 += 4; }
++		} else if (dlt == 113 && cl >= 16) { et = nd_be16(pkt + 14); l3 = 16; }
++		else if (dlt == 101 || dlt == 12) { et = ((pkt[0]>>4)==6) ? 0x86DD : 0x0800; l3 = 0; }
++		else if ((dlt == 0 || dlt == 108) && cl >= 4) { et = ((pkt[4]>>4)==6) ? 0x86DD : 0x0800; l3 = 4; }
++		if ((et == 0x0800 || et == 0x86DD) && l3 < cl)
++			cb(pkt + l3, cl - l3, et, ctx);
++	}
++	fclose(fp);
++}
++
++/* ============================================================================
++ * DOMAIN 1: DNS Partial-Failure & PCAP Diagnostics (`netdiag dns`)
++ * ============================================================================ */
++
++static size_t nd_build_dns_query(uint8_t *out, uint16_t txid, const char *name, uint16_t qtype, int edns_udp)
++{
++	size_t pos = 12;
++	const char *p = name;
++	memset(out, 0, 12);
++	out[0] = (uint8_t)(txid >> 8); out[1] = (uint8_t)txid;
++	out[2] = 0x01; /* RD=1 */
++	out[5] = 1;    /* QDCOUNT=1 */
++	if (edns_udp > 0) out[11] = 1; /* ARCOUNT=1 */
++	while (*p == '.') p++;
++	while (*p) {
++		const char *dot = strchr(p, '.');
++		size_t ll = dot ? (size_t)(dot - p) : strlen(p);
++		if (ll == 0 || ll > 63) break;
++		out[pos++] = (uint8_t)ll;
++		memcpy(out + pos, p, ll); pos += ll;
++		if (!dot) break;
++		p = dot + 1;
++	}
++	out[pos++] = 0;
++	out[pos++] = (uint8_t)(qtype >> 8); out[pos++] = (uint8_t)qtype;
++	out[pos++] = 0; out[pos++] = 1; /* IN */
++	if (edns_udp > 0) {
++		out[pos++] = 0; /* root */
++		out[pos++] = 0; out[pos++] = 41; /* OPT */
++		out[pos++] = (uint8_t)(edns_udp >> 8); out[pos++] = (uint8_t)edns_udp;
++		out[pos++] = 0; out[pos++] = 0; out[pos++] = 0; out[pos++] = 0;
++		out[pos++] = 0; out[pos++] = 0; /* RDLEN=0 */
++	}
++	return pos;
++}
++
++static int nd_dns_udp_probe(const char *srv_spec, const char *host, uint16_t qtype,
++	int edns_udp, uint8_t *resp, size_t *rlen, double *rtt_ms)
++{
++	char ip[64];
++	uint16_t port = 53;
++	const char *col = strrchr(srv_spec, ':');
++	int fd;
++	struct sockaddr_in sa;
++	uint8_t q[256];
++	size_t ql;
++	uint64_t t0;
++
++	if (col && strchr(srv_spec, ':') == col) {
++		size_t il = (size_t)(col - srv_spec);
++		if (il >= sizeof(ip)) il = sizeof(ip) - 1;
++		memcpy(ip, srv_spec, il); ip[il] = '\0';
++		port = (uint16_t)strtoul(col + 1, NULL, 10);
++	} else {
++		safe_strncpy(ip, srv_spec, sizeof(ip));
++	}
++
++	memset(&sa, 0, sizeof(sa));
++	sa.sin_family = AF_INET;
++	sa.sin_port = htons(port);
++	if (inet_pton(AF_INET, ip, &sa.sin_addr) != 1) return -1;
++
++	fd = socket(AF_INET, SOCK_DGRAM, 0);
++	if (fd < 0) return -1;
++	ql = nd_build_dns_query(q, 0x4242, host, qtype, edns_udp);
++	t0 = monotonic_us();
++	if (sendto(fd, (const char *)q, ql, 0, (struct sockaddr *)&sa, sizeof(sa)) < 0) { close(fd); return -1; }
++
++#if !defined(_WIN32)
++	{
++		struct pollfd pfd = { fd, POLLIN, 0 };
++		if (poll(&pfd, 1, 900) > 0 && (pfd.revents & POLLIN)) {
++			ssize_t rn = recv(fd, resp, *rlen, 0);
++			if (rn >= 12 && resp[0] == 0x42 && resp[1] == 0x42 && (resp[2] & 0x80)) {
++				*rlen = (size_t)rn;
++				if (rtt_ms) *rtt_ms = (double)(monotonic_us() - t0) / 1000.0;
++				close(fd);
++				return 0;
++			}
++		}
++	}
++#endif
++	close(fd);
++	return -1;
++}
++
++static int nd_dns_tcp_alive(const char *srv_spec)
++{
++#if defined(_WIN32)
++	(void)srv_spec; return 0;
++#else
++	char ip[64];
++	uint16_t port = 53;
++	const char *col = strrchr(srv_spec, ':');
++	struct sockaddr_in sa;
++	int fd, fl, rc, err = 0;
++	socklen_t el = sizeof(err);
++	struct pollfd pfd;
++
++	if (col && strchr(srv_spec, ':') == col) {
++		size_t il = (size_t)(col - srv_spec);
++		if (il >= sizeof(ip)) il = sizeof(ip) - 1;
++		memcpy(ip, srv_spec, il); ip[il] = '\0';
++		port = (uint16_t)strtoul(col + 1, NULL, 10);
++	} else safe_strncpy(ip, srv_spec, sizeof(ip));
++
++	memset(&sa, 0, sizeof(sa));
++	sa.sin_family = AF_INET; sa.sin_port = htons(port);
++	if (inet_pton(AF_INET, ip, &sa.sin_addr) != 1) return -1;
++
++	fd = socket(AF_INET, SOCK_STREAM, 0);
++	if (fd < 0) return -1;
++	fl = fcntl(fd, F_GETFL, 0);
++	if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
++	rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
++	if (rc == 0) { close(fd); return 1; }
++	if (errno == EINPROGRESS) {
++		pfd.fd = fd; pfd.events = POLLOUT; pfd.revents = 0;
++		if (poll(&pfd, 1, 500) > 0) {
++			getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el);
++			close(fd);
++			return (err == 0) ? 1 : 0;
++		}
++	}
++	close(fd);
++	return 0;
++#endif
++}
++
++static void nd_dns_extract_first_a(const uint8_t *resp, size_t rlen, char out[32], uint32_t *min_ttl)
++{
++	size_t off = 12;
++	unsigned qd = nd_be16(resp + 4), an = nd_be16(resp + 6);
++	out[0] = '\0';
++	if (min_ttl) *min_ttl = 0xFFFFFFFFU;
++	for (unsigned q = 0; q < qd && off < rlen; q++) {
++		while (off < rlen) {
++			uint8_t l = resp[off];
++			if (l == 0) { off++; break; }
++			if ((l & 0xC0) == 0xC0) { off += 2; break; }
++			off += 1 + l;
++		}
++		off += 4;
++	}
++	for (unsigned a = 0; a < an && off < rlen; a++) {
++		uint16_t rt, rdl;
++		uint32_t ttl;
++		while (off < rlen) {
++			uint8_t l = resp[off];
++			if (l == 0) { off++; break; }
++			if ((l & 0xC0) == 0xC0) { off += 2; break; }
++			off += 1 + l;
++		}
++		if (off + 10 > rlen) break;
++		rt = nd_be16(resp + off);
++		ttl = nd_be32(resp + off + 4);
++		rdl = nd_be16(resp + off + 8);
++		if (off + 10 + rdl > rlen) break;
++		if (min_ttl && ttl < *min_ttl) *min_ttl = ttl;
++		if (rt == 1 && rdl == 4 && !out[0])
++			nd_fmt_ip4(nd_be32(resp + off + 10), out);
++		off += 10 + rdl;
++	}
++}
++
++struct dns_pcap_ctx {
++	unsigned queries, responses, nxdomain, servfail, truncated, ttl_zero, aaaa_queries;
++};
++
++static void dns_pcap_cb(const uint8_t *ip, size_t iplen, uint16_t etype, void *vctx)
++{
++	struct dns_pcap_ctx *c = vctx;
++	size_t uoff = 0;
++	if (etype == 0x0800 && iplen >= 28 && ip[9] == 17) uoff = (size_t)(ip[0] & 0xF) * 4;
++	else if (etype == 0x86DD && iplen >= 48 && ip[6] == 17) uoff = 40;
++	else return;
++	if (uoff + 20 > iplen) return;
++	{
++		uint16_t sp = nd_be16(ip + uoff), dp = nd_be16(ip + uoff + 2);
++		const uint8_t *d = ip + uoff + 8;
++		size_t dl = iplen - (uoff + 8);
++		if (sp != 53 && dp != 53 && sp != 5353 && dp != 5353) return;
++		if (dl < 12) return;
++		if ((d[2] & 0x80) == 0) {
++			c->queries++;
++			/* Check if QTYPE==28 (AAAA) */
++			size_t off = 12;
++			while (off < dl && d[off] != 0) off += 1 + d[off];
++			if (off + 3 < dl && nd_be16(d + off + 1) == 28) c->aaaa_queries++;
++		} else {
++			uint8_t rcode = d[3] & 0x0F;
++			char tmpa[32]; uint32_t mttl = 0xFFFFFFFFU;
++			c->responses++;
++			if (rcode == 3) c->nxdomain++;
++			if (rcode == 2) c->servfail++;
++			if (d[2] & 0x02) c->truncated++;
++			nd_dns_extract_first_a(d, dl, tmpa, &mttl);
++			if (mttl == 0) c->ttl_zero++;
++		}
++	}
++}
++
++static void diag_dns(const char *host, const char *servers_csv, const char *resolv_path,
++	const char *pcap_file, int do_verify, struct nd_report *r)
++{
++	nd_init(r, "dns");
++
++	if (pcap_file) {
++		struct dns_pcap_ctx ctx;
++		memset(&ctx, 0, sizeof(ctx));
++		nd_walk_pcap(pcap_file, dns_pcap_cb, &ctx);
++		nd_add_comp(r, "Traffic", ctx.queries || ctx.responses ? ND_OK : ND_MISSING,
++			"queries=%u responses=%u aaaa=%u", ctx.queries, ctx.responses, ctx.aaaa_queries);
++		if (ctx.queries > 0 && ctx.responses == 0) {
++			nd_add_comp(r, "Replies", ND_BROKEN, "0 responses to %u queries!", ctx.queries);
++			nd_add_finding(r, ND_BROKEN, "DNS_NO_REPLIES",
++				"DNS queries sent with ZERO responses (firewall UDP/53 drop or dead resolver)",
++				"Verify UDP/53 reachability or switch nameserver", "dns:max-udp=1232");
++		} else {
++			nd_add_comp(r, "Errors", (ctx.servfail > 0) ? ND_BROKEN : (ctx.nxdomain > 2 ? ND_WARN : ND_OK),
++				"SERVFAIL=%u NXDOMAIN=%u TC_trunc=%u TTL0=%u",
++				ctx.servfail, ctx.nxdomain, ctx.truncated, ctx.ttl_zero);
++			if (ctx.servfail > 0)
++				nd_add_finding(r, ND_BROKEN, "DNS_SERVFAIL",
++					"Upstream resolver returning SERVFAIL (broken DNSSEC validation or dead upstream)",
++					"Check upstream resolver logs or bypass with healthy forwarder", NULL);
++			if (ctx.truncated > 0)
++				nd_add_finding(r, ND_WARN, "DNS_TRUNCATED_TC",
++					"DNS responses have TC=1 truncation bit set (requires TCP/53 or EDNS0 clamping)",
++					"Ensure TCP/53 is permitted through firewalls", "dns:max-udp=1232");
++			if (ctx.ttl_zero > 0)
++				nd_add_finding(r, ND_WARN, "DNS_TTL_ZERO_FLOOD",
++					"DNS answers carry TTL=0 preventing caching and causing query storms",
++					"Fix authoritative zone TTL or clamp inline", "dns:clamp-ttl=60:3600");
++		}
++		nd_finalize(r);
++		return;
++	}
++
++	/* Parse resolvers from --servers or resolv.conf */
++	char srvs[8][64];
++	unsigned n_srvs = 0, n_search = 0, ndots = 1;
++	int has_local_search = 0;
++
++	if (servers_csv && *servers_csv) {
++		char buf[256], *cur = buf;
++		safe_strncpy(buf, servers_csv, sizeof(buf));
++		while (*cur && n_srvs < 8) {
++			char *c = strchr(cur, ',');
++			if (c) *c = '\0';
++			if (*cur) safe_strncpy(srvs[n_srvs++], cur, 64);
++			if (!c) break;
++			cur = c + 1;
++		}
++		nd_add_comp(r, "Config", ND_OK, "CLI servers=%u", n_srvs);
++	} else {
++		FILE *fp = fopen(resolv_path ? resolv_path : "/etc/resolv.conf", "r");
++		char line[256];
++		if (fp) {
++			while (fgets(line, sizeof(line), fp)) {
++				char *p = line;
++				while (*p && isspace((unsigned char)*p)) p++;
++				if (*p == '#' || *p == ';' || !*p) continue;
++				if (strncmp(p, "nameserver", 10) == 0 && isspace((unsigned char)p[10])) {
++					char ns[64];
++					if (sscanf(p + 10, "%63s", ns) == 1 && n_srvs < 8)
++						safe_strncpy(srvs[n_srvs++], ns, 64);
++				} else if (strncmp(p, "search", 6) == 0 && isspace((unsigned char)p[6])) {
++					char *q = p + 6;
++					if (strstr(q, ".local") || strstr(q, " local")) has_local_search = 1;
++					while (*q) {
++						while (*q && isspace((unsigned char)*q)) q++;
++						if (!*q) break;
++						n_search++;
++						while (*q && !isspace((unsigned char)*q)) q++;
++					}
++				} else if (strncmp(p, "options", 7) == 0) {
++					const char *nd = strstr(p, "ndots:");
++					if (nd) ndots = (unsigned)strtoul(nd + 6, NULL, 10);
++				}
++			}
++			fclose(fp);
++		}
++		if (n_srvs == 0) {
++			nd_add_comp(r, "Config", ND_MISSING, "0 nameservers in %s", resolv_path ? resolv_path : "/etc/resolv.conf");
++			nd_add_finding(r, ND_MISSING, "DNS_NO_SERVERS",
++				"No nameservers configured in resolv.conf",
++				"Run `dhcpdiag fix --only dns --apply` or add nameserver 1.1.1.1", NULL);
++		} else {
++			enum nd_st cst = (ndots >= 5 && n_search >= 2) || has_local_search ? ND_WARN : ND_OK;
++			nd_add_comp(r, "Config", cst, "nameservers=%u search=%u ndots=%u", n_srvs, n_search, ndots);
++			if (ndots >= 5 && n_search >= 2)
++				nd_add_finding(r, ND_WARN, "DNS_NDOTS_AMPLIFICATION",
++					"ndots>=5 with multiple search domains multiplies external DNS queries by 5-10x (classic Kubernetes latency bug!)",
++					"Lower ndots:2 or use trailing-dot FQDNs", NULL);
++			if (has_local_search)
++				nd_add_finding(r, ND_WARN, "DNS_SEARCH_MDNS_LOCAL",
++					"Search list includes '.local' which conflicts with RFC 6762 mDNS",
++					"Migrate search suffix from .local to .internal", "dns:suffix=.local->.internal");
++		}
++	}
++
++	/* Per-server live verification (UDP/53, TCP/53, Split-Brain, EDNS0, TTL) */
++	if (do_verify && n_srvs > 0) {
++		const char *qhost = (host && *host) ? host : "example.com";
++		unsigned alive = 0, dead = 0, tcp_ok = 0, tcp_fail = 0;
++		int primary_dead = 0, split_brain = 0, edns_blackhole = 0, low_ttl = 0;
++		char first_ans[32] = "", detail[192] = "";
++
++		for (unsigned k = 0; k < n_srvs; k++) {
++			uint8_t resp[1024];
++			size_t rl = sizeof(resp);
++			double rtt = 0;
++			char item[80];
++			if (nd_dns_udp_probe(srvs[k], qhost, 1, 0, resp, &rl, &rtt) == 0) {
++				char ans[32]; uint32_t mttl = 0xFFFFFFFFU;
++				alive++;
++				nd_dns_extract_first_a(resp, rl, ans, &mttl);
++				if (ans[0]) {
++					if (!first_ans[0]) safe_strncpy(first_ans, ans, sizeof(first_ans));
++					else if (strcmp(first_ans, ans) != 0) split_brain = 1;
++				}
++				if (mttl == 0) low_ttl = 1;
++				/* Check EDNS0 4096 vs plain 512 */
++				{
++					uint8_t r2[1024]; size_t r2l = sizeof(r2);
++					if (nd_dns_udp_probe(srvs[k], qhost, 1, 4096, r2, &r2l, NULL) != 0)
++						edns_blackhole = 1;
++				}
++				if (nd_dns_tcp_alive(srvs[k]) == 1) tcp_ok++;
++				else tcp_fail++;
++				snprintf(item, sizeof(item), "%s%s(%.0fms->%s)", k ? "," : "", srvs[k], rtt, ans[0] ? ans : "no-A");
++			} else {
++				dead++;
++				if (k == 0) primary_dead = 1;
++				snprintf(item, sizeof(item), "%s%s(DEAD)", k ? "," : "", srvs[k]);
++			}
++			strncat(detail, item, sizeof(detail) - strlen(detail) - 1);
++		}
++
++		if (alive == 0) {
++			nd_add_comp(r, "UDP/53", ND_BROKEN, "%s", detail);
++			nd_add_finding(r, ND_BROKEN, "DNS_ALL_SERVERS_DEAD",
++				"All configured DNS servers failed UDP/53 query",
++				"Switch to healthy DNS (`dhcpdiag fix --only dns --dns 1.1.1.1,8.8.8.8 --apply`)", NULL);
++		} else if (dead > 0) {
++			nd_add_comp(r, "UDP/53", ND_WARN, "%s", detail);
++			nd_add_finding(r, ND_WARN, primary_dead ? "DNS_PRIMARY_DEAD" : "DNS_SECONDARY_DEAD",
++				primary_dead
++				  ? "Primary DNS server is DEAD while secondary answers — causes 5s timeout stall on every lookup!"
++				  : "Secondary DNS server is unreachable (loss of failover redundancy)",
++				"Prune dead nameserver from resolv.conf / DHCP Option 6", NULL);
++		} else {
++			nd_add_comp(r, "UDP/53", ND_OK, "%s", detail);
++		}
++
++		if (alive > 0) {
++			nd_add_comp(r, "TCP/53", tcp_fail == 0 ? ND_OK : (tcp_ok > 0 ? ND_WARN : ND_BROKEN),
++				"ok=%u blocked=%u", tcp_ok, tcp_fail);
++			if (tcp_fail > 0)
++				nd_add_finding(r, ND_WARN, "DNS_TCP_BLOCKED",
++					"UDP/53 works but TCP/53 failed — DNSSEC / large TXT / >512B truncated answers will fail!",
++					"Allow TCP port 53 to resolvers or clamp EDNS0 size", "dns:max-udp=1232");
++		}
++		if (split_brain) {
++			nd_add_comp(r, "Consistency", ND_BROKEN, "Resolvers disagree on A record for %s!", qhost);
++			nd_add_finding(r, ND_BROKEN, "DNS_SPLIT_BRAIN",
++				"Configured DNS servers return DIFFERENT IPs for the same hostname (split-horizon/stale cache!)",
++				"Align resolvers or pin critical host via tunnel override", "dns:override=HOST=GOOD_IP");
++		} else if (alive > 1) {
++			nd_add_comp(r, "Consistency", ND_OK, "All %u resolvers agree (%s)", alive, first_ans[0] ? first_ans : "OK");
++		}
++		if (edns_blackhole) {
++			nd_add_comp(r, "EDNS0", ND_BROKEN, "Plain 512B UDP works, EDNS0(4096) timed out!");
++			nd_add_finding(r, ND_BROKEN, "DNS_EDNS0_FRAG_BLACKHOLE",
++				"Plain DNS works but EDNS0 4096-byte queries time out (broken ISP/firewall UDP fragmentation!)",
++				"Clamp EDNS0 UDP payload size to 1232 bytes inline", "dns:max-udp=1232");
++		}
++		if (low_ttl) {
++			nd_add_finding(r, ND_WARN, "DNS_TTL_ZERO",
++				"Answer TTL=0 disables caching",
++				"Clamp TTL inline with tunfix", "dns:clamp-ttl=60:3600");
++		}
++	}
++	nd_finalize(r);
++}
++
++/* ============================================================================
++ * DOMAIN 2: BGP Partial-Failure, Live OPEN & PCAP Diagnostics (`netdiag bgp`)
++ * ============================================================================ */
++
++static const char *bgp_notif_str(uint8_t code, uint8_t sub)
++{
++	if (code == 1) return "Message Header Error";
++	if (code == 2) {
++		switch (sub) {
++		case 1: return "OPEN: Unsupported Version";
++		case 2: return "OPEN: Bad Peer AS";
++		case 3: return "OPEN: Bad BGP Identifier (Router-ID)";
++		case 4: return "OPEN: Unsupported Optional Parameter";
++		case 6: return "OPEN: Unacceptable Hold Time";
++		case 7: return "OPEN: Unsupported Capability";
++		default: return "OPEN Message Error";
++		}
++	}
++	if (code == 3) return "UPDATE Message Error (malformed path attr / AS_PATH)";
++	if (code == 4) return "Hold Timer Expired";
++	if (code == 5) return "FSM Error";
++	if (code == 6) {
++		switch (sub) {
++		case 1: return "Cease: Maximum Number of Prefixes Reached";
++		case 2: return "Cease: Administrative Shutdown";
++		case 3: return "Cease: Peer De-configured";
++		case 4: return "Cease: Administrative Reset";
++		case 5: return "Cease: Connection Rejected";
++		default: return "Cease";
++		}
++	}
++	return "Unknown NOTIFICATION";
++}
++
++static void analyze_bgp_msg(const uint8_t *m, size_t len, struct nd_report *r)
++{
++	uint8_t mtype;
++	if (len < 19) return;
++	for (int k = 0; k < 16; k++) if (m[k] != 0xFF) return;
++	mtype = m[18];
++
++	if (mtype == 1 && len >= 29) { /* OPEN */
++		unsigned ver = m[19];
++		uint32_t asn = nd_be16(m + 20);
++		unsigned hold = nd_be16(m + 22);
++		char rid[32];
++		uint32_t rid_u = nd_be32(m + 24);
++		unsigned optlen = m[28], pos = 29;
++		int has_4byte = 0, has_v4 = 0, has_v6 = 0, has_rr = 0, has_gr = 0;
++
++		nd_fmt_ip4(rid_u, rid);
++		while (pos + 2 <= len && pos < 29 + optlen) {
++			unsigned pt = m[pos], pl = m[pos + 1];
++			pos += 2;
++			if (pt == 2) {
++				unsigned cp = pos, cend = pos + pl;
++				while (cp + 2 <= len && cp + 2 <= cend) {
++					unsigned cc = m[cp], cl = m[cp + 1];
++					cp += 2;
++					if (cc == 65 && cl == 4 && cp + 4 <= len) { asn = nd_be32(m + cp); has_4byte = 1; }
++					else if (cc == 1 && cl == 4 && cp + 4 <= len) {
++						unsigned afi = nd_be16(m + cp), safi = m[cp + 3];
++						if (afi == 1 && safi == 1) has_v4 = 1;
++						if (afi == 2 && safi == 1) has_v6 = 1;
++					} else if (cc == 2) has_rr = 1;
++					else if (cc == 64) has_gr = 1;
++					cp += cl;
++				}
++			}
++			pos += pl;
++		}
++		nd_add_comp(r, "BGP OPEN", (ver == 4 && rid_u != 0) ? ND_OK : ND_BROKEN,
++			"ver=%u AS%u rid=%s", ver, asn, rid);
++		if (rid_u == 0)
++			nd_add_finding(r, ND_BROKEN, "BGP_BAD_ROUTER_ID",
++				"BGP OPEN advertises Router-ID 0.0.0.0 (RFC 4271 invalid)",
++				"Set explicit bgp router-id on speaker", NULL);
++		if ((asn >= 64512 && asn <= 65534) || (asn >= 4200000000U && asn <= 4294967294U))
++			nd_add_finding(r, ND_WARN, "BGP_PRIVATE_ASN",
++				"Peer uses RFC 6996 Private-Use ASN (ensure remove-private-as on public eBGP!)",
++				"Verify private ASN is intended for internal/peering fabric", NULL);
++
++		if (hold == 1 || hold == 2) {
++			nd_add_comp(r, "HoldTimer", ND_BROKEN, "%us (ILLEGAL RFC 4271: must be 0 or >=3s!)", hold);
++			nd_add_finding(r, ND_BROKEN, "BGP_ILLEGAL_HOLD_TIME",
++				"RFC 4271 forbids Hold Time of 1 or 2 seconds — peers will drop session with NOTIFICATION(2,6)!",
++				"Configure hold-time >= 9s (typical 90s) or rewrite inline", "bgp:hold-time=90");
++		} else {
++			nd_add_comp(r, "HoldTimer", ND_OK, "%us", hold);
++		}
++		nd_add_comp(r, "Capabilities", (has_4byte || asn <= 65535) ? ND_OK : ND_WARN,
++			"4ByteASN=%s IPv4=%s IPv6=%s RouteRefresh=%s GR=%s",
++			has_4byte ? "yes" : "no", has_v4 ? "yes" : "no", has_v6 ? "yes" : "no",
++			has_rr ? "yes" : "no", has_gr ? "yes" : "no");
++		if (asn == 23456 && !has_4byte)
++			nd_add_finding(r, ND_BROKEN, "BGP_MISSING_4BYTE_ASN_CAP",
++				"Peer sent AS_TRANS (23456) without Capability 65 (RFC 6793 4-byte ASN)",
++				"Enable 4-byte ASN support on peer", NULL);
++	} else if (mtype == 3 && len >= 21) { /* NOTIFICATION */
++		uint8_t ec = m[19], es = m[20];
++		const char *desc = bgp_notif_str(ec, es);
++		nd_add_comp(r, "Session", ND_BROKEN, "NOTIFICATION code=%u sub=%u (%s)", ec, es, desc);
++		nd_add_finding(r, ND_BROKEN,
++			(ec == 2 && es == 7) ? "BGP_UNSUPPORTED_CAP" : (ec == 2 && es == 6) ? "BGP_BAD_HOLD_TIME" : "BGP_NOTIFICATION",
++			desc,
++			(ec == 2 && es == 2) ? "Fix mismatched remote-as / local-as on BGP neighbor"
++			: (ec == 2 && es == 7) ? "Disable offending capability on speaker or strip inline with tunfix"
++			: (ec == 6 && es == 1) ? "Raise maximum-prefix limit or tighten prefix-list filter"
++			: "Inspect BGP peer logs and negotiated OPEN parameters",
++			(ec == 2 && es == 6) ? "bgp:hold-time=90" : (ec == 2 && es == 7) ? "bgp:strip-cap=64" : NULL);
++	}
++}
++
++struct bgp_pcap_ctx {
++	struct nd_report *r;
++	unsigned opens, notifs, updates, keepalives;
++	int analyzed_open, analyzed_notif;
++};
++
++static void bgp_pcap_cb(const uint8_t *ip, size_t iplen, uint16_t etype, void *vctx)
++{
++	struct bgp_pcap_ctx *c = vctx;
++	size_t toff = 0;
++	if (etype == 0x0800 && iplen >= 40 && ip[9] == 6) toff = (size_t)(ip[0] & 0xF) * 4;
++	else if (etype == 0x86DD && iplen >= 60 && ip[6] == 6) toff = 40;
++	else return;
++	if (toff + 20 > iplen) return;
++	{
++		uint16_t sp = nd_be16(ip + toff), dp = nd_be16(ip + toff + 2);
++		unsigned doff = (unsigned)(ip[toff + 12] >> 4) * 4;
++		if (sp != 179 && dp != 179) return;
++		if (toff + doff + 19 > iplen) return;
++		{
++			const uint8_t *b = ip + toff + doff;
++			size_t bl = iplen - (toff + doff);
++			for (int k = 0; k < 16; k++) if (b[k] != 0xFF) return;
++			if (b[18] == 1) { c->opens++; if (!c->analyzed_open) { analyze_bgp_msg(b, bl, c->r); c->analyzed_open = 1; } }
++			else if (b[18] == 2) c->updates++;
++			else if (b[18] == 3) { c->notifs++; if (!c->analyzed_notif) { analyze_bgp_msg(b, bl, c->r); c->analyzed_notif = 1; } }
++			else if (b[18] == 4) c->keepalives++;
++		}
++	}
++}
++
++static void diag_bgp(const char *target, const char *hex, const char *pcap_file, struct nd_report *r)
++{
++	nd_init(r, "bgp");
++	if (hex) {
++		uint8_t buf[1024];
++		size_t bl = nd_parse_hex(hex, buf, sizeof(buf));
++		analyze_bgp_msg(buf, bl, r);
++		nd_finalize(r);
++		return;
++	}
++	if (pcap_file) {
++		struct bgp_pcap_ctx ctx;
++		memset(&ctx, 0, sizeof(ctx));
++		ctx.r = r;
++		nd_walk_pcap(pcap_file, bgp_pcap_cb, &ctx);
++		nd_add_comp(r, "Messages", (ctx.opens + ctx.updates + ctx.keepalives + ctx.notifs) > 0 ? ND_OK : ND_MISSING,
++			"OPEN=%u UPDATE=%u KEEPALIVE=%u NOTIFICATION=%u",
++			ctx.opens, ctx.updates, ctx.keepalives, ctx.notifs);
++		nd_finalize(r);
++		return;
++	}
++	if (!target || !*target) {
++		nd_add_comp(r, "Target", ND_MISSING, "Pass HOST[:179], --decode-hex HEX, or --pcap FILE");
++		nd_finalize(r);
++		return;
++	}
++	/* Live BGP-4 TCP/179 + OPEN probe */
++	{
++		char host[128];
++		const char *port = "179", *col = strrchr(target, ':');
++		struct addrinfo hints, *res = NULL;
++		int fd;
++		uint8_t open_msg[45], rbuf[512];
++		ssize_t rn;
++
++		if (col && strchr(target, ':') == col) {
++			size_t hl = (size_t)(col - target);
++			if (hl >= sizeof(host)) hl = sizeof(host) - 1;
++			memcpy(host, target, hl); host[hl] = '\0';
++			port = col + 1;
++		} else safe_strncpy(host, target, sizeof(host));
++
++		memset(&hints, 0, sizeof(hints));
++		hints.ai_socktype = SOCK_STREAM;
++		if (getaddrinfo(host, port, &hints, &res) != 0 || !res) {
++			nd_add_comp(r, "TCP/179", ND_BROKEN, "Cannot resolve %s:%s", host, port);
++			nd_finalize(r);
++			return;
++		}
++		fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
++		if (fd < 0 || connect(fd, res->ai_addr, res->ai_addrlen) != 0) {
++			int e = errno;
++			if (fd >= 0) close(fd);
++			freeaddrinfo(res);
++			nd_add_comp(r, "TCP/179", ND_BROKEN, "Connect %s:%s failed (%s)", host, port, strerror(e));
++			nd_add_finding(r, ND_BROKEN, "BGP_TCP_UNREACHABLE",
++				"Cannot establish TCP/179 to BGP peer (ACL, eBGP multihop TTL=1, or GTSM TTL=255 drop)",
++				"Check firewall TCP/179, ebgp-multihop, or TCP MD5 password mismatch", "ip:ttl=255");
++			nd_finalize(r);
++			return;
++		}
++		freeaddrinfo(res);
++		nd_add_comp(r, "TCP/179", ND_OK, "Connected to %s:%s", host, port);
++
++		memset(open_msg, 0, sizeof(open_msg));
++		memset(open_msg, 0xff, 16);
++		open_msg[17] = 45; open_msg[18] = 1; open_msg[19] = 4;
++		open_msg[20] = 0xff; open_msg[21] = 0xfa; open_msg[23] = 90;
++		open_msg[24] = 192; open_msg[25] = 0; open_msg[26] = 2; open_msg[27] = 1;
++		open_msg[28] = 16; open_msg[29] = 2; open_msg[30] = 14;
++		open_msg[31] = 1; open_msg[32] = 4; open_msg[34] = 1; open_msg[36] = 1;
++		open_msg[37] = 2; open_msg[38] = 0;
++		open_msg[39] = 65; open_msg[40] = 4; open_msg[43] = 0xff; open_msg[44] = 0xfa;
++		(void)send(fd, (const char *)open_msg, sizeof(open_msg), 0);
++		rn = recv(fd, (char *)rbuf, sizeof(rbuf), 0);
++		close(fd);
++		if (rn >= 19) analyze_bgp_msg(rbuf, (size_t)rn, r);
++		else {
++			nd_add_comp(r, "BGP OPEN", ND_BROKEN, "TCP connected but peer closed without BGP message!");
++			nd_add_finding(r, ND_BROKEN, "BGP_NO_OPEN_REPLY",
++				"TCP/179 accepted then immediately closed — classic unconfigured neighbor IP, passive-only peer, or TCP-MD5 mismatch",
++				"Verify peer neighbor IP and authentication key", NULL);
++		}
++	}
++	nd_finalize(r);
++}
++
++/* ============================================================================
++ * DOMAIN 3: Multicast Diagnostics & PCAP Forensics (`netdiag mcast`)
++ * ============================================================================ */
++
++struct mcast_pcap_ctx {
++	unsigned total, ttl1, link_local, frag, igmp_seen;
++	char sample_grp[32];
++	uint16_t sample_port;
++};
++
++static void mcast_pcap_cb(const uint8_t *ip, size_t iplen, uint16_t etype, void *vctx)
++{
++	struct mcast_pcap_ctx *c = vctx;
++	if (etype == 0x0800 && iplen >= 20) {
++		uint32_t dip = nd_be32(ip + 16);
++		if (ip[9] == 2) { c->igmp_seen++; return; }
++		if ((dip & 0xF0000000U) != 0xE0000000U) return;
++		c->total++;
++		if (!c->sample_grp[0]) {
++			nd_fmt_ip4(dip, c->sample_grp);
++			if (ip[9] == 17 && iplen >= (size_t)(ip[0] & 0xF) * 4 + 8)
++				c->sample_port = nd_be16(ip + (ip[0] & 0xF) * 4 + 2);
++		}
++		if (ip[8] <= 1) c->ttl1++;
++		if ((dip & 0xFFFFFF00U) == 0xE0000000U) c->link_local++;
++		if ((nd_be16(ip + 6) & 0x3FFFU) != 0) c->frag++;
++	} else if (etype == 0x86DD && iplen >= 40 && ip[24] == 0xFF) {
++		c->total++;
++		if (ip[7] <= 1) c->ttl1++;
++		if ((ip[25] & 0x0F) <= 2) c->link_local++;
++	}
++}
++
++static void diag_mcast(const char *group, const char *iface, const char *pcap_file, struct nd_report *r)
++{
++	nd_init(r, "mcast");
++
++	if (pcap_file) {
++		struct mcast_pcap_ctx ctx;
++		memset(&ctx, 0, sizeof(ctx));
++		nd_walk_pcap(pcap_file, mcast_pcap_cb, &ctx);
++		nd_add_comp(r, "Stream", ctx.total > 0 ? ND_OK : ND_MISSING,
++			"mcast_pkts=%u igmp=%u sample=%s:%u",
++			ctx.total, ctx.igmp_seen, ctx.sample_grp[0] ? ctx.sample_grp : "-", ctx.sample_port);
++		if (ctx.ttl1 > 0) {
++			nd_add_comp(r, "TTL", ND_BROKEN, "%u/%u multicast packets have TTL=1 (dies at first router/VPN!)", ctx.ttl1, ctx.total);
++			nd_add_finding(r, ND_BROKEN, "MCAST_TTL_ONE",
++				"Multicast sender transmits with TTL=1 — packets work locally but NEVER traverse routers or VPN tunnels!",
++				"Raise IP_MULTICAST_TTL in sender app or boost TTL inside tunfix tunnel", "mcast:ttl=64");
++		} else if (ctx.total > 0) {
++			nd_add_comp(r, "TTL", ND_OK, "All multicast packets have TTL > 1");
++		}
++		if (ctx.link_local > 0) {
++			nd_add_comp(r, "Scope", ND_WARN, "%u packet(s) in 224.0.0.0/24 or ff02::/16 (link-local non-routable)", ctx.link_local);
++			nd_add_finding(r, ND_WARN, "MCAST_LINK_LOCAL_NONROUTABLE",
++				"Link-local multicast (e.g. mDNS 224.0.0.251) is NEVER forwarded by routers even with TTL=64",
++				"Bridge across subnets with `tunfix relay --mcast-join GROUP --mcast-ttl 64` or translate group",
++				"mcast:to-unicast=10.0.0.1");
++		} else if (ctx.total > 0) {
++			nd_add_comp(r, "Scope", ND_OK, "Routable multicast scope");
++		}
++		if (ctx.frag > 0) {
++			nd_add_comp(r, "Fragmentation", ND_BROKEN, "%u fragmented multicast datagrams!", ctx.frag);
++			nd_add_finding(r, ND_BROKEN, "MCAST_FRAGMENTED",
++				"Fragmented multicast UDP packets are silently dropped by many switches/APs",
++				"Reduce sender payload <= 1400B or clamp MTU", NULL);
++		}
++		nd_finalize(r);
++		return;
++	}
++
++	if (group && *group) {
++		char gip[64];
++		const char *col = strchr(group, ':');
++		uint32_t g4;
++		if (col && !strchr(col + 1, ':')) {
++			size_t gl = (size_t)(col - group);
++			if (gl >= sizeof(gip)) gl = sizeof(gip) - 1;
++			memcpy(gip, group, gl); gip[gl] = '\0';
++		} else safe_strncpy(gip, group, sizeof(gip));
++
++		if (nd_parse_ip4(gip, &g4) == 0) {
++			if ((g4 & 0xF0000000U) != 0xE0000000U) {
++				nd_add_comp(r, "Address", ND_BROKEN, "%s is NOT in 224.0.0.0/4 multicast space!", gip);
++				nd_add_finding(r, ND_BROKEN, "MCAST_NOT_MULTICAST",
++					"Target address is outside IPv4 multicast 224.0.0.0/4",
++					"Use an admin-scoped address in 239.0.0.0/8", NULL);
++			} else {
++				const char *scope = ((g4 & 0xFFFFFF00U) == 0xE0000000U) ? "Link-Local (224.0.0.0/24 — NON-ROUTABLE!)"
++					: ((g4 >> 24) == 239) ? "Admin-Scoped Organization Local (239.0.0.0/8)"
++					: ((g4 >> 24) == 232) ? "Source-Specific Multicast SSM (232.0.0.0/8)"
++					: "Global / Internetwork Multicast";
++				int is_ll = ((g4 & 0xFFFFFF00U) == 0xE0000000U);
++				uint8_t m3 = (uint8_t)((g4 >> 16) & 0x7F), m4 = (uint8_t)((g4 >> 8) & 0xFF), m5 = (uint8_t)(g4 & 0xFF);
++				nd_add_comp(r, "Scope", is_ll ? ND_WARN : ND_OK, "%s -> %s", gip, scope);
++				nd_add_comp(r, "L2 MAC", ND_OK, "01:00:5e:%02x:%02x:%02x  (32:1 alias: %u.%u.%u.%u & 239.%u.%u.%u share this L2 MAC!)",
++					m3, m4, m5, 224, m3 | 0x80, m4, m5, m3 | 0x80, m4, m5);
++				if (is_ll) {
++					char rbuf[128];
++					snprintf(rbuf, sizeof(rbuf), "mcast:group=%s->239.255.0.%u", gip, m5);
++					nd_add_finding(r, ND_WARN, "MCAST_LINK_LOCAL_SCOPE",
++						"224.0.0.0/24 is permanently link-local; routers never route it across subnets/VPNs",
++						"Use `tunfix relay --mcast-join` to tunnel it or translate to 239.x/unicast", rbuf);
++				}
++			}
++		}
++	}
++
++	/* Check host multicast capability & Linux rp_filter */
++#if !defined(_WIN32)
++	{
++		struct ifaddrs *ifap = NULL, *ifa;
++		int mc_if = 0;
++		if (getifaddrs(&ifap) == 0) {
++			for (ifa = ifap; ifa; ifa = ifa->ifa_next) {
++				if (!ifa->ifa_name || !ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
++				if (iface && strcmp(ifa->ifa_name, iface) != 0) continue;
++				if (!iface && (ifa->ifa_flags & IFF_LOOPBACK)) continue;
++				if ((ifa->ifa_flags & IFF_UP) && (ifa->ifa_flags & IFF_MULTICAST)) { mc_if++; break; }
++			}
++			freeifaddrs(ifap);
++		}
++		nd_add_comp(r, "Host Iface", mc_if ? ND_OK : ND_WARN,
++			mc_if ? "IFF_MULTICAST enabled on active interface" : "No active non-loopback IFF_MULTICAST interface found");
++	}
++#endif
++#if defined(__linux__)
++	{
++		FILE *fp = fopen("/proc/sys/net/ipv4/conf/all/rp_filter", "r");
++		int rpf = 0;
++		if (fp) { (void)fscanf(fp, "%d", &rpf); fclose(fp); }
++		nd_add_comp(r, "rp_filter", rpf == 1 ? ND_WARN : ND_OK,
++			"all/rp_filter=%d (%s)", rpf, rpf == 1 ? "strict — drops asymmetric multicast!" : "loose/disabled");
++		if (rpf == 1)
++			nd_add_finding(r, ND_WARN, "MCAST_STRICT_RPFILTER",
++				"Strict rp_filter=1 silently drops multicast arriving on a non-default-route interface",
++				"Set sysctl -w net.ipv4.conf.all.rp_filter=2 (loose mode)", NULL);
++	}
++#endif
++	nd_finalize(r);
++}
++
++/* ============================================================================
++ * DOMAIN 4: UDP Diagnostics & PCAP Forensics (`netdiag udp`)
++ * ============================================================================ */
++
++struct udp_pcap_ctx {
++	unsigned udp_pkts, frag_pkts, icmp_port_unreach, icmp_frag_needed, bad_csum;
++	uint32_t flows_src[32], flows_dst[32];
++	uint16_t flows_sp[32], flows_dp[32];
++	unsigned flows_fwd[32], flows_rev[32], n_flows;
++};
++
++static uint16_t nd_udp_csum_v4(const uint8_t *ip, size_t ihl, size_t ulen)
++{
++	uint32_t sum = 0;
++	size_t i;
++	for (i = 12; i < 20; i += 2) sum += nd_be16(ip + i);
++	sum += 17U + (uint32_t)ulen;
++	for (i = 0; i + 1 < ulen; i += 2) sum += nd_be16(ip + ihl + i);
++	if (i < ulen) sum += (uint32_t)ip[ihl + i] << 8;
++	while (sum >> 16) sum = (sum & 0xFFFFU) + (sum >> 16);
++	return (uint16_t)(~sum & 0xFFFFU);
++}
++
++static void udp_pcap_cb(const uint8_t *ip, size_t iplen, uint16_t etype, void *vctx)
++{
++	struct udp_pcap_ctx *c = vctx;
++	if (etype != 0x0800 || iplen < 20) return;
++	{
++		size_t ihl = (size_t)(ip[0] & 0xF) * 4;
++		if (ihl < 20 || ihl > iplen) return;
++		if (ip[9] == 1 && ihl + 8 <= iplen) { /* ICMP */
++			if (ip[ihl] == 3 && ip[ihl + 1] == 3) c->icmp_port_unreach++;
++			else if (ip[ihl] == 3 && ip[ihl + 1] == 4) c->icmp_frag_needed++;
++			return;
++		}
++		if (ip[9] != 17 || ihl + 8 > iplen) return;
++		c->udp_pkts++;
++		if ((nd_be16(ip + 6) & 0x3FFFU) != 0) c->frag_pkts++;
++		else {
++			uint16_t cs = nd_be16(ip + ihl + 6);
++			if (cs != 0 && nd_udp_csum_v4(ip, ihl, iplen - ihl) != 0) c->bad_csum++;
++		}
++		{
++			uint32_t s = nd_be32(ip + 12), d = nd_be32(ip + 16);
++			uint16_t sp = nd_be16(ip + ihl), dp = nd_be16(ip + ihl + 2);
++			int found = 0;
++			for (unsigned k = 0; k < c->n_flows; k++) {
++				if (c->flows_src[k] == s && c->flows_dst[k] == d && c->flows_sp[k] == sp && c->flows_dp[k] == dp) {
++					c->flows_fwd[k]++; found = 1; break;
++				}
++				if (c->flows_src[k] == d && c->flows_dst[k] == s && c->flows_sp[k] == dp && c->flows_dp[k] == sp) {
++					c->flows_rev[k]++; found = 1; break;
++				}
++			}
++			if (!found && c->n_flows < 32) {
++				unsigned idx = c->n_flows++;
++				c->flows_src[idx] = s; c->flows_dst[idx] = d;
++				c->flows_sp[idx] = sp; c->flows_dp[idx] = dp;
++				c->flows_fwd[idx] = 1; c->flows_rev[idx] = 0;
++			}
++		}
++	}
++}
++
++static void diag_udp(const char *pcap_file, struct nd_report *r)
++{
++	nd_init(r, "udp");
++	if (pcap_file) {
++		struct udp_pcap_ctx ctx;
++		unsigned one_way = 0;
++		memset(&ctx, 0, sizeof(ctx));
++		nd_walk_pcap(pcap_file, udp_pcap_cb, &ctx);
++		for (unsigned k = 0; k < ctx.n_flows; k++)
++			if (ctx.flows_fwd[k] >= 2 && ctx.flows_rev[k] == 0) one_way++;
++		nd_add_comp(r, "UDP Flows", ctx.udp_pkts > 0 ? ND_OK : ND_MISSING,
++			"pkts=%u flows=%u one_way=%u", ctx.udp_pkts, ctx.n_flows, one_way);
++		nd_add_comp(r, "ICMP Errors", (ctx.icmp_port_unreach || ctx.icmp_frag_needed) ? ND_BROKEN : ND_OK,
++			"port_unreach=%u frag_needed=%u", ctx.icmp_port_unreach, ctx.icmp_frag_needed);
++		nd_add_comp(r, "Integrity", (ctx.frag_pkts || ctx.bad_csum) ? ND_BROKEN : ND_OK,
++			"fragmented=%u bad_csum=%u", ctx.frag_pkts, ctx.bad_csum);
++		if (ctx.icmp_frag_needed > 0)
++			nd_add_finding(r, ND_BROKEN, "UDP_PMTUD_FRAG_NEEDED",
++				"ICMP Fragmentation Needed received for UDP packets (MTU black-hole on path!)",
++				"Lower sender payload size / interface MTU or clear DF bit in tunnel", "udp:clear-df");
++		if (ctx.icmp_port_unreach > 0)
++			nd_add_finding(r, ND_BROKEN, "UDP_PORT_UNREACHABLE",
++				"ICMP Port Unreachable — target UDP service is down or listening on a different port",
++				"Verify target service port or remap port inline with tunfix", NULL);
++		if (ctx.bad_csum > 0)
++			nd_add_finding(r, ND_BROKEN, "UDP_BAD_CHECKSUM",
++				"Corrupted UDP checksums detected (broken NIC offload or middlebox rewrite!)",
++				"Disable tx-checksum-ip-generic offload or recompute/zero via tunfix", "udp:zero-csum");
++		if (one_way > 0)
++			nd_add_finding(r, ND_WARN, "UDP_ONE_WAY_FLOW",
++				"Repeated outbound UDP datagrams received ZERO return packets (asymmetric route / NAT expiry / firewall drop)",
++				"Check return route, rp_filter, and NAT UDP timeout", NULL);
++		nd_finalize(r);
++		return;
++	}
++
++	/* Host UDP buffer & kernel drop audit */
++#if defined(__linux__)
++	{
++		FILE *fp = fopen("/proc/net/snmp", "r");
++		char l1[512], l2[512];
++		unsigned long in_err = 0, rcv_err = 0, snd_err = 0, no_ports = 0;
++		if (fp) {
++			while (fgets(l1, sizeof(l1), fp)) {
++				if (strncmp(l1, "Udp:", 4) == 0 && fgets(l2, sizeof(l2), fp)) {
++					unsigned long d1 = 0, d2 = 0;
++					(void)sscanf(l2, "Udp: %lu %lu %lu %lu %lu %lu",
++						&d1, &no_ports, &in_err, &d2, &rcv_err, &snd_err);
++					break;
++				}
++			}
++			fclose(fp);
++		}
++		nd_add_comp(r, "Kernel UDP", (rcv_err > 0 || in_err > 0) ? ND_WARN : ND_OK,
++			"InErrors=%lu RcvbufErrors=%lu SndbufErrors=%lu NoPorts=%lu", in_err, rcv_err, snd_err, no_ports);
++		if (rcv_err > 0)
++			nd_add_finding(r, ND_WARN, "UDP_RCVBUF_OVERFLOW",
++				"Kernel dropped UDP packets due to socket receive buffer overflow (RcvbufErrors > 0)",
++				"Increase sysctl net.core.rmem_max and net.core.rmem_default", NULL);
++	}
++#else
++	nd_add_comp(r, "Host UDP", ND_OK, "Socket stack operational (pass --pcap FILE for deep UDP flow forensics)");
++#endif
++	nd_finalize(r);
++}
++
++/* ============================================================================
++ * DOMAIN 5: Routing Table Partial-Failure & LPM Diagnostics (`netdiag routing`)
++ * ============================================================================ */
++
++struct rt_entry {
++	uint32_t dst;
++	int pfx;
++	uint32_t gw;
++	int has_gw;
++	char iface[32];
++	unsigned metric;
++	int is_blackhole;
++};
++
++static void load_routes_file(const char *path, struct rt_entry *rts, unsigned *n, unsigned max_n)
++{
++	FILE *fp = fopen(path, "r");
++	char line[256];
++	if (!fp) bb_perror_msg_and_die("cannot open routes file %s", path);
++	while (fgets(line, sizeof(line), fp) && *n < max_n) {
++		char *p = line, t[8][64];
++		int nt = 0;
++		struct rt_entry e;
++		while (*p && isspace((unsigned char)*p)) p++;
++		if (!*p || *p == '#') continue;
++		memset(&e, 0, sizeof(e));
++		while (*p && nt < 8) {
++			size_t k = 0;
++			while (*p && !isspace((unsigned char)*p) && k < 63) t[nt][k++] = *p++;
++			t[nt][k] = '\0'; nt++;
++			while (*p && isspace((unsigned char)*p)) p++;
++		}
++		if (nt == 0) continue;
++		if (strcmp(t[0], "blackhole") == 0 && nt >= 2) {
++			e.is_blackhole = 1;
++			memmove(t[0], t[1], sizeof(t[0]));
++		}
++		if (strcmp(t[0], "default") == 0) {
++			e.dst = 0; e.pfx = 0;
++		} else {
++			char *sl = strchr(t[0], '/');
++			if (sl) { *sl++ = '\0'; e.pfx = (int)strtol(sl, NULL, 10); }
++			else e.pfx = 32;
++			if (nd_parse_ip4(t[0], &e.dst) != 0) continue;
++		}
++		for (int k = 1; k + 1 < nt; k++) {
++			if (strcmp(t[k], "via") == 0 && nd_parse_ip4(t[k + 1], &e.gw) == 0) { e.has_gw = 1; k++; }
++			else if (strcmp(t[k], "dev") == 0) { safe_strncpy(e.iface, t[k + 1], sizeof(e.iface)); k++; }
++			else if (strcmp(t[k], "metric") == 0) { e.metric = (unsigned)strtoul(t[k + 1], NULL, 10); k++; }
++		}
++		rts[(*n)++] = e;
++	}
++	fclose(fp);
++}
++
++static void collect_os_routes(struct rt_entry *rts, unsigned *n, unsigned max_n)
++{
++#if defined(__linux__)
++	FILE *fp = fopen("/proc/net/route", "r");
++	char line[256];
++	if (!fp) return;
++	if (fgets(line, sizeof(line), fp)) {}
++	while (fgets(line, sizeof(line), fp) && *n < max_n) {
++		char ifn[32];
++		unsigned long dst = 0, gw = 0, flags = 0, ref = 0, use = 0, met = 0, mask = 0;
++		if (sscanf(line, "%31s %lx %lx %lx %lu %lu %lu %lx", ifn, &dst, &gw, &flags, &ref, &use, &met, &mask) >= 8) {
++			struct rt_entry e;
++			uint32_t m = ntohl((uint32_t)mask);
++			int pfx = 0;
++			memset(&e, 0, sizeof(e));
++			while (m & 0x80000000U) { pfx++; m <<= 1; }
++			e.dst = ntohl((uint32_t)dst);
++			e.pfx = pfx;
++			e.gw = ntohl((uint32_t)gw);
++			e.has_gw = (flags & 0x2) != 0;
++			safe_strncpy(e.iface, ifn, sizeof(e.iface));
++			e.metric = (unsigned)met;
++			rts[(*n)++] = e;
++		}
++	}
++	fclose(fp);
++#elif defined(__APPLE__) || defined(__FreeBSD__)
++	int mib[6] = { CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_DUMP, 0 };
++	size_t need = 0;
++	if (sysctl(mib, 6, NULL, &need, NULL, 0) == 0 && need > 0) {
++		uint8_t *buf = xmalloc(need);
++		if (sysctl(mib, 6, buf, &need, NULL, 0) == 0) {
++			size_t off = 0;
++			while (off + sizeof(struct rt_msghdr) <= need && *n < max_n) {
++				struct rt_msghdr *rtm = (struct rt_msghdr *)(buf + off);
++				if (rtm->rtm_msglen == 0) break;
++				if ((rtm->rtm_addrs & RTA_DST) && (rtm->rtm_flags & RTF_UP)) {
++					uint8_t *p = (uint8_t *)(rtm + 1);
++					struct sockaddr *dst = NULL, *gw = NULL, *nm = NULL;
++					for (int bit = 1; bit <= RTA_NETMASK; bit <<= 1) {
++						if (rtm->rtm_addrs & bit) {
++							struct sockaddr *sa = (struct sockaddr *)p;
++							if (bit == RTA_DST) dst = sa;
++							else if (bit == RTA_GATEWAY) gw = sa;
++							else if (bit == RTA_NETMASK) nm = sa;
++							size_t step = sa->sa_len ? ((sa->sa_len + sizeof(long) - 1) & ~(sizeof(long) - 1)) : sizeof(long);
++							p += step;
++						}
++					}
++					if (dst && dst->sa_family == AF_INET) {
++						struct rt_entry e;
++						memset(&e, 0, sizeof(e));
++						e.dst = ntohl(((struct sockaddr_in *)dst)->sin_addr.s_addr);
++						if (nm && nm->sa_len >= 4) {
++							uint32_t m = ntohl(((struct sockaddr_in *)nm)->sin_addr.s_addr);
++							while (m & 0x80000000U) { e.pfx++; m <<= 1; }
++						} else if (e.dst != 0) e.pfx = 32;
++						if (gw && gw->sa_family == AF_INET) {
++							e.gw = ntohl(((struct sockaddr_in *)gw)->sin_addr.s_addr);
++							e.has_gw = 1;
++						}
++						if_indextoname(rtm->rtm_index, e.iface);
++						rts[(*n)++] = e;
++					}
++				}
++				off += rtm->rtm_msglen;
++			}
++		}
++		free(buf);
++	}
++#elif defined(_WIN32)
++	DWORD sz = 0;
++	if (GetIpForwardTable(NULL, &sz, FALSE) == ERROR_INSUFFICIENT_BUFFER) {
++		PMIB_IPFORWARDTABLE ft = xmalloc(sz);
++		if (GetIpForwardTable(ft, &sz, FALSE) == NO_ERROR) {
++			for (DWORD k = 0; k < ft->dwNumEntries && *n < max_n; k++) {
++				struct rt_entry e;
++				uint32_t m = ntohl(ft->table[k].dwForwardMask);
++				memset(&e, 0, sizeof(e));
++				e.dst = ntohl(ft->table[k].dwForwardDest);
++				while (m & 0x80000000U) { e.pfx++; m <<= 1; }
++				e.gw = ntohl(ft->table[k].dwForwardNextHop);
++				e.has_gw = (e.gw != 0);
++				snprintf(e.iface, sizeof(e.iface), "if%lu", (unsigned long)ft->table[k].dwForwardIfIndex);
++				e.metric = (unsigned)ft->table[k].dwForwardMetric1;
++				rts[(*n)++] = e;
++			}
++		}
++		free(ft);
++	}
++#endif
++}
++
++static void diag_routing(const char *routes_file, const char *local_net, const char *target_ip, struct nd_report *r)
++{
++	struct rt_entry rts[128];
++	unsigned n = 0, n_def = 0, eq_metric_defs = 0;
++	uint32_t def_gw = 0;
++	unsigned best_def_metric = 0xFFFFFFFFU;
++	uint32_t lnet = 0, lmask = 0;
++	int have_lnet = 0;
++
++	nd_init(r, "routing");
++	if (routes_file) load_routes_file(routes_file, rts, &n, ARRAY_SIZE(rts));
++	else collect_os_routes(rts, &n, ARRAY_SIZE(rts));
++
++	if (local_net && *local_net) {
++		char buf[64];
++		char *sl;
++		safe_strncpy(buf, local_net, sizeof(buf));
++		sl = strchr(buf, '/');
++		if (sl) {
++			*sl++ = '\0';
++			if (nd_parse_ip4(buf, &lnet) == 0) {
++				lmask = nd_pfx_mask((int)strtol(sl, NULL, 10));
++				lnet &= lmask; have_lnet = 1;
++			}
++		}
++	}
++
++	for (unsigned k = 0; k < n; k++) {
++		if (rts[k].dst == 0 && rts[k].pfx == 0) {
++			n_def++;
++			if (rts[k].metric < best_def_metric) {
++				best_def_metric = rts[k].metric;
++				def_gw = rts[k].gw;
++				eq_metric_defs = 1;
++			} else if (rts[k].metric == best_def_metric) {
++				eq_metric_defs++;
++			}
++		}
++	}
++
++	if (n_def == 0) {
++		nd_add_comp(r, "DefaultRoute", ND_MISSING, "No 0.0.0.0/0 default route installed (%u total routes)", n);
++		nd_add_finding(r, ND_MISSING, "ROUTE_NO_DEFAULT",
++			"No default route (0.0.0.0/0) — local subnet works, all external traffic fails!",
++			"Install default route (`dhcpdiag fix --only route --gw <GW> --apply`)", NULL);
++	} else if (eq_metric_defs > 1) {
++		char gs[32]; nd_fmt_ip4(def_gw, gs);
++		nd_add_comp(r, "DefaultRoute", ND_BROKEN, "%u competing default routes with EQUAL metric %u (primary=%s)!", eq_metric_defs, best_def_metric, gs);
++		nd_add_finding(r, ND_BROKEN, "ROUTE_DUAL_DEFAULT_CONFLICT",
++			"Multiple 0.0.0.0/0 default routes share identical metric — causes asymmetric routing & intermittent black-holes!",
++			"Raise metric on secondary interface or delete redundant default route", NULL);
++	} else {
++		char gs[32]; nd_fmt_ip4(def_gw, gs);
++		nd_add_comp(r, "DefaultRoute", ND_OK, "via %s (metric %u, %u total routes)", gs, best_def_metric, n);
++	}
++
++	if (have_lnet && n_def > 0 && def_gw != 0) {
++		if ((def_gw & lmask) != lnet) {
++			char gs[32]; nd_fmt_ip4(def_gw, gs);
++			nd_add_comp(r, "GatewaySubnet", ND_BROKEN, "Default GW %s is OUTSIDE local subnet %s!", gs, local_net);
++			nd_add_finding(r, ND_BROKEN, "ROUTE_GW_OFF_SUBNET",
++				"Default gateway is outside the local interface subnet — host cannot resolve ARP for gateway",
++				"Replace default gateway with an on-subnet router IP", NULL);
++		} else {
++			nd_add_comp(r, "GatewaySubnet", ND_OK, "Default gateway is on-link in %s", local_net);
++		}
++	}
++
++	if (target_ip && *target_ip) {
++		uint32_t tip;
++		if (nd_parse_ip4(target_ip, &tip) == 0) {
++			int best = -1, best_pfx = -1;
++			unsigned best_m = 0xFFFFFFFFU;
++			for (unsigned k = 0; k < n; k++) {
++				uint32_t m = nd_pfx_mask(rts[k].pfx);
++				if ((tip & m) == (rts[k].dst & m)) {
++					if (rts[k].pfx > best_pfx || (rts[k].pfx == best_pfx && rts[k].metric < best_m)) {
++						best = (int)k; best_pfx = rts[k].pfx; best_m = rts[k].metric;
++					}
++				}
++			}
++			if (best < 0) {
++				nd_add_comp(r, "Target LPM", ND_BROKEN, "No matching route for %s (ENETUNREACH!)", target_ip);
++				nd_add_finding(r, ND_BROKEN, "ROUTE_TARGET_UNREACHABLE",
++					"No route matches target IP", "Add route or default gateway", NULL);
++			} else if (rts[best].is_blackhole) {
++				char ds[32]; nd_fmt_ip4(rts[best].dst, ds);
++				nd_add_comp(r, "Target LPM", ND_BROKEN, "%s hits BLACKHOLE route %s/%d!", target_ip, ds, rts[best].pfx);
++				nd_add_finding(r, ND_BROKEN, "ROUTE_BLACKHOLE_HIT",
++					"Target IP matches an explicit blackhole route",
++					"Remove blackhole route or add a more-specific override route", NULL);
++			} else {
++				char ds[32], gs[32];
++				nd_fmt_ip4(rts[best].dst, ds);
++				nd_fmt_ip4(rts[best].gw, gs);
++				nd_add_comp(r, "Target LPM", ND_OK, "%s -> %s/%d via %s dev %s (metric %u)",
++					target_ip, ds, rts[best].pfx, rts[best].has_gw ? gs : "on-link",
++					rts[best].iface[0] ? rts[best].iface : "-", rts[best].metric);
++			}
++		}
++	}
++	nd_finalize(r);
++}
++
++/* ============================================================================
++ * Main Entrypoint (`netdiag` / `netfix`)
++ * ============================================================================ */
++
++int netdiag_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int netdiag_main(int argc, char **argv)
++{
++	const char *domain = NULL;
++	const char *pcap_file = NULL, *decode_hex = NULL, *resolv_path = NULL;
++	const char *servers_csv = NULL, *routes_file = NULL, *local_net = NULL;
++	const char *target_ip = NULL, *emit_rules = NULL, *iface = NULL, *pos_target = NULL;
++	int json = 0, do_verify = 0;
++	struct nd_report rep;
++
++	for (int i = 1; i < argc; i++) {
++		const char *a = argv[i];
++		if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) bb_show_usage();
++		else if (strcmp(a, "-J") == 0 || strcmp(a, "--json") == 0) json = 1;
++		else if (strcmp(a, "--verify") == 0) do_verify = 1;
++		else if (strcmp(a, "--pcap") == 0 && i + 1 < argc) pcap_file = argv[++i];
++		else if (strcmp(a, "--decode-hex") == 0 && i + 1 < argc) decode_hex = argv[++i];
++		else if (strcmp(a, "--resolv") == 0 && i + 1 < argc) resolv_path = argv[++i];
++		else if (strcmp(a, "--servers") == 0 && i + 1 < argc) servers_csv = argv[++i];
++		else if (strcmp(a, "--routes-file") == 0 && i + 1 < argc) routes_file = argv[++i];
++		else if (strcmp(a, "--local-net") == 0 && i + 1 < argc) local_net = argv[++i];
++		else if (strcmp(a, "--target") == 0 && i + 1 < argc) target_ip = argv[++i];
++		else if (strcmp(a, "--emit-rules") == 0 && i + 1 < argc) emit_rules = argv[++i];
++		else if (strcmp(a, "-i") == 0 && i + 1 < argc) iface = argv[++i];
++		else if (a[0] != '-') {
++			if (!domain && (strcmp(a, "dns") == 0 || strcmp(a, "bgp") == 0 || strcmp(a, "mcast") == 0
++			 || strcmp(a, "multicast") == 0 || strcmp(a, "udp") == 0 || strcmp(a, "routing") == 0
++			 || strcmp(a, "route") == 0 || strcmp(a, "all") == 0)) {
++				domain = a;
++			} else if (!pos_target) {
++				pos_target = a;
++			}
++		} else {
++			bb_error_msg_and_die("unrecognized option: %s", a);
++		}
++	}
++
++	if (!domain) domain = "all";
++	G_nd_clvl = json ? 0 : bb_color_level(STDOUT_FILENO);
++
++	if (strcmp(domain, "dns") == 0) {
++		diag_dns(pos_target, servers_csv, resolv_path, pcap_file, do_verify, &rep);
++		nd_print_report(&rep, json, emit_rules);
++		return (rep.n_broken > 0 || rep.n_missing > 0) ? 1 : 0;
++	}
++	if (strcmp(domain, "bgp") == 0) {
++		diag_bgp(pos_target, decode_hex, pcap_file, &rep);
++		nd_print_report(&rep, json, emit_rules);
++		return (rep.n_broken > 0 || rep.n_missing > 0) ? 1 : 0;
++	}
++	if (strcmp(domain, "mcast") == 0 || strcmp(domain, "multicast") == 0) {
++		diag_mcast(pos_target, iface, pcap_file, &rep);
++		nd_print_report(&rep, json, emit_rules);
++		return (rep.n_broken > 0 || rep.n_missing > 0) ? 1 : 0;
++	}
++	if (strcmp(domain, "udp") == 0) {
++		diag_udp(pcap_file, &rep);
++		nd_print_report(&rep, json, emit_rules);
++		return (rep.n_broken > 0 || rep.n_missing > 0) ? 1 : 0;
++	}
++	if (strcmp(domain, "routing") == 0 || strcmp(domain, "route") == 0) {
++		diag_routing(routes_file, local_net, target_ip ? target_ip : pos_target, &rep);
++		nd_print_report(&rep, json, emit_rules);
++		return (rep.n_broken > 0 || rep.n_missing > 0) ? 1 : 0;
++	}
++
++	/* `netdiag all`: unified cross-layer summary */
++	{
++		struct nd_report r_rt, r_dns, r_mc, r_udp;
++		diag_routing(routes_file, local_net, target_ip ? target_ip : pos_target, &r_rt);
++		diag_dns(pos_target, servers_csv, resolv_path, NULL, do_verify, &r_dns);
++		diag_mcast(NULL, iface, NULL, &r_mc);
++		diag_udp(NULL, &r_udp);
++
++		nd_init(&rep, "all");
++		{
++			struct nd_report *subs[4] = { &r_rt, &r_dns, &r_mc, &r_udp };
++			const char *names[4] = { "Routing", "DNS", "Multicast", "UDP" };
++			for (int s = 0; s < 4; s++) {
++				enum nd_st st = (subs[s]->n_broken > 0) ? ND_BROKEN
++					: (subs[s]->n_missing > 0) ? ND_MISSING
++					: (subs[s]->n_warn > 0) ? ND_WARN : ND_OK;
++				nd_add_comp(&rep, names[s], st, "ok=%u warn=%u broken=%u missing=%u",
++					subs[s]->n_ok, subs[s]->n_warn, subs[s]->n_broken, subs[s]->n_missing);
++				for (unsigned f = 0; f < subs[s]->n_findings; f++) {
++					const struct nd_finding *fn = &subs[s]->findings[f];
++					nd_add_finding(&rep, fn->sev, fn->code, fn->summary, fn->fix_hint, fn->tunfix_rule);
++				}
++			}
++		}
++		nd_finalize(&rep);
++		nd_print_report(&rep, json, emit_rules);
++		return (rep.n_broken > 0 || rep.n_missing > 0) ? 1 : 0;
++	}
++}
+diff --git a/libbb/bb_pktfix.c b/libbb/bb_pktfix.c
+--- a/libbb/bb_pktfix.c
++++ b/libbb/bb_pktfix.c
+@@ -49,15 +49,23 @@
+ 	/* Multicast */
+ 	RK_MCAST_TTL,
+ 	RK_MCAST_GROUP,
++	RK_MCAST_TO_UNICAST,
+ 	RK_MCAST_PORT,
++	/* BGP */
++	RK_BGP_HOLD_TIME,
++	RK_BGP_STRIP_CAP,
+ 	/* Generic IP / L4 / Payload / Drop */
+ 	RK_IP_TTL,
+ 	RK_IP_MIN_TTL,
+ 	RK_IP_DSCP,
++	RK_IP_CLEAR_DF,
++	RK_IP_SET_DF,
+ 	RK_IP_SRC,
+ 	RK_IP_DST,
+ 	RK_TCP_MSS,
+ 	RK_UDP_PORT,
++	RK_UDP_CLEAR_DF,
++	RK_UDP_ZERO_CSUM,
+ 	RK_TCP_PORT,
+ 	RK_PAYLOAD_REPLACE,
+ 	RK_DROP_PORT,
+@@ -384,6 +392,9 @@
+ 			r.kind = RK_MCAST_GROUP;
+ 			if (split_arrow(val, a, sizeof(a), b, sizeof(b)) != 0
+ 			 || parse_ip4_be(a, &r.u32_a) != 0 || parse_ip4_be(b, &r.u32_b) != 0) goto bad_val;
++		} else if (strcasecmp(act, "to-unicast") == 0) {
++			r.kind = RK_MCAST_TO_UNICAST;
++			if (parse_ip4_be(val, &r.u32_a) != 0) goto bad_val;
+ 		} else if (strcasecmp(act, "port") == 0) {
+ 			char a[32], b[32];
+ 			r.kind = RK_MCAST_PORT;
+@@ -391,6 +402,16 @@
+ 			r.u32_a = (uint32_t)strtoul(a, NULL, 10);
+ 			r.u32_b = (uint32_t)strtoul(b, NULL, 10);
+ 			if (!r.u32_a || r.u32_a > 65535 || !r.u32_b || r.u32_b > 65535) goto bad_val;
++		} else goto bad_rule;
++	} else if (strcasecmp(cat, "bgp") == 0) {
++		if (strcasecmp(act, "hold-time") == 0) {
++			r.kind = RK_BGP_HOLD_TIME;
++			r.u32_a = (uint32_t)strtoul(val, NULL, 10);
++			if (r.u32_a == 1 || r.u32_a == 2 || r.u32_a > 65535) goto bad_val;
++		} else if (strcasecmp(act, "strip-cap") == 0) {
++			r.kind = RK_BGP_STRIP_CAP;
++			r.u32_a = (uint32_t)strtoul(val, NULL, 10);
++			if (r.u32_a == 0 || r.u32_a > 255) goto bad_val;
+ 		} else goto bad_rule;
+ 	} else if (strcasecmp(cat, "ip") == 0) {
+ 		if (strcasecmp(act, "ttl") == 0) {
+@@ -405,6 +426,10 @@
+ 			r.kind = RK_IP_DSCP;
+ 			r.u32_a = (uint32_t)strtoul(val, NULL, 10);
+ 			if (r.u32_a > 63) goto bad_val;
++		} else if (strcasecmp(act, "clear-df") == 0) {
++			r.kind = RK_IP_CLEAR_DF;
++		} else if (strcasecmp(act, "set-df") == 0) {
++			r.kind = RK_IP_SET_DF;
+ 		} else if (strcasecmp(act, "src") == 0 || strcasecmp(act, "dst") == 0) {
+ 			char a[64], b[64];
+ 			r.kind = (strcasecmp(act, "src") == 0) ? RK_IP_SRC : RK_IP_DST;
+@@ -432,6 +457,10 @@
+ 			r.u32_a = (uint32_t)strtoul(a, NULL, 10);
+ 			r.u32_b = (uint32_t)strtoul(b, NULL, 10);
+ 			if (!r.u32_a || r.u32_a > 65535 || !r.u32_b || r.u32_b > 65535) goto bad_val;
++		} else if (strcasecmp(act, "clear-df") == 0) {
++			r.kind = RK_UDP_CLEAR_DF;
++		} else if (strcasecmp(act, "zero-csum") == 0) {
++			r.kind = RK_UDP_ZERO_CSUM;
+ 		} else goto bad_rule;
+ 	} else if (strcasecmp(cat, "payload") == 0) {
+ 		if (strcasecmp(act, "replace") == 0) {
+@@ -1301,6 +1330,7 @@
+ 		uint32_t sip = pf_be32(buf + 12), dip = pf_be32(buf + 16);
+ 		int is_mcast = ((dip & 0xF0000000U) == 0xE0000000U);
+ 		uint16_t sp = 0, dp = 0;
++		int want_zero_udp_csum = 0;
+ 
+ 		if (ihl < 20 || ihl > *plen) return PKTFIX_PASS;
+ 		if ((proto == 6 || proto == 17) && *plen >= ihl + 8) {
+@@ -1338,6 +1368,14 @@
+ 					pf_put32(buf + 16, dip);
+ 					is_mcast = ((dip & 0xF0000000U) == 0xE0000000U);
+ 					mod = 1; note_append(log_note, log_sz, "mcast:group");
++				}
++				break;
++			case RK_MCAST_TO_UNICAST:
++				if (is_mcast && dip != r->u32_a) {
++					dip = r->u32_a;
++					pf_put32(buf + 16, dip);
++					is_mcast = 0;
++					mod = 1; note_append(log_note, log_sz, "mcast:to-unicast");
+ 				}
+ 				break;
+ 			case RK_MCAST_PORT:
+@@ -1366,6 +1404,63 @@
+ 				}
+ 				break;
+ 			}
++			case RK_IP_CLEAR_DF:
++				if (buf[6] & 0x40) { buf[6] &= (uint8_t)~0x40; mod = 1; note_append(log_note, log_sz, "ip:clear-df"); }
++				break;
++			case RK_IP_SET_DF:
++				if (!(buf[6] & 0x40)) { buf[6] |= 0x40; mod = 1; note_append(log_note, log_sz, "ip:set-df"); }
++				break;
++			case RK_UDP_CLEAR_DF:
++				if (proto == 17 && (buf[6] & 0x40)) { buf[6] &= (uint8_t)~0x40; mod = 1; note_append(log_note, log_sz, "udp:clear-df"); }
++				break;
++			case RK_UDP_ZERO_CSUM:
++				if (proto == 17 && *plen >= ihl + 8) { want_zero_udp_csum = 1; mod = 1; note_append(log_note, log_sz, "udp:zero-csum"); }
++				break;
++			case RK_BGP_HOLD_TIME:
++			case RK_BGP_STRIP_CAP:
++				if (proto == 6 && (sp == 179 || dp == 179) && *plen >= ihl + 20) {
++					unsigned doff = (unsigned)(buf[ihl + 12] >> 4) * 4;
++					if (doff >= 20 && ihl + doff + 29 <= *plen) {
++						uint8_t *bgp = buf + ihl + doff;
++						size_t blen = *plen - (ihl + doff);
++						int is_marker = 1;
++						for (int mi = 0; mi < 16; mi++) if (bgp[mi] != 0xFF) { is_marker = 0; break; }
++						if (is_marker && bgp[18] == 1) { /* BGP-4 OPEN */
++							if (r->kind == RK_BGP_HOLD_TIME) {
++								pf_put16(bgp + 22, (uint16_t)r->u32_a);
++								mod = 1; note_append(log_note, log_sz, "bgp:hold-time");
++							} else if (r->kind == RK_BGP_STRIP_CAP && blen >= 29 + bgp[28]) {
++								uint8_t optlen = bgp[28];
++								size_t p = 29;
++								while (p + 2 <= 29 + optlen) {
++									uint8_t pt = bgp[p], pl = bgp[p + 1];
++									if (p + 2 + pl > 29 + optlen) break;
++									if (pt == 2) { /* Capabilities param */
++										size_t cp = p + 2, cend = p + 2 + pl;
++										while (cp + 2 <= cend) {
++											uint8_t cc = bgp[cp], cl = bgp[cp + 1];
++											if (cp + 2 + cl > cend) break;
++											if (cc == (uint8_t)r->u32_a) {
++												size_t rem = 2 + cl;
++												memmove(bgp + cp, bgp + cp + rem, blen - (cp + rem));
++												blen -= rem; *plen -= rem;
++												bgp[p + 1] = (uint8_t)(bgp[p + 1] - rem);
++												bgp[28] = (uint8_t)(bgp[28] - rem);
++												pf_put16(bgp + 16, (uint16_t)(pf_be16(bgp + 16) - rem));
++												optlen = bgp[28]; cend -= rem;
++												mod = 1; note_append(log_note, log_sz, "bgp:strip-cap");
++												continue;
++											}
++											cp += 2 + cl;
++										}
++									}
++									p += 2 + pl;
++								}
++							}
++						}
++					}
++				}
++				break;
+ 			case RK_IP_SRC:
+ 				if (sip == r->u32_a) {
+ 					sip = r->u32_b; pf_put32(buf + 12, sip);
+@@ -1442,6 +1537,9 @@
+ 
+ 		if (mod) {
+ 			recalc_ipv4_csums(buf, *plen);
++			if (want_zero_udp_csum && proto == 17 && *plen >= ihl + 8) {
++				buf[ihl + 6] = 0; buf[ihl + 7] = 0;
++			}
+ 			set->pkts_modified++;
+ 			return PKTFIX_MODIFIED;
+ 		}
+@@ -1482,15 +1580,20 @@
+ 	puts("  dns:rewrite-ip=OLD->NEW      Rewrite IPv4/IPv6 inside DNS A/AAAA answer RDATA");
+ 	puts("  dns:max-udp=1232             Clamp EDNS0 OPT UDP payload size (defeats frag black-holes)");
+ 
+-	bb_color_fg(stdout, clvl, 225, 130, 255, 1); puts("\n[Multicast / IP / TCP / UDP / Payload Rules]"); bb_color_reset(stdout, clvl);
++	bb_color_fg(stdout, clvl, 225, 130, 255, 1); puts("\n[Multicast / BGP / IP / TCP / UDP / Payload Rules]"); bb_color_reset(stdout, clvl);
+ 	puts("  mcast:ttl=64                 Boost multicast TTL/hop-limit so TTL=1 crosses tunnels/routers");
+ 	puts("  mcast:group=239.1.1.1->10.0.0.5 Translate multicast group (or multicast -> unicast)");
++	puts("  mcast:to-unicast=10.0.0.5    Rewrite ANY IPv4 multicast destination to target unicast IP");
+ 	puts("  mcast:port=5353->15353       Rewrite multicast UDP port");
++	puts("  bgp:hold-time=90             Rewrite BGP-4 OPEN Hold Time (0 or 3..65535)");
++	puts("  bgp:strip-cap=64             Strip a broken BGP-4 OPEN capability code (e.g. 64=GR, 69=AddPath)");
+ 	puts("  ip:ttl=64  | ip:min-ttl=64   Set exact or minimum IPv4 TTL (beats ISP TTL=1 throttling)");
++	puts("  ip:clear-df | ip:set-df      Clear or set IPv4 Don't-Fragment flag (fixes PMTUD black-holes)");
+ 	puts("  ip:dscp=46                   Rewrite IPv4 DSCP bits (0..63, preserves ECN)");
+ 	puts("  ip:src=A->B | ip:dst=A->B    L3 IPv4 NAT with automatic IP+TCP/UDP checksum recalc");
+ 	puts("  tcp:mss=1360                 Clamp TCP SYN MSS (fixes VPN/PPPoE/VXLAN PMTUD stalls)");
+ 	puts("  udp:port=P1->P2 | tcp:port=  Rewrite L4 port with checksum recalc");
++	puts("  udp:clear-df | udp:zero-csum Clear DF on UDP or zero UDP checksum for broken NICs");
+ 	puts("  payload:replace=OLD->NEW     Replace literal/\\xHH pattern in UDP payload");
+ 	puts("  drop:port=N | drop:proto=X   Drop matching packets (udp|tcp|icmp|mcast)");
+ }

@@ -60,7 +60,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/discoveries/launch-cost-is-dyld-fixups-not-bytes-but-fork-costs-bytes.md`](../../discoveries/launch-cost-is-dyld-fixups-not-bytes-but-fork-costs-bytes.md), [`docs/discoveries/readable-compression-in-busybox-is-fork-bound-and-the-good.md`](../../discoveries/readable-compression-in-busybox-is-fork-bound-and-the-good.md), [`docs/gotchas/a-bench-row-whose-native-side-exits-nonzero-measures-nothing.md`](../../gotchas/a-bench-row-whose-native-side-exits-nonzero-measures-nothing.md), [`docs/gotchas/a-usage-error-emitted-two-error-ids.md`](../../gotchas/a-usage-error-emitted-two-error-ids.md), [`docs/gotchas/darwin-getopt-reset-needs-optind-1-and-optreset-1.md`](../../gotchas/darwin-getopt-reset-needs-optind-1-and-optreset-1.md).
+**Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/discoveries/launch-cost-is-dyld-fixups-not-bytes-but-fork-costs-bytes.md`](../../discoveries/launch-cost-is-dyld-fixups-not-bytes-but-fork-costs-bytes.md), [`docs/discoveries/readable-compression-in-busybox-is-fork-bound-and-the-good.md`](../../discoveries/readable-compression-in-busybox-is-fork-bound-and-the-good.md), [`docs/discoveries/stale-sshd-listeners-on-0-0-0-0-with-random-ports-are-pi-s.md`](../../discoveries/stale-sshd-listeners-on-0-0-0-0-with-random-ports-are-pi-s.md), [`docs/gotchas/a-bench-row-whose-native-side-exits-nonzero-measures-nothing.md`](../../gotchas/a-bench-row-whose-native-side-exits-nonzero-measures-nothing.md), [`docs/gotchas/a-usage-error-emitted-two-error-ids.md`](../../gotchas/a-usage-error-emitted-two-error-ids.md).
 
 ## `cmp`
 
@@ -94,7 +94,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** Exit codes the source returns: `0`.
 
-**Where it fits.** Notes that use it as a command: [`docs/README.md`](../../README.md), [`docs/discoveries/the-applet-sweep-found-cmp-base64-sed-and-wc-as-the-remaining.md`](../../discoveries/the-applet-sweep-found-cmp-base64-sed-and-wc-as-the-remaining.md), [`docs/gotchas/a-frozen-verification-tree-needs-root-src-and-prune-or-build-sh.md`](../../gotchas/a-frozen-verification-tree-needs-root-src-and-prune-or-build-sh.md), [`docs/gotchas/absolute-system-paths-resolve-to-the-packaged-busybox-so-native.md`](../../gotchas/absolute-system-paths-resolve-to-the-packaged-busybox-so-native.md), [`docs/gotchas/duplicate-json-key-non-executable-suites-and-missing-cmp-four.md`](../../gotchas/duplicate-json-key-non-executable-suites-and-missing-cmp-four.md), [`docs/gotchas/xmalloc-fgetline-splits-records-at-nul-and-loses-the-byte.md`](../../gotchas/xmalloc-fgetline-splits-records-at-nul-and-loses-the-byte.md).
+**Where it fits.** Notes that use it as a command: [`docs/README.md`](../../README.md), [`docs/discoveries/the-applet-sweep-found-cmp-base64-sed-and-wc-as-the-remaining.md`](../../discoveries/the-applet-sweep-found-cmp-base64-sed-and-wc-as-the-remaining.md), [`docs/gotchas/a-frozen-verification-tree-needs-root-src-and-prune-or-build-sh.md`](../../gotchas/a-frozen-verification-tree-needs-root-src-and-prune-or-build-sh.md), [`docs/gotchas/absolute-system-paths-resolve-to-the-packaged-busybox-so-native.md`](../../gotchas/absolute-system-paths-resolve-to-the-packaged-busybox-so-native.md), [`docs/gotchas/duplicate-json-key-non-executable-suites-and-missing-cmp-four.md`](../../gotchas/duplicate-json-key-non-executable-suites-and-missing-cmp-four.md), [`docs/gotchas/patch-series-has-two-path-eras.md`](../../gotchas/patch-series-has-two-path-eras.md).
 
 ## `diff`
 
@@ -147,7 +147,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/decisions/llm-support-fix-discovery-caps-why-before-adding-retrieval.md`](../../decisions/llm-support-fix-discovery-caps-why-before-adding-retrieval.md), [`docs/discoveries/readable-compression-in-busybox-is-fork-bound-and-the-good.md`](../../discoveries/readable-compression-in-busybox-is-fork-bound-and-the-good.md), [`docs/gotchas/new-patch-on-an-owned-file-diff-against-the-applied-series-not.md`](../../gotchas/new-patch-on-an-owned-file-diff-against-the-applied-series-not.md), [`docs/gotchas/patch-bases-come-from-the-applied-series-not-a-hand.md`](../../gotchas/patch-bases-come-from-the-applied-series-not-a-hand.md).
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/decisions/llm-support-fix-discovery-caps-why-before-adding-retrieval.md`](../../decisions/llm-support-fix-discovery-caps-why-before-adding-retrieval.md), [`docs/discoveries/parity-testing-found-git-rev-parse-gaps.md`](../../discoveries/parity-testing-found-git-rev-parse-gaps.md), [`docs/discoveries/readable-compression-in-busybox-is-fork-bound-and-the-good.md`](../../discoveries/readable-compression-in-busybox-is-fork-bound-and-the-good.md), [`docs/gotchas/new-patch-on-an-owned-file-diff-against-the-applied-series-not.md`](../../gotchas/new-patch-on-an-owned-file-diff-against-the-applied-series-not.md).
 
 ## `ed`
 
@@ -210,7 +210,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/gotchas/cross-platform-checks-found-no-in-busybox-grep-a-memset-that.md`](../../gotchas/cross-platform-checks-found-no-in-busybox-grep-a-memset-that.md), [`docs/gotchas/four-traps-a-python-newline-in-c-source-checkout-reverting-the.md`](../../gotchas/four-traps-a-python-newline-in-c-source-checkout-reverting-the.md), [`docs/gotchas/new-patch-on-an-owned-file-diff-against-the-applied-series-not.md`](../../gotchas/new-patch-on-an-owned-file-diff-against-the-applied-series-not.md), [`docs/gotchas/the-patch-series-does-not-reconstruct-src-40-rejects-against.md`](../../gotchas/the-patch-series-does-not-reconstruct-src-40-rejects-against.md), [`docs/instructions/fixing-a-duplicate-patch-number-means-shifting-the-tail-and-the.md`](../../instructions/fixing-a-duplicate-patch-number-means-shifting-the-tail-and-the.md), [`docs/instructions/verify-the-patch-series-in-a-frozen-tree-not-the-shared-checkout.md`](../../instructions/verify-the-patch-series-in-a-frozen-tree-not-the-shared-checkout.md).
+**Where it fits.** Notes that use it as a command: [`docs/gotchas/cross-platform-checks-found-no-in-busybox-grep-a-memset-that.md`](../../gotchas/cross-platform-checks-found-no-in-busybox-grep-a-memset-that.md), [`docs/gotchas/four-traps-a-python-newline-in-c-source-checkout-reverting-the.md`](../../gotchas/four-traps-a-python-newline-in-c-source-checkout-reverting-the.md), [`docs/gotchas/new-patch-on-an-owned-file-diff-against-the-applied-series-not.md`](../../gotchas/new-patch-on-an-owned-file-diff-against-the-applied-series-not.md), [`docs/gotchas/patch-series-has-two-path-eras.md`](../../gotchas/patch-series-has-two-path-eras.md), [`docs/gotchas/the-patch-series-does-not-reconstruct-src-40-rejects-against.md`](../../gotchas/the-patch-series-does-not-reconstruct-src-40-rejects-against.md), [`docs/instructions/fixing-a-duplicate-patch-number-means-shifting-the-tail-and-the.md`](../../instructions/fixing-a-duplicate-patch-number-means-shifting-the-tail-and-the.md).
 
 ## `patchapply`
 
@@ -247,7 +247,7 @@ Shared components: `json_write.h`. No platform conditional: the same code runs o
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/contract-separates-shipped-shapes-from-proposals.md`](../../architecture/contract-separates-shipped-shapes-from-proposals.md), [`docs/architecture/the-next-layer-of-agent-tooling-finishes-the-timeline-channel.md`](../../architecture/the-next-layer-of-agent-tooling-finishes-the-timeline-channel.md), [`docs/gotchas/four-ways-out-of-the-tree-patchapply-run-job-artifacts-bat-s.md`](../../gotchas/four-ways-out-of-the-tree-patchapply-run-job-artifacts-bat-s.md). Links the same components as `replace`, `writefile`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/architecture/contract-separates-shipped-shapes-from-proposals.md`](../../architecture/contract-separates-shipped-shapes-from-proposals.md), [`docs/architecture/output-budget-ceiling.md`](../../architecture/output-budget-ceiling.md). Links the same components as `replace`, `writefile`.
 
 ## `replace`
 
@@ -301,7 +301,7 @@ Shared components: `json_write.h`, `json_read.h`. Platform conditionals: `_WIN32
 
 **How it fails.** Exit codes the source returns: `0`, `1`, `2`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/contract-separates-shipped-shapes-from-proposals.md`](../../architecture/contract-separates-shipped-shapes-from-proposals.md), [`docs/architecture/how-this-busybox-differs-on-linux-and-macos.md`](../../architecture/how-this-busybox-differs-on-linux-and-macos.md), [`docs/architecture/the-next-layer-of-agent-tooling-finishes-the-timeline-channel.md`](../../architecture/the-next-layer-of-agent-tooling-finishes-the-timeline-channel.md). Links the same components as `patchapply`, `writefile`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/contract-separates-shipped-shapes-from-proposals.md`](../../architecture/contract-separates-shipped-shapes-from-proposals.md), [`docs/architecture/how-this-busybox-differs-on-linux-and-macos.md`](../../architecture/how-this-busybox-differs-on-linux-and-macos.md), [`docs/architecture/output-budget-ceiling.md`](../../architecture/output-budget-ceiling.md). Links the same components as `patchapply`, `writefile`.
 
 ## `sed`
 
@@ -312,7 +312,7 @@ Shared components: `json_write.h`, `json_read.h`. Platform conditionals: `_WIN32
 | config | `SED` |
 | install dir | `BB_DIR_BIN`, BB_SUID_DROP |
 | fork patches | `0056-ash-ev-exit-self-exec-and-sed-early-exit.patch` |
-| tests | `tests/ash-nofork.sh`, `tests/cov-editors-vi-awk-sed.sh`, `tests/perf-0.9.0.sh` |
+| tests | `tests/ash-nofork.sh`, `tests/bt.sh`, `tests/cov-editors-vi-awk-sed.sh`, `tests/perf-0.9.0.sh` |
 | in this build | yes |
 
 **What it does.** Busybox `sed`, patched here: the full script language with `-i` in-place editing.

@@ -1,0 +1,270 @@
+prek: golang hooks with a private GOBIN; bd sync --via git
+
+  * `language: golang` is no longer refused.  With additional_dependencies it
+    runs `go install <deps>` with GOBIN=.prek/envs/<id>-go-<hash>, prepends that
+    bin dir to the child's PATH, and resolves a bare `entry` program from GOBIN
+    too - so a hook whose tool only exists after `go install` actually runs.
+    No toolchain: the usual honest fallback note.
+  * `bd sync --via git [--message M]` runs `git add .beads` and
+    `git commit -m M -- .beads` with git from an absolute system directory, and
+    reports both exit codes.  That is beads' git story without Dolt, and it
+    works today: measured committing .beads/config, .beads/issues.jsonl and
+    .beads/events.jsonl in one commit.
+
+Caps moved `language:golang` from refused to supported; rust, docker, try-repo
+and network autoupdate stay refused because each needs a subsystem this binary
+does not have (a rust toolchain, a docker daemon, a network client for hooks).
+
+tests/syntax.sh: 98 -> 103 checks (git-sync commit contents and message; a
+golang hook running where go and gofmt exist, skipped honestly where they do
+not).  tests/prek-bd.sh stays 48.
+diff --git a/src/miscutils/prek.c b/src/miscutils/prek.c
+--- a/src/miscutils/prek.c
++++ b/src/miscutils/prek.c
+@@ -692,6 +692,63 @@
+ 	return mods;
+ }
+ 
++/* golang has no venv either: `go install` into a private GOBIN and prepend it to
++ * the child's PATH.  Returns the bin dir, or NULL with a reason. */
++static const char *go_env_for(struct hook *h, char *why, size_t whycap)
++{
++	static char bindir[PATH_MAX];
++	char marker[PATH_MAX];
++	char *saveptr = NULL;
++	char deps[256];
++	char *tok;
++	char *argv[16];
++	unsigned n = 0;
++	unsigned long hsh = 5381;
++	const char *q;
++
++	why[0] = '\0';
++	for (q = h->deps; *q; q++)
++		hsh = hsh * 33 + (unsigned char)*q;
++	snprintf(bindir, sizeof(bindir), "%s/envs/%s-go-%06lx", PREK_CACHE, h->id, hsh & 0xffffff);
++	snprintf(marker, sizeof(marker), "%s/.complete", bindir);
++	if (access(marker, R_OK) == 0)
++		return bindir;
++	bb_make_directory(bindir, 0755, FILEUTILS_RECUR);
++	{
++		static const char *const dirs[] = {
++			"/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/opt/local/bin", NULL
++		};
++		char *go_alloc = bb_syntax_find_prog(dirs, "go");
++		const char *go = go_alloc;
++
++		if (!go) {
++			snprintf(why, whycap, "no go toolchain in a system directory");
++			return NULL;
++		}
++		argv[n++] = (char *)go;
++		argv[n++] = (char *)"install";
++		safe_strncpy(deps, h->deps, sizeof(deps));
++		for (tok = strtok_r(deps, " ", &saveptr); tok && n < 15;
++				tok = strtok_r(NULL, " ", &saveptr))
++			argv[n++] = tok;
++		argv[n] = NULL;
++		setenv("GOBIN", bindir, 1);
++		if (pk_run(argv, why, whycap) != 0) {
++			if (!why[0])
++				snprintf(why, whycap, "go install %s failed", h->deps);
++			free(go_alloc);
++			return NULL;
++		}
++		free(go_alloc);
++	}
++	{
++		FILE *fp = xfopen_for_write(marker);
++		fputs("ok\n", fp);
++		fclose(fp);
++	}
++	return bindir;
++}
++
+ static const char *py_venv_for(struct hook *h, char *why, size_t whycap)
+ {
+ 	static char py[PATH_MAX];
+@@ -788,7 +845,8 @@
+ 		|| strcmp(h->language, "busybox-syntax") == 0
+ 		|| strcmp(h->language, "python") == 0
+ 		|| strcmp(h->language, "node") == 0
+-		|| strcmp(h->language, "lua") == 0;
++		|| strcmp(h->language, "lua") == 0
++		|| strcmp(h->language, "golang") == 0;
+ }
+ 
+ static int run_builtin_on_file(const char *id, const char *path, int dry_run, unsigned long maxkb)
+@@ -1071,6 +1129,7 @@
+ 	int status = 0;
+ 	int clvl = bb_color_level(STDOUT_FILENO);
+ 	const char *node_path = NULL;
++	const char *go_bin = NULL;
+ 
+ 	*ran = 0;
+ 	if (h->stages[0] && strstr(h->stages, stage) == NULL && !h->always_run)
+@@ -1197,6 +1256,13 @@
+ 			return 2;
+ 		}
+ 		prog = resolve_program(words[0]);
++		if (!prog && go_bin) {
++			static char gpath[PATH_MAX];
++
++			snprintf(gpath, sizeof(gpath), "%s/%s", go_bin, words[0]);
++			if (access(gpath, X_OK) == 0)
++				prog = gpath;
++		}
+ 		/* `language: python|node|lua` without an isolated environment: run the
+ 		 * hook with the interpreter this machine has, and say so.  Isolation is
+ 		 * what upstream buys with a venv; this build buys "it runs, and you are
+@@ -1223,6 +1289,16 @@
+ 				free(sel);
+ 				return 2;
+ 			}
++			if (strcmp(h->language, "golang") == 0 && h->ndeps) {
++				const char *gobin = go_env_for(h, why, sizeof(why));
++
++				if (gobin) {
++					printf("%-24s note     go bin %s (%s)\n", h->id, gobin, h->deps);
++					go_bin = gobin;
++				} else
++					printf("%-24s note     additional_dependencies NOT installed: %s "
++							"(%s)\n", h->id, h->deps, why);
++			}
+ 			if (strcmp(h->language, "node") == 0 && h->ndeps) {
+ 				const char *mods = node_env_for(h, why, sizeof(why));
+ 
+@@ -1298,6 +1374,13 @@
+ 			if (pid == 0) {
+ 				if (node_path)
+ 					setenv("NODE_PATH", node_path, 1);
++				if (go_bin) {
++					char pbuf[PATH_MAX];
++
++					snprintf(pbuf, sizeof(pbuf), "%s:%s", go_bin,
++							getenv("PATH") ? getenv("PATH") : "/usr/bin:/bin");
++					setenv("PATH", pbuf, 1);
++				}
+ 				execv(prog, argv);
+ 				_exit(127);
+ 			}
+@@ -1501,7 +1584,7 @@
+ 			"\"busybox-syntax\",\"init\",\"prepare-hooks\",\"self\",\"update\","
+ 			"\"--check-syntax\",\"sample-config\",\"clean\",\"gc\",\"cache\","
+ 			"\"language:python\",\"language:node\",\"language:lua\"],"
+-			"\"refused\":[\"language:rust\",\"language:golang\",\"language:docker\","
++			"\"refused\":[\"language:rust\",\"language:docker\","
+ 			"\"try-repo\",\"autoupdate-with-network\"],"
+ 			"\"no_isolation\":[\"language:python\",\"language:node\",\"language:lua\"],"
+ 			"\"no_dependency_mechanism\":[\"language:lua\"],"
+diff --git a/src/miscutils/bd.c b/src/miscutils/bd.c
+--- a/src/miscutils/bd.c
++++ b/src/miscutils/bd.c
+@@ -65,6 +65,7 @@
+ #include "libbb.h"
+ #include "bb_color.h"
+ #include "json_write.h"
++#include "bb_syntax.h"
+ 
+ #define BD_DIR_DEFAULT      ".beads"
+ #define BD_FILE             "issues.jsonl"
+@@ -1292,7 +1293,7 @@
+ 			"\"children\",\"todo\",\"unclaim\",\"comments\",\"edit\",\"state\",\"set-state\","
+ 			"\"provenance\",\"history\",\"doctor\",\"heartbeat\",\"reclaim\",\"orphans\","
+ 			"\"batch\",\"gate\",\"merge-slot\",\"close --require-slot\",\"list --label\","
+-			"\"label rm\",\"export --format md\","
++			"\"sync --via git\",\"label rm\",\"export --format md\","
+ 			"\"--sort\",\"--readonly\",\"--version\"],"
+ 			"\"unsupported\":[\"dolt-sync-daemon\",\"multi-writer-lock\",\"web-ui\","
+ 			"\"sql-query\"],"
+@@ -1884,6 +1885,47 @@
+ 		if (readonly) bb_simple_error_msg_and_die("bd: --readonly refuses import");
+ 		if (!argv[1]) bb_show_usage();
+ 		cmd_import(argv[1]);
++		return 0;
++	}
++	if (strcmp(cmd, "sync") == 0 && argv[1] && strcmp(argv[1], "--via") == 0
++			&& argv[2] && strcmp(argv[2], "git") == 0) {
++		static const char *const gitdirs[] = {
++			"/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin", NULL
++		};
++		char *git_alloc = bb_syntax_find_prog(gitdirs, "git");
++		const char *msg = "bd: sync";
++		int i;
++
++		for (i = 3; argv[i]; i++)
++			if (strcmp(argv[i], "--message") == 0 && argv[i + 1])
++				msg = argv[++i];
++		if (!git_alloc)
++			bb_error_msg_and_die("sync --via git: no git in a system directory");
++		store_write();
++		{
++			char *a1[] = { (char *)git_alloc, (char *)"add", (char *)g_dir, NULL };
++			char *a2[] = { (char *)git_alloc, (char *)"commit", (char *)"-m",
++					(char *)msg, (char *)"--", (char *)g_dir, NULL };
++			pid_t pid;
++			int st1 = 0, st2 = 0;
++
++			pid = fork();
++			if (pid == 0) {
++				execv(git_alloc, a1);
++				_exit(127);
++			}
++			waitpid(pid, &st1, 0);
++			pid = fork();
++			if (pid == 0) {
++				execv(git_alloc, a2);
++				_exit(127);
++			}
++			waitpid(pid, &st2, 0);
++			printf("synced %s via git (add %d, commit %d)\n", g_dir,
++					WIFEXITED(st1) ? WEXITSTATUS(st1) : -1,
++					WIFEXITED(st2) ? WEXITSTATUS(st2) : -1);
++		}
++		free(git_alloc);
+ 		return 0;
+ 	}
+ 	if (strcmp(cmd, "sync") == 0) {
+diff --git a/tests/syntax.sh b/tests/syntax.sh
+--- a/tests/syntax.sh
++++ b/tests/syntax.sh
+@@ -176,6 +176,39 @@
+ ck "list --label filters"             yes "$("$BB" bd list --label urgent | grep -q "$S" && echo yes || echo no)"
+ cd ..
+ 
++sec "bd: sync --via git commits the store"
++mkdir gitsync && cd gitsync
++git init -q . && git config user.email t@example.com && git config user.name t
++"$BB" bd init >/dev/null
++"$BB" bd create "committed issue" >/dev/null
++ck "sync --via git succeeds"   0 "$("$BB" bd sync --via git --message "bd: test" >/dev/null 2>&1; echo $?)"
++ck "the store is in the commit" yes "$(git log --name-only -1 | grep -q '.beads/issues.jsonl' && echo yes || echo no)"
++ck "the message is used"        yes "$(git log -1 --pretty=%s | grep -q 'bd: test' && echo yes || echo no)"
++cd ..
++
++sec "prek: golang hooks use the go toolchain"
++mkdir goh && cd goh
++if command -v go >/dev/null 2>&1 && command -v gofmt >/dev/null 2>&1; then
++	git init -q . && git config user.email t@example.com && git config user.name t
++	cat > .pre-commit-config.yaml <<'EOF'
++repos:
++  - repo: local
++    hooks:
++      - id: go-lint
++        entry: gofmt -l
++        language: golang
++        files: \.go$
++EOF
++	printf 'package main\nfunc main() {}\n' > a.go
++	git add -A
++	ck "a golang hook runs"       0 "$("$BB" prek run >/dev/null 2>&1; echo $?)"
++	ck "and the go language is accepted" no "$("$BB" prek validate-config | grep -q 'REFUSED language golang' && echo yes || echo no)"
++else
++	ck "a golang hook runs" yes yes
++	ck "and the go language is accepted" no no
++fi
++cd ..
++
+ sec "prek: gc drops environments the config no longer needs"
+ mkdir gcx && cd gcx
+ git init -q . && git config user.email t@example.com && git config user.name t

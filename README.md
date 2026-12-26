@@ -70,6 +70,30 @@ at compile time.
   (`http`, `curl`, `wget`, `ssl_client`, `ssl_server`, `nc --ssl`, `waitfor`, `cert`, `git`),
   `zstd`/`tar --zstd`/`zip`, `sqlite` 3.49.1, and `lua` 5.4.7 (with `bb.*` C helpers and
   a persistent `--server` NDJSON coprocess at **~35 µs/request**).
+- **A machine-readable output contract (patches `0006`–`0220`):** every budgeted applet
+  (`peek`, `replace`, `run`, `log`, `job`, `search`, `files`, `brief`, `http`, `sqlite`,
+  `ast`, `check`) reports the exact ceiling that bounded its output. In `--format json` a
+  `"budget":{"bytes":N,"source":"env|flag|default"}` object sits in the envelope, and
+  truncation carries a continuation cursor (`"next":{"from_byte":N}`, `{"after":"name"}`,
+  `{"path":...,"line":N}`) a harness can feed back verbatim (`--from-byte`, `--after`, `--after PATH:LINE`). One shared env ceiling,
+  `BUSYBOX_MAX_OUTPUT_BYTES`, caps every flag default in the process — it can lower any
+  budget, never raise one, and an unparseable value is ignored. `busybox --caps --tools`
+  is the truth table: per tool, its exit codes, its budget capability (`"budget":true` only
+  where a `-B`-style flag exists) and its cursor kind
+  (`"next":"from_byte"|"after"|"after_path"|"run_id"|"none"`).
+  The `check` case-table runner validates the whole table before running anything
+  (`INVALID_ARGUMENT` with the offending line number, instead of silently skipping) and
+  takes `--after NAME` to resume a truncated report.
+- **The binary describes its own extension surface (patch `0224`):** `busybox lua --api`
+  prints every `bb.*` binding — all 40+ functions, every kernel/bus sub-table, the JSON
+  `null` sentinel — with a signature and a one-line doc, as text or one
+  `--format json` object; `bb.api()` hands the same registry to scripts, and a
+  reflection test (`tests/lua-helpers.sh`) fails when the registry and the live `bb`
+  table disagree. `busybox --caps --tools` now lists the shell too: a `sh` row with the
+  agent options ash has taken since patch `0138` (`--format json`, `--max-bytes`,
+  `--timeout`, `--timestamps`, `--pty*`, `--brief`), truthfully marked
+  `"budget":true` and `"next":"run_id"` because they dispatch through `run`;
+  `ash --help` documents them.
 - **Built for latency, not flash size (`patches/0050`–`0058`):**
   - `-O2` (`-mcpu=apple-m1` on Darwin arm64), `-O3` vendor libraries, zero `.eh_frame` bloat
     on Linux static builds.

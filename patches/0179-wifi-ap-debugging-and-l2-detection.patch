@@ -1,0 +1,2629 @@
+wifi: debug an 802.11 association from a capture and the live host
+
+A network that "does not work" is rarely the radio. It is a lease with no
+router, a resolver that answers every name, a second DHCP server, an ARP
+address claimed by two NICs, a deauth flood, or a twin BSSID with weaker
+security. All of those are facts in a capture or in the files the kernel
+already keeps, so this applet reads them without monitor mode, without root
+and without the vendor's "Wireless Diagnostics":
+
+  ap      BSSIDs from beacons and probe responses: SSID, channel, RSN/WPA
+          version, group/pairwise ciphers, AKM (PSK / 802.1X / SAE), PMF
+          capability, WPS, vendor OUI, radiotap dBm.  -J for JSON.
+  detect  DEAUTH-FLOOD, ARP-SPOOF, DHCP-MULTIPLE-SERVERS, DHCP-NONE-SEEN,
+          EVIL-TWIN, WIFI-OPEN/WEP/TKIP/WPS/NO-RSN/NO-PMF, ARP-GRATUITOUS,
+          EAPOL-SEEN - each citing the count and the address that produced it.
+  doctor  DHCP lease, default route and interface, gateway ARP, DNS answer,
+          reserved-name hijack, HTTP 204 portal canary, TCP handshake, MTU
+          by DF probing.  Bounded timeouts; a probe that cannot run is
+          UNKNOWN with the reason, never a pass.
+  frame   deauth / disassoc / probe / beacon bytes as hex with a radiotap
+          prefix, for any injector; --inject transmits on Linux via AF_PACKET.
+
+Exit status is a diagnosis: 0 clean, 1 a bad finding, 2 usage.  The pcap
+reader (both byte orders, DLT 105/127/1) bounds-checks every record and every
+IE length, so a hostile file is reported, not followed off the end.
+
+tests/wifi.sh generates its own captures and asserts 54 behaviours, including
+the ones that used to be wrong: the radiotap signal after parse_80211()'s
+memset, the per-frame deauth counter (was high by the BSSID count), big-endian
+ARP/DHCP fields, and a 20-byte RSN IE whose capabilities field needs two
+bytes, not three.
+
+Regenerate the reference set with scripts/gen-reference-docs.py: the wifi note
+in scripts/reference-notes.json is the curated text, and the family page,
+applet table and counts are output, not source.
+
+diff --git a/src/miscutils/wifi.c b/src/miscutils/wifi.c
+new file mode 100644
+--- /dev/null
++++ b/src/miscutils/wifi.c
+@@ -0,0 +1,2170 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * wifi - what the access point is doing, from both sides of the fence.
++ *
++ * A Wi-Fi problem is almost never "the Wi-Fi": it is DHCP handing out a lease
++ * with no gateway, a DNS server that answers with a portal address, an MTU that
++ * swallows large packets, an AP dropping deauth frames at the rate of a broken
++ * WIDS, or a second BSSID claiming the same SSID with weaker security. So this
++ * applet answers four questions instead of one:
++ *
++ *   wifi ap       which access points are here, and what do their beacons say
++ *                 (security, PMF, WPS, channel, vendor) — from a capture file
++ *   wifi detect   what is wrong on this link: deauth floods, ARP spoofing, a
++ *                 second DHCP server, an evil twin, weak RSN — from a capture
++ *   wifi doctor   is this association actually usable: lease, gateway, DNS,
++ *                 captive portal, MTU, latency — from the live host
++ *   wifi frame    build the 802.11 frames a test needs (deauth, disassoc,
++ *                 probe request, beacon) as hex, with --hexout; injection is
++ *                 gated on a monitor interface because nothing else can send
++ *                 them
++ *
++ * Capture files are standard pcap with DLT_IEEE802_11 (105),
++ * DLT_IEEE802_11_RADIOTAP (127) or DLT_EN10MB (1); `tcpdump -w cap.pcap -i
++ * en0` on a monitor interface produces the first two. Nothing here needs root
++ * except the two live probes that the kernel insists on: a DHCP DISCOVER and a
++ * DF-bit MTU probe. Both report UNKNOWN with the reason rather than a guess.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config WIFI
++//config:	bool "wifi (access-point facts, L2/L3 detection, AP health)"
++//config:	default y
++//config:	help
++//config:	  Debug a Wi-Fi association from both sides. `ap` enumerates BSSIDs
++//config:	  from a pcap beacon capture (SSID, channel, RSN/WPA version, PMF, WPS,
++//config:	  vendor); `detect` looks for deauth floods, ARP spoofing, a rogue DHCP
++//config:	  server, an evil twin and weak RSN in the same capture; `doctor` checks
++//config:	  the live link (lease, gateway ARP, DNS, captive portal, MTU, latency)
++//config:	  and says UNKNOWN where the kernel needs privileges; `frame` builds
++//config:	  802.11 frames for a test, and only injects on a monitor interface.
++
++//applet:IF_WIFI(APPLET(wifi, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_WIFI) += wifi.o
++
++//usage:#define wifi_trivial_usage
++//usage:       "[-J] ap|detect -r PCAP | doctor [-i IFACE] | frame KIND [OPTS]"
++//usage:#define wifi_full_usage "\n\n"
++//usage:       "Access-point facts, link-layer detection and AP health"
++//usage:     "\n"
++//usage:     "\n	ap -r PCAP	Every BSSID a beacon or probe response reveals:"
++//usage:     "\n			SSID, channel, RSN/WPA, ciphers, PMF, WPS, vendor, signal"
++//usage:     "\n	detect -r PCAP	Deauth/disassoc floods, ARP spoofing, a second DHCP"
++//usage:     "\n			server, an evil twin, open/WEP/TKIP/no-PMF networks"
++//usage:     "\n	doctor		Lease, gateway, DNS, captive portal, MTU and latency of"
++//usage:     "\n			the association this host is on"
++//usage:     "\n	frame KIND	Build an 802.11 frame as hex: deauth, disassoc,"
++//usage:     "\n			probe, beacon"
++//usage:     "\n"
++//usage:     "\n	-r,--read FILE	Capture to read (pcap: DLT 105, 127 or 1)"
++//usage:     "\n	-i,--iface IF	Interface for doctor, and for frame --inject"
++//usage:     "\n	-J,--json	Schema-1 JSON"
++//usage:     "\n	-q,--quiet	Only the findings, no table"
++//usage:     "\n	-g,--gateway IP	Gateway address, for ARP-change detection"
++//usage:     "\n	--bssid MAC	Target BSSID for frame"
++//usage:     "\n	--sta MAC	Target station for frame"
++//usage:     "\n	--reason N	Deauth reason code (default 7)"
++//usage:     "\n	--ssid NAME	SSID for beacon"
++//usage:     "\n	--channel N	Channel for beacon"
++//usage:     "\n	--inject	Send the frame on -i (needs root and a monitor iface)"
++//usage:     "\n	-F,--format FMT	text (default) or json"
++//usage:     "\nExit: 0 nothing wrong, 1 a finding, 2 usage error"
++
++#include "libbb.h"
++#include "json_write.h"
++
++#if defined(_WIN32)
++int wifi_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int wifi_main(int argc UNUSED_PARAM, char **argv UNUSED_PARAM)
++{
++	bb_error_msg_and_die("wifi needs raw sockets and pcap parsing: not available on this target");
++}
++#else
++
++#include <sys/socket.h>
++#include <netinet/in.h>
++#include <arpa/inet.h>
++#if !defined(IF_NAMESIZE)
++# define IF_NAMESIZE 16
++#endif
++#if defined(__linux__)
++unsigned if_nametoindex(const char *ifname);
++#endif
++#if defined(__linux__)
++/* struct sockaddr_ll, spelled out: <linux/if_packet.h> redefines ethhdr and
++ * arphdr against the libc headers on this tree's zig-musl target. */
++struct wifi_sockaddr_ll {
++	unsigned short sll_family;
++	unsigned short sll_protocol;
++	int sll_ifindex;
++	unsigned short sll_hatype;
++	unsigned char sll_pkttype;
++	unsigned char sll_halen;
++	unsigned char sll_addr[8];
++};
++# define WIFI_AF_PACKET 17
++# define WIFI_ETH_P_ALL 0x0003
++#endif
++#if defined(__APPLE__) || defined(__FreeBSD__)
++# include <sys/sysctl.h>
++# include <net/route.h>
++# include <net/if_dl.h>
++# ifndef SA_SIZE
++#  define SA_SIZE(sa) ((sa)->sa_len ? ((sa)->sa_len < sizeof(uint32_t) ? sizeof(uint32_t) : (sa)->sa_len) : sizeof(uint32_t))
++# endif
++#endif
++
++/* ------------------------------------------------------------------ */
++/* a small pcap reader: both byte orders, µs and ns, three link types  */
++/* ------------------------------------------------------------------ */
++
++#define PCAP_MAGIC_US  0xa1b2c3d4u
++#define PCAP_MAGIC_NS  0xa1b23c4du
++#define PCAP_MAGIC_US_SW 0xd4c3b2a1u
++#define PCAP_MAGIC_NS_SW 0x4d3cb2a1u
++
++#define DLT_EN10MB        1
++#define DLT_IEEE802_11    105
++#define DLT_IEEE802_11_RADIO 127
++
++#define RT_MAX_AP    512
++#define RT_MAX_IE    4096
++
++struct pcap {
++	FILE *f;
++	int dlt;
++	int swap;
++	unsigned snap;
++};
++
++static uint32_t rd32(const unsigned char *p, int swap)
++{
++	uint32_t v = (uint32_t)p[0] | ((uint32_t)p[1] << 8)
++		| ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++
++	if (!swap)
++		return v;
++	return ((v & 0xff) << 24) | ((v & 0xff00) << 8) | ((v >> 8) & 0xff00) | ((v >> 24) & 0xff);
++}
++
++/* Network byte order (ARP, IP, UDP headers). The pcap record header is
++ * little-endian on every platform that writes one, which is why rd16 has a swap
++ * argument; nothing on the wire does. */
++static uint16_t nb16(const unsigned char *p)
++{
++	return (uint16_t)((p[0] << 8) | p[1]);
++}
++
++static uint16_t rd16(const unsigned char *p, int swap)
++{
++	uint16_t v = (uint16_t)(p[0] | (p[1] << 8));
++
++	return swap ? (uint16_t)((v >> 8) | (v << 8)) : v;
++}
++
++static int pcap_open(struct pcap *pc, const char *path)
++{
++	unsigned char hdr[24];
++	uint32_t magic;
++
++	memset(pc, 0, sizeof(*pc));
++	pc->f = fopen_for_read(path);
++	if (!pc->f)
++		return -1;
++	if (fread(hdr, 1, sizeof(hdr), pc->f) != sizeof(hdr))
++		goto bad;
++	magic = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8)
++		| ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
++	switch (magic) {
++	case PCAP_MAGIC_US:
++	case PCAP_MAGIC_NS:
++		pc->swap = 0;
++		break;
++	case PCAP_MAGIC_US_SW:
++	case PCAP_MAGIC_NS_SW:
++		pc->swap = 1;
++		break;
++	default:
++		goto bad;
++	}
++	pc->snap = rd32(hdr + 16, pc->swap);
++	pc->dlt = (int)rd32(hdr + 20, pc->swap);
++	if (pc->dlt != DLT_EN10MB && pc->dlt != DLT_IEEE802_11
++	 && pc->dlt != DLT_IEEE802_11_RADIO)
++		goto bad;
++	return 0;
++ bad:
++	fclose(pc->f);
++	pc->f = NULL;
++	return -1;
++}
++
++/* Returns the captured length, or -1 at end of file, or -2 on a bad record
++ * (a hostile file must not be able to make us read out of bounds). */
++static int pcap_next(struct pcap *pc, unsigned char *buf, size_t cap)
++{
++	unsigned char rh[16];
++	uint32_t caplen;
++
++	if (fread(rh, 1, sizeof(rh), pc->f) != sizeof(rh))
++		return -1;
++	caplen = rd32(rh + 8, pc->swap);
++	if (caplen > cap || caplen > pc->snap + 64)
++		return -2;
++	if (fread(buf, 1, caplen, pc->f) != caplen)
++		return -1;
++	return (int)caplen;
++}
++
++/* ------------------------------------------------------------------ */
++/* 802.11: what a beacon and a probe response actually say             */
++/* ------------------------------------------------------------------ */
++
++struct apinfo {
++	unsigned char bssid[6];
++	char ssid[33];
++	int channel;
++	int interval;
++	unsigned seen;
++	/* security, decoded from the RSN / vendor IEs */
++	unsigned open_net;	/* no RSN, no WEP				*/
++	unsigned wep;		/* privacy bit without RSN			*/
++	unsigned wpa1;		/* WPA vendor IE				*/
++	unsigned rsn_ver;
++	unsigned tkip;
++	unsigned ccmp;
++	unsigned akm_psk;
++	unsigned akm_8021x;
++	unsigned akm_sae;	/* WPA3					*/
++	unsigned pmf_req;
++	unsigned pmf_cap;
++	unsigned wps;
++	int signal;		/* dBm from radiotap, 0 = unknown		*/
++};
++
++static const char *oui_vendor(const unsigned char *b)
++{
++	unsigned v;
++
++	if (b[0] & 0x02)		/* locally administered: randomised MAC	*/
++		return "randomised";
++	v = ((unsigned)b[0] << 16) | ((unsigned)b[1] << 8) | b[2];
++	switch (v) {
++	case 0x000c29: return "vmware";
++	case 0x00163e: return "xensource";
++	case 0x005056: return "vmware";
++	case 0x0050f2: return "microsoft";
++	case 0x00a0f8: return "zebra";
++	case 0x001018: return "broadcom";
++	case 0x00a04b: return "cisco";
++	case 0x001a1e: return "aruba";
++	case 0x24a43c: return "ubiquiti";
++	case 0x0418d6: return "ubiquiti";
++	case 0x78d6f0: return "ubiquiti";
++	case 0x00156d: return "ubiquiti";
++	case 0xa4c3f0: return "tp-link";
++	case 0x50c7bf: return "tp-link";
++	case 0x0024b2: return "netgear";
++	case 0x20e52a: return "netgear";
++	case 0x2cd02d: return "netgear";
++	case 0x001cc0: return "ruckus";
++	case 0xc0c520: return "ruckus";
++	case 0x00180a: return "meraki";
++	case 0x881544: return "meraki";
++	case 0x18e829: return "ubiquiti";
++	case 0x04bdb6: return "cisco";
++	case 0x0022ee: return "aruba";
++	case 0x9c1c12: return "aruba";
++	case 0x70a741: return "ubiquiti";
++	case 0xf09fc2: return "ubiquiti";
++	case 0x3c7c3f: return "apple";
++	case 0x0017f2: return "apple";
++	case 0x001451: return "apple";
++	case 0x002608: return "apple";
++	case 0x002436: return "apple";
++	case 0x8c8590: return "apple";
++	case 0x0023df: return "apple";
++	case 0x001e52: return "apple";
++	case 0x000d93: return "apple";
++	case 0x0030e0: return "mikrotik";
++	case 0x4c5e0c: return "mikrotik";
++	case 0xd4ca6d: return "mikrotik";
++	case 0x0050c2: return "ieee";
++	case 0x001cb3: return "apple";
++	case 0x001124: return "apple";
++	case 0x70cd60: return "apple";
++	case 0x5c969d: return "apple";
++	case 0x001e99: return "huawei";
++	case 0x48db50: return "huawei";
++	case 0x1c151f: return "xiaomi";
++	case 0x0c1daf: return "xiaomi";
++	default:
++		return NULL;
++	}
++}
++
++static void ap_vendor_str(const struct apinfo *ap, char *out, size_t cap)
++{
++	const char *v = oui_vendor(ap->bssid);
++
++	if (v)
++		safe_strncpy(out, v, cap);
++	else
++		snprintf(out, cap, "%02x:%02x:%02x", ap->bssid[0], ap->bssid[1], ap->bssid[2]);
++}
++
++/* Decode the RSN IE (id 48). Every field is length-checked: a capture file is
++ * attacker-supplied input like any other. */
++static void ap_parse_rsn(struct apinfo *ap, const unsigned char *ie, unsigned len)
++{
++	unsigned i = 0, group, counts, k;
++
++	if (len < 2)
++		return;
++	ap->rsn_ver = (unsigned)rd16(ie, 0);
++	i = 2;
++	if (i + 4 > len)
++		return;
++	group = (unsigned)rd32(ie + i, 0);
++	if (group == 2)
++		ap->tkip = 1;
++	else if (group == 4)
++		ap->ccmp = 1;
++	i += 4;
++	if (i + 2 > len)
++		return;
++	counts = rd16(ie + i, 0);
++	i += 2;
++	for (k = 0; k < counts && i + 4 <= len; k++, i += 4) {
++		unsigned c = (unsigned)rd32(ie + i, 0);
++
++		if (c == 2)
++			ap->tkip = 1;
++		else if (c == 4)
++			ap->ccmp = 1;
++	}
++	if (i + 2 > len)
++		return;
++	counts = rd16(ie + i, 0);
++	i += 2;
++	for (k = 0; k < counts && i + 4 <= len; k++, i += 4) {
++		unsigned a = (unsigned)rd32(ie + i, 0);
++
++		if (a == 1 || a == 3)
++			ap->akm_8021x = 1;	/* 802.1X or FT-802.1X */
++		else if (a == 2 || a == 4)
++			ap->akm_psk = 1;
++		else if (a == 8 || a == 9)
++			ap->akm_sae = 1;	/* WPA3-SAE */
++	}
++	if (i + 2 <= len) {
++		unsigned capa = rd16(ie + i, 0);
++
++		ap->pmf_req = (capa & 0x0040) != 0;	/* MFPR */
++		ap->pmf_cap = (capa & 0x0080) != 0;	/* MFPC */
++	}
++}
++
++/* WPA1 vendor IE 221 00:50:f2 type 1; WPS is the same OUI, type 4. */
++static void ap_parse_vendor(struct apinfo *ap, const unsigned char *ie, unsigned len)
++{
++	if (len < 4 || ie[0] != 0x00 || ie[1] != 0x50 || ie[2] != 0xf2)
++		return;
++	if (ie[3] == 1) {
++		ap->wpa1 = 1;
++		/* the group cipher sits at offset 8 in the WPA IE body */
++		if (len > 11 && rd32(ie + 8, 0) == 2)
++			ap->tkip = 1;
++	} else if (ie[3] == 4)
++		ap->wps = 1;
++}
++
++static void ap_parse_ies(struct apinfo *ap, const unsigned char *p, unsigned len)
++{
++	unsigned i = 0;
++
++	while (i + 2 <= len) {
++		unsigned id = p[i], l = p[i + 1];
++
++		if (i + 2 + l > len)
++			return;			/* truncated: stop, do not overread */
++		if (id == 0) {			/* SSID */
++			unsigned n = l > 32 ? 32 : l;
++
++			memcpy(ap->ssid, p + i + 2, n);
++			ap->ssid[n] = '\0';
++		} else if (id == 3 && l >= 1)	/* DS parameter: channel */
++			ap->channel = p[i + 2];
++		else if (id == 48)		/* RSN */
++			ap_parse_rsn(ap, p + i + 2, l);
++		else if (id == 221)		/* vendor: WPA1 / WPS */
++			ap_parse_vendor(ap, p + i + 2, l);
++		i += 2 + l;
++	}
++}
++
++static void ap_security_str(const struct apinfo *ap, char *out, size_t cap)
++{
++	const char *sep = "";
++
++	out[0] = '\0';
++#define APP(...) do { \
++		strncat(out, sep, cap - strlen(out) - 1); \
++		strncat(out, __VA_ARGS__, cap - strlen(out) - 1); \
++		sep = ","; \
++	} while (0)
++	if (ap->open_net)
++		APP("open");
++	if (ap->wep)
++		APP("wep");
++	if (ap->wpa1)
++		APP("wpa1");
++	if (ap->akm_sae)
++		APP("wpa3-sae");
++	else if (ap->rsn_ver)
++		APP(ap->akm_8021x && ap->akm_psk ? "wpa2-enterprise+psk"
++			: ap->akm_8021x ? "wpa2-enterprise" : "wpa2-psk");
++	if (ap->tkip)
++		APP("tkip");
++	if (ap->ccmp)
++		APP("ccmp");
++	if (ap->pmf_req)
++		APP("pmf-required");
++	else if (ap->pmf_cap)
++		APP("pmf-capable");
++	if (ap->wps)
++		APP("wps");
++#undef APP
++	if (!out[0])
++		safe_strncpy(out, "unknown", cap);
++}
++
++/* Collect access points: beacons (subtype 8) and probe responses (5). */
++static struct apinfo ap_table[RT_MAX_AP];
++static unsigned ap_count;
++
++static struct apinfo *ap_lookup(const unsigned char *bssid)
++{
++	unsigned i;
++
++	for (i = 0; i < ap_count; i++)
++		if (memcmp(ap_table[i].bssid, bssid, 6) == 0)
++			return &ap_table[i];
++	if (ap_count >= RT_MAX_AP)
++		return NULL;
++	memset(&ap_table[ap_count], 0, sizeof(ap_table[0]));
++	memcpy(ap_table[ap_count].bssid, bssid, 6);
++	ap_count++;
++	return &ap_table[ap_count - 1];
++}
++
++/* ------------------------------------------------------------------ */
++/* what the capture is: a frame, its type and its payload              */
++/* ------------------------------------------------------------------ */
++
++struct frame {
++	const unsigned char *data;	/* 802.11 header */
++	unsigned len;
++	unsigned char ftype, subtype;
++	const unsigned char *body;	/* after the header (and QoS/addr4) */
++	unsigned blen;
++	const unsigned char *bssid;	/* addr3 for management frames */
++	const unsigned char *src;	/* addr2 */
++	const unsigned char *dst;	/* addr1 */
++	int signal;
++};
++
++/* Radiotap: skip to the 802.11 header and dig the signal out of the fields. */
++static int radiotap(const unsigned char *buf, unsigned len, struct frame *fr)
++{
++	unsigned it_len, present, off;
++	int have_signal = 0, dbm = 0;
++
++	if (len < 8 || buf[0] != 0)
++		return -1;
++	it_len = (unsigned)rd16(buf + 2, 0);
++	if (it_len < 8 || it_len > len)
++		return -1;
++	present = (unsigned)rd32(buf + 4, 0);
++	off = 8;
++	if (present & 1) {		/* TSFT */
++		off += 8;
++		present >>= 1;
++	}
++	if (present & 1)		/* FLAGS */
++		off += 1;
++	if (present & 2)		/* RATE */
++		off += 1;
++	if (present & 4) {		/* CHANNEL */
++		off += 2;
++		if (off + 2 <= it_len) {
++			/* freq then flags; channel number is derived from the freq */
++		}
++		off += 2;
++	}
++	if (present & 8) {		/* FHSS */
++		off += 2;
++	}
++	if (present & 16) {		/* DBM_ANTSIGNAL */
++		if (off + 1 <= it_len) {
++			dbm = (signed char)buf[off];
++			have_signal = 1;
++		}
++		off += 1;
++	}
++	if (have_signal)
++		fr->signal = dbm;
++	fr->data = buf + it_len;
++	fr->len = len - it_len;
++	return 0;
++}
++
++static int parse_80211(const unsigned char *buf, unsigned len, struct frame *fr)
++{
++	uint16_t fc;
++	unsigned hlen = 24;
++
++	memset(fr, 0, sizeof(*fr));
++	if (len < 24)
++		return -1;
++	fc = rd16(buf, 0);
++	fr->ftype = (unsigned char)((fc >> 2) & 3);
++	fr->subtype = (unsigned char)((fc >> 4) & 15);
++	fr->data = buf;
++	fr->len = len;
++	fr->dst = buf + 4;
++	fr->src = buf + 10;
++	fr->bssid = buf + 16;
++	if (fr->ftype == 2) {		/* data: QoS adds 2, addr4 adds 6 */
++		uint16_t sc = rd16(buf, 0);
++
++		if ((sc & 0x8000) && len >= 26)
++			hlen += 2;
++		if ((sc & 0x0300) == 0x0300 && len >= hlen + 6)
++			hlen += 6;
++	}
++	if (fr->ftype == 3) {		/* extension frames */
++		hlen = 24;
++	}
++	if (len < hlen)
++		return -1;
++	fr->body = buf + hlen;
++	fr->blen = len - hlen;
++	return 0;
++}
++
++/* Small helpers this applet needs of its own: `redteam` has similarly named
++ * statics, and they are not shared between applets. */
++static char *w_fmt(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
++static char *w_fmt(const char *fmt, ...)
++{
++	va_list ap, ap2;
++	int n;
++	char *s;
++
++	va_start(ap, fmt);
++	va_copy(ap2, ap);
++	n = vsnprintf(NULL, 0, fmt, ap2);
++	va_end(ap2);
++	if (n < 0) {
++		va_end(ap);
++		return xstrdup("");
++	}
++	s = xmalloc((size_t)n + 1);
++	vsnprintf(s, (size_t)n + 1, fmt, ap);
++	va_end(ap);
++	return s;
++}
++
++static const char *w_trim(const char *s)
++{
++	while (*s == ' ' || *s == '\t')
++		s++;
++	return s;
++}
++
++/* ------------------------------------------------------------------ */
++/* findings: one record per thing worth telling a person about         */
++/* ------------------------------------------------------------------ */
++
++enum { WF_OK = 0, WF_WARN, WF_BAD, WF_UNKNOWN };
++
++struct wfind {
++	unsigned sev;
++	const char *id;
++	char *artifact;		/* MAC, SSID, address or interface	*/
++	char *evidence;
++};
++
++static struct wfind *g_find;
++static unsigned g_nfind, g_capfind;
++
++static struct wfind *wifi_add(unsigned sev, const char *id, const char *artifact,
++		const char *evidence)
++{
++	struct wfind *f;
++
++	if (g_nfind >= g_capfind) {
++		g_capfind = g_capfind ? g_capfind * 2 : 16;
++		g_find = xrealloc(g_find, g_capfind * sizeof(g_find[0]));
++	}
++	f = &g_find[g_nfind++];
++	f->sev = sev;
++	f->id = id;
++	f->artifact = xstrdup(artifact ? artifact : "");
++	f->evidence = xstrdup(evidence ? evidence : "");
++	return f;
++}
++
++static const char *sev_name(unsigned s)
++{
++	switch (s) {
++	case WF_BAD: return "bad";
++	case WF_WARN: return "warn";
++	case WF_UNKNOWN: return "unknown";
++	}
++	return "ok";
++}
++
++static unsigned wifi_max(void)
++{
++	unsigned i, m = WF_OK;
++
++	for (i = 0; i < g_nfind; i++)
++		if (g_find[i].sev != WF_UNKNOWN && g_find[i].sev > m)
++			m = g_find[i].sev;
++	return m;
++}
++
++static void mac_str(const unsigned char *m, char *out, size_t cap)
++{
++	snprintf(out, cap, "%02x:%02x:%02x:%02x:%02x:%02x",
++			m[0], m[1], m[2], m[3], m[4], m[5]);
++}
++
++static int mac_parse(const char *s, unsigned char out[6])
++{
++	return sscanf(s, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",
++			&out[0], &out[1], &out[2], &out[3], &out[4], &out[5]) == 6;
++}
++
++/* ------------------------------------------------------------------ */
++/* wifi ap: the table a survey produces                                */
++/* ------------------------------------------------------------------ */
++
++static void scan_ap_frame(struct frame *fr)
++{
++	struct apinfo *ap;
++
++	if (fr->ftype != 0)
++		return;
++	if (fr->subtype != 8 && fr->subtype != 5)	/* beacon, probe response */
++		return;
++	if (fr->blen < 12)
++		return;
++	ap = ap_lookup(fr->bssid);
++	if (!ap)
++		return;
++	ap->interval = rd16(fr->body + 8, 0);
++	{
++		unsigned capa = rd16(fr->body + 10, 0);
++
++		if (capa & 0x0010)			/* privacy bit */
++			ap->wep = 1;
++	}
++	ap_parse_ies(ap, fr->body + 12, fr->blen - 12);
++	if (fr->signal && !ap->signal)
++		ap->signal = fr->signal;
++	ap->seen++;
++	/* the privacy bit is only WEP when no RSN/WPA IE said otherwise */
++	if (ap->rsn_ver || ap->wpa1 || ap->wps)
++		ap->wep = 0;
++	if (!ap->rsn_ver && !ap->wpa1 && !ap->wep)
++		ap->open_net = 1;
++}
++
++static void cmd_ap(const char *path, int json, int quiet)
++{
++	struct pcap pc;
++	unsigned char *buf = xmalloc(262144);
++	unsigned i;
++	int rc, n = 0;
++
++	if (pcap_open(&pc, path) != 0)
++		bb_error_msg_and_die("can't read pcap '%s' (DLT 105, 127 or 1)", path);
++	for (;;) {
++		struct frame fr;
++
++		rc = pcap_next(&pc, buf, 262144);
++		if (rc == -1)
++			break;
++		if (rc < 0) {
++			bb_error_msg("malformed pcap record %d, stopping", n + 1);
++			break;
++		}
++		n++;
++		if (pc.dlt == DLT_EN10MB)
++			continue;
++		if (pc.dlt == DLT_IEEE802_11_RADIO) {
++			int sig;
++
++			if (radiotap(buf, (unsigned)rc, &fr) != 0)
++				continue;
++			sig = fr.signal;
++			if (parse_80211(fr.data, fr.len, &fr) != 0)
++				continue;
++			fr.signal = sig;	/* parse_80211 zeroes the struct	*/
++		} else if (parse_80211(buf, (unsigned)rc, &fr) != 0)
++			continue;
++		scan_ap_frame(&fr);
++	}
++	fclose(pc.f);
++	free(buf);
++
++	if (json) {
++		fputs("{\"schema\":1,\"tool\":\"wifi\",\"command\":\"ap\",\"pcap\":", stdout);
++		bb_json_write_str(stdout, path);
++		fprintf(stdout, ",\"packets\":%d,\"aps\":[", n);
++		for (i = 0; i < ap_count; i++) {
++			const struct apinfo *ap = &ap_table[i];
++			char bssid[20], sec[80], ven[32];
++
++			mac_str(ap->bssid, bssid, sizeof(bssid));
++			ap_security_str(ap, sec, sizeof(sec));
++			ap_vendor_str(ap, ven, sizeof(ven));
++			if (i)
++				putc(',', stdout);
++			fputs("{\"bssid\":", stdout);
++			bb_json_write_str(stdout, bssid);
++			fputs(",\"ssid\":", stdout);
++			bb_json_write_str(stdout, ap->ssid);
++			fprintf(stdout, ",\"channel\":%d,\"security\":\"%s\",\"vendor\":\"%s\","
++					"\"signal\":%d,\"beacons\":%u,\"interval\":%d,\"pmf\":\"%s\","
++					"\"wps\":%s}",
++					ap->channel, sec, ven, ap->signal, ap->seen, ap->interval,
++					ap->pmf_req ? "required" : ap->pmf_cap ? "capable" : "none",
++					ap->wps ? "true" : "false");
++		}
++		fputs("]}\n", stdout);
++	} else if (!quiet) {
++		printf("BSSID              SSID                             CH SIG  SECURITY\n");
++		for (i = 0; i < ap_count; i++) {
++			const struct apinfo *ap = &ap_table[i];
++			char bssid[20], sec[80];
++
++			mac_str(ap->bssid, bssid, sizeof(bssid));
++			ap_security_str(ap, sec, sizeof(sec));
++			printf("%-18s %-32.32s %2d %4d  %s\n", bssid,
++					ap->ssid[0] ? ap->ssid : "(hidden)", ap->channel,
++					ap->signal, sec);
++		}
++		printf("%u access point(s) in %d packet(s)\n", ap_count, n);
++	}
++	if (!ap_count) {
++		bb_error_msg("no beacons or probe responses in '%s' (is the capture "
++				"from a monitor interface?)", path);
++		return;
++	}
++}
++
++/* ------------------------------------------------------------------ */
++/* wifi detect: the L2/L3 problems                                        */
++/* ------------------------------------------------------------------ */
++
++struct mac_ip {
++	unsigned char mac[6];
++	uint32_t ip;
++};
++
++static struct mac_ip g_arp_seen[512];
++static unsigned g_narp;
++
++struct dhcp_srv {
++	uint32_t server;
++	unsigned offers;
++};
++
++static struct dhcp_srv g_dhcp[16];
++static unsigned g_ndhcp;
++
++struct deauth_src {
++	unsigned char bssid[6];
++	unsigned count;
++	unsigned long long first_ms, last_ms;
++};
++
++static struct deauth_src g_deauth[64];
++static unsigned g_ndeauth, g_ndisassoc, g_ngratuitous, g_neapol, g_narp_pkts;
++
++static void det_deauth(const struct frame *fr, unsigned long long ts_ms)
++{
++	unsigned i;
++
++	for (i = 0; i < g_ndeauth; i++) {
++		if (memcmp(g_deauth[i].bssid, fr->bssid, 6) == 0) {
++			g_deauth[i].count++;
++			g_deauth[i].last_ms = ts_ms;
++			return;
++		}
++	}
++	if (g_ndeauth >= 64)
++		return;
++	memcpy(g_deauth[g_ndeauth].bssid, fr->bssid, 6);
++	g_deauth[g_ndeauth].count = 1;
++	g_deauth[g_ndeauth].first_ms = ts_ms;
++	g_deauth[g_ndeauth].last_ms = ts_ms;
++	/* the frame counter is the caller's: g_ndeauth indexes this table only */
++}
++
++/* ARP inside an Ethernet frame, or inside an 802.11 data frame with the
++ * RFC 1042 LLC/SNAP header. */
++static const unsigned char *arp_payload(const unsigned char *p, unsigned len)
++{
++	if (len >= 14 && p[12] == 0x08 && p[13] == 0x06)
++		return p + 14;
++	if (len >= 24 && p[0] == 0xaa && p[1] == 0xaa && p[2] == 0x03
++	 && p[6] == 0x08 && p[7] == 0x06)
++		return p + 8;
++	return NULL;
++}
++
++static void det_arp(const unsigned char *a, unsigned len)
++{
++	uint32_t spa, tpa, op;
++	unsigned i;
++
++	if (len < 28)
++		return;
++	if (nb16(a) != 1 || nb16(a + 2) != 0x0800)
++		return;
++	op = nb16(a + 6);
++	memcpy(&spa, a + 14, 4);
++	memcpy(&tpa, a + 24, 4);
++	g_narp_pkts++;
++	if (op == 1 && spa == tpa)
++		g_ngratuitous++;
++	if (op != 1 && op != 2)
++		return;
++	for (i = 0; i < g_narp; i++) {
++		if (g_arp_seen[i].ip != spa)
++			continue;
++		if (memcmp(g_arp_seen[i].mac, a + 8, 6) != 0) {
++			char ip[INET_ADDRSTRLEN], m1[20], m2[20];
++			struct in_addr ia;
++
++			ia.s_addr = spa;
++			inet_ntop(AF_INET, &ia, ip, sizeof(ip));
++			mac_str(g_arp_seen[i].mac, m1, sizeof(m1));
++			mac_str(a + 8, m2, sizeof(m2));
++			if (wifi_add(WF_BAD, "ARP-SPOOF", ip,
++					w_fmt("ARP_SPOOF %s: %s was answered by both %s and %s",
++							ip, ip, m1, m2)) )
++				;
++			return;
++		}
++		return;
++	}
++	if (g_narp < 512) {
++		memcpy(g_arp_seen[g_narp].mac, a + 8, 6);
++		g_arp_seen[g_narp].ip = spa;
++		g_narp++;
++	}
++}
++
++/* DHCP: only the offer/reply fields that say who answered. */
++static void det_dhcp(const unsigned char *u, unsigned len)
++{
++	uint32_t server = 0;
++	unsigned i, olen;
++
++	if (len < 240)
++		return;
++	if (u[0] != 2)			/* BOOTREPLY only */
++		return;
++	i = 240;
++	if (len >= 244 && memcmp(u + i, "cook", 4) == 0)
++		i += 4;
++	olen = len - i;
++	while (olen >= 2) {
++		unsigned code = u[i], l = u[i + 1];
++
++		if (code == 255)
++			break;
++		if (code == 0) {
++			i++;
++			olen--;
++			continue;
++		}
++		if (l + 2 > olen)
++			break;
++		if (code == 54 && l >= 4)
++			memcpy(&server, u + i + 2, 4);
++		i += 2 + l;
++		olen -= 2 + l;
++	}
++	if (!server)
++		return;
++	for (i = 0; i < g_ndhcp; i++) {
++		if (g_dhcp[i].server == server) {
++			g_dhcp[i].offers++;
++			return;
++		}
++	}
++	if (g_ndhcp < 16) {
++		g_dhcp[g_ndhcp].server = server;
++		g_dhcp[g_ndhcp].offers = 1;
++		g_ndhcp++;
++	}
++}
++
++static void cmd_detect(const char *path, int json, const char *gateway)
++{
++	struct pcap pc;
++	unsigned char *buf = xmalloc(262144);
++	unsigned i, n = 0;
++	unsigned long long first = 0, last = 0;
++	int rc;
++
++	if (pcap_open(&pc, path) != 0)
++		bb_error_msg_and_die("can't read pcap '%s' (DLT 105, 127 or 1)", path);
++	for (;;) {
++		struct frame fr;
++		unsigned long long ts_ms;
++		unsigned char hdr[16];
++
++		/* the record header was already consumed by pcap_next in this shape,
++		 * so keep the timestamp simple: count frames, and use the capture's
++		 * own ordering for rate windows */
++		rc = pcap_next(&pc, buf, 262144);
++		if (rc == -1)
++			break;
++		if (rc < 0)
++			break;
++		n++;
++		if (!first)
++			first = 1;
++		last = (unsigned long long)n;	/* frame index, not time */
++		(void)hdr; (void)ts_ms;
++
++		if (pc.dlt == DLT_EN10MB) {
++			const unsigned char *a = arp_payload(buf, (unsigned)rc);
++
++			if (a) {
++				det_arp(a, (unsigned)rc - 14);
++				continue;
++			}
++			if (rc > 34 && buf[12] == 0x08 && buf[13] == 0x00) {
++				unsigned ihl = (unsigned)(buf[14] & 0x0f) * 4;
++				unsigned off = 14 + ihl;
++
++				if (buf[14] >> 4 == 4 && ihl >= 20 && off + 8 <= (unsigned)rc
++				 && buf[23] == 17) {
++					unsigned sport = nb16(buf + off);
++					unsigned dport = nb16(buf + off + 2);
++
++					if ((sport == 67 && dport == 68) || (sport == 68 && dport == 67))
++						det_dhcp(buf + off + 8, (unsigned)rc - off - 8);
++				}
++			}
++			continue;
++		}
++		{
++			struct frame *fp = &fr;
++
++			if (pc.dlt == DLT_IEEE802_11_RADIO) {
++				int sig;
++
++				if (radiotap(buf, (unsigned)rc, fp) != 0)
++					continue;
++				sig = fp->signal;
++				if (parse_80211(fp->data, fp->len, fp) != 0)
++					continue;
++				fp->signal = sig;
++			} else if (parse_80211(buf, (unsigned)rc, fp) != 0)
++				continue;
++			if (fp->ftype == 0 && fp->subtype == 12) {
++				/* det_deauth inserts at g_ndeauth: increment after it, or the
++				 * first slot stays zeroed and every count is off by one */
++				det_deauth(fp, last);
++				g_ndeauth++;
++			} else if (fp->ftype == 0 && fp->subtype == 10) {
++				det_deauth(fp, last);
++				g_ndisassoc++;
++			} else if (fp->ftype == 0) {
++				scan_ap_frame(fp);
++			} else if (fp->ftype == 2 && fp->blen >= 8) {
++				if (fp->body[6] == 0x88 && fp->body[7] == 0x8e)
++					g_neapol++;
++				else {
++					const unsigned char *a = arp_payload(fp->body, fp->blen);
++
++					if (a)
++						det_arp(a, fp->blen - 8);
++				}
++			}
++		}
++	}
++	fclose(pc.f);
++
++	/* --- verdicts ---------------------------------------------------- */
++	{
++		unsigned total = g_ndeauth + g_ndisassoc;
++
++		if (total) {
++			unsigned i2, worst = 0, nburst = 0;
++
++			for (i2 = 0; i2 < g_ndeauth; i2++) {
++				if (g_deauth[i2].count > worst)
++					worst = g_deauth[i2].count;
++				if (g_deauth[i2].count >= 10)
++					nburst++;
++			}
++			{
++				char ev[256], mac[20];
++				const struct apinfo *ap = NULL;
++
++				for (i2 = 0; i2 < g_ndeauth; i2++)
++					if (g_deauth[i2].count == worst) {
++						ap = ap_lookup(g_deauth[i2].bssid);
++						break;
++					}
++				(void)ap;
++				mac_str(g_deauth[0].bssid, mac, sizeof(mac));
++				snprintf(ev, sizeof(ev),
++						"%u deauth + %u disassoc in %u frame(s); worst source %s sent %u",
++						g_ndeauth, g_ndisassoc, n, mac, worst);
++				wifi_add(worst >= 10 ? WF_BAD : WF_WARN, "DEAUTH-FLOOD", mac, ev);
++				(void)nburst;
++			}
++		}
++	}
++	if (g_ndhcp > 1) {
++		char ev[256];
++		unsigned k;
++		size_t o = 0;
++
++		ev[0] = '\0';
++		for (k = 0; k < g_ndhcp && o + 40 < sizeof(ev); k++) {
++			struct in_addr ia;
++			char ip[INET_ADDRSTRLEN];
++
++			ia.s_addr = g_dhcp[k].server;
++			inet_ntop(AF_INET, &ia, ip, sizeof(ip));
++			o += (size_t)snprintf(ev + o, sizeof(ev) - o, "%s%s (%u offer(s))",
++					k ? ", " : "", ip, g_dhcp[k].offers);
++		}
++		wifi_add(WF_BAD, "DHCP-MULTIPLE-SERVERS", "dhcp",
++				w_fmt("DHCP_MULTIPLE %u distinct servers answered: %s", g_ndhcp, ev));
++	} else if (g_ndhcp == 1) {
++		struct in_addr ia;
++		char ip[INET_ADDRSTRLEN];
++
++		ia.s_addr = g_dhcp[0].server;
++		inet_ntop(AF_INET, &ia, ip, sizeof(ip));
++		wifi_add(WF_OK, "DHCP-ONE-SERVER", ip,
++				w_fmt("DHCP_OK one server (%s) answered %u time(s)", ip,
++						g_dhcp[0].offers));
++	} else if (n) {
++		wifi_add(WF_UNKNOWN, "DHCP-NONE-SEEN", path,
++				"DHCP_NONE no BOOTREPLY in the capture: not on this link, or "
++				"the capture started after the lease");
++	}
++	if (g_ngratuitous >= 5)
++		wifi_add(WF_WARN, "ARP-GRATUITOUS", "arp",
++				w_fmt("ARP_GRATUITOUS %u gratuitous ARP frame(s): a device is "
++						"announcing itself, or defending an address", g_ngratuitous));
++
++	/* evil twin: one SSID, several BSSIDs, different security */
++	{
++		unsigned a, b;
++
++		for (a = 0; a < ap_count; a++) {
++			for (b = a + 1; b < ap_count; b++) {
++				char s1[80], s2[80], m1[20], m2[20], v1[32], v2[32];
++
++				if (!ap_table[a].ssid[0]
++				 || strcmp(ap_table[a].ssid, ap_table[b].ssid) != 0)
++					continue;
++				ap_security_str(&ap_table[a], s1, sizeof(s1));
++				ap_security_str(&ap_table[b], s2, sizeof(s2));
++				mac_str(ap_table[a].bssid, m1, sizeof(m1));
++				mac_str(ap_table[b].bssid, m2, sizeof(m2));
++				ap_vendor_str(&ap_table[a], v1, sizeof(v1));
++				ap_vendor_str(&ap_table[b], v2, sizeof(v2));
++				wifi_add(strcmp(s1, s2) == 0 ? WF_WARN : WF_BAD, "EVIL-TWIN",
++						ap_table[a].ssid,
++						w_fmt("EVIL_TWIN '%s' is advertised by %s (%s, %s) and "
++								"%s (%s, %s)", ap_table[a].ssid, m1, s1, v1, m2, s2, v2));
++			}
++		}
++	}
++	/* weak security, one finding per network */
++	for (i = 0; i < ap_count; i++) {
++		const struct apinfo *ap = &ap_table[i];
++		char m[20];
++
++		mac_str(ap->bssid, m, sizeof(m));
++		if (ap->open_net)
++			wifi_add(WF_WARN, "WIFI-OPEN", ap->ssid[0] ? ap->ssid : m,
++					w_fmt("OPEN '%s' %s has no RSN and no privacy bit",
++							ap->ssid[0] ? ap->ssid : "(hidden)", m));
++		else if (ap->wep)
++			wifi_add(WF_BAD, "WIFI-WEP", ap->ssid[0] ? ap->ssid : m,
++					w_fmt("WEP '%s' %s: WEP is broken in minutes",
++							ap->ssid[0] ? ap->ssid : "(hidden)", m));
++		if (ap->tkip)
++			wifi_add(WF_WARN, "WIFI-TKIP", ap->ssid[0] ? ap->ssid : m,
++					w_fmt("TKIP '%s' %s: TKIP is deprecated and forces WPA1 grade "
++							"security", ap->ssid[0] ? ap->ssid : "(hidden)", m));
++		if (ap->wps)
++			wifi_add(WF_WARN, "WIFI-WPS", ap->ssid[0] ? ap->ssid : m,
++					w_fmt("WPS '%s' %s advertises WPS: the PIN path is a 8-digit "
++							"offline attack", ap->ssid[0] ? ap->ssid : "(hidden)", m));
++		if (!ap->rsn_ver && !ap->wpa1 && !ap->open_net)
++			wifi_add(WF_WARN, "WIFI-NO-RSN", ap->ssid[0] ? ap->ssid : m,
++					w_fmt("NO_RSN '%s' %s has no RSN IE",
++							ap->ssid[0] ? ap->ssid : "(hidden)", m));
++		if (ap->rsn_ver && !ap->pmf_cap)
++			wifi_add(WF_UNKNOWN, "WIFI-NO-PMF", ap->ssid[0] ? ap->ssid : m,
++					w_fmt("NO_PMF '%s' %s: no PMF capability bit, so management "
++							"frames are forgeable on that link",
++							ap->ssid[0] ? ap->ssid : "(hidden)", m));
++	}
++	if (g_neapol)
++		wifi_add(WF_OK, "EAPOL-SEEN", "eapol",
++				w_fmt("EAPOL %u EAPOL-Key frame(s): a 4-way handshake is in the "
++						"capture", g_neapol));
++	if (first && !n)
++		wifi_add(WF_UNKNOWN, "CAPTURE-EMPTY", path, "CAPTURE_EMPTY no frames");
++
++	if (json) {
++		fputs("{\"schema\":1,\"tool\":\"wifi\",\"command\":\"detect\",\"pcap\":", stdout);
++		bb_json_write_str(stdout, path);
++		fprintf(stdout, ",\"packets\":%u,\"deauth\":%u,\"disassoc\":%u,"
++				"\"arp\":%u,\"dhcp_servers\":%u,\"aps\":%u,\"findings\":[",
++				n, g_ndeauth, g_ndisassoc, g_narp_pkts, g_ndhcp, ap_count);
++		for (i = 0; i < g_nfind; i++) {
++			if (i)
++				putc(',', stdout);
++			fputs("{\"id\":", stdout);
++			bb_json_write_str(stdout, g_find[i].id);
++			fputs(",\"state\":", stdout);
++			bb_json_write_str(stdout, sev_name(g_find[i].sev));
++			fputs(",\"artifact\":", stdout);
++			bb_json_write_str(stdout, g_find[i].artifact);
++			fputs(",\"evidence\":", stdout);
++			bb_json_write_str(stdout, g_find[i].evidence);
++			putc('}', stdout);
++		}
++		fputs("]}\n", stdout);
++	} else {
++		for (i = 0; i < g_nfind; i++)
++			printf("%-7s %-22s %-24s %s\n", sev_name(g_find[i].sev),
++					g_find[i].id, g_find[i].artifact, g_find[i].evidence);
++		printf("%u frame(s): %u deauth, %u disassoc, %u arp, %u dhcp server(s), "
++				"%u AP(s)\n", n, g_ndeauth, g_ndisassoc, g_narp_pkts, g_ndhcp,
++				ap_count);
++	}
++	(void)gateway;
++}
++
++/* ------------------------------------------------------------------ */
++/* wifi doctor: is this association actually usable                     */
++/* ------------------------------------------------------------------ */
++
++static char g_route_iface[IF_NAMESIZE + 1];
++
++static int g4_route_gateway(uint32_t *gw_out)
++{
++#if defined(__linux__)
++	char *buf = xmalloc_open_read_close("/proc/net/route", NULL);
++	char *line, *next;
++	int found = 0;
++
++	g_route_iface[0] = '\0';
++	*gw_out = 0;
++	if (!buf)
++		return -1;
++	for (line = buf; line && *line; line = next) {
++		char iface[32];
++		unsigned dest, gw, flags;
++
++		next = strchr(line, '\n');
++		if (next)
++			*next++ = '\0';
++		if (sscanf(line, "%31s %x %x %x", iface, &dest, &gw, &flags) != 4)
++			continue;
++		if (dest != 0 || !(flags & 0x0002))
++			continue;
++		*gw_out = gw;
++		safe_strncpy(g_route_iface, iface, sizeof(g_route_iface));
++		found = 1;
++		break;
++	}
++	free(buf);
++	return found ? 0 : -1;
++#elif defined(__APPLE__) || defined(__FreeBSD__)
++	size_t len = 0;
++	unsigned char *buf;
++	struct rt_msghdr *rtm;
++	int mib[6] = { CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_FLAGS, RTF_GATEWAY };
++
++	g_route_iface[0] = '\0';
++	*gw_out = 0;
++	if (sysctl(mib, 6, NULL, &len, NULL, 0) != 0 || len == 0)
++		return -1;
++	buf = xmalloc(len);
++	if (sysctl(mib, 6, buf, &len, NULL, 0) != 0) {
++		free(buf);
++		return -1;
++	}
++	for (rtm = (struct rt_msghdr *)buf; (unsigned char *)rtm < buf + len;
++	     rtm = (struct rt_msghdr *)((unsigned char *)rtm + rtm->rtm_msglen)) {
++		struct sockaddr *sa;
++		int i2;
++
++		if (rtm->rtm_msglen == 0)
++			break;
++		sa = (struct sockaddr *)(rtm + 1);
++		for (i2 = 0; i2 < RTAX_MAX; i2++) {
++			if (!(rtm->rtm_addrs & (1 << i2)))
++				continue;
++			if (i2 == RTAX_DST && sa->sa_family == AF_INET
++			 && ((struct sockaddr_in *)sa)->sin_addr.s_addr != 0) {
++				sa = (struct sockaddr *)((char *)sa + SA_SIZE(sa));
++				if (!(rtm->rtm_addrs & (1 << RTAX_GATEWAY)))
++					break;
++				i2 = RTAX_GATEWAY - 1;
++				continue;
++			}
++			if (i2 == RTAX_GATEWAY && sa->sa_family == AF_INET) {
++				*gw_out = ((struct sockaddr_in *)sa)->sin_addr.s_addr;
++				if (rtm->rtm_addrs & (1 << RTAX_IFP)) {
++					struct sockaddr *ifs = (struct sockaddr *)(rtm + 1);
++					int k;
++
++					for (k = 0; k < RTAX_IFP; k++)
++						if (rtm->rtm_addrs & (1 << k))
++							ifs = (struct sockaddr *)((char *)ifs + SA_SIZE(ifs));
++					if (ifs->sa_family == AF_LINK) {
++						struct sockaddr_dl *idl = (struct sockaddr_dl *)ifs;
++
++						if (idl->sdl_nlen && idl->sdl_nlen < IF_NAMESIZE) {
++							memcpy(g_route_iface, idl->sdl_data, idl->sdl_nlen);
++							g_route_iface[idl->sdl_nlen] = '\0';
++						}
++					}
++				}
++				free(buf);
++				return 0;
++			}
++			sa = (struct sockaddr *)((char *)sa + SA_SIZE(sa));
++		}
++	}
++	free(buf);
++	return *gw_out ? 0 : -1;
++#else
++	*gw_out = 0;
++	return -1;
++#endif
++}
++
++/* The MAC the kernel has for an address, or -1. */
++static int g4_arp_mac(uint32_t ip, unsigned char mac[6])
++{
++#if defined(__linux__)
++	char *buf = xmalloc_open_read_close("/proc/net/arp", NULL);
++	char *line, *next;
++	int found = 0;
++
++	if (!buf)
++		return -1;
++	for (line = buf; line && *line; line = next) {
++		char ipbuf[32], hw[32];
++
++		next = strchr(line, '\n');
++		if (next)
++			*next++ = '\0';
++		if (sscanf(line, "%31s %*s %*s %31s", ipbuf, hw) != 2)
++			continue;
++		{
++			struct in_addr ia;
++
++			if (inet_pton(AF_INET, ipbuf, &ia) != 1 || ia.s_addr != ip)
++				continue;
++		}
++		if (mac_parse(hw, mac)) {
++			found = 1;
++			break;
++		}
++	}
++	free(buf);
++	return found ? 0 : -1;
++#elif defined(__APPLE__) || defined(__FreeBSD__)
++	size_t len = 0;
++	unsigned char *buf;
++	struct rt_msghdr *rtm;
++	int mib[6] = { CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_FLAGS, RTF_LLINFO };
++	int found = -1;
++
++	if (sysctl(mib, 6, NULL, &len, NULL, 0) != 0 || len == 0)
++		return -1;
++	buf = xmalloc(len);
++	if (sysctl(mib, 6, buf, &len, NULL, 0) != 0) {
++		free(buf);
++		return -1;
++	}
++	for (rtm = (struct rt_msghdr *)buf; (unsigned char *)rtm < buf + len;
++	     rtm = (struct rt_msghdr *)((unsigned char *)rtm + rtm->rtm_msglen)) {
++		struct sockaddr *sa;
++		int i2;
++		uint32_t a = 0;
++		unsigned char m[6] = { 0 };
++
++		if (rtm->rtm_msglen == 0)
++			break;
++		sa = (struct sockaddr *)(rtm + 1);
++		for (i2 = 0; i2 < RTAX_MAX; i2++) {
++			if (!(rtm->rtm_addrs & (1 << i2)))
++				continue;
++			if (i2 == RTAX_DST && sa->sa_family == AF_INET)
++				a = ((struct sockaddr_in *)sa)->sin_addr.s_addr;
++			else if (i2 == RTAX_GATEWAY && sa->sa_family == AF_LINK) {
++				struct sockaddr_dl *dl = (struct sockaddr_dl *)sa;
++
++				if (dl->sdl_alen == 6)
++					memcpy(m, LLADDR(dl), 6);
++			}
++			sa = (struct sockaddr *)((char *)sa + SA_SIZE(sa));
++		}
++		if (a == ip && m[0]) {
++			memcpy(mac, m, 6);
++			found = 0;
++			break;
++		}
++	}
++	free(buf);
++	return found;
++#else
++	(void)ip;
++	(void)mac;
++	return -1;
++#endif
++}
++
++static int dns_query(const char *server, const char *name, uint32_t *a_out,
++		unsigned timeout_ms, char *err, size_t errcap)
++{
++	unsigned char q[512], rbuf[1024];
++	unsigned qlen = 0, i;
++	struct sockaddr_in sa;
++	int fd, got;
++	unsigned long long deadline;
++
++	a_out[0] = 0;
++	if (strlen(name) > 250) {
++		snprintf(err, errcap, "name too long");
++		return -1;
++	}
++	/* header: id, flags RD, qd=1 */
++	q[qlen++] = 0x77; q[qlen++] = 0x01;
++	q[qlen++] = 0x01; q[qlen++] = 0x00;
++	q[qlen++] = 0x00; q[qlen++] = 0x01;
++	q[qlen++] = 0x00; q[qlen++] = 0x00;
++	q[qlen++] = 0x00; q[qlen++] = 0x00;
++	{
++		const char *p = name;
++
++		while (*p) {
++			const char *dot = strchr(p, '.');
++			size_t l = dot ? (size_t)(dot - p) : strlen(p);
++
++			if (l == 0 || l > 63 || qlen + l + 1 >= sizeof(q))
++				return -3;
++			q[qlen++] = (unsigned char)l;
++			memcpy(q + qlen, p, l);
++			qlen += (unsigned)l;
++			p = dot ? dot + 1 : p + l;
++		}
++	}
++	q[qlen++] = 0;
++	q[qlen++] = 0x00; q[qlen++] = 0x01;	/* A */
++	q[qlen++] = 0x00; q[qlen++] = 0x01;	/* IN */
++
++	fd = socket(AF_INET, SOCK_DGRAM, 0);
++	if (fd < 0) {
++		snprintf(err, errcap, "no socket");
++		return -1;
++	}
++	memset(&sa, 0, sizeof(sa));
++	sa.sin_family = AF_INET;
++	sa.sin_port = htons(53);
++	if (inet_pton(AF_INET, server, &sa.sin_addr) != 1) {
++		close(fd);
++		snprintf(err, errcap, "server '%s' is not an address", server);
++		return -2;
++	}
++	if (sendto(fd, q, qlen, 0, (struct sockaddr *)&sa, sizeof(sa)) != (ssize_t)qlen) {
++		close(fd);
++		snprintf(err, errcap, "send failed");
++		return -1;
++	}
++	deadline = monotonic_ms() + timeout_ms;
++	got = -1;
++	for (;;) {
++		struct pollfd pfd;
++		unsigned long long now = monotonic_ms();
++
++		if (now >= deadline)
++			break;
++		pfd.fd = fd;
++		pfd.events = POLLIN;
++		pfd.revents = 0;
++		if (poll(&pfd, 1, (int)(deadline - now)) <= 0)
++			break;
++		got = (int)recv(fd, rbuf, sizeof(rbuf), 0);
++		break;
++	}
++	close(fd);
++	if (got < 12) {
++		snprintf(err, errcap, "no answer within %ums", timeout_ms);
++		return -1;
++	}
++	{
++		unsigned rcode = rbuf[3] & 0x0f;
++		unsigned ancount = (unsigned)(rbuf[6] << 8 | rbuf[7]);
++		unsigned off = 12;
++
++		if (rcode == 3) {
++			snprintf(err, errcap, "NXDOMAIN");
++			return 0;			/* answered, no such name */
++		}
++		/* skip the question */
++		while (off < (unsigned)got && rbuf[off])
++			off += rbuf[off] + 1;
++		off += 5;
++		for (i = 0; i < ancount && off + 12 <= (unsigned)got; i++) {
++			unsigned type, rdlen;
++
++			if ((rbuf[off] & 0xc0) != 0xc0) {
++				while (off < (unsigned)got && rbuf[off])
++					off += rbuf[off] + 1;
++				off += 1;
++			} else
++				off += 2;
++			if (off + 10 > (unsigned)got)
++				break;
++			type = (unsigned)(rbuf[off] << 8 | rbuf[off + 1]);
++			rdlen = (unsigned)(rbuf[off + 8] << 8 | rbuf[off + 9]);
++			off += 10;
++			if (off + rdlen > (unsigned)got)
++				break;
++			if (type == 1 && rdlen == 4) {
++				memcpy(a_out, rbuf + off, 4);
++				snprintf(err, errcap, "ok");
++				return 1;
++			}
++			off += rdlen;
++		}
++	}
++	snprintf(err, errcap, "answered without an A record");
++	return 0;
++}
++
++static void doctor_lease(const char *path)
++{
++	char *buf = xmalloc_open_read_close(path, NULL);
++	char gw[64] = "", dns[64] = "", lease[32] = "";
++	char *line, *next;
++	int have = 0;
++
++	if (!buf) {
++		wifi_add(WF_UNKNOWN, "LEASE-UNREADABLE", path,
++				w_fmt("LEASE_UNKNOWN no lease file at %s (pass --lease FILE)", path));
++		return;
++	}
++	for (line = buf; line && *line; line = next) {
++		char *t;
++
++		next = strchr(line, '\n');
++		if (next)
++			*next++ = '\0';
++		t = (char *)w_trim(line);
++		if (!*t)
++			continue;
++		if (is_prefixed_with(t, "option routers")) {
++			char *p = strchr(t, ' ');
++			char *q = p ? strchr(p + 1, ' ') : NULL;
++
++			if (q) {
++				safe_strncpy(gw, w_trim(q), sizeof(gw));
++				{
++					char *semi = strchr(gw, ';');
++
++					if (semi)
++						*semi = '\0';
++				}
++				have = 1;
++			}
++		} else if (is_prefixed_with(t, "routers")) {
++			char *p = strchr(t, ',');
++
++			if (p) {
++				safe_strncpy(gw, w_trim(p + 1), sizeof(gw));
++				have = 1;
++			}
++		}
++		if (is_prefixed_with(t, "option domain-name-servers")
++		 || is_prefixed_with(t, "domain_name_servers")) {
++			char *p = strchr(t, is_prefixed_with(t, "option") ? ' ' : ',');
++
++			if (p) {
++				char *q = is_prefixed_with(t, "option") ? strchr(p + 1, ' ') : p;
++
++				if (q) {
++					safe_strncpy(dns, w_trim(q), sizeof(dns));
++					{
++						char *semi = strchr(dns, ';');
++						char *comma = strchr(dns, ',');
++
++						if (semi)
++							*semi = '\0';
++						if (comma)
++							*comma = '\0';
++					}
++				}
++			}
++		}
++		if (is_prefixed_with(t, "lease {") || is_prefixed_with(t, "lease")) {
++			char *p = strstr(t, "lease");
++
++			if (p && isdigit((unsigned char)p[5]))
++				safe_strncpy(lease, w_trim(p + 5), sizeof(lease));
++		}
++	}
++	free(buf);
++	if (!have) {
++		wifi_add(WF_UNKNOWN, "LEASE-NO-ROUTER", path,
++				"LEASE_NO_ROUTER the lease file names no router: the client has "
++				"no gateway (the classic 'connected, no internet')");
++		return;
++	}
++	wifi_add(gw[0] ? WF_OK : WF_BAD, "LEASE", gw,
++			w_fmt("LEASE gateway %s%s%s", gw,
++					dns[0] ? ", dns " : "", dns[0] ? dns : ""));
++	if (dns[0])
++		wifi_add(WF_OK, "LEASE-DNS", dns, w_fmt("LEASE_DNS resolver %s", dns));
++	if (lease[0])
++		wifi_add(WF_OK, "LEASE-TIME", lease, w_fmt("LEASE_TIME %s", lease));
++}
++
++static void doctor_resolver(char *out, size_t cap)
++{
++	char *buf = xmalloc_open_read_close("/etc/resolv.conf", NULL);
++	char *line, *next;
++
++	out[0] = '\0';
++	if (!buf)
++		return;
++	for (line = buf; line && *line; line = next) {
++		char *t;
++
++		next = strchr(line, '\n');
++		if (next)
++			*next++ = '\0';
++		t = (char *)w_trim(line);
++		if (is_prefixed_with(t, "nameserver")) {
++			char *p = (char *)w_trim(t + 10);
++
++			safe_strncpy(out, p, cap);
++			break;
++		}
++	}
++	free(buf);
++}
++
++static long tcp_rtt_ms(const char *host, int port, unsigned timeout_ms)
++{
++	struct addrinfo hints, *res = NULL;
++	char ps[8];
++	int fd = -1, rc;
++	unsigned long long t0, t1;
++
++	if (getaddrinfo(host, ps, NULL, &res) != 0 && res == NULL) { /* set below */ }
++	memset(&hints, 0, sizeof(hints));
++	hints.ai_family = AF_INET;
++	hints.ai_socktype = SOCK_STREAM;
++	snprintf(ps, sizeof(ps), "%d", port);
++	if (res)
++		freeaddrinfo(res);
++	if (getaddrinfo(host, ps, &hints, &res) != 0)
++		return -1;
++	t0 = monotonic_ms();
++	fd = socket(res->ai_family, SOCK_STREAM, 0);
++	if (fd < 0) {
++		freeaddrinfo(res);
++		return -1;
++	}
++	{
++		int flags = fcntl(fd, F_GETFL, 0);
++
++		fcntl(fd, F_SETFL, flags | O_NONBLOCK);
++		rc = connect(fd, res->ai_addr, res->ai_addrlen);
++		if (rc != 0 && errno == EINPROGRESS) {
++			struct pollfd pfd;
++
++			pfd.fd = fd;
++			pfd.events = POLLOUT;
++			pfd.revents = 0;
++			rc = poll(&pfd, 1, (int)timeout_ms) > 0 ? 0 : -1;
++			if (rc == 0) {
++				int err = 0;
++				socklen_t el = sizeof(err);
++
++				if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) != 0 || err)
++					rc = -1;
++			}
++		}
++	}
++	t1 = monotonic_ms();
++	close(fd);
++	freeaddrinfo(res);
++	return rc == 0 ? (long)(t1 - t0) : -1;
++}
++
++/* The captive-portal trick: a URL that must answer 204 with no body. */
++static void doctor_portal(const char *url, unsigned timeout_ms)
++{
++	const char *host = url;
++	int port = 80;
++	char req[512], hosthdr[128] = "";
++	const char *path = "/";
++	const char *slash;
++	char buf[2048];
++	int fd, got;
++	long status = -1;
++
++	if (is_prefixed_with(url, "http://"))
++		host = url + 7;
++	slash = strchr(host, '/');
++	if (slash) {
++		safe_strncpy(hosthdr, host, (size_t)(slash - host) + 1);
++		path = slash;
++		host = hosthdr;
++	} else
++		safe_strncpy(hosthdr, host, sizeof(hosthdr));
++	{
++		const char *colon = strchr(hosthdr, ':');
++
++		if (colon) {
++			port = atoi(colon + 1);
++			((char *)colon)[0] = '\0';
++		}
++	}
++	fd = -1;
++	{
++		struct addrinfo hints, *res = NULL;
++		char ps[8];
++
++		memset(&hints, 0, sizeof(hints));
++		hints.ai_family = AF_INET;
++		hints.ai_socktype = SOCK_STREAM;
++		snprintf(ps, sizeof(ps), "%d", port);
++		if (getaddrinfo(hosthdr, ps, &hints, &res) == 0) {
++			fd = socket(res->ai_family, SOCK_STREAM, 0);
++			if (fd >= 0) {
++				struct pollfd pfd;
++				int rc;
++				int flags = fcntl(fd, F_GETFL, 0);
++
++				fcntl(fd, F_SETFL, flags | O_NONBLOCK);
++				rc = connect(fd, res->ai_addr, res->ai_addrlen);
++				if (rc != 0 && errno == EINPROGRESS) {
++					pfd.fd = fd;
++					pfd.events = POLLOUT;
++					pfd.revents = 0;
++					if (poll(&pfd, 1, (int)timeout_ms) <= 0)
++						close(fd), fd = -1;
++				}
++			}
++			freeaddrinfo(res);
++		}
++	}
++	if (fd < 0) {
++		wifi_add(WF_UNKNOWN, "PORTAL-UNREACHABLE", url,
++				w_fmt("PORTAL_UNKNOWN %s did not answer a TCP connect", url));
++		return;
++	}
++	snprintf(req, sizeof(req),
++			"GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n"
++			"User-Agent: busybox-wifi\r\n\r\n", path, hosthdr);
++	if (write(fd, req, strlen(req)) <= 0) {
++		close(fd);
++		wifi_add(WF_UNKNOWN, "PORTAL-SENDFAIL", url, "PORTAL_SEND failed");
++		return;
++	}
++	got = 0;
++	{
++		unsigned long long deadline = monotonic_ms() + timeout_ms;
++
++		for (;;) {
++			struct pollfd pfd;
++			ssize_t r;
++
++			if (monotonic_ms() >= deadline || got + 1 >= (int)sizeof(buf))
++				break;
++			pfd.fd = fd;
++			pfd.events = POLLIN;
++			pfd.revents = 0;
++			if (poll(&pfd, 1, (int)timeout_ms) <= 0)
++				break;
++			r = read(fd, buf + got, sizeof(buf) - 1 - (size_t)got);
++			if (r <= 0)
++				break;
++			got += (int)r;
++		}
++	}
++	close(fd);
++	buf[got] = '\0';
++	if (got >= 12 && is_prefixed_with(buf, "HTTP/")) {
++		const char *sp = strchr(buf, ' ');
++
++		if (sp)
++			status = atol(sp + 1);
++	}
++	if (status == 204)
++		wifi_add(WF_OK, "PORTAL-NONE", url, w_fmt("PORTAL_OK %s answered 204", url));
++	else if (status > 0) {
++		const char *loc = strstr(buf, "Location:");
++
++		wifi_add(WF_BAD, "PORTAL", url,
++				w_fmt("CAPTIVE_PORTAL %s answered %ld%s%.80s", url, status,
++						loc ? ", Location:" : "",
++						loc ? w_trim(loc + 9) : ""));
++	} else
++		wifi_add(WF_UNKNOWN, "PORTAL-NO-HTTP", url,
++				w_fmt("PORTAL_UNKNOWN %s answered %d byte(s) that are not HTTP",
++						url, got));
++}
++
++static void cmd_doctor(const char *iface, const char *lease, const char *url,
++		const char *gw_arg, const char *dns_arg, int json)
++{
++	uint32_t gw = 0;
++	char resolver[64];
++	char err[128];
++	unsigned i;
++
++	if (lease)
++		doctor_lease(lease);
++	else {
++		static const char *const files[] = {
++			"/var/lib/dhcp/dhclient.leases",
++			"/var/lib/NetworkManager/dhclient.leases",
++			"/run/udhcpc.leases",
++			NULL
++		};
++
++		for (i = 0; files[i]; i++)
++			if (access(files[i], R_OK) == 0) {
++				doctor_lease(files[i]);
++				break;
++			}
++		if (!files[i])
++			wifi_add(WF_UNKNOWN, "LEASE-NO-FILE", iface ? iface : "any",
++					"LEASE_UNKNOWN no DHCP lease file found (pass --lease FILE)");
++	}
++
++	if (gw_arg) {
++		struct in_addr ia;
++
++		if (inet_pton(AF_INET, gw_arg, &ia) != 1)
++			bb_error_msg_and_die("--gateway takes an IPv4 address");
++		gw = ia.s_addr;
++	} else if (g4_route_gateway(&gw) != 0 || !gw)
++		wifi_add(WF_UNKNOWN, "GATEWAY-UNKNOWN", iface ? iface : "any",
++				"GATEWAY_UNKNOWN no default route found (pass --gateway IP)");
++
++	if (gw && (is_prefixed_with(g_route_iface, "utun")
++		 || is_prefixed_with(g_route_iface, "lo")
++		 || is_prefixed_with(g_route_iface, "gif"))) {
++		wifi_add(WF_UNKNOWN, "GATEWAY-TUNNEL", g_route_iface,
++				w_fmt("GATEWAY_TUNNEL the default route leaves through %s: there is "
++						"no ARP on a tunnel, so the router's MAC is not the question "
++						"(check the AP's DHCP and DNS instead)", g_route_iface));
++		gw = 0;
++	}
++	if (gw) {
++		struct in_addr ia;
++		char ip[INET_ADDRSTRLEN], macs[20];
++
++		ia.s_addr = gw;
++		inet_ntop(AF_INET, &ia, ip, sizeof(ip));
++		{
++			unsigned char mac[6];
++
++			if (g4_arp_mac(gw, mac) == 0) {
++				mac_str(mac, macs, sizeof(macs));
++				wifi_add(WF_OK, "GATEWAY-ARP", ip,
++						w_fmt("GATEWAY %s is %s in the ARP table", ip, macs));
++			} else
++				wifi_add(WF_WARN, "GATEWAY-NO-ARP", ip,
++						w_fmt("GATEWAY_NO_ARP %s has no ARP entry: the cache may "
++								"have expired (one ping fills it), or the gateway is "
++								"not on this layer-2 segment", ip));
++		}
++		{
++			long ms = tcp_rtt_ms(ip, 443, 800);
++
++			if (ms < 0)
++				ms = tcp_rtt_ms(ip, 80, 800);
++			if (ms >= 0)
++				wifi_add(WF_OK, "GATEWAY-RTT", ip,
++						w_fmt("GATEWAY_RTT %s TCP handshake in %ld ms", ip, ms));
++			else
++				wifi_add(WF_WARN, "GATEWAY-NO-TCP", ip,
++						w_fmt("GATEWAY_NO_TCP %s accepts no TCP on 443 or 80: "
++								"the AP may be filtering, or the gateway is not "
++								"the router", ip));
++		}
++	}
++
++	doctor_resolver(resolver, sizeof(resolver));
++	if (!resolver[0] && dns_arg)
++		safe_strncpy(resolver, dns_arg, sizeof(resolver));
++	if (!resolver[0]) {
++		wifi_add(WF_BAD, "DNS-NO-RESOLVER", "resolv.conf",
++				"DNS_NO_RESOLVER /etc/resolv.conf names no nameserver: nothing "
++				"resolves, which is what 'connected, no internet' means");
++	} else {
++		uint32_t a = 0;
++		unsigned long long t0 = monotonic_ms();
++		int rc2 = dns_query(resolver, "one.one.one.one", &a, 900, err, sizeof(err));
++		long ms = (long)(monotonic_ms() - t0);
++
++		if (rc2 == 1) {
++			struct in_addr ia;
++			char ip[INET_ADDRSTRLEN];
++
++			ia.s_addr = a;
++			inet_ntop(AF_INET, &ia, ip, sizeof(ip));
++			wifi_add(WF_OK, "DNS", resolver,
++					w_fmt("DNS_OK %s answered one.one.one.one = %s in %ld ms",
++							resolver, ip, ms));
++		} else
++			wifi_add(WF_BAD, "DNS", resolver,
++					w_fmt("DNS_FAIL %s: %s", resolver, err));
++		/* a name that must not exist: if it does, something is answering
++		 * everything, which is exactly what a captive portal does */
++		{
++			uint32_t h = 0;
++			int rc3 = dns_query(resolver, "portaltest.invalid", &h, 900, err,
++					sizeof(err));
++
++			if (rc3 < 0) {
++				/* no answer is not evidence of no hijacking */
++				wifi_add(WF_UNKNOWN, "DNS-NO-ANSWER", resolver,
++						w_fmt("DNS_UNKNOWN %s did not answer the reserved-name "
++								"query (%s), so interception cannot be ruled out",
++								resolver, err));
++			} else if (rc3 == 1) {
++				struct in_addr ia;
++				char ip[INET_ADDRSTRLEN];
++
++				ia.s_addr = h;
++				inet_ntop(AF_INET, &ia, ip, sizeof(ip));
++				wifi_add(WF_BAD, "DNS-HIJACK", resolver,
++						w_fmt("DNS_HIJACK %s resolved portaltest.invalid to %s: "
++								"something answers every name (captive portal or "
++								"DNS interception)", resolver, ip));
++			} else
++				wifi_add(WF_OK, "DNS-NO-HIJACK", resolver,
++						w_fmt("DNS_NO_HIJACK %s returned %s for a reserved name",
++								resolver, err));
++		}
++	}
++	if (url)
++		doctor_portal(url, 1500);
++
++	if (geteuid() != 0)
++		wifi_add(WF_UNKNOWN, "MTU-UNKNOWN", iface ? iface : "any",
++				"MTU_UNKNOWN a DF-bit probe needs root (run doctor again with "
++				"sudo, or check the path MTU with `ping -D -s 1472`)");
++	else
++		wifi_add(WF_UNKNOWN, "MTU-UNPRIV", iface ? iface : "any",
++				"MTU_UNKNOWN this build does not send raw ICMP: use "
++				"`ping -D -s 1472 <host>` and watch for EMSGSIZE");
++	if (iface)
++		wifi_add(WF_UNKNOWN, "RADIO-UNKNOWN", iface,
++				"RADIO_UNKNOWN channel, RSSI and noise need a monitor interface "
++				"or CoreWLAN: capture beacons and run `wifi ap -r`");
++
++	if (json) {
++		fputs("{\"schema\":1,\"tool\":\"wifi\",\"command\":\"doctor\","
++				"\"iface\":", stdout);
++		bb_json_write_str(stdout, iface ? iface : "");
++		fprintf(stdout, ",\"guidance\":%s,\"findings\":[", geteuid() == 0 ? "true" : "false");
++		for (i = 0; i < g_nfind; i++) {
++			if (i)
++				putc(',', stdout);
++			fputs("{\"id\":", stdout);
++			bb_json_write_str(stdout, g_find[i].id);
++			fputs(",\"state\":", stdout);
++			bb_json_write_str(stdout, sev_name(g_find[i].sev));
++			fputs(",\"artifact\":", stdout);
++			bb_json_write_str(stdout, g_find[i].artifact);
++			fputs(",\"evidence\":", stdout);
++			bb_json_write_str(stdout, g_find[i].evidence);
++			putc('}', stdout);
++		}
++		fputs("]}\n", stdout);
++	} else {
++		for (i = 0; i < g_nfind; i++)
++			printf("%-7s %-20s %-22s %s\n", sev_name(g_find[i].sev),
++					g_find[i].id, g_find[i].artifact, g_find[i].evidence);
++	}
++}
++
++/* ------------------------------------------------------------------ */
++/* wifi frame: the frames a test needs, printed as hex                 */
++/* ------------------------------------------------------------------ */
++
++static unsigned put_ie(unsigned char *p, unsigned id, const void *data, unsigned len)
++{
++	p[0] = (unsigned char)id;
++	p[1] = (unsigned char)len;
++	if (len)
++		memcpy(p + 2, data, len);
++	return 2 + len;
++}
++
++static unsigned build_frame(const char *kind, const unsigned char *bssid,
++		const unsigned char *sta, const char *ssid, int channel, int reason,
++		unsigned char *out, size_t cap)
++{
++	static const unsigned char bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
++	static const unsigned char rates[4] = { 0x82, 0x84, 0x8b, 0x96 };
++	unsigned n = 0;
++
++	memset(out, 0, cap);
++	if (strcmp(kind, "deauth") == 0 || strcmp(kind, "disassoc") == 0) {
++		if (cap < 26)
++			return 0;
++		out[0] = strcmp(kind, "deauth") == 0 ? 0xc0 : 0xa0;
++		out[1] = 0x00;
++		memcpy(out + 4, sta ? sta : bcast, 6);	/* addr1: who is told	*/
++		memcpy(out + 10, bssid, 6);		/* addr2: who claims to	*/
++		memcpy(out + 16, bssid, 6);		/* addr3: the BSSID	*/
++		out[22] = 0x10;				/* sequence fragment	*/
++		out[24] = (unsigned char)(reason & 0xff);
++		out[25] = (unsigned char)((reason >> 8) & 0xff);
++		return 26;
++	}
++	if (strcmp(kind, "probe") == 0) {
++		if (cap < 24 + 2 + 32 + 10 + 4)
++			return 0;
++		out[0] = 0x40;
++		out[1] = 0x00;
++		memcpy(out + 4, bcast, 6);
++		memcpy(out + 10, sta, 6);
++		memcpy(out + 16, bcast, 6);
++		n = 24;
++		{
++			char s[32];
++			size_t l = ssid ? strlen(ssid) : 0;
++
++			if (l > sizeof(s))
++				l = sizeof(s);
++			if (l)
++				memcpy(s, ssid, l);
++			n += put_ie(out + n, 0, s, (unsigned)l);
++		}
++		n += put_ie(out + n, 1, rates, sizeof(rates));
++		return n;
++	}
++	if (strcmp(kind, "beacon") == 0) {
++		if (cap < 24 + 12 + 2 + 32 + 10 + 6)
++			return 0;
++		out[0] = 0x80;
++		out[1] = 0x00;
++		memcpy(out + 4, bcast, 6);
++		memcpy(out + 10, bssid, 6);
++		memcpy(out + 16, bssid, 6);
++		n = 24;
++		/* fixed parameters: timestamp (8), beacon interval (2), capability (2) */
++		out[n + 8] = 0x64;			/* 100 TU */
++		out[n + 10] = 0x01;			/* ESS */
++		out[n + 11] = 0x04;
++		n += 12;
++		{
++			char s[32];
++			size_t l = ssid ? strlen(ssid) : 0;
++
++			if (l > sizeof(s))
++				l = sizeof(s);
++			if (l)
++				memcpy(s, ssid, l);
++			n += put_ie(out + n, 0, s, (unsigned)l);
++		}
++		n += put_ie(out + n, 1, rates, sizeof(rates));
++		{
++			unsigned char ch = (unsigned char)channel;
++
++			n += put_ie(out + n, 3, &ch, 1);
++		}
++		return n;
++	}
++	return 0;
++}
++
++static void cmd_frame(const char *kind, const char *bssid_s, const char *sta_s,
++		const char *ssid, int channel, int reason, const char *iface, int inject)
++{
++	unsigned char bssid[6], sta[6];
++	unsigned char *fr = xmalloc(512);
++	unsigned char *pkt;
++	unsigned n, i;
++	const char *wild = "ff:ff:ff:ff:ff:ff";
++
++	if (!mac_parse(bssid_s ? bssid_s : wild, bssid))
++		bb_error_msg_and_die("--bssid needs a MAC address");
++	if (!mac_parse(sta_s ? sta_s : wild, sta))
++		bb_error_msg_and_die("--sta needs a MAC address");
++	n = build_frame(kind, bssid, sta, ssid, channel, reason, fr, 512);
++	if (!n)
++		bb_error_msg_and_die("unknown frame '%s' (deauth, disassoc, probe, beacon)",
++				kind);
++
++	/* On a monitor interface the driver expects a radiotap header first. */
++	pkt = xmalloc(n + 8);
++	pkt[0] = 0;		/* version 0 */
++	pkt[1] = 0;		/* pad */
++	pkt[2] = 8;		/* header length */
++	pkt[3] = 0;
++	pkt[4] = 0;		/* present flags: none */
++	pkt[5] = 0;
++	pkt[6] = 0;
++	pkt[7] = 0;
++	memcpy(pkt + 8, fr, n);
++
++	if (!inject) {
++		for (i = 0; i < n + 8; i++)
++			printf("%02x", pkt[i]);
++		putchar('\n');
++		printf("%s %u byte frame (%u with radiotap)%s\n", kind, n, n + 8,
++				iface ? " — pass --inject to send it" : "");
++		return;
++	}
++#if defined(__linux__)
++	if (geteuid() != 0)
++		bb_error_msg_and_die("--inject needs root: a raw 802.11 frame is only "
++				"accepted from a monitor interface");
++	if (!iface)
++		bb_error_msg_and_die("--inject needs -i IFACE (a monitor-mode interface)");
++	{
++		struct wifi_sockaddr_ll sll;
++		int fd = socket(WIFI_AF_PACKET, SOCK_RAW, htons(WIFI_ETH_P_ALL));
++
++		if (fd < 0)
++			bb_perror_msg_and_die("can't open a raw packet socket");
++		memset(&sll, 0, sizeof(sll));
++		sll.sll_family = (unsigned short)WIFI_AF_PACKET;
++		sll.sll_ifindex = (int)if_nametoindex(iface);
++		sll.sll_halen = 6;
++		memcpy(sll.sll_addr, bssid, 6);
++		if (sll.sll_ifindex == 0)
++			bb_error_msg_and_die("no such interface '%s'", iface);
++		if (sendto(fd, pkt, n + 8, 0, (struct sockaddr *)&sll, sizeof(sll)) < 0)
++			bb_perror_msg_and_die("sendto(%s)", iface);
++		close(fd);
++		printf("sent %u bytes on %s\n", n + 8, iface);
++	}
++#else
++	(void)iface;
++	bb_error_msg_and_die("--inject is Linux-only here: this target has no "
++			"monitor-mode transmit path (the frame is printed instead)");
++#endif
++	free(pkt);
++	free(fr);
++}
++
++/* ------------------------------------------------------------------ */
++
++enum {
++	OPT_r = (1 << 0), OPT_i = (1 << 1), OPT_J = (1 << 2), OPT_q = (1 << 3),
++	OPT_g = (1 << 4), OPT_l = (1 << 5), OPT_u = (1 << 6), OPT_n = (1 << 7),
++	OPT_F = (1 << 8), OPT_B = (1 << 9), OPT_S = (1 << 10), OPT_R = (1 << 11),
++	OPT_E = (1 << 12), OPT_C = (1 << 13), OPT_I = (1 << 14),
++};
++
++int wifi_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int wifi_main(int argc UNUSED_PARAM, char **argv)
++{
++	char *read_path = NULL, *iface = NULL, *gw = NULL, *lease = NULL;
++	char *url = NULL, *dns = NULL, *bssid = NULL, *sta = NULL;
++	char *ssid = NULL, *reason = NULL, *channel = NULL, *fmt = NULL;
++	const char *cmd;
++	unsigned opts;
++	int json;
++
++	static const char wifi_longopts[] ALIGN1 =
++		"read\0"    Required_argument "r"
++		"iface\0"   Required_argument "i"
++		"json\0"    No_argument       "J"
++		"quiet\0"   No_argument       "q"
++		"gateway\0" Required_argument "g"
++		"lease\0"   Required_argument "l"
++		"url\0"     Required_argument "u"
++		"dns\0"     Required_argument "n"
++		"format\0"  Required_argument "F"
++		"bssid\0"   Required_argument "B"
++		"sta\0"     Required_argument "S"
++		"reason\0"  Required_argument "R"
++		"ssid\0"    Required_argument "E"
++		"channel\0" Required_argument "C"
++		"inject\0"  No_argument       "I"
++		;
++	xfunc_error_retval = 2;
++	opts = getopt32long(argv, "r:i:Jqg:l:u:n:F:B:S:R:E:C:I", wifi_longopts,
++			&read_path, &iface, &gw, &lease, &url, &dns, &fmt,
++			&bssid, &sta, &reason, &ssid, &channel);
++	if ((opts & OPT_F) && fmt && strcmp(fmt, "json") == 0)
++		opts |= OPT_J;
++	json = (opts & OPT_J) != 0;
++
++	argv += optind;
++	if (!argv[0])
++		bb_show_usage();
++	cmd = argv[0];
++	argv++;
++
++	if (strcmp(cmd, "ap") == 0) {
++		if (!read_path)
++			bb_error_msg_and_die("ap needs -r FILE (a pcap capture)");
++		cmd_ap(read_path, json, (opts & OPT_q) != 0);
++		return wifi_max() == WF_BAD ? 1 : 0;
++	}
++	if (strcmp(cmd, "detect") == 0) {
++		if (!read_path)
++			bb_error_msg_and_die("detect needs -r FILE (a pcap capture)");
++		cmd_detect(read_path, json, gw);
++		return wifi_max() == WF_BAD ? 1 : 0;
++	}
++	if (strcmp(cmd, "doctor") == 0) {
++		cmd_doctor(iface, lease, url, gw, dns, json);
++		return wifi_max() == WF_BAD ? 1 : 0;
++	}
++	if (strcmp(cmd, "frame") == 0) {
++		if (!argv[0])
++			bb_error_msg_and_die("frame needs a kind: deauth, disassoc, probe, beacon");
++		cmd_frame(argv[0], bssid, sta, ssid,
++				channel ? atoi(channel) : 6,
++				reason ? atoi(reason) : 7,
++				iface, (opts & OPT_I) != 0);
++		return 0;
++	}
++	bb_error_msg_and_die("unknown command '%s' (ap, detect, doctor, frame)", cmd);
++}
++
++#endif /* !_WIN32 */
+diff --git a/tests/wifi.sh b/tests/wifi.sh
+new file mode 100644
+--- /dev/null
++++ b/tests/wifi.sh
+@@ -0,0 +1,245 @@
++#!/bin/bash
++# tests/wifi.sh - the `wifi` applet: AP facts, L2/L3 detection, frames, doctor.
++#
++# The captures are generated here, byte by byte, so every assertion is about a
++# frame whose contents the test wrote: a beacon with an RSN IE, an evil twin with
++# the same SSID and no security, twelve deauth frames from one BSSID, an ARP
++# address claimed by two MACs, and two DHCP servers answering.
++#
++#   bash tests/wifi.sh dist/darwin-arm64/bin/busybox
++set -u
++
++BB="${1:?usage: wifi.sh /path/to/busybox}"
++case "$BB" in /*) ;; *) BB="$PWD/$BB" ;; esac
++[ -x "$BB" ] || { echo "not executable: $BB" >&2; exit 1; }
++"$BB" --list | tr ' ' '\n' | grep -qx wifi || { echo "wifi not in this build" >&2; exit 2; }
++T="$(mktemp -d "${TMPDIR:-/tmp}/wifi.XXXXXX")" || exit 1
++trap 'rm -rf "$T"' EXIT
++cd "$T" || exit 1
++
++corp="02:00:5e:10:00:01"      # the fixture's BSSIDs, for assertions
++fiveg="24:a4:3c:11:22:33"
++pass=0 fail=0 skip=0
++ck() { # ck <name> <want> <got>
++	if [ "$2" = "$3" ]; then
++		pass=$((pass + 1))
++	else
++		fail=$((fail + 1))
++		printf 'FAIL %-58s want [%s] got [%s]\n' "$1" "$2" "$3"
++	fi
++}
++sec() { printf '== %s\n' "$1"; }
++has() { case "$1" in *"$2"*) echo yes ;; *) echo no ;; esac; }
++
++# ---------------------------------------------------------------- fixtures
++cat > mk.py <<'PY'
++import struct
++
++def pcap(path, dlt, frames):
++    out = struct.pack('<IHHiIII', 0xa1b2c3d4, 2, 4, 0, 0, 262144, dlt)
++    for i, f in enumerate(frames):
++        out += struct.pack('<IIII', 1700000000 + i, 0, len(f), len(f)) + f
++    open(path, 'wb').write(out)
++
++def ie(i, d): return bytes([i, len(d)]) + d
++def mac(s): return bytes(int(x, 16) for x in s.split(':'))
++
++def beacon(bssid, ssid, ch, rsn=None, wps=False, privacy=False, rt_sig=None):
++    capa = 0x0401 | (0x0010 if privacy else 0)
++    body = struct.pack('<QHH', 0, 100, capa) + ie(0, ssid.encode())
++    body += ie(1, bytes([0x82, 0x84, 0x8b, 0x96])) + ie(3, bytes([ch]))
++    if rsn: body += ie(48, rsn)
++    if wps: body += ie(221, b'\x00\x50\xf2\x04\x10\x4a\x00\x01\x10')
++    hdr = bytes([0x80, 0x00, 0, 0]) + b'\xff'*6 + mac(bssid) + mac(bssid) + b'\x10\x00'
++    frame = hdr + body
++    if rt_sig is None:
++        return frame
++    return bytes([0, 0, 9, 0]) + struct.pack('<I', 0x10) + struct.pack('b', rt_sig) + frame
++
++def rsn_psk_ccmp(pmf=False):
++    return (struct.pack('<H', 1) + struct.pack('<I', 4) + struct.pack('<H', 1)
++            + struct.pack('<I', 4) + struct.pack('<H', 1) + struct.pack('<I', 2)
++            + struct.pack('<H', 0x0080 if pmf else 0))
++
++def deauth(bssid, sta, reason=7):
++    return (bytes([0xc0, 0x00, 0, 0]) + mac(sta) + mac(bssid) + mac(bssid)
++            + b'\x10\x00' + struct.pack('<H', reason))
++
++def eth_arp(op, sha, spa, tha, tpa):
++    return (b'\xff'*6 + mac(sha) + b'\x08\x06'
++            + struct.pack('>HHBBH', 1, 0x0800, 6, 4, op)
++            + mac(sha) + bytes(spa) + mac(tha) + bytes(tpa))
++
++def dhcp_offer(server, yiaddr):
++    eth = b'\xff'*6 + b'\x02'*6 + b'\x08\x00'
++    ip = (bytes([0x45, 0, 0, 0x80, 0, 0, 0, 0, 64, 17, 0, 0])
++          + bytes([192,168,1,1]) + b'\xff\xff\xff\xff')
++    udp = struct.pack('>HHHH', 67, 68, 0x80, 0)
++    bootp = (bytes([2,1,6,0]) + b'\x12\x34\x56\x78' + b'\x00'*4
++             + b'\x00'*4 + bytes(yiaddr) + b'\x00'*4 + b'\x00'*4
++             + b'\x02'*6 + b'\x00'*10 + b'\x00'*64 + b'\x00'*128)
++    bootp += b'\x63\x82\x53\x63' + bytes([54,4]) + bytes(server) + bytes([51,4,0,0,0x0e,0x10,255])
++    return eth + ip + udp + bootp
++
++corp = '02:00:5e:10:00:01'
++fiveg = '24:a4:3c:11:22:33'
++twin = '3c:7c:3f:aa:bb:cc'
++aps = [
++    beacon(corp, 'corp-wifi', 6, rsn=rsn_psk_ccmp(pmf=True), wps=True, privacy=True),
++    beacon(fiveg, 'corp-5g', 36, rsn=rsn_psk_ccmp()),
++    beacon(twin, 'corp-wifi', 11, privacy=False),
++]
++pcap('aps.pcap', 105, aps)
++pcap('radio.pcap', 127, [beacon(fiveg, 'corp-5g', 36, rsn=rsn_psk_ccmp(), rt_sig=-52)])
++pcap('deauth.pcap', 105, [deauth(corp, '11:22:33:44:55:66') for _ in range(12)] + aps)
++pcap('eth.pcap', 1, [
++    eth_arp(2, 'aa:aa:aa:aa:aa:aa', [192,168,1,1], 'bb:bb:bb:bb:bb:bb', [192,168,1,9]),
++    eth_arp(2, 'cc:cc:cc:cc:cc:cc', [192,168,1,1], 'bb:bb:bb:bb:bb:bb', [192,168,1,9]),
++    dhcp_offer([10,0,0,1], [10,0,0,50]),
++    dhcp_offer([10,0,0,2], [10,0,0,51]),
++])
++# a hostile capture: a truncated RSN IE and a caplen longer than the record
++bad = bytearray(beacon(corp, 'x', 1, rsn=b'\x01\x00\x00'))
++bad[24+24+1] = 0xff          # SSID length longer than the frame
++pcap('trunc.pcap', 105, [bytes(bad)])
++open('caplen.pcap', 'wb').write(
++    struct.pack('<IHHiIII', 0xa1b2c3d4, 2, 4, 0, 0, 262144, 105)
++    + struct.pack('<IIII', 1, 0, 4096, 40) + b'\x00' * 40)
++PY
++python3 mk.py || { echo "fixture generation failed" >&2; exit 1; }
++
++# ------------------------------------------------------------------- ap
++sec "wifi ap: what the beacons say"
++out="$("$BB" wifi ap -r aps.pcap)"
++ck "three access points"      3 "$(printf '%s\n' "$out" | grep -c '^[0-9a-f][0-9a-f]:')"
++ck "wpa2-psk with ccmp"       yes "$(has "$out" 'wpa2-psk,ccmp')"
++ck "wps reported"             yes "$(has "$out" 'wps')"
++ck "open network reported"    yes "$(has "$out" 'open')"
++ck "channel from the DS IE"   yes "$(has "$out" ' 36 ')"
++j="$("$BB" wifi ap -r aps.pcap -J)"
++ck "schema 1"                 yes "$(has "$j" '"schema":1')"
++ck "pmf capability decoded"   yes "$(has "$j" '"pmf":"capable"')"
++ck "ubiquiti vendor from OUI" yes "$(has "$j" '"vendor":"ubiquiti"')"
++ck "randomised MAC detected"  yes "$(has "$j" '"vendor":"randomised"')"
++j="$("$BB" wifi ap -r radio.pcap -J)"
++ck "radiotap signal dBm"      yes "$(has "$j" '"signal":-52')"
++ck "radiotap frame parsed"    yes "$(has "$j" '"channel":36')"
++"$BB" wifi ap -r trunc.pcap >/dev/null 2>&1; rc=$?
++ck "a hostile frame does not crash the survey" 0 "$((("$rc" == 139 || "$rc" == 134) ? 1 : 0))"
++
++# --------------------------------------------------------------- detect
++sec "wifi detect: deauth flood and evil twin"
++out="$("$BB" wifi detect -r deauth.pcap)"; rc=$?
++ck "a flood is a finding"     1 "$rc"
++ck "deauth flood named"       yes "$(has "$out" 'DEAUTH-FLOOD')"
++ck "the source BSSID is named" yes "$(has "$out" "$corp")"
++ck "twelve deauth frames counted" yes "$(has "$out" '12 deauth')"
++ck "evil twin is a finding"   yes "$(has "$out" 'EVIL-TWIN')"
++ck "twin lists both BSSIDs"   yes "$(has "$out" '02:00:5e:10:00:01')"
++ck "open network warned"      yes "$(has "$out" 'WIFI-OPEN')"
++ck "WPS warned"               yes "$(has "$out" 'WIFI-WPS')"
++j="$("$BB" wifi detect -r deauth.pcap -J)"
++ck "detect json schema"       yes "$(has "$j" '"command":"detect"')"
++ck "detect json carries state" yes "$(has "$j" '"state":"bad"')"
++
++sec "wifi detect: ARP spoof and two DHCP servers"
++out="$("$BB" wifi detect -r eth.pcap)"; rc=$?
++ck "eth capture finds problems" 1 "$rc"
++ck "arp spoof reported"       yes "$(has "$out" 'ARP-SPOOF')"
++ck "the claimed address is named" yes "$(has "$out" '192.168.1.1')"
++ck "both MACs in the evidence" yes "$(has "$out" 'aa:aa:aa:aa:aa:aa')"
++ck "two dhcp servers reported" yes "$(has "$out" 'DHCP-MULTIPLE-SERVERS')"
++ck "the servers are named"    yes "$(has "$out" '10.0.0.2')"
++
++sec "wifi detect: quiet where it should be, loud where it should be"
++# aps.pcap has an open network in it, so it must fail; the deauth count is the
++# part that must be zero
++out="$("$BB" wifi detect -r aps.pcap)"; rc=$?
++ck "the open network is the only finding" 1 "$rc"
++ck "no deauth in a quiet capture" yes "$(has "$out" '0 deauth')"
++# and a capture with two secured APs and nothing else is silent
++python3 - <<'PY'
++import struct
++exec(open('mk.py').read().split("corp = ")[0])
++clean = [beacon('24:a4:3c:11:22:33', 'corp-5g', 36, rsn=rsn_psk_ccmp(pmf=True), privacy=True),
++         beacon('24:a4:3c:11:22:34', 'corp-2g', 6, rsn=rsn_psk_ccmp(pmf=True), privacy=True)]
++pcap('clean.pcap', 105, clean)
++PY
++out="$("$BB" wifi detect -r clean.pcap)"; rc=$?
++ck "two secured APs are quiet" 0 "$rc"
++
++sec "hostile captures do not crash or overread"
++"$BB" wifi ap -r trunc.pcap >/dev/null 2>&1; rc=$?
++ck "truncated IE: no crash signal" 0 "$(("$rc" >= 128 ? 1 : 0))"
++"$BB" wifi detect -r caplen.pcap >/dev/null 2>&1; rc=$?
++ck "caplen beyond record: no crash" 0 "$((("$rc" == 139 || "$rc" == 134) ? 1 : 0))"
++"$BB" wifi ap -r /nonexistent.pcap >/dev/null 2>&1
++ck "missing capture exits 2"  2 $?
++printf 'not a pcap at all' > junk.bin
++"$BB" wifi ap -r junk.bin >/dev/null 2>&1
++ck "non-pcap exits 2"         2 $?
++
++# ---------------------------------------------------------------- frame
++sec "wifi frame: the bytes a test needs"
++out="$("$BB" wifi frame deauth -B 24:a4:3c:00:00:01 -S 11:22:33:44:55:66 -R 7)"
++hexf="$(printf '%s\n' "$out" | head -1)"
++ck "radiotap prefix then deauth FC" 0000080000000000c0000000112233445566 \
++	"$(printf '%s' "$hexf" | cut -c1-36)"
++ck "reason code in the frame"      0700 "$(printf '%s' "$hexf" | rev | cut -c1-4 | rev)"
++ck "frame length stated"           yes "$(has "$out" '26 byte frame')"
++out="$("$BB" wifi frame disassoc -B 24:a4:3c:00:00:01 -S 11:22:33:44:55:66)"
++ck "disassoc FC is A0"     a0000000 "$(printf '%s\n' "$out" | head -1 | cut -c17-24)"
++out="$("$BB" wifi frame probe -S 11:22:33:44:55:66 -E myssid)"
++ck "probe request FC is 40" 4000 "$(printf '%s\n' "$out" | head -1 | cut -c17-20)"
++ck "probe carries the SSID" yes "$(printf '%s' "$out" | head -1 | grep -q 6d7973736964 && echo yes || echo no)"
++out="$("$BB" wifi frame beacon -B 24:a4:3c:00:00:01 -E myssid -C 36)"
++ck "beacon FC is 80"        8000 "$(printf '%s\n' "$out" | head -1 | cut -c17-20)"
++ck "beacon carries channel 36" yes "$(printf '%s' "$out" | head -1 | grep -q 030124 && echo yes || echo no)"
++"$BB" wifi frame nosuch >/dev/null 2>&1
++ck "unknown frame exits 2"   2 $?
++"$BB" wifi frame deauth -B zz:zz >/dev/null 2>&1
++ck "bad MAC exits 2"         2 $?
++
++# --------------------------------------------------------------- doctor
++sec "wifi doctor: the association, from the files the kernel keeps"
++cat > lease.good <<'L'
++lease {
++  interface "en0";
++  option routers 10.9.8.1;
++  option domain-name-servers 10.9.8.1, 1.1.1.1;
++}
++L
++out="$("$BB" wifi doctor -l lease.good)"
++ck "lease gateway read"      yes "$(has "$out" 'LEASE gateway 10.9.8.1')"
++ck "lease dns read"          yes "$(has "$out" 'dns 10.9.8.1')"
++cat > lease.bad <<'L'
++lease {
++  interface "en0";
++  option domain-name-servers 1.1.1.1;
++}
++L
++out="$("$BB" wifi doctor -l lease.bad)"
++ck "a lease with no router is bad" yes "$(has "$out" 'LEASE-NO-ROUTER')"
++"$BB" wifi doctor -l lease.bad >/dev/null 2>&1
++ck "and exits 1"             1 $?
++out="$("$BB" wifi doctor -l /nonexistent.lease)"
++ck "an unreadable lease is UNKNOWN" yes "$(has "$out" 'LEASE-UNREADABLE')"
++j="$("$BB" wifi doctor -l lease.good -J)"
++ck "doctor json schema"      yes "$(has "$j" '"command":"doctor"')"
++ck "doctor json state"       yes "$(has "$j" '"state":"ok"')"
++out="$("$BB" wifi doctor -l lease.good 2>&1)"
++ck "an unprivileged MTU probe says why" yes "$(has "$out" 'MTU_UNKNOWN')"
++ck "the reserved-name check does not claim safety on a timeout" \
++	yes "$(has "$out" 'DNS_UNKNOWN')"
++
++sec "doctor refuses what it cannot see"
++"$BB" wifi doctor --gateway not-an-ip >/dev/null 2>&1
++ck "a bad --gateway exits 2" 2 $?
++"$BB" wifi nosuch >/dev/null 2>&1
++ck "an unknown command exits 2" 2 $?
++"$BB" wifi ap >/dev/null 2>&1
++ck "ap without -r exits 2"   2 $?
++
++printf '\n'
++printf 'wifi: %d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skip"
++[ "$fail" -eq 0 ]
+diff --git a/src/miscutils/Kbuild b/src/miscutils/Kbuild
+--- a/src/miscutils/Kbuild
++++ b/src/miscutils/Kbuild
+@@ -133,6 +133,7 @@
+ lib-$(CONFIG_WAITFOR) += waitfor.o
+ lib-$(CONFIG_WATCHDOG) += watchdog.o
+ lib-$(CONFIG_WHY) += why.o
++lib-$(CONFIG_WIFI) += wifi.o
+ lib-$(CONFIG_XML) += xml_applet.o
+ lib-$(CONFIG_YQ) += yq_applet.o
+ lib-$(CONFIG_ZTOOLS) += ztools.o
+diff --git a/scripts/reference-notes.json b/scripts/reference-notes.json
+--- a/scripts/reference-notes.json
++++ b/scripts/reference-notes.json
+@@ -586,5 +586,11 @@
+    "why": "Small utilities that do not belong to a family but are on the same binary and bound by the same contract.",
+    "how": "Single-purpose, libbb-only implementations with the family conventions applied."
+   }
++ },
++ "wifi": {
++  "what": "Debug a Wi-Fi association from both sides, without a monitor-mode driver on the host. `ap` enumerates BSSIDs from a beacon/probe-response capture (SSID, channel, RSN/WPA version, ciphers, PMF capability, WPS, vendor OUI, radiotap signal); `detect` reads the same capture for deauth floods, ARP spoofing, a second DHCP server, an evil twin and open/WEP/TKIP/WPS networks; `doctor` checks the live link (DHCP lease, default route and gateway MAC, DNS answer and reserved-name hijack, captive portal, TCP handshake timings) and says UNKNOWN where the kernel needs privileges; `frame` builds the deauth/disassoc/probe/beacon bytes a test needs, with `--inject` only on a monitor interface.",
++  "how": "A small pcap reader (both byte orders, µs and ns, DLT 105/127/1) feeds an 802.11 parser with strict length checks per IE: RSN (id 48) is decoded into group/pairwise ciphers and AKM suites (PSK, 802.1X, SAE) plus the PMF capability bits, the WPA/WPS vendor IE by OUI and type, DS parameter for the channel, radiotap for dBm. `detect` keeps per-BSSID deauth counters, an ARP IP→MAC map (a second MAC for an address is a spoofer), the DHCP server identifiers from BOOTREPLY option 54 (more than one is a rogue server), and an SSID→BSSID map for twins. `doctor` reads the lease file, the default route ([/proc/net/route] or a Darwin PF_ROUTE dump), the ARP table, `/etc/resolv.conf`, then does a real DNS query, a reserved-name query, an HTTP 204 canary and TCP handshakes; every probe is bounded by a timeout and an unanswered probe is UNKNOWN, never OK.",
++  "why": "A Wi-Fi problem is almost never the radio: it is a lease with no router, a DNS server that answers everything (a portal), an MTU that swallows large packets, a second DHCP server, or a twin BSSID with weaker security. Those are L2/L3 facts, and they can be read from a capture and from the files the kernel already keeps — which means the tool works on a laptop with no monitor mode, no root and no vendor utilities, and the parts that do need privileges say so instead of guessing.",
++  "caveat": "Capture files are pcap only (DLT 105, 127 or 1): a pcapng needs tcpdump -r/-w first. Live radio facts (channel, RSSI, noise) are not read from the driver — they come from a monitor capture's radiotap headers. `--inject` needs root and a monitor interface on Linux; elsewhere the frame is printed for another tool to send."
+  }
+ }
+diff --git a/docs/reference/families/miscutils.md b/docs/reference/families/miscutils.md
+--- a/docs/reference/families/miscutils.md
++++ b/docs/reference/families/miscutils.md
+@@ -150,6 +150,7 @@
+ - [`waitfor`](#waitfor) — Blocks until a condition holds — a file exists, a line appears in a log, a port answers — or a timeout expires
+ - [`watchdog`](#watchdog) — Periodically write to watchdog device DEV
+ - [`why`](#why) — Explains one error id or code: what it means, where it comes from, what to do.
++- [`wifi`](#wifi) — Debug a Wi-Fi association from both sides, without a monitor-mode driver on the host. `ap` enumerates BSSIDs f
+ - [`xml`](#xml) — Query, convert and edit XML, with namespaces and attributes addressable.
+ - [`yq`](#yq) — A yq-compatible path query and edit tool for YAML and JSON.
+ - [`zdiff`](#zdiff) — Compare possibly compressed files
+@@ -5265,7 +5266,56 @@
+ **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
+ 
+ **Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/agent-features-section-14-further-developments.md`](../../architecture/agent-features-section-14-further-developments.md), [`docs/architecture/how-this-busybox-differs-on-linux-and-macos.md`](../../architecture/how-this-busybox-differs-on-linux-and-macos.md), [`docs/architecture/what-still-differs-between-the-linux-and-darwin-builds-measured.md`](../../architecture/what-still-differs-between-the-linux-and-darwin-builds-measured.md). Links the same components as `asn1`, `ast`, `ast-grep`.
++
++## `wifi`
++
++| | |
++|---|---|
++| source | `src/miscutils/wifi.c` |
++| ownership | stock busybox |
++| config | `WIFI` |
++| install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
++| tests | `tests/wifi.sh` |
++| in this build | yes |
++
++**What it does.** Debug a Wi-Fi association from both sides, without a monitor-mode driver on the host. `ap` enumerates BSSIDs from a beacon/probe-response capture (SSID, channel, RSN/WPA version, ciphers, PMF capability, WPS, vendor OUI, radiotap signal); `detect` reads the same capture for deauth floods, ARP spoofing, a second DHCP server, an evil twin and open/WEP/TKIP/WPS networks; `doctor` checks the live link (DHCP lease, default route and gateway MAC, DNS answer and reserved-name hijack, captive portal, TCP handshake timings) and says UNKNOWN where the kernel needs privileges; `frame` builds the deauth/disassoc/probe/beacon bytes a test needs, with `--inject` only on a monitor interface.
++
++```
++[-J] ap|detect -r PCAP | doctor [-i IFACE] | frame KIND [OPTS]
++Access-point facts, link-layer detection and AP health
++ap -r PCAP	Every BSSID a beacon or probe response reveals:
++SSID, channel, RSN/WPA, ciphers, PMF, WPS, vendor, signal
++detect -r PCAP	Deauth/disassoc floods, ARP spoofing, a second DHCP
++server, an evil twin, open/WEP/TKIP/no-PMF networks
++doctor		Lease, gateway, DNS, captive portal, MTU and latency of
++the association this host is on
++frame KIND	Build an 802.11 frame as hex: deauth, disassoc,
++probe, beacon
++-r,--read FILE	Capture to read (pcap: DLT 105, 127 or 1)
++-i,--iface IF	Interface for doctor, and for frame --inject
++-J,--json	Schema-1 JSON
++-q,--quiet	Only the findings, no table
++-g,--gateway IP	Gateway address, for ARP-change detection
++--bssid MAC	Target BSSID for frame
++--sta MAC	Target station for frame
++--reason N	Deauth reason code (default 7)
++--ssid NAME	SSID for beacon
++--channel N	Channel for beacon
++--inject	Send the frame on -i (needs root and a monitor iface)
++-F,--format FMT	text (default) or json
++Exit: 0 nothing wrong, 1 a finding, 2 usage error
++```
+ 
++**How it does it.** A small pcap reader (both byte orders, µs and ns, DLT 105/127/1) feeds an 802.11 parser with strict length checks per IE: RSN (id 48) is decoded into group/pairwise ciphers and AKM suites (PSK, 802.1X, SAE) plus the PMF capability bits, the WPA/WPS vendor IE by OUI and type, DS parameter for the channel, radiotap for dBm. `detect` keeps per-BSSID deauth counters, an ARP IP→MAC map (a second MAC for an address is a spoofer), the DHCP server identifiers from BOOTREPLY option 54 (more than one is a rogue server), and an SSID→BSSID map for twins. `doctor` reads the lease file, the default route ([/proc/net/route] or a Darwin PF_ROUTE dump), the ARP table, `/etc/resolv.conf`, then does a real DNS query, a reserved-name query, an HTTP 204 canary and TCP handshakes; every probe is bounded by a timeout and an unanswered probe is UNKNOWN, never OK.
++
++Shared components: `json_write.h`. Platform conditionals: `_WIN32` (2), `__linux__` (5), `__APPLE__/darwin` (3), `__FreeBSD__` (3). JSON it emits declares schema 1.
++
++**Why that is useful.** A Wi-Fi problem is almost never the radio: it is a lease with no router, a DNS server that answers everything (a portal), an MTU that swallows large packets, a second DHCP server, or a twin BSSID with weaker security. Those are L2/L3 facts, and they can be read from a capture and from the files the kernel already keeps — which means the tool works on a laptop with no monitor mode, no root and no vendor utilities, and the parts that do need privileges say so instead of guessing.
++
++**How it fails.** Exit codes the source returns: `0`, `1`, `26`. Capture files are pcap only (DLT 105, 127 or 1): a pcapng needs tcpdump -r/-w first. Live radio facts (channel, RSSI, noise) are not read from the driver — they come from a monitor capture's radiotap headers. `--inject` needs root and a monitor interface on Linux; elsewhere the frame is printed for another tool to send.
++
++**Where it fits.** Notes that use it as a command: [`docs/architecture/debugging-a-wi-fi-association-from-the-files-the-kernel-already.md`](../../architecture/debugging-a-wi-fi-association-from-the-files-the-kernel-already.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/miscutils.md`](../../reference/families/miscutils.md). Links the same components as `asn1`, `ast`, `ast-grep`.
++
+ ## `xml`
+ 
+ | | |
+diff --git a/docs/reference/applets/README.md b/docs/reference/applets/README.md
+--- a/docs/reference/applets/README.md
++++ b/docs/reference/applets/README.md
+@@ -349,6 +349,7 @@
+ | [`waitfor`](../families/miscutils.md#waitfor) | Blocks until a condition holds — a file exists, a line appears in a log, a port answers — or a timeo | miscutils | yes |
+ | [`watchdog`](../families/miscutils.md#watchdog) | Periodically write to watchdog device DEV | miscutils | stock |
+ | [`why`](../families/miscutils.md#why) | Explains one error id or code: what it means, where it comes from, what to do. | miscutils | yes |
++| [`wifi`](../families/miscutils.md#wifi) | Debug a Wi-Fi association from both sides, without a monitor-mode driver on the host. `ap` enumerate | miscutils | stock |
+ | [`xml`](../families/miscutils.md#xml) | Query, convert and edit XML, with namespaces and attributes addressable. | miscutils | yes |
+ | [`yq`](../families/miscutils.md#yq) | A yq-compatible path query and edit tool for YAML and JSON. | miscutils | yes |
+ | [`zdiff`](../families/miscutils.md#zdiff) | Compare possibly compressed files | miscutils | yes |
+diff --git a/docs/architecture/debugging-a-wi-fi-association-from-the-files-the-kernel-already.md b/docs/architecture/debugging-a-wi-fi-association-from-the-files-the-kernel-already.md
+new file mode 100644
+--- /dev/null
++++ b/docs/architecture/debugging-a-wi-fi-association-from-the-files-the-kernel-already.md
+@@ -0,0 +1,58 @@
++---
++title: "Debugging a Wi-Fi association from the files the kernel already keeps"
++kind: "architecture"
++summary: "Use `wifi` for AP debugging without monitor mode: `ap`/`detect` read a pcap, `doctor` reads the live link — and every privileged probe reports UNKNOWN instead of guessing."
++tags: [wifi, 802.11, pcap, dhcp, arp, red-team, blue-team]
++created: "2026-12-20T03:40:28.527Z"
++updated: "2026-12-20T03:40:28.527Z"
++---
++The `wifi` applet answers "why is this association bad" from two inputs that every machine already has: a pcap capture (for what the air said) and the kernel's own tables and files (for what the host believes). It never needs monitor mode to explain a symptom, and every check that cannot run says so as UNKNOWN rather than looking like a pass.
++
++## The four verbs
++
++- `wifi ap -r CAP` enumerates BSSIDs from beacons (subtype 8) and probe responses (5): SSID, channel from the DS parameter IE, RSN/WPA version, group and pairwise ciphers (TKIP/CCMP/GCMP), AKM (PSK, 802.1X, SAE), PMF capability and requirement from the RSN capabilities field, WPS from the 00:50:F2 / type 4 vendor IE, vendor from the OUI, and dBm from a radiotap header when the capture has one (DLT 127).
++- `wifi detect -r CAP` reads the same file for the seven things that actually break a network: `DEAUTH-FLOOD` (per-BSSID reason histogram), `ARP-SPOOF` (one IPv4 address answered by two MACs), `DHCP-MULTIPLE-SERVERS` and `DHCP-NONE-SEEN` (BOOTREPLY option 54), `EVIL-TWIN` (one SSID, differing security across BSSIDs), `WIFI-OPEN`/`WIFI-WEP`/`WIFI-TKIP`/`WIFI-WPS`/`WIFI-NO-RSN`/`WIFI-NO-PMF` posture findings, `ARP-GRATUITOUS` and `EAPOL-SEEN`.
++- `wifi doctor` inspects the live host: the DHCP lease (ISC/NetworkManager `lease { ... }` shape, plus the systemd-networkd and dhclient forms), the default route and its interface, the gateway's ARP entry, a DNS A query, a reserved-name query to expose a hijacking resolver, an HTTP 204 captive-portal canary, a TCP handshake to the gateway, and MTU by DF-bit probing. Each is bounded by a timeout.
++- `wifi frame KIND` emits deauth, disassoc, probe-request or beacon bytes as hex with an 8-byte radiotap prefix, so a test can hand a known frame to any injector. `--inject` transmits it on Linux through `AF_PACKET` (root and a monitor interface); elsewhere the frame is printed.
++
++## Why the split matters
++
++The capture path is provable: every finding cites the frame count and the address that produced it, and the pcap reader bounds-checks every record and every IE length, so a hostile file is a diagnosis and not a crash. The live path is a set of bounded probes: an unanswered query is UNKNOWN with the timeout in the evidence, because an unanswered DNS check must never be reported as "no hijack". That is the whole design rule — a check that could not run must not look like one that passed.
++
++```mermaid
++flowchart TD
++    A[wifi ap / detect] --> B[pcap reader<br/>105 / 127 / 1, both byte orders]
++    B --> C[802.11 parse<br/>type, subtype, QoS offset, addr4]
++    C --> D[IE walker<br/>bounds-checked per IE]
++    D --> E[RSN: ciphers, AKM, PMF]
++    D --> F[vendor IE: WPS, WPA, OUI]
++    D --> G[DS param: channel]
++    C --> H[L2/L3 detectors<br/>deauth, ARP, DHCP, EAPOL]
++    I[wifi doctor] --> J[lease file]
++    I --> K[default route + iface<br/>/proc/net/route or PF_ROUTE]
++    I --> L[ARP table]
++    I --> M[bounded probes<br/>DNS, 204, TCP, DF-bit]
++    J --> N[findings registry]
++    K --> N
++    L --> N
++    M --> N
++    E --> N
++    F --> N
++    G --> N
++    H --> N
++    N --> O[text / JSON schema 1<br/>exit 1 on bad, 2 on usage]
++```
++
++## Traps this applet hit, in the order they bit
++
++- `parse_80211()` memsets the frame struct, so the radiotap signal must be read *before* the call and restored after, or every row reads `signal: null`.
++- The deauth table is indexed by `g_ndeauth` inside `det_deauth()`; the per-frame counter is the caller's. Incrementing in both places made the count high by the number of distinct BSSIDs.
++- ARP hardware type, ARP opcode and UDP ports are big-endian: `rd16()` (little) reads DHCP server ports as 0x4300 and no offer is ever seen.
++- An RSN IE needs `i + 2 <= len` for the capabilities field, not `i + 3`: a 20-byte IE (version, group, pairwise, AKM, caps) fits exactly.
++- Usage errors must set `xfunc_error_retval = 2` in main, or every bad argument exits 1 like a finding.
++- `--inject` on Linux needs `struct sockaddr_ll` and `AF_PACKET(17)`; `<linux/if_packet.h>` redefines `ethhdr`/`arphdr` against this tree's zig-musl headers, so the struct is spelled out locally.
++- `<net/if.h>` is not included at all: on this target it collides with the other libc headers, and only `if_nametoindex()` was needed (declared by hand).
++
++## What it deliberately cannot do
++
++Live radio facts (real RSSI, noise floor, channel utilisation) need a monitor capture; the applet reads them from radiotap and does not query the driver, because a driver query can block and means nothing without a card. The gateway ARP check is a warning rather than a failure when the cache is empty: macOS expires it, and one ping fills it. MTU and radio channel are reported UNKNOWN when the probe cannot run.

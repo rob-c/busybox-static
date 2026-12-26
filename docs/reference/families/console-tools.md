@@ -82,7 +82,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/console-tools.md`](../../reference/families/console-tools.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/console-tools.md`](../../reference/families/console-tools.md).
 
 ## `deallocvt`
 
@@ -310,7 +310,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/discoveries/255-410-applets-the-cheap-tier-is-exhausted-here-is-the-order.md`](../../discoveries/255-410-applets-the-cheap-tier-is-exhausted-here-is-the-order.md), [`docs/discoveries/closing-the-linux-darwin-applet-gap-236-to-251-and-how-to-add-a.md`](../../discoveries/closing-the-linux-darwin-applet-gap-236-to-251-and-how-to-add-a.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/console-tools.md`](../../reference/families/console-tools.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/bt-one-model-three-backends-and-what-each-layer-refuses-to-claim.md`](../../architecture/bt-one-model-three-backends-and-what-each-layer-refuses-to-claim.md), [`docs/discoveries/255-410-applets-the-cheap-tier-is-exhausted-here-is-the-order.md`](../../discoveries/255-410-applets-the-cheap-tier-is-exhausted-here-is-the-order.md), [`docs/discoveries/closing-the-linux-darwin-applet-gap-236-to-251-and-how-to-add-a.md`](../../discoveries/closing-the-linux-darwin-applet-gap-236-to-251-and-how-to-add-a.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/console-tools.md`](../../reference/families/console-tools.md).
 
 ## `resize`
 

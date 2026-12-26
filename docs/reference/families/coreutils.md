@@ -145,7 +145,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** Exit codes the source returns: `0`, `1`, `2`.
 
-**Where it fits.** Notes that use it as a command: [`docs/architecture/agent-features-section-14-further-developments.md`](../../architecture/agent-features-section-14-further-developments.md), [`docs/architecture/contract-separates-shipped-shapes-from-proposals.md`](../../architecture/contract-separates-shipped-shapes-from-proposals.md), [`docs/architecture/the-next-layer-of-agent-tooling-finishes-the-timeline-channel.md`](../../architecture/the-next-layer-of-agent-tooling-finishes-the-timeline-channel.md), [`docs/discoveries/copying-over-ssh-beat-scp-on-every-case-once-the-digest-stopped.md`](../../discoveries/copying-over-ssh-beat-scp-on-every-case-once-the-digest-stopped.md), [`docs/gotchas/cmd-grep-q-guards-skip-silently-under-pipefail.md`](../../gotchas/cmd-grep-q-guards-skip-silently-under-pipefail.md), [`docs/gotchas/releasing-0-6-0-pack-release-s-printed-tag-is-the-upstream-one.md`](../../gotchas/releasing-0-6-0-pack-release-s-printed-tag-is-the-upstream-one.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/agent-features-section-14-further-developments.md`](../../architecture/agent-features-section-14-further-developments.md), [`docs/architecture/bd-leases-batch-and-prek-builtins-round-three.md`](../../architecture/bd-leases-batch-and-prek-builtins-round-three.md), [`docs/architecture/contract-separates-shipped-shapes-from-proposals.md`](../../architecture/contract-separates-shipped-shapes-from-proposals.md), [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/architecture/the-next-layer-of-agent-tooling-finishes-the-timeline-channel.md`](../../architecture/the-next-layer-of-agent-tooling-finishes-the-timeline-channel.md), [`docs/discoveries/copying-over-ssh-beat-scp-on-every-case-once-the-digest-stopped.md`](../../discoveries/copying-over-ssh-beat-scp-on-every-case-once-the-digest-stopped.md).
 
 ## `[[`
 
@@ -168,7 +168,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** Exit codes the source returns: `0`, `1`, `2`.
 
-**Where it fits.** Notes that use it as a command: [`docs/architecture/agent-features-section-14-further-developments.md`](../../architecture/agent-features-section-14-further-developments.md), [`docs/instructions/agent-ops-test-suite-what-it-covers-and-what-still-fails.md`](../../instructions/agent-ops-test-suite-what-it-covers-and-what-still-fails.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/agent-features-section-14-further-developments.md`](../../architecture/agent-features-section-14-further-developments.md), [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/instructions/agent-ops-test-suite-what-it-covers-and-what-still-fails.md`](../../instructions/agent-ops-test-suite-what-it-covers-and-what-still-fails.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
 
 ## `arch`
 
@@ -196,7 +196,7 @@ Shared components: only `libbb.h`. Platform conditionals: `_WIN32` (1), `__linux
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/README.md`](../../README.md), [`docs/architecture/what-still-differs-between-the-linux-and-darwin-builds-measured.md`](../../architecture/what-still-differs-between-the-linux-and-darwin-builds-measured.md), [`docs/discoveries/gitignore-means-nothing-outside-a-repo-per-directory-loading.md`](../../discoveries/gitignore-means-nothing-outside-a-repo-per-directory-loading.md), [`docs/discoveries/stream-sweep-found-runlevel-and-two-sweep-traps.md`](../../discoveries/stream-sweep-found-runlevel-and-two-sweep-traps.md), [`docs/gotchas/mkpasswd-and-ifconfig-match-linux-ip-did-not-take-and-the-suite.md`](../../gotchas/mkpasswd-and-ifconfig-match-linux-ip-did-not-take-and-the-suite.md), [`docs/gotchas/option-surface-converged-the-linux-probe-dump-stops-before.md`](../../gotchas/option-surface-converged-the-linux-probe-dump-stops-before.md).
+**Where it fits.** Notes that use it as a command: [`docs/README.md`](../../README.md), [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/architecture/what-still-differs-between-the-linux-and-darwin-builds-measured.md`](../../architecture/what-still-differs-between-the-linux-and-darwin-builds-measured.md), [`docs/discoveries/gitignore-means-nothing-outside-a-repo-per-directory-loading.md`](../../discoveries/gitignore-means-nothing-outside-a-repo-per-directory-loading.md), [`docs/discoveries/stream-sweep-found-runlevel-and-two-sweep-traps.md`](../../discoveries/stream-sweep-found-runlevel-and-two-sweep-traps.md), [`docs/gotchas/mkpasswd-and-ifconfig-match-linux-ip-did-not-take-and-the-suite.md`](../../gotchas/mkpasswd-and-ifconfig-match-linux-ip-did-not-take-and-the-suite.md).
 
 ## `base32`
 
@@ -292,7 +292,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/decisions/rejected-feature-sh-standalone-prefer-applets-are-slower-here.md`](../../decisions/rejected-feature-sh-standalone-prefer-applets-are-slower-here.md), [`docs/discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md`](../../discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/decisions/rejected-feature-sh-standalone-prefer-applets-are-slower-here.md`](../../decisions/rejected-feature-sh-standalone-prefer-applets-are-slower-here.md), [`docs/discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md`](../../discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
 
 ## `cat`
 
@@ -678,7 +678,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 | config | `DATE` |
 | install dir | `BB_DIR_BIN`, BB_SUID_DROP |
 | fork patches | `0025-date-gnu-style-dates.patch`, `0126-win32-single-binary-support.patch`, `0138-four-platform-test-parity.patch` |
-| tests | `tests/applet-behavior-500.sh`, `tests/ash-nofork.sh`, `tests/cov-agent-utils.sh`, `tests/cov-archival-coreutils.sh` |
+| tests | `tests/applet-behavior-500.sh`, `tests/ash-nofork.sh`, `tests/cov-agent-utils.sh`, `tests/cov-archival-coreutils.sh`, `tests/parity-shellcheck.sh`, `tests/subset-coverage.sh` |
 | in this build | yes |
 
 **What it does.** Display time (using +FMT), or set time
@@ -705,7 +705,7 @@ Shared components: only `libbb.h`. Platform conditionals: `_WIN32` (2).
 
 **How it fails.** Exit codes the source returns: `0`.
 
-**Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/instructions/applet-behavior-250-sh-250-checks-for-the-under-tested-applets.md`](../../instructions/applet-behavior-250-sh-250-checks-for-the-under-tested-applets.md), [`docs/instructions/applet-behavior-500-sh-500-more-checks-bashisms-gnu-extensions.md`](../../instructions/applet-behavior-500-sh-500-more-checks-bashisms-gnu-extensions.md), [`docs/instructions/coreutils-parity-gnu-date-strings-cut-complement-seq-f-ln-r.md`](../../instructions/coreutils-parity-gnu-date-strings-cut-complement-seq-f-ln-r.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
+**Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/discoveries/five-shellcheck-rules-and-a-known-gap-ledger.md`](../../discoveries/five-shellcheck-rules-and-a-known-gap-ledger.md), [`docs/gotchas/docs-lookup-and-docs-record-can-fail-in-session.md`](../../gotchas/docs-lookup-and-docs-record-can-fail-in-session.md), [`docs/instructions/applet-behavior-250-sh-250-checks-for-the-under-tested-applets.md`](../../instructions/applet-behavior-250-sh-250-checks-for-the-under-tested-applets.md), [`docs/instructions/applet-behavior-500-sh-500-more-checks-bashisms-gnu-extensions.md`](../../instructions/applet-behavior-500-sh-500-more-checks-bashisms-gnu-extensions.md), [`docs/instructions/coreutils-parity-gnu-date-strings-cut-complement-seq-f-ln-r.md`](../../instructions/coreutils-parity-gnu-date-strings-cut-complement-seq-f-ln-r.md).
 
 ## `dd`
 
@@ -862,7 +862,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md`](../../discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md), [`docs/discoveries/stream-sweep-found-runlevel-and-two-sweep-traps.md`](../../discoveries/stream-sweep-found-runlevel-and-two-sweep-traps.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md`](../../discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md), [`docs/discoveries/stream-sweep-found-runlevel-and-two-sweep-traps.md`](../../discoveries/stream-sweep-found-runlevel-and-two-sweep-traps.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
 
 ## `dos2unix`
 
@@ -980,7 +980,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/architecture/how-run-pty-gives-a-guest-a-controlling-terminal.md`](../../architecture/how-run-pty-gives-a-guest-a-controlling-terminal.md), [`docs/decisions/rejected-feature-sh-standalone-prefer-applets-are-slower-here.md`](../../decisions/rejected-feature-sh-standalone-prefer-applets-are-slower-here.md), [`docs/discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md`](../../discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md), [`docs/discoveries/darwin-clock-monotonic-is-1-µs-quantised-only-monotonic-raw.md`](../../discoveries/darwin-clock-monotonic-is-1-µs-quantised-only-monotonic-raw.md), [`docs/discoveries/lsof-and-ping-now-build-on-darwin-linux-only-often-means-linux.md`](../../discoveries/lsof-and-ping-now-build-on-darwin-linux-only-often-means-linux.md), [`docs/discoveries/stream-sweep-found-runlevel-and-two-sweep-traps.md`](../../discoveries/stream-sweep-found-runlevel-and-two-sweep-traps.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/how-run-pty-gives-a-guest-a-controlling-terminal.md`](../../architecture/how-run-pty-gives-a-guest-a-controlling-terminal.md), [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/decisions/rejected-feature-sh-standalone-prefer-applets-are-slower-here.md`](../../decisions/rejected-feature-sh-standalone-prefer-applets-are-slower-here.md), [`docs/discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md`](../../discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md), [`docs/discoveries/darwin-clock-monotonic-is-1-µs-quantised-only-monotonic-raw.md`](../../discoveries/darwin-clock-monotonic-is-1-µs-quantised-only-monotonic-raw.md), [`docs/discoveries/five-shellcheck-rules-and-a-known-gap-ledger.md`](../../discoveries/five-shellcheck-rules-and-a-known-gap-ledger.md).
 
 ## `env`
 
@@ -1186,7 +1186,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/gotchas/cross-platform-checks-found-no-in-busybox-grep-a-memset-that.md`](../../gotchas/cross-platform-checks-found-no-in-busybox-grep-a-memset-that.md), [`docs/instructions/spawn-uses-posix-spawnp-on-darwin-for-xargs-find-exec-tar-watch.md`](../../instructions/spawn-uses-posix-spawnp-on-darwin-for-xargs-find-exec-tar-watch.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/architecture/prek-reports-declared-deps-and-bd-gates.md`](../../architecture/prek-reports-declared-deps-and-bd-gates.md), [`docs/discoveries/darwin-monitor-mode-is-private-only-measured.md`](../../discoveries/darwin-monitor-mode-is-private-only-measured.md), [`docs/gotchas/cross-platform-checks-found-no-in-busybox-grep-a-memset-that.md`](../../gotchas/cross-platform-checks-found-no-in-busybox-grep-a-memset-that.md), [`docs/instructions/spawn-uses-posix-spawnp-on-darwin-for-xargs-find-exec-tar-watch.md`](../../instructions/spawn-uses-posix-spawnp-on-darwin-for-xargs-find-exec-tar-watch.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md).
 
 ## `fold`
 
@@ -1250,7 +1250,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
 
 ## `groups`
 
@@ -1351,7 +1351,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md`](../../discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md`](../../discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
 
 ## `id`
 
@@ -1433,7 +1433,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/instructions/reference-docs-generated-verified-and-gated.md`](../../instructions/reference-docs-generated-verified-and-gated.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/busybox-bd-and-prek-cover-a-subset-of-the-standalone-tools.md`](../../architecture/busybox-bd-and-prek-cover-a-subset-of-the-standalone-tools.md), [`docs/instructions/reference-docs-generated-verified-and-gated.md`](../../instructions/reference-docs-generated-verified-and-gated.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
 
 ## `join`
 
@@ -1515,7 +1515,7 @@ Shared components: `json_write.h`, `json_read.h`. No platform conditional: the s
 
 **How it fails.** Exit codes the source returns: `0`, `1`, `2`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/agent-features-section-14-further-developments.md`](../../architecture/agent-features-section-14-further-developments.md), [`docs/architecture/how-this-busybox-differs-on-linux-and-macos.md`](../../architecture/how-this-busybox-differs-on-linux-and-macos.md), [`docs/decisions/dogfooding-priorities-read-only-applets-before-any-sandbox.md`](../../decisions/dogfooding-priorities-read-only-applets-before-any-sandbox.md). Links the same components as `log`, `peek`, `run`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/agent-features-section-14-further-developments.md`](../../architecture/agent-features-section-14-further-developments.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/architecture/how-this-busybox-differs-on-linux-and-macos.md`](../../architecture/how-this-busybox-differs-on-linux-and-macos.md). Links the same components as `log`, `peek`, `run`.
 
 ## `link`
 
@@ -1543,7 +1543,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/discoveries/ip-on-darwin-one-kconfig-gate-plus-getifaddrs-and-net-rt-dump.md`](../../discoveries/ip-on-darwin-one-kconfig-gate-plus-getifaddrs-and-net-rt-dump.md), [`docs/gotchas/porting-ip-to-darwin-needs-a-kbuild-gate-not-just-an-ifdef.md`](../../gotchas/porting-ip-to-darwin-needs-a-kbuild-gate-not-just-an-ifdef.md), [`docs/instructions/behaviour-audit-is-honest-now-3-capability-rows-and-19-machine.md`](../../instructions/behaviour-audit-is-honest-now-3-capability-rows-and-19-machine.md), [`docs/instructions/platform-parity-pass-three-stderr-differences-down-to-one-applet.md`](../../instructions/platform-parity-pass-three-stderr-differences-down-to-one-applet.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/architecture/syntax-check-exact-engines-with-grammar-fallback.md`](../../architecture/syntax-check-exact-engines-with-grammar-fallback.md), [`docs/decisions/hook-language-family-complete-rust-docker-tryrepo-dolt-refused.md`](../../decisions/hook-language-family-complete-rust-docker-tryrepo-dolt-refused.md), [`docs/discoveries/ip-on-darwin-one-kconfig-gate-plus-getifaddrs-and-net-rt-dump.md`](../../discoveries/ip-on-darwin-one-kconfig-gate-plus-getifaddrs-and-net-rt-dump.md), [`docs/discoveries/subset-coverage-numbers-and-the-shellcheck-silent-pass-fix.md`](../../discoveries/subset-coverage-numbers-and-the-shellcheck-silent-pass-fix.md), [`docs/gotchas/porting-ip-to-darwin-needs-a-kbuild-gate-not-just-an-ifdef.md`](../../gotchas/porting-ip-to-darwin-needs-a-kbuild-gate-not-just-an-ifdef.md).
 
 ## `ln`
 
@@ -1662,7 +1662,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
 
 ## `ls`
 
@@ -1773,7 +1773,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md`](../../discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md), [`docs/discoveries/what-agent-written-shell-hits-in-this-binary-no-brace-expansion.md`](../../discoveries/what-agent-written-shell-hits-in-this-binary-no-brace-expansion.md), [`docs/gotchas/a-test-server-outliving-its-bash-call.md`](../../gotchas/a-test-server-outliving-its-bash-call.md), [`docs/gotchas/concurrent-runs-share-an-artifact-id-unless-mkdir-claims-it.md`](../../gotchas/concurrent-runs-share-an-artifact-id-unless-mkdir-claims-it.md), [`docs/gotchas/four-ways-a-coverage-measurement-silently-reports-nothing.md`](../../gotchas/four-ways-a-coverage-measurement-silently-reports-nothing.md), [`docs/instructions/run-per-call-cost-is-metadata-operations-not-code.md`](../../instructions/run-per-call-cost-is-metadata-operations-not-code.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md`](../../discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md), [`docs/discoveries/what-agent-written-shell-hits-in-this-binary-no-brace-expansion.md`](../../discoveries/what-agent-written-shell-hits-in-this-binary-no-brace-expansion.md), [`docs/gotchas/a-test-server-outliving-its-bash-call.md`](../../gotchas/a-test-server-outliving-its-bash-call.md), [`docs/gotchas/concurrent-runs-share-an-artifact-id-unless-mkdir-claims-it.md`](../../gotchas/concurrent-runs-share-an-artifact-id-unless-mkdir-claims-it.md), [`docs/gotchas/four-ways-a-coverage-measurement-silently-reports-nothing.md`](../../gotchas/four-ways-a-coverage-measurement-silently-reports-nothing.md).
 
 ## `mkfifo`
 
@@ -2054,7 +2054,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** Exit codes the source returns: `0`.
 
-**Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
+**Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
 
 ## `od`
 
@@ -2161,7 +2161,7 @@ Shared components: `json_write.h`, `json_read.h`. No platform conditional: the s
 
 **How it fails.** Exit codes the source returns: `0`, `1`, `2`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/contract-separates-shipped-shapes-from-proposals.md`](../../architecture/contract-separates-shipped-shapes-from-proposals.md), [`docs/architecture/how-this-busybox-differs-on-linux-and-macos.md`](../../architecture/how-this-busybox-differs-on-linux-and-macos.md), [`docs/architecture/the-next-layer-of-agent-tooling-finishes-the-timeline-channel.md`](../../architecture/the-next-layer-of-agent-tooling-finishes-the-timeline-channel.md). Links the same components as `json`, `log`, `run`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/contract-separates-shipped-shapes-from-proposals.md`](../../architecture/contract-separates-shipped-shapes-from-proposals.md), [`docs/architecture/how-this-busybox-differs-on-linux-and-macos.md`](../../architecture/how-this-busybox-differs-on-linux-and-macos.md), [`docs/architecture/output-budget-ceiling.md`](../../architecture/output-budget-ceiling.md). Links the same components as `json`, `log`, `run`.
 
 ## `printenv`
 
@@ -2191,7 +2191,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/gotchas/option-surface-converged-the-linux-probe-dump-stops-before.md`](../../gotchas/option-surface-converged-the-linux-probe-dump-stops-before.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/gotchas/option-surface-converged-the-linux-probe-dump-stops-before.md`](../../gotchas/option-surface-converged-the-linux-probe-dump-stops-before.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
 
 ## `printf`
 
@@ -2220,7 +2220,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** Exit codes the source returns: `0`, `1`, `2`.
 
-**Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/decisions/darwin-builds-drop-oz-for-o2-mcpu-apple-m1-and-pcre2-jit-needs.md`](../../decisions/darwin-builds-drop-oz-for-o2-mcpu-apple-m1-and-pcre2-jit-needs.md), [`docs/discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md`](../../discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md), [`docs/discoveries/re-toolkit-surface-what-exists-and-what-is-missing.md`](../../discoveries/re-toolkit-surface-what-exists-and-what-is-missing.md), [`docs/discoveries/stream-sweep-found-runlevel-and-two-sweep-traps.md`](../../discoveries/stream-sweep-found-runlevel-and-two-sweep-traps.md).
+**Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/decisions/darwin-builds-drop-oz-for-o2-mcpu-apple-m1-and-pcre2-jit-needs.md`](../../decisions/darwin-builds-drop-oz-for-o2-mcpu-apple-m1-and-pcre2-jit-needs.md), [`docs/discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md`](../../discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md), [`docs/discoveries/re-toolkit-surface-what-exists-and-what-is-missing.md`](../../discoveries/re-toolkit-surface-what-exists-and-what-is-missing.md).
 
 ## `pwd`
 
@@ -2247,7 +2247,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/gotchas/fail-open-options-and-the-wedge-nothing-unwedges.md`](../../gotchas/fail-open-options-and-the-wedge-nothing-unwedges.md), [`docs/gotchas/option-surface-converged-the-linux-probe-dump-stops-before.md`](../../gotchas/option-surface-converged-the-linux-probe-dump-stops-before.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/gotchas/fail-open-options-and-the-wedge-nothing-unwedges.md`](../../gotchas/fail-open-options-and-the-wedge-nothing-unwedges.md), [`docs/gotchas/option-surface-converged-the-linux-probe-dump-stops-before.md`](../../gotchas/option-surface-converged-the-linux-probe-dump-stops-before.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
 
 ## `readlink`
 
@@ -2283,7 +2283,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/gotchas/four-applet-quirks-found-by-applet-behavior-250.md`](../../gotchas/four-applet-quirks-found-by-applet-behavior-250.md), [`docs/instructions/applet-behavior-500-sh-500-more-checks-bashisms-gnu-extensions.md`](../../instructions/applet-behavior-500-sh-500-more-checks-bashisms-gnu-extensions.md), [`docs/instructions/blueteam-proofs-without-mutation-and-socket-to-binary-mapping.md`](../../instructions/blueteam-proofs-without-mutation-and-socket-to-binary-mapping.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/gotchas/four-applet-quirks-found-by-applet-behavior-250.md`](../../gotchas/four-applet-quirks-found-by-applet-behavior-250.md), [`docs/instructions/applet-behavior-500-sh-500-more-checks-bashisms-gnu-extensions.md`](../../instructions/applet-behavior-500-sh-500-more-checks-bashisms-gnu-extensions.md), [`docs/instructions/blueteam-proofs-without-mutation-and-socket-to-binary-mapping.md`](../../instructions/blueteam-proofs-without-mutation-and-socket-to-binary-mapping.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
 
 ## `realpath`
 
@@ -2315,7 +2315,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/gotchas/four-applet-quirks-found-by-applet-behavior-250.md`](../../gotchas/four-applet-quirks-found-by-applet-behavior-250.md), [`docs/gotchas/option-surface-converged-the-linux-probe-dump-stops-before.md`](../../gotchas/option-surface-converged-the-linux-probe-dump-stops-before.md), [`docs/instructions/applet-behavior-500-sh-500-more-checks-bashisms-gnu-extensions.md`](../../instructions/applet-behavior-500-sh-500-more-checks-bashisms-gnu-extensions.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
+**Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/gotchas/four-applet-quirks-found-by-applet-behavior-250.md`](../../gotchas/four-applet-quirks-found-by-applet-behavior-250.md), [`docs/gotchas/option-surface-converged-the-linux-probe-dump-stops-before.md`](../../gotchas/option-surface-converged-the-linux-probe-dump-stops-before.md), [`docs/instructions/applet-behavior-500-sh-500-more-checks-bashisms-gnu-extensions.md`](../../instructions/applet-behavior-500-sh-500-more-checks-bashisms-gnu-extensions.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md).
 
 ## `rm`
 
@@ -2383,7 +2383,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/gotchas/plugin-reported-busybox-defects-prune-unzip-and-a-withdrawn.md`](../../gotchas/plugin-reported-busybox-defects-prune-unzip-and-a-withdrawn.md), [`docs/instructions/run-prune-keeps-only-the-newest-n-runs.md`](../../instructions/run-prune-keeps-only-the-newest-n-runs.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/gotchas/plugin-reported-busybox-defects-prune-unzip-and-a-withdrawn.md`](../../gotchas/plugin-reported-busybox-defects-prune-unzip-and-a-withdrawn.md), [`docs/instructions/run-prune-keeps-only-the-newest-n-runs.md`](../../instructions/run-prune-keeps-only-the-newest-n-runs.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
 
 ## `run`
 
@@ -2458,7 +2458,7 @@ Shared components: `json_write.h`, `gitignore.h`. Platform conditionals: `_WIN32
 
 **How it fails.** Exit codes the source returns: `0`, `1`, `126`, `2`, `3`, `5`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/agent-features-section-14-further-developments.md`](../../architecture/agent-features-section-14-further-developments.md), [`docs/architecture/contract-separates-shipped-shapes-from-proposals.md`](../../architecture/contract-separates-shipped-shapes-from-proposals.md), [`docs/architecture/how-run-pty-gives-a-guest-a-controlling-terminal.md`](../../architecture/how-run-pty-gives-a-guest-a-controlling-terminal.md). Links the same components as `json`, `log`, `peek`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/agent-features-section-14-further-developments.md`](../../architecture/agent-features-section-14-further-developments.md), [`docs/architecture/busybox-bd-and-prek-cover-a-subset-of-the-standalone-tools.md`](../../architecture/busybox-bd-and-prek-cover-a-subset-of-the-standalone-tools.md), [`docs/architecture/contract-separates-shipped-shapes-from-proposals.md`](../../architecture/contract-separates-shipped-shapes-from-proposals.md). Links the same components as `json`, `log`, `peek`.
 
 ## `seq`
 
@@ -3001,7 +3001,7 @@ Shared components: only `libbb.h`. Platform conditionals: `_WIN32` (5), `__APPLE
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/architecture/how-this-busybox-differs-on-linux-and-macos.md`](../../architecture/how-this-busybox-differs-on-linux-and-macos.md), [`docs/architecture/what-still-differs-between-the-linux-and-darwin-builds-measured.md`](../../architecture/what-still-differs-between-the-linux-and-darwin-builds-measured.md), [`docs/discoveries/the-applet-sweep-found-cmp-base64-sed-and-wc-as-the-remaining.md`](../../discoveries/the-applet-sweep-found-cmp-base64-sed-and-wc-as-the-remaining.md), [`docs/gotchas/absolute-system-paths-resolve-to-the-packaged-busybox-so-native.md`](../../gotchas/absolute-system-paths-resolve-to-the-packaged-busybox-so-native.md), [`docs/gotchas/docker-daemon-recovery-open-a-docker-and-poll-docker-info.md`](../../gotchas/docker-daemon-recovery-open-a-docker-and-poll-docker-info.md).
+**Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/architecture/bd-leases-batch-and-prek-builtins-round-three.md`](../../architecture/bd-leases-batch-and-prek-builtins-round-three.md), [`docs/architecture/how-this-busybox-differs-on-linux-and-macos.md`](../../architecture/how-this-busybox-differs-on-linux-and-macos.md), [`docs/architecture/what-still-differs-between-the-linux-and-darwin-builds-measured.md`](../../architecture/what-still-differs-between-the-linux-and-darwin-builds-measured.md), [`docs/discoveries/the-applet-sweep-found-cmp-base64-sed-and-wc-as-the-remaining.md`](../../discoveries/the-applet-sweep-found-cmp-base64-sed-and-wc-as-the-remaining.md), [`docs/gotchas/absolute-system-paths-resolve-to-the-packaged-busybox-so-native.md`](../../gotchas/absolute-system-paths-resolve-to-the-packaged-busybox-so-native.md).
 
 ## `stty`
 
@@ -3106,7 +3106,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/instructions/two-probe-exit-status-sweep-finds-the-rc-lies.md`](../../instructions/two-probe-exit-status-sweep-finds-the-rc-lies.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/busybox-bd-and-prek-cover-a-subset-of-the-standalone-tools.md`](../../architecture/busybox-bd-and-prek-cover-a-subset-of-the-standalone-tools.md), [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/decisions/hook-language-family-complete-rust-docker-tryrepo-dolt-refused.md`](../../decisions/hook-language-family-complete-rust-docker-tryrepo-dolt-refused.md), [`docs/instructions/two-probe-exit-status-sweep-finds-the-rc-lies.md`](../../instructions/two-probe-exit-status-sweep-finds-the-rc-lies.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
 
 ## `tac`
 
@@ -3238,7 +3238,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** Exit codes the source returns: `0`, `1`, `2`.
 
-**Where it fits.** Notes that use it as a command: [`docs/architecture/agent-features-section-14-further-developments.md`](../../architecture/agent-features-section-14-further-developments.md), [`docs/decisions/dogfooding-priorities-read-only-applets-before-any-sandbox.md`](../../decisions/dogfooding-priorities-read-only-applets-before-any-sandbox.md), [`docs/discoveries/readable-compression-in-busybox-is-fork-bound-and-the-good.md`](../../discoveries/readable-compression-in-busybox-is-fork-bound-and-the-good.md), [`docs/instructions/reference-docs-generated-verified-and-gated.md`](../../instructions/reference-docs-generated-verified-and-gated.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/agent-features-section-14-further-developments.md`](../../architecture/agent-features-section-14-further-developments.md), [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/decisions/dogfooding-priorities-read-only-applets-before-any-sandbox.md`](../../decisions/dogfooding-priorities-read-only-applets-before-any-sandbox.md), [`docs/discoveries/readable-compression-in-busybox-is-fork-bound-and-the-good.md`](../../discoveries/readable-compression-in-busybox-is-fork-bound-and-the-good.md), [`docs/instructions/reference-docs-generated-verified-and-gated.md`](../../instructions/reference-docs-generated-verified-and-gated.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md).
 
 ## `timeout`
 
@@ -3270,7 +3270,7 @@ Shared components: only `libbb.h`. Platform conditionals: `_WIN32` (1).
 
 **How it fails.** Exit codes the source returns: `124`.
 
-**Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/the-linux-session-runs-in-a-seccomp-sandbox.md`](../../architecture/the-linux-session-runs-in-a-seccomp-sandbox.md), [`docs/decisions/agent-features-plan-lives-at-repo-root-and-reserves-patch-0006.md`](../../decisions/agent-features-plan-lives-at-repo-root-and-reserves-patch-0006.md), [`docs/discoveries/adversarial-suite-for-the-darwin-builds-and-the-traps-that-gut.md`](../../discoveries/adversarial-suite-for-the-darwin-builds-and-the-traps-that-gut.md), [`docs/discoveries/coverage-stands-at-87-7-and-two-suites-were-silently-skipped.md`](../../discoveries/coverage-stands-at-87-7-and-two-suites-were-silently-skipped.md).
+**Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/the-linux-session-runs-in-a-seccomp-sandbox.md`](../../architecture/the-linux-session-runs-in-a-seccomp-sandbox.md), [`docs/decisions/agent-features-plan-lives-at-repo-root-and-reserves-patch-0006.md`](../../decisions/agent-features-plan-lives-at-repo-root-and-reserves-patch-0006.md), [`docs/discoveries/adversarial-suite-for-the-darwin-builds-and-the-traps-that-gut.md`](../../discoveries/adversarial-suite-for-the-darwin-builds-and-the-traps-that-gut.md), [`docs/discoveries/bd-ready-json-and-why-bd-parity-skips.md`](../../discoveries/bd-ready-json-and-why-bd-parity-skips.md).
 
 ## `toml`
 
@@ -3311,7 +3311,7 @@ Shared components: `json_write.h`. No platform conditional: the same code runs o
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/components/json.md`](../../reference/components/json.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md), [`docs/rules/a-file-in-the-tree-may-be-a-fifo-never-open-it-blindly.md`](../../rules/a-file-in-the-tree-may-be-a-fifo-never-open-it-blindly.md). Links the same components as `json`, `log`, `peek`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/components/json.md`](../../reference/components/json.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md). Links the same components as `json`, `log`, `peek`.
 
 ## `touch`
 
@@ -3354,7 +3354,7 @@ Shared components: only `libbb.h`. Platform conditionals: `_WIN32` (1).
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/instructions/coreutils-parity-gnu-date-strings-cut-complement-seq-f-ln-r.md`](../../instructions/coreutils-parity-gnu-date-strings-cut-complement-seq-f-ln-r.md), [`docs/instructions/grammar-subset-build-isolation-and-the-name-table-fix.md`](../../instructions/grammar-subset-build-isolation-and-the-name-table-fix.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/instructions/coreutils-parity-gnu-date-strings-cut-complement-seq-f-ln-r.md`](../../instructions/coreutils-parity-gnu-date-strings-cut-complement-seq-f-ln-r.md), [`docs/instructions/grammar-subset-build-isolation-and-the-name-table-fix.md`](../../instructions/grammar-subset-build-isolation-and-the-name-table-fix.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
 
 ## `tr`
 
@@ -3410,7 +3410,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/discoveries/ash-nofork-is-not-just-a-config-flag-it-needs-sh-standalone.md`](../../discoveries/ash-nofork-is-not-just-a-config-flag-it-needs-sh-standalone.md), [`docs/discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md`](../../discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md), [`docs/discoveries/darwin-latency-attribution-and-the-native-comparison-table.md`](../../discoveries/darwin-latency-attribution-and-the-native-comparison-table.md), [`docs/discoveries/launch-cost-is-dyld-fixups-not-bytes-but-fork-costs-bytes.md`](../../discoveries/launch-cost-is-dyld-fixups-not-bytes-but-fork-costs-bytes.md).
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/discoveries/ash-nofork-is-not-just-a-config-flag-it-needs-sh-standalone.md`](../../discoveries/ash-nofork-is-not-just-a-config-flag-it-needs-sh-standalone.md), [`docs/discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md`](../../discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md), [`docs/discoveries/darwin-latency-attribution-and-the-native-comparison-table.md`](../../discoveries/darwin-latency-attribution-and-the-native-comparison-table.md).
 
 ## `truncate`
 
@@ -3442,7 +3442,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
 
 ## `tsort`
 
@@ -3503,7 +3503,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/architecture/how-run-pty-gives-a-guest-a-controlling-terminal.md`](../../architecture/how-run-pty-gives-a-guest-a-controlling-terminal.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/how-run-pty-gives-a-guest-a-controlling-terminal.md`](../../architecture/how-run-pty-gives-a-guest-a-controlling-terminal.md), [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/instructions/one-binary-plan-now-records-subset-absorptions.md`](../../instructions/one-binary-plan-now-records-subset-absorptions.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
 
 ## `uname`
 
@@ -3514,7 +3514,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 | config | `UNAME` |
 | install dir | `BB_DIR_BIN`, BB_SUID_DROP |
 | fork patches | `0021-platform-parity-arch-pgrep-fdisk-usage.patch`, `0126-win32-single-binary-support.patch` |
-| tests | `tests/ash-nofork.sh`, `tests/cov-agent-utils.sh`, `tests/cov-archival-coreutils.sh` |
+| tests | `tests/ash-nofork.sh`, `tests/cov-agent-utils.sh`, `tests/cov-archival-coreutils.sh`, `tests/managed-dropins.sh` |
 | in this build | yes |
 
 **What it does.** Print system information
@@ -3543,7 +3543,7 @@ Shared components: only `libbb.h`. Platform conditionals: `_WIN32` (1), `__linux
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/architecture/what-still-differs-between-the-linux-and-darwin-builds-measured.md`](../../architecture/what-still-differs-between-the-linux-and-darwin-builds-measured.md), [`docs/discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md`](../../discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md), [`docs/gotchas/github-release-assets-lose-the-executable-bit-on-download.md`](../../gotchas/github-release-assets-lose-the-executable-bit-on-download.md), [`docs/gotchas/option-surface-converged-the-linux-probe-dump-stops-before.md`](../../gotchas/option-surface-converged-the-linux-probe-dump-stops-before.md), [`docs/instructions/applet-behavior-250-sh-250-checks-for-the-under-tested-applets.md`](../../instructions/applet-behavior-250-sh-250-checks-for-the-under-tested-applets.md).
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/architecture/what-still-differs-between-the-linux-and-darwin-builds-measured.md`](../../architecture/what-still-differs-between-the-linux-and-darwin-builds-measured.md), [`docs/discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md`](../../discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md), [`docs/gotchas/github-release-assets-lose-the-executable-bit-on-download.md`](../../gotchas/github-release-assets-lose-the-executable-bit-on-download.md), [`docs/gotchas/option-surface-converged-the-linux-probe-dump-stops-before.md`](../../gotchas/option-surface-converged-the-linux-probe-dump-stops-before.md).
 
 ## `unexpand`
 
@@ -3678,7 +3678,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** Exit codes the source returns: `0`.
 
-**Where it fits.** Notes that use it as a command: [`docs/instructions/run-prune-keeps-only-the-newest-n-runs.md`](../../instructions/run-prune-keeps-only-the-newest-n-runs.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/instructions/run-prune-keeps-only-the-newest-n-runs.md`](../../instructions/run-prune-keeps-only-the-newest-n-runs.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
 
 ## `users`
 
@@ -3733,7 +3733,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md`](../../discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md`](../../discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
 
 ## `uudecode`
 
@@ -3919,7 +3919,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/discoveries/applet-gap-250-410-what-is-portable-what-needs-a-new-backend.md`](../../discoveries/applet-gap-250-410-what-is-portable-what-needs-a-new-backend.md), [`docs/gotchas/option-surface-converged-the-linux-probe-dump-stops-before.md`](../../gotchas/option-surface-converged-the-linux-probe-dump-stops-before.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/discoveries/applet-gap-250-410-what-is-portable-what-needs-a-new-backend.md`](../../discoveries/applet-gap-250-410-what-is-portable-what-needs-a-new-backend.md), [`docs/gotchas/option-surface-converged-the-linux-probe-dump-stops-before.md`](../../gotchas/option-surface-converged-the-linux-probe-dump-stops-before.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md).
 
 ## `yaml`
 
@@ -3962,7 +3962,7 @@ Shared components: `json_write.h`. No platform conditional: the same code runs o
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/gotchas/a-regular-file-check-refused-dev-stdin-when-stdin-is-a-pipe.md`](../../gotchas/a-regular-file-check-refused-dev-stdin-when-stdin-is-a-pipe.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/components/vendor.md`](../../reference/components/vendor.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md). Links the same components as `json`, `log`, `peek`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/gotchas/a-regular-file-check-refused-dev-stdin-when-stdin-is-a-pipe.md`](../../gotchas/a-regular-file-check-refused-dev-stdin-when-stdin-is-a-pipe.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/components/vendor.md`](../../reference/components/vendor.md). Links the same components as `json`, `log`, `peek`.
 
 ## `yes`
 

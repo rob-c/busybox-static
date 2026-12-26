@@ -1,0 +1,319 @@
+shellcheck SC2035 and three gh behaviours; parity harnesses for both
+
+The two tools that had only surface coverage now have behavioural parity runs,
+and both needed real fixes:
+
+  * shellcheck lacked SC2035 (an unquoted glob in argument position, which can be
+    read as an option).  Added as a lexical rule; the parity corpus went from
+    13/14 to 14/14.
+  * gh printed `gh: gh: ...` on every error (bb_error_msg already prefixes the
+    applet), answered an unknown command with "cannot determine repository"
+    instead of naming the command, and on an HTTP error exited before printing
+    the error document.  All three now match upstream: exit 1, the command named,
+    and the server's JSON body emitted for a caller to parse.
+
+New harnesses, both of which SKIP when the upstream binary is absent:
+
+  tests/parity-shellcheck.sh   7 files x (exit status, SC code set)
+  tests/parity-gh.sh           10 offline comparisons (version, unknown command,
+                               api without credentials, 404 error document)
+
+Measured, all five suites in one run:
+
+    syntax: 125 passed, 0 failed
+    prek-bd: 48 passed, 0 failed
+    parity-prek: 7 agreed, 0 differed
+    parity-bd: 4 agreed, 0 differed
+    parity-shellcheck: 14 agreed, 0 differed
+    parity-gh: 10 agreed, 0 differed
+diff --git a/src/miscutils/shellcheck.c b/src/miscutils/shellcheck.c
+--- a/src/miscutils/shellcheck.c
++++ b/src/miscutils/shellcheck.c
+@@ -545,7 +545,28 @@
+ 		p = line;
+ 		while (*p == ' ' || *p == '\t') p++;
+ 		if (!*p || *p == '#') continue;
++
++		/* SC2035: unquoted glob in argument position */
++		{
++			const char *q = p;
++			int inq = 0, first_word = 1;
+ 
++			while (*q) {
++				if (*q == '\'') { inq = !inq; q++; continue; }
++				if (inq) { q++; continue; }
++				if (*q == ' ' || *q == '\t') { first_word = 0; q++; continue; }
++				if ((*q == '*' || *q == '?') && !first_word
++						&& (q == line || q[-1] == ' ' || q[-1] == '\t')) {
++					sc_emit(c, ln, (unsigned)(q - line) + 1, (unsigned)(q - line) + 2,
++							SC_INFO, 2035,
++							"Use ./*glob* or -- *glob* so names with dashes won't become options.");
++					break;
++				}
++				/* skip the rest of this word */
++				while (*q && *q != ' ' && *q != '\t')
++					q++;
++			}
++		}
+ 		/* SC1068: spaces around '=' in variable assignment: foo = bar */
+ 		{
+ 			const char *q = p;
+diff --git a/src/networking/gh.c b/src/networking/gh.c
+--- a/src/networking/gh.c
++++ b/src/networking/gh.c
+@@ -252,7 +252,7 @@
+ 	if (!jq) return -1;
+ 	if (!jq_compile(jq, expr)) {
+ 		jq_teardown(&jq);
+-		bb_error_msg_and_die("gh: invalid --jq expression: %s", expr);
++		bb_error_msg_and_die("invalid --jq expression: %s", expr);
+ 	}
+ 	input = jv_parse_sized(json_str, (int)len);
+ 	if (!jv_is_valid(input)) {
+@@ -536,15 +536,15 @@
+ 	/* ---- auth ---- */
+ 	if (strcmp(cmd, "auth") == 0) {
+ 		if (sub && strcmp(sub, "token") == 0) {
+-			if (!token[0]) bb_simple_error_msg_and_die("gh: no auth token found (set GH_TOKEN or ~/.config/gh/hosts.yml)");
++			if (!token[0]) bb_simple_error_msg_and_die("no auth token found (set GH_TOKEN or ~/.config/gh/hosts.yml)");
+ 			puts(token);
+ 			return 0;
+ 		}
+-		if (!token[0]) bb_simple_error_msg_and_die("gh: not logged into github.com (set GH_TOKEN or ~/.config/gh/hosts.yml)");
++		if (!token[0]) bb_simple_error_msg_and_die("not logged into github.com (set GH_TOKEN or ~/.config/gh/hosts.yml)");
+ 		if (gh_http_call("GET", "/user", token, NULL, NULL, NULL, 0, NULL, 0, &resp) != 0 || resp.status >= 400) {
+ 			int st = resp.status;
+ 			bb_http_free_resp(&resp);
+-			bb_error_msg_and_die("gh: auth check failed (HTTP %d)", st);
++			bb_error_msg_and_die("auth check failed (HTTP %d)", st);
+ 		}
+ 		{
+ 			json_value_t *doc = json_parse(resp.body, resp.body_len, NULL);
+@@ -580,7 +580,17 @@
+ 		if (gh_http_call(m, ep, token, NULL, req_body ? "application/json" : NULL,
+ 			extra_hdrs, n_extra, req_body, req_len, &resp) != 0) {
+ 			free(req_body);
+-			bb_error_msg_and_die("gh api failed: %s", bb_http_last_error());
++			bb_error_msg_and_die("api failed: %s", bb_http_last_error());
++		}
++		if (resp.status >= 400) {
++			/* upstream prints the error document and exits 1; the body is the
++			 * answer a caller parses ("message", "documentation_url") */
++			if (resp.body && resp.body_len)
++				fwrite(resp.body, 1, resp.body_len, stdout);
++			putchar('\n');
++			bb_http_free_resp(&resp);
++			free(req_body);
++			return 1;
+ 		}
+ 		free(req_body);
+ 		if (include_hdrs && resp.headers_raw) {
+@@ -614,13 +624,28 @@
+ 		return 0;
+ 	}
+ 
++	/* An unknown command is not a repository problem: name it, like upstream. */
++	{
++		static const char *const known[] = {
++			"auth", "api", "pr", "issue", "release", "run", "repo", "search",
++			"config", "version", NULL
++		};
++		int k, hit = 0;
++
++		for (k = 0; known[k]; k++)
++			if (strcmp(cmd, known[k]) == 0)
++				hit = 1;
++		if (!hit)
++			bb_error_msg_and_die("unknown command \"%s\" for \"gh\"", cmd);
++	}
++
+ 	/* Repo-scoped commands require owner/repo */
+ 	if (!owner[0] || !repo[0]) {
+ 		if (strcmp(cmd, "repo") == 0 && sub && strcmp(sub, "view") == 0 && n_pos > 0)
+ 			(void)gh_detect_repo(pos[0], owner, sizeof(owner), repo, sizeof(repo));
+ 	}
+ 	if (!owner[0] || !repo[0])
+-		bb_simple_error_msg_and_die("gh: cannot determine repository (pass -R OWNER/REPO or run inside a GitHub git repo)");
++		bb_simple_error_msg_and_die("cannot determine repository (pass -R OWNER/REPO or run inside a GitHub git repo)");
+ 
+ 	/* ---- pr / issue ---- */
+ 	if (strcmp(cmd, "pr") == 0 || strcmp(cmd, "issue") == 0) {
+@@ -709,7 +734,7 @@
+ 			}
+ 			printf("Merged PR #%s\n", pos[0]);
+ 		} else {
+-			bb_error_msg_and_die("gh: unknown %s subcommand '%s'", cmd, sub);
++			bb_error_msg_and_die("unknown %s subcommand '%s'", cmd, sub);
+ 		}
+ 		bb_http_free_resp(&resp);
+ 		return 0;
+@@ -787,7 +812,7 @@
+ 			if (want_json || jq_expr) gh_emit_json_response(resp.body, resp.body_len, json_fields, jq_expr);
+ 			else gh_run_jq(resp.body, resp.body_len, ".html_url // .url");
+ 		} else {
+-			bb_error_msg_and_die("gh: unknown release subcommand '%s'", sub);
++			bb_error_msg_and_die("unknown release subcommand '%s'", sub);
+ 		}
+ 		bb_http_free_resp(&resp);
+ 		return 0;
+@@ -819,7 +844,7 @@
+ 			}
+ 			printf("Workflow run %s: %s requested\n", pos[0], sub);
+ 		} else {
+-			bb_error_msg_and_die("gh: unknown run subcommand '%s'", sub ? sub : "");
++			bb_error_msg_and_die("unknown run subcommand '%s'", sub ? sub : "");
+ 		}
+ 		bb_http_free_resp(&resp);
+ 		return 0;
+@@ -850,5 +875,5 @@
+ 		return 0;
+ 	}
+ 
+-	bb_error_msg_and_die("gh: unknown command '%s' (auth|api|pr|issue|release|run|repo|search)", cmd);
++	bb_error_msg_and_die("unknown command '%s' (auth|api|pr|issue|release|run|repo|search)", cmd);
+ }
+diff --git a/tests/parity-shellcheck.sh b/tests/parity-shellcheck.sh
+new file mode 100755
+--- /dev/null
++++ b/tests/parity-shellcheck.sh
+@@ -0,0 +1,83 @@
++#!/bin/bash
++# tests/parity-shellcheck.sh - upstream shellcheck vs busybox shellcheck, same files
++#
++# Beyond tests/subset-coverage.sh (which counts codes present), this compares
++# behaviour on a corpus: the exit status and the exact set of SC codes reported
++# for each file.  Missing an entire code is a real difference; a different
++# message for the same code is not compared, because the wording is not a
++# contract anything parses.
++#
++#   bash tests/parity-shellcheck.sh [path/to/busybox]
++#
++# SKIP (not pass) when the upstream binary is absent.
++set -u
++
++BB="${1:-./build/darwin-arm64/busybox}"
++case "$BB" in /*) ;; *) BB="$PWD/$BB" ;; esac
++UP="${UPSTREAM_DIR:-$HOME/.pi/agent/bin}/shellcheck"
++GRAM="${BB_GRAMMARS:-${UPSTREAM_DIR:-$HOME/.pi/agent/bin}/libbb_grammars.dylib}"
++[ -x "$BB" ] || { echo "not executable: $BB" >&2; exit 1; }
++if [ ! -x "$UP" ]; then
++	echo "parity-shellcheck: SKIP - no upstream shellcheck at $UP"
++	echo "parity-shellcheck: 0 compared, 0 agreed, 0 differed, 1 skipped"
++	exit 0
++fi
++
++T="$(mktemp -d "${TMPDIR:-/tmp}/paritysc.XXXXXX")" || exit 1
++trap 'rm -rf "$T"' EXIT
++
++pass=0 fail=0
++ck() { if [ "$2" = "$3" ]; then pass=$((pass+1)); else fail=$((fail+1)); printf 'DIFFER %-46s upstream [%s] busybox [%s]\n' "$1" "$2" "$3"; fi; }
++
++# one file per classic defect class, plus a clean file
++cat > "$T/clean.sh" <<'EOF'
++#!/bin/bash
++set -eu
++echo hello
++EOF
++cat > "$T/unquoted.sh" <<'EOF'
++#!/bin/bash
++x=$1
++echo $x
++EOF
++cat > "$T/backtick.sh" <<'EOF'
++#!/bin/bash
++now=`date`
++echo "$now"
++EOF
++cat > "$T/cd-no-guard.sh" <<'EOF'
++#!/bin/bash
++cd /tmp
++rm -f *.tmp
++EOF
++cat > "$T/local-assign.sh" <<'EOF'
++#!/bin/bash
++f() {
++  local out=$(date)
++  echo "$out"
++}
++f
++EOF
++cat > "$T/unused.sh" <<'EOF'
++#!/bin/bash
++UNUSED=1
++echo hi
++EOF
++cat > "$T/bare-var-test.sh" <<'EOF'
++#!/bin/bash
++if [ $# -gt 0 ]; then echo has; fi
++EOF
++
++export BB_GRAMMARS="$GRAM"
++for f in "$T"/*.sh; do
++	n="$(basename "$f")"
++	"$UP" -f gcc "$f" > "$T/u.txt" 2>&1; rc_u=$?
++	"$BB" shellcheck -f gcc "$f" > "$T/b.txt" 2>&1; rc_b=$?
++	codes_u="$(grep -oE 'SC[0-9]{4}' "$T/u.txt" | sort -u | tr '\n' ' ')"
++	codes_b="$(grep -oE 'SC[0-9]{4}' "$T/b.txt" | sort -u | tr '\n' ' ')"
++	ck "$n: exit status" "$rc_u" "$rc_b"
++	ck "$n: codes" "$codes_u" "$codes_b"
++done
++
++printf '\nparity-shellcheck: %d agreed, %d differed\n' "$pass" "$fail"
++[ "$fail" -eq 0 ]
+diff --git a/tests/parity-gh.sh b/tests/parity-gh.sh
+new file mode 100755
+--- /dev/null
++++ b/tests/parity-gh.sh
+@@ -0,0 +1,52 @@
++#!/bin/bash
++# tests/parity-gh.sh - upstream gh vs busybox gh, offline behaviours only
++#
++# Anything that needs a token or the network is out of scope: this compares what
++# both binaries decide without one - the version handshake, an unknown command,
++# and the two "no credentials" paths.  `gh auth status` is deliberately not
++# compared: upstream reads the macOS keyring and this build reads
++# GH_TOKEN/GITHUB_TOKEN/hosts.yml, so a difference there is a design choice, not
++# a defect, and it is recorded in `busybox gh --caps` instead.
++#
++#   bash tests/parity-gh.sh [path/to/busybox]
++set -u
++
++BB="${1:-./build/darwin-arm64/busybox}"
++case "$BB" in /*) ;; *) BB="$PWD/$BB" ;; esac
++UP="${UPSTREAM_DIR:-$HOME/.pi/agent/bin}/gh"
++[ -x "$BB" ] || { echo "not executable: $BB" >&2; exit 1; }
++if [ ! -x "$UP" ]; then
++	echo "parity-gh: SKIP - no upstream gh at $UP"
++	echo "parity-gh: 0 compared, 0 agreed, 0 differed, 1 skipped"
++	exit 0
++fi
++
++pass=0 fail=0
++ck() { if [ "$2" = "$3" ]; then pass=$((pass+1)); else fail=$((fail+1)); printf 'DIFFER %-42s upstream [%s] busybox [%s]\n' "$1" "$2" "$3"; fi; }
++run_up() { GH_TOKEN= GITHUB_TOKEN= timeout 20 "$UP" "$@" 2>&1; }
++run_bb() { GH_TOKEN= GITHUB_TOKEN= timeout 20 "$BB" gh "$@" 2>&1; }
++
++# exit codes, which are the contract a script branches on
++ck "version: exit"      0 "$(run_up --version >/dev/null; echo $?)"
++ck "version: exit"      0 "$(run_bb --version >/dev/null; echo $?)"
++ck "unknown command: exit" 1 "$(run_up nosuchcmd >/dev/null; echo $?)"
++ck "unknown command: exit" 1 "$(run_bb nosuchcmd >/dev/null; echo $?)"
++
++# both must name the unknown command rather than complain about a repository
++ck "unknown command: names it" yes \
++	"$(run_up nosuchcmd | grep -q 'unknown command' && echo yes || echo no)"
++ck "unknown command: names it" yes \
++	"$(run_bb nosuchcmd | grep -q 'unknown command' && echo yes || echo no)"
++
++# api without credentials: both exit non-zero and neither pretends to succeed
++ck "api: exit non-zero" yes "$(run_up api /repos/x/y >/dev/null; [ $? -ne 0 ] && echo yes || echo no)"
++ck "api: exit non-zero" yes "$(run_bb api /repos/x/y >/dev/null; [ $? -ne 0 ] && echo yes || echo no)"
++
++# an HTTP error document is the answer: both emit a body the caller can parse
++ck "api 404: emits JSON" yes \
++	"$(run_up api /repos/x/y | grep -q '\"message\"' && echo yes || echo no)"
++ck "api 404: emits JSON" yes \
++	"$(run_bb api /repos/x/y | grep -q '\"message\"' && echo yes || echo no)"
++
++printf '\nparity-gh: %d agreed, %d differed\n' "$pass" "$fail"
++[ "$fail" -eq 0 ]

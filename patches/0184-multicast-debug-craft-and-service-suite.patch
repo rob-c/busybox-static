@@ -1,0 +1,3982 @@
+Multicast listener, protocol/bug dissector, adversarial & corrected packet
+crafter, diagnostic responder/relay service, sniff multicast upgrades, and
+embedded Lua 5.4 `bb.mcast_*` primitives.
+
+- New applet `mcast` (`networking/mcast.c`, `CONFIG_MCAST`):
+  - `listen`: IPv4/IPv6 ASM & SSM (`-S`) multi-group (`-g`) listener with
+    built-in dissectors and anomaly detectors for mDNS, SSDP/UPnP, IGMPv1-3,
+    MLDv1-2, RTP/RTCP, PTPv2, VXLAN, VRRP, OSPF, PIM, and sequenced probes
+    (compression pointer loops, OOB pointers, bad checksums/CRCs, missing
+    headers, loss/dup/reorder/jitter, IGMP querier conflicts, MTU frag risk),
+    plus PCAP write/offline analysis (`-w`/`-r`) and schema-1 JSON output.
+  - `send` / `craft`: spec-compliant builders (`mdns-query`, `mdns-resp`,
+    `ssdp-search`, `ssdp-notify`, `rtp`, `ptp`, `vxlan`, `igmp-*`, probes,
+    raw `--hex`/`--text`/`--file`) and composable adversarial & repair
+    mutations (`truncate`, `pad`, `mtu-over`, `bitflip`, `set`,
+    `corrupt-checksum`, `fix-checksum`, `dns-ptr-loop`, `dns-ptr-oob`,
+    `dns-bad-count`, `fix-mdns`, `ssdp-bad-host`, `ssdp-no-crlf`, `fix-ssdp`,
+    `dup`, `reorder`, `drop-every`, `--seed`, `--dry-run`).
+  - `service`: persistent `beacon`, `echo`, `mdns-responder`,
+    `ssdp-responder`, and listen-transform-rebroadcast `relay` (repair or
+    adversarial fuzzing) with built-in payload-hash loop-guard and PPS rate
+    limiting.
+  - `groups`: multicast-capable interfaces & OS IGMP/MLD group memberships.
+  - `diagnose`: active join/send/loopback RTT/loss/CRC/MTU health check.
+  - `decode`: offline dissector, anomaly checker & mutation preview.
+- Upgraded `sniff` (`networking/sniff.c`): IGMPv1-3 (with checksum validation),
+  MLDv1-2, OSPF, PIM, VRRP, SSDP, PTPv2, mDNS pointer-loop flagging, and `-E`
+  `multicast`/`mcast` filter keyword.
+- Embedded Lua 5.4 (`miscutils/lua_applet.c`): `bb.mcast_open`,
+  `bb.mcast_decode`, and `bb.mcast_checksum` (26 `bb.*` helpers total).
+- Registered `"mcast"` in `--caps` (`libbb/appletlib.c`) and 24-bit RGB
+  auto-wrap (`libbb/bb_color.c`).
+
+diff --git a/networking/mcast.c b/networking/mcast.c
+new file mode 100644
+--- /dev/null
++++ b/networking/mcast.c
+@@ -0,0 +1,3278 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * mcast.c - Multicast listener, deep protocol dissector, anomaly/bug detector,
++ *           adversarial & corrected packet crafter, diagnostic responder/relay
++ *           service, OS group inspector, and end-to-end multicast diagnostician.
++ *
++ * Applets: mcast
++ *
++ * Supports IPv4 & IPv6 Any-Source Multicast (ASM) and Source-Specific
++ * Multicast (SSM) across Darwin, Linux, FreeBSD, and Windows:
++ *   - `mcast listen`   : Join one or more groups, dissect mDNS, SSDP/UPnP,
++ *                        IGMPv1-3, MLDv1-2, RTP/RTCP, PTPv2, VXLAN, VRRP,
++ *                        OSPF, PIM, and sequenced probes; detect wire bugs,
++ *                        compression pointer loops, bad checksums, missing
++ *                        headers, packet loss/dups/reorder/jitter, TTL=1 &
++ *                        MTU fragmentation risks; write/read PCAP & JSON.
++ *   - `mcast send`     : Craft valid, corrected, or adversarial multicast
++ *     (alias `craft`)    packets with composable mutations (truncate, pad,
++ *                        mtu-over, bitflip, set, corrupt/fix checksum,
++ *                        dns-ptr-loop, dns-ptr-oob, dns-bad-count, fix-mdns,
++ *                        ssdp-bad-host, ssdp-no-crlf, fix-ssdp, dup, reorder,
++ *                        drop-every) plus --dry-run inspection.
++ *   - `mcast service`  : Run a persistent multicast service: beacon, echo
++ *                        responder, mDNS responder, SSDP responder, or
++ *                        listen-transform-rebroadcast repair/fuzz relay with
++ *                        built-in loop-guard and rate limiting.
++ *   - `mcast groups`   : Inspect multicast-capable interfaces and active OS
++ *                        multicast group memberships (IGMP/MLD).
++ *   - `mcast diagnose` : End-to-end multicast health check (interface, join,
++ *                        loopback probes, RTT/loss/reorder/jitter, MTU sweep)
++ *                        with concrete root-cause remediation hints.
++ *   - `mcast decode`   : Offline packet dissector, anomaly checker & mutator
++ *                        for --hex, --file, or --pcap inputs.
++ *
++ * Licensed under GPLv2 or later, see file LICENSE in this source tree.
++ */
++//config:config MCAST
++//config:	bool "mcast (multicast listener, dissector, crafter & service)"
++//config:	default y
++//config:	help
++//config:	  Listen to IPv4/IPv6 ASM/SSM multicast traffic, dissect mDNS/SSDP/
++//config:	  IGMP/MLD/RTP/PTPv2/VXLAN/VRRP/OSPF/PIM, detect protocol and network
++//config:	  anomalies, craft valid/corrected/adversarial packets, and run
++//config:	  multicast beacon, responder, or repair/fuzz relay services.
++
++//applet:IF_MCAST(APPLET(mcast, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_MCAST) += mcast.o
++
++//usage:#define mcast_trivial_usage
++//usage:       "listen|send|craft|service|groups|diagnose|decode [OPTS]"
++//usage:#define mcast_full_usage "\n\n"
++//usage:       "Multicast listener, protocol/bug analyzer, packet crafter & diagnostic service\n"
++//usage:     "\nSubcommands:"
++//usage:     "\n	listen GROUP:PORT	Join ASM/SSM group(s), dissect, detect bugs, capture"
++//usage:     "\n	send|craft GROUP:PORT	Craft & send valid, corrected, or adversarial packets"
++//usage:     "\n	service GROUP:PORT	Run beacon, echo/mDNS/SSDP responder, or repair/fuzz relay"
++//usage:     "\n	groups			List multicast-capable interfaces & OS group memberships"
++//usage:     "\n	diagnose GROUP:PORT	Active loopback/join/loss/jitter/MTU health check"
++//usage:     "\n	decode			Offline dissect, anomaly-check & mutate hex/file/pcap"
++//usage:     "\n"
++//usage:     "\nCommon options:"
++//usage:     "\n	-i IFACE|IP		Interface name or local IP for join/egress"
++//usage:     "\n	-S SRC_IP		Source-Specific Multicast (SSM) source IP"
++//usage:     "\n	-g GROUP:PORT		Extra multicast group to join (repeatable)"
++//usage:     "\n	-p PROTO		auto|raw|mdns|ssdp|rtp|ptp|vxlan|igmp|mld|vrrp|ospf|pim|seq"
++//usage:     "\n	-t SEC			Duration limit in seconds (fractions allowed)"
++//usage:     "\n	-c N			Packet count limit (0 = continuous)"
++//usage:     "\n	-I MS			Interval in ms between sent packets"
++//usage:     "\n	-T TTL			Multicast TTL / IPv6 hop limit (default 1)"
++//usage:     "\n	-L 0|1			Multicast loopback (default 1)"
++//usage:     "\n	-P PORT			Bind explicit source UDP port"
++//usage:     "\n	-w FILE			Write received packets to PCAP file"
++//usage:     "\n	-r FILE			Read/analyze packets from PCAP file"
++//usage:     "\n	-J, --json		Emit JSON lines / schema-1 JSON summary"
++//usage:     "\n	-x / -A / -v / -q	Hex dump / ASCII / verbose / summary-only"
++//usage:     "\n	--anomalies-only	Only show packets with detected bugs/anomalies"
++//usage:     "\n	--filter TEXT		Filter packets by payload or summary substring"
++//usage:     "\n"
++//usage:     "\nCraft & mutation options (send/craft/service/decode):"
++//usage:     "\n	--text STR | --hex HEX | --file PATH | --size N"
++//usage:     "\n	--proto mdns-query|mdns-resp|ssdp-search|ssdp-notify|rtp|ptp|vxlan|igmp-query|igmp-report|igmp-leave"
++//usage:     "\n	--name N --qtype T --rrtype T --rdata V --rr-ttl S --srv-port P --srv-target H"
++//usage:     "\n	--st T --mx S --nt T --usn U --location URL --max-age S --nts TYPE"
++//usage:     "\n	--ssrc HEX --pt N --seq N --ts N --payload-bytes N --domain N --vni N --group IP"
++//usage:     "\n	--mutate SPEC		Repeatable: truncate=N, pad=N, mtu-over, bitflip=OFF[:MASK|random],"
++//usage:     "\n				set=OFF:HEX, corrupt-checksum, fix-checksum, dns-ptr-loop,"
++//usage:     "\n				dns-ptr-oob, dns-bad-count, fix-mdns, ssdp-bad-host,"
++//usage:     "\n				ssdp-no-crlf, fix-ssdp, dup=N, reorder, drop-every=N"
++//usage:     "\n	--seed N		Deterministic PRNG seed for fuzzing"
++//usage:     "\n	--dry-run		Build, mutate, dissect & print without sending"
++//usage:     "\n"
++//usage:     "\nService & diagnose options:"
++//usage:     "\n	--mode MODE		beacon|echo|mdns-responder|ssdp-responder|relay"
++//usage:     "\n	--target GROUP:PORT	Relay target group:port (default: same group with loop-guard)"
++//usage:     "\n	--rate-limit PPS	Max outbound packets/sec in service mode (default 100)"
++//usage:     "\n	--mtu-test		Run 64/512/1400/1472B MTU probe sweep in diagnose"
++
++#include "libbb.h"
++#include "bb_color.h"
++
++#include <ctype.h>
++#include <errno.h>
++#include <math.h>
++#include <signal.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++
++#if defined(_WIN32)
++# include <win32_net_prelude.h>
++# include <iphlpapi.h>
++# define MCAST_CLOSESOCK(fd) closesocket(fd)
++# define MCAST_SOCK_INVALID INVALID_SOCKET
++typedef SOCKET mcast_sock_t;
++#else
++# include <arpa/inet.h>
++# include <ifaddrs.h>
++# include <net/if.h>
++# include <netdb.h>
++# include <netinet/in.h>
++# include <poll.h>
++# include <sys/socket.h>
++# include <sys/time.h>
++# include <unistd.h>
++# define MCAST_CLOSESOCK(fd) close(fd)
++# define MCAST_SOCK_INVALID (-1)
++typedef int mcast_sock_t;
++#endif
++
++#ifndef IPV6_JOIN_GROUP
++# ifdef IPV6_ADD_MEMBERSHIP
++#  define IPV6_JOIN_GROUP IPV6_ADD_MEMBERSHIP
++# endif
++#endif
++#ifndef IPV6_LEAVE_GROUP
++# ifdef IPV6_DROP_MEMBERSHIP
++#  define IPV6_LEAVE_GROUP IPV6_DROP_MEMBERSHIP
++# endif
++#endif
++
++#define MCAST_MAX_PKT      65536
++#define MCAST_MAX_GROUPS   16
++#define MCAST_MAX_MUTATES  32
++#define MCAST_MAX_ANOM     12
++#define MCAST_PROBE_MAGIC  "MCST"
++#define MCAST_PROBE_HDRLEN 24 /* 4 magic + 1 ver + 1 flags + 2 rsvd + 4 seq + 8 ts_us + 4 crc32 */
++#define MCAST_LOOP_RING    64
++
++static volatile sig_atomic_t g_mcast_stop = 0;
++
++static void mcast_on_sig(int sig UNUSED_PARAM)
++{
++	g_mcast_stop = 1;
++}
++
++static uint64_t mcast_now_us(void)
++{
++	struct timeval tv;
++	gettimeofday(&tv, NULL);
++	return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
++}
++
++static void mcast_sleep_ms(unsigned ms)
++{
++	if (ms == 0)
++		return;
++#if defined(_WIN32)
++	Sleep(ms);
++#else
++	{
++		struct timespec ts;
++		ts.tv_sec = ms / 1000;
++		ts.tv_nsec = (long)(ms % 1000) * 1000000L;
++		nanosleep(&ts, NULL);
++	}
++#endif
++}
++
++/* ==================== Checksums & Hashing ==================== */
++
++uint16_t FAST_FUNC bb_mcast_rfc1071_checksum(const uint8_t *buf, size_t len);
++uint16_t FAST_FUNC bb_mcast_rfc1071_checksum(const uint8_t *buf, size_t len)
++{
++	uint32_t sum = 0;
++	size_t i = 0;
++
++	while (i + 1 < len) {
++		sum += ((uint32_t)buf[i] << 8) | (uint32_t)buf[i + 1];
++		i += 2;
++	}
++	if (i < len)
++		sum += (uint32_t)buf[i] << 8;
++	while (sum >> 16)
++		sum = (sum & 0xffffu) + (sum >> 16);
++	return (uint16_t)(~sum & 0xffffu);
++}
++
++static uint32_t mcast_crc32(const uint8_t *buf, size_t len)
++{
++	uint32_t crc = 0xffffffffu;
++	size_t i;
++	int b;
++
++	for (i = 0; i < len; i++) {
++		crc ^= (uint32_t)buf[i];
++		for (b = 0; b < 8; b++)
++			crc = (crc >> 1) ^ (0xedb88320u & (uint32_t)(-(int32_t)(crc & 1u)));
++	}
++	return ~crc;
++}
++
++static uint64_t mcast_fnv1a64(const uint8_t *buf, size_t len)
++{
++	uint64_t h = 14695981039346656037ULL;
++	size_t i;
++	for (i = 0; i < len; i++) {
++		h ^= (uint64_t)buf[i];
++		h *= 1099511628211ULL;
++	}
++	return h;
++}
++
++static uint32_t mcast_xorshift32(uint32_t *state)
++{
++	uint32_t x = *state;
++	if (x == 0)
++		x = 0x2468ace1u;
++	x ^= x << 13;
++	x ^= x >> 17;
++	x ^= x << 5;
++	*state = x;
++	return x;
++}
++
++static uint16_t rd16(const uint8_t *p)
++{
++	return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
++}
++
++static uint32_t rd32(const uint8_t *p)
++{
++	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
++}
++
++static uint64_t rd64(const uint8_t *p)
++{
++	return ((uint64_t)rd32(p) << 32) | (uint64_t)rd32(p + 4);
++}
++
++static void wr16(uint8_t *p, uint16_t v)
++{
++	p[0] = (uint8_t)(v >> 8);
++	p[1] = (uint8_t)(v & 0xff);
++}
++
++static void wr32(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)(v >> 24);
++	p[1] = (uint8_t)((v >> 16) & 0xff);
++	p[2] = (uint8_t)((v >> 8) & 0xff);
++	p[3] = (uint8_t)(v & 0xff);
++}
++
++static void wr64(uint8_t *p, uint64_t v)
++{
++	wr32(p, (uint32_t)(v >> 32));
++	wr32(p + 4, (uint32_t)(v & 0xffffffffu));
++}
++
++/* ==================== JSON & Formatting Helpers ==================== */
++
++static void mcast_json_str(FILE *fp, const char *s)
++{
++	fputc('"', fp);
++	if (s) {
++		for (; *s; s++) {
++			unsigned char c = (unsigned char)*s;
++			if (c == '"') fputs("\\\"", fp);
++			else if (c == '\\') fputs("\\\\", fp);
++			else if (c == '\b') fputs("\\b", fp);
++			else if (c == '\f') fputs("\\f", fp);
++			else if (c == '\n') fputs("\\n", fp);
++			else if (c == '\r') fputs("\\r", fp);
++			else if (c == '\t') fputs("\\t", fp);
++			else if (c < 0x20 || c >= 0x7f) fprintf(fp, "\\u%04x", c);
++			else fputc((int)c, fp);
++		}
++	}
++	fputc('"', fp);
++}
++
++static int mcast_parse_hex(const char *hex, uint8_t *out, size_t max_out)
++{
++	size_t n = 0;
++	int hi = -1;
++
++	while (*hex) {
++		char c = *hex++;
++		int v;
++		if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ':' || c == '-')
++			continue;
++		if (c == '0' && (*hex == 'x' || *hex == 'X') && hi < 0) {
++			hex++;
++			continue;
++		}
++		if (c >= '0' && c <= '9') v = c - '0';
++		else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
++		else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
++		else return -1;
++		if (hi < 0) {
++			hi = v;
++		} else {
++			if (n >= max_out)
++				return -1;
++			out[n++] = (uint8_t)((hi << 4) | v);
++			hi = -1;
++		}
++	}
++	if (hi >= 0)
++		return -1;
++	return (int)n;
++}
++
++static void mcast_print_hex(FILE *fp, const uint8_t *buf, size_t len)
++{
++	size_t i, j;
++	for (i = 0; i < len; i += 16) {
++		fprintf(fp, "  %04zx: ", i);
++		for (j = 0; j < 16; j++) {
++			if (i + j < len) fprintf(fp, "%02x ", buf[i + j]);
++			else fputs("   ", fp);
++		}
++		fputc(' ', fp);
++		for (j = 0; j < 16 && i + j < len; j++) {
++			unsigned char c = buf[i + j];
++			fputc((c >= 0x20 && c < 0x7f) ? (int)c : '.', fp);
++		}
++		fputc('\n', fp);
++	}
++}
++
++static void mcast_print_ascii(FILE *fp, const uint8_t *buf, size_t len)
++{
++	size_t i;
++	fputs("  ", fp);
++	for (i = 0; i < len; i++) {
++		unsigned char c = buf[i];
++		if (c == '\r') fputs("\\r", fp);
++		else if (c == '\n') fputs("\\n", fp);
++		else if (c == '\t') fputs("\\t", fp);
++		else if (c >= 0x20 && c < 0x7f) fputc((int)c, fp);
++		else fprintf(fp, "\\x%02x", c);
++	}
++	fputc('\n', fp);
++}
++
++/* ==================== Endpoint Parsing ==================== */
++
++struct mcast_ep {
++	int af;
++	char host[INET6_ADDRSTRLEN];
++	uint16_t port;
++	struct in_addr v4;
++	struct in6_addr v6;
++};
++
++static int mcast_parse_ep(const char *spec, struct mcast_ep *ep, uint16_t default_port)
++{
++	char hbuf[INET6_ADDRSTRLEN];
++	const char *pstr = NULL;
++	unsigned long pval;
++
++	memset(ep, 0, sizeof(*ep));
++	if (!spec || !*spec)
++		return -1;
++
++	if (spec[0] == '[') {
++		const char *rb = strchr(spec + 1, ']');
++		size_t hlen;
++		if (!rb)
++			return -1;
++		hlen = (size_t)(rb - (spec + 1));
++		if (hlen == 0 || hlen >= sizeof(hbuf))
++			return -1;
++		memcpy(hbuf, spec + 1, hlen);
++		hbuf[hlen] = '\0';
++		if (rb[1] == ':')
++			pstr = rb + 2;
++		else if (rb[1] != '\0')
++			return -1;
++	} else {
++		const char *first_colon = strchr(spec, ':');
++		const char *last_colon = strrchr(spec, ':');
++		if (first_colon && first_colon == last_colon) {
++			/* IPv4:port */
++			size_t hlen = (size_t)(first_colon - spec);
++			if (hlen == 0 || hlen >= sizeof(hbuf))
++				return -1;
++			memcpy(hbuf, spec, hlen);
++			hbuf[hlen] = '\0';
++			pstr = first_colon + 1;
++		} else {
++			/* Bare IPv4 or bare IPv6 without port */
++			if (strlen(spec) >= sizeof(hbuf))
++				return -1;
++			safe_strncpy(hbuf, spec, sizeof(hbuf));
++		}
++	}
++
++	if (pstr) {
++		char *end = NULL;
++		if (!*pstr)
++			return -1;
++		pval = strtoul(pstr, &end, 10);
++		if (!end || *end != '\0' || pval > 65535UL)
++			return -1;
++		ep->port = (uint16_t)pval;
++	} else {
++		ep->port = default_port;
++	}
++
++	if (inet_pton(AF_INET, hbuf, &ep->v4) == 1) {
++		ep->af = AF_INET;
++		safe_strncpy(ep->host, hbuf, sizeof(ep->host));
++		return 0;
++	}
++	if (inet_pton(AF_INET6, hbuf, &ep->v6) == 1) {
++		ep->af = AF_INET6;
++		safe_strncpy(ep->host, hbuf, sizeof(ep->host));
++		return 0;
++	}
++	return -1;
++}
++
++static int mcast_is_multicast_ep(const struct mcast_ep *ep)
++{
++	if (ep->af == AF_INET)
++		return (ntohl(ep->v4.s_addr) & 0xf0000000u) == 0xe0000000u;
++	if (ep->af == AF_INET6)
++		return ep->v6.s6_addr[0] == 0xff;
++	return 0;
++}
++
++/* Resolve interface name or IPv4 string to an IPv4 in_addr and ifindex */
++static int mcast_resolve_iface_v4(const char *iface, struct in_addr *out_addr, unsigned *out_idx)
++{
++	out_addr->s_addr = htonl(INADDR_ANY);
++	if (out_idx)
++		*out_idx = 0;
++	if (!iface || !*iface)
++		return 0;
++	if (inet_pton(AF_INET, iface, out_addr) == 1)
++		return 0;
++#if !defined(_WIN32)
++	{
++		unsigned idx = if_nametoindex(iface);
++		struct ifaddrs *ifa = NULL, *cur;
++		if (idx == 0)
++			return -1;
++		if (out_idx)
++			*out_idx = idx;
++		if (getifaddrs(&ifa) == 0) {
++			for (cur = ifa; cur; cur = cur->ifa_next) {
++				if (!cur->ifa_addr || cur->ifa_addr->sa_family != AF_INET)
++					continue;
++				if (strcmp(cur->ifa_name, iface) == 0) {
++					*out_addr = ((struct sockaddr_in *)cur->ifa_addr)->sin_addr;
++					freeifaddrs(ifa);
++					return 0;
++				}
++			}
++			freeifaddrs(ifa);
++		}
++		return 0;
++	}
++#else
++	return -1;
++#endif
++}
++
++static unsigned mcast_resolve_iface_idx(const char *iface)
++{
++	if (!iface || !*iface)
++		return 0;
++#if !defined(_WIN32)
++	{
++		unsigned idx = if_nametoindex(iface);
++		if (idx > 0)
++			return idx;
++		if (isdigit((unsigned char)iface[0]))
++			return (unsigned)strtoul(iface, NULL, 10);
++	}
++#endif
++	return 0;
++}
++
++/* ==================== Deep Protocol Dissector & Anomaly Engine ==================== */
++
++struct mcast_dissect {
++	char proto[24];
++	char summary[256];
++	char detail[256];
++	char anomalies[MCAST_MAX_ANOM][128];
++	int anomaly_count;
++	/* Extracted metrics for stream/bug tracking */
++	int has_seq;
++	uint32_t seq;
++	int has_ts;
++	uint64_t ts_us;
++	int has_ssrc;
++	uint32_t ssrc;
++	int is_mdns_query;
++	char mdns_qname[128];
++	uint16_t mdns_qtype;
++	int is_ssdp_msearch;
++	char ssdp_st[128];
++	int is_igmp_query;
++	int igmp_ver;
++};
++
++static void mcast_add_anom(struct mcast_dissect *d, const char *fmt, ...)
++{
++	va_list ap;
++	if (d->anomaly_count >= MCAST_MAX_ANOM)
++		return;
++	va_start(ap, fmt);
++	vsnprintf(d->anomalies[d->anomaly_count], sizeof(d->anomalies[0]), fmt, ap);
++	va_end(ap);
++	d->anomaly_count++;
++}
++
++/* Safe DNS wire-name decoder that detects compression pointer loops & OOB pointers */
++static int mcast_dns_decode_name(const uint8_t *msg, size_t len, size_t off,
++		char *out, size_t outsz, size_t *next_off,
++		int *err_loop, int *err_oob, int *err_trunc)
++{
++	size_t pos = off, w = 0;
++	int jumped = 0, hops = 0;
++	uint8_t visited[512];
++
++	if (outsz > 0)
++		out[0] = '\0';
++	memset(visited, 0, sizeof(visited));
++
++	while (pos < len) {
++		uint8_t b = msg[pos];
++		if (b == 0) {
++			if (!jumped && next_off)
++				*next_off = pos + 1;
++			if (w == 0 && outsz > 1) {
++				out[0] = '.';
++				out[1] = '\0';
++			}
++			return (int)w;
++		}
++		if ((b & 0xc0u) == 0xc0u) {
++			uint16_t ptr;
++			if (pos + 1 >= len) {
++				if (err_trunc) *err_trunc = 1;
++				return -1;
++			}
++			ptr = (uint16_t)(((uint16_t)(b & 0x3fu) << 8) | msg[pos + 1]);
++			if (!jumped && next_off)
++				*next_off = pos + 2;
++			jumped = 1;
++			if (ptr >= len) {
++				if (err_oob) *err_oob = 1;
++				return -1;
++			}
++			if (ptr < sizeof(visited) && visited[ptr]) {
++				if (err_loop) *err_loop = 1;
++				return -1;
++			}
++			if (ptr < sizeof(visited))
++				visited[ptr] = 1;
++			if (++hops > 32) {
++				if (err_loop) *err_loop = 1;
++				return -1;
++			}
++			pos = ptr;
++			continue;
++		}
++		if ((b & 0xc0u) != 0) {
++			if (err_oob) *err_oob = 1;
++			return -1;
++		}
++		pos++;
++		if (pos + b > len) {
++			if (err_trunc) *err_trunc = 1;
++			return -1;
++		}
++		if (w > 0 && w + 1 < outsz)
++			out[w++] = '.';
++		while (b--) {
++			unsigned char ch = msg[pos++];
++			if (w + 1 < outsz)
++				out[w++] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '?';
++		}
++		if (outsz > 0)
++			out[w] = '\0';
++	}
++	if (err_trunc) *err_trunc = 1;
++	return -1;
++}
++
++static const char *mcast_dns_type_str(uint16_t t)
++{
++	switch (t) {
++	case 1: return "A";
++	case 2: return "NS";
++	case 5: return "CNAME";
++	case 12: return "PTR";
++	case 16: return "TXT";
++	case 28: return "AAAA";
++	case 33: return "SRV";
++	case 47: return "NSEC";
++	case 255: return "ANY";
++	default: return "TYPE";
++	}
++}
++
++static void mcast_dissect_mdns(const uint8_t *buf, size_t len, uint16_t src_port,
++		struct mcast_dissect *d)
++{
++	uint16_t id, flags, qd, an, ns, ar;
++	unsigned qr, opcode, rcode, tc;
++	size_t off = 12;
++	int i, loop = 0, oob = 0, trunc = 0;
++	char first_name[128] = "";
++	uint16_t first_type = 0;
++
++	safe_strncpy(d->proto, "mdns", sizeof(d->proto));
++	if (len < 12) {
++		mcast_add_anom(d, "MDNS_TRUNCATED_HEADER: len=%zu < 12", len);
++		snprintf(d->summary, sizeof(d->summary), "TRUNCATED (%zu bytes)", len);
++		return;
++	}
++	id = rd16(buf);
++	flags = rd16(buf + 2);
++	qd = rd16(buf + 4);
++	an = rd16(buf + 6);
++	ns = rd16(buf + 8);
++	ar = rd16(buf + 10);
++	qr = (flags >> 15) & 1u;
++	opcode = (flags >> 11) & 0xfu;
++	tc = (flags >> 9) & 1u;
++	rcode = flags & 0xfu;
++
++	if (!qr && rcode != 0)
++		mcast_add_anom(d, "MDNS_QUERY_NONZERO_RCODE: rcode=%u", rcode);
++	if (opcode != 0)
++		mcast_add_anom(d, "MDNS_NONZERO_OPCODE: opcode=%u (RFC 6762 requires 0)", opcode);
++	if (src_port != 0 && src_port != 5353 && qr)
++		mcast_add_anom(d, "MDNS_RESPONSE_WRONG_SPORT: sport=%u (expected 5353)", src_port);
++	if (id != 0 && qr)
++		mcast_add_anom(d, "MDNS_NONZERO_TXID: id=0x%04x (RFC 6762 recommends 0)", id);
++
++	/* Walk questions */
++	for (i = 0; i < (int)qd; i++) {
++		char qname[128];
++		size_t next = off;
++		int l = 0, o = 0, tr = 0;
++		if (off >= len) {
++			mcast_add_anom(d, "MDNS_QDCOUNT_EXCEEDS_PACKET: qd=%u truncated at q[%d]", qd, i);
++			break;
++		}
++		if (mcast_dns_decode_name(buf, len, off, qname, sizeof(qname), &next, &l, &o, &tr) < 0) {
++			loop |= l; oob |= o; trunc |= tr;
++			break;
++		}
++		if (next + 4 > len) {
++			trunc = 1;
++			break;
++		}
++		{
++			uint16_t qt = rd16(buf + next);
++			if (i == 0) {
++				safe_strncpy(first_name, qname, sizeof(first_name));
++				first_type = qt;
++				if (!qr) {
++					d->is_mdns_query = 1;
++					safe_strncpy(d->mdns_qname, qname, sizeof(d->mdns_qname));
++					d->mdns_qtype = qt;
++				}
++			}
++		}
++		off = next + 4;
++	}
++
++	/* Walk answers + authority + additional */
++	if (!loop && !oob && !trunc) {
++		unsigned total_rr = (unsigned)an + (unsigned)ns + (unsigned)ar;
++		for (i = 0; i < (int)total_rr; i++) {
++			char rname[128];
++			size_t next = off;
++			int l = 0, o = 0, tr = 0;
++			uint16_t rt, rdlen;
++			uint32_t ttl;
++			if (off >= len) {
++				mcast_add_anom(d, "MDNS_RRCOUNT_EXCEEDS_PACKET: an=%u ns=%u ar=%u truncated at rr[%d]",
++					an, ns, ar, i);
++				break;
++			}
++			if (mcast_dns_decode_name(buf, len, off, rname, sizeof(rname), &next, &l, &o, &tr) < 0) {
++				loop |= l; oob |= o; trunc |= tr;
++				break;
++			}
++			if (next + 10 > len) {
++				trunc = 1;
++				break;
++			}
++			rt = rd16(buf + next);
++			ttl = rd32(buf + next + 4);
++			rdlen = rd16(buf + next + 8);
++			off = next + 10;
++			if (off + rdlen > len) {
++				mcast_add_anom(d, "MDNS_RDATA_TRUNCATED: rr=%s rdlen=%u > avail=%zu",
++					rname, rdlen, len - off);
++				trunc = 1;
++				break;
++			}
++			if (!first_name[0]) {
++				safe_strncpy(first_name, rname, sizeof(first_name));
++				first_type = rt;
++			}
++			/* Check pointer targets inside PTR/CNAME/NS/SRV RDATA */
++			if (rt == 12 || rt == 5 || rt == 2) {
++				char tmp[128];
++				size_t dnext = off;
++				if (mcast_dns_decode_name(buf, len, off, tmp, sizeof(tmp), &dnext, &l, &o, &tr) < 0) {
++					loop |= l; oob |= o; trunc |= tr;
++				} else if (i == 0 && !d->detail[0]) {
++					snprintf(d->detail, sizeof(d->detail), "%s -> %s ttl=%u", rname, tmp, ttl);
++				}
++			} else if (rt == 1 && rdlen == 4 && !d->detail[0]) {
++				char ip4[INET_ADDRSTRLEN];
++				inet_ntop(AF_INET, buf + off, ip4, sizeof(ip4));
++				snprintf(d->detail, sizeof(d->detail), "%s A %s ttl=%u", rname, ip4, ttl);
++			} else if (rt == 28 && rdlen == 16 && !d->detail[0]) {
++				char ip6[INET6_ADDRSTRLEN];
++				inet_ntop(AF_INET6, buf + off, ip6, sizeof(ip6));
++				snprintf(d->detail, sizeof(d->detail), "%s AAAA %s ttl=%u", rname, ip6, ttl);
++			} else if (rt == 33 && rdlen >= 6) {
++				char tgt[128];
++				size_t dnext = off + 6;
++				if (mcast_dns_decode_name(buf, len, off + 6, tgt, sizeof(tgt), &dnext, &l, &o, &tr) < 0) {
++					loop |= l; oob |= o; trunc |= tr;
++				} else if (!d->detail[0]) {
++					snprintf(d->detail, sizeof(d->detail), "%s SRV %s:%u ttl=%u",
++						rname, tgt, rd16(buf + off + 4), ttl);
++				}
++			}
++			off += rdlen;
++		}
++	}
++
++	if (loop)
++		mcast_add_anom(d, "MDNS_DNS_PTR_LOOP: cyclic compression pointer (parser DoS bug)");
++	if (oob)
++		mcast_add_anom(d, "MDNS_DNS_PTR_OOB: compression pointer outside packet bounds");
++	if (trunc)
++		mcast_add_anom(d, "MDNS_TRUNCATED_RECORD: unexpected EOF decoding DNS name/RR");
++	if (tc)
++		mcast_add_anom(d, "MDNS_TRUNCATED_FLAG: TC=1 set");
++
++	snprintf(d->summary, sizeof(d->summary), "%s %s %s qd=%u an=%u ns=%u ar=%u",
++		qr ? "RESP" : "QUERY",
++		first_type ? mcast_dns_type_str(first_type) : "-",
++		first_name[0] ? first_name : "(none)",
++		qd, an, ns, ar);
++}
++
++static int mcast_hdr_value(const char *txt, const char *key, char *out, size_t outsz)
++{
++	size_t klen = strlen(key);
++	const char *p = txt;
++
++	out[0] = '\0';
++	while (*p) {
++		const char *eol = strchr(p, '\n');
++		size_t llen = eol ? (size_t)(eol - p) : strlen(p);
++		if (llen > 0 && p[llen - 1] == '\r')
++			llen--;
++		if (llen > klen && strncasecmp(p, key, klen) == 0 && p[klen] == ':') {
++			const char *v = p + klen + 1;
++			size_t vlen = llen - (klen + 1);
++			while (vlen > 0 && (*v == ' ' || *v == '\t')) { v++; vlen--; }
++			if (vlen >= outsz) vlen = outsz - 1;
++			memcpy(out, v, vlen);
++			out[vlen] = '\0';
++			return 1;
++		}
++		if (!eol)
++			break;
++		p = eol + 1;
++	}
++	return 0;
++}
++
++static void mcast_dissect_ssdp(const uint8_t *buf, size_t len, struct mcast_dissect *d)
++{
++	char txt[2048];
++	size_t n = len < sizeof(txt) - 1 ? len : sizeof(txt) - 1;
++	char first_line[128] = "";
++	char host[128] = "", st[128] = "", nt[128] = "", nts[64] = "", man[64] = "", mx[32] = "", loc[128] = "", usn[128] = "";
++	const char *eol;
++	int is_msearch = 0, is_notify = 0, is_resp = 0;
++
++	safe_strncpy(d->proto, "ssdp", sizeof(d->proto));
++	memcpy(txt, buf, n);
++	txt[n] = '\0';
++
++	eol = strchr(txt, '\n');
++	if (eol) {
++		size_t fl = (size_t)(eol - txt);
++		if (fl > 0 && txt[fl - 1] == '\r') fl--;
++		if (fl >= sizeof(first_line)) fl = sizeof(first_line) - 1;
++		memcpy(first_line, txt, fl);
++		first_line[fl] = '\0';
++	} else {
++		safe_strncpy(first_line, txt, sizeof(first_line));
++	}
++
++	if (strncmp(first_line, "M-SEARCH * HTTP/1.1", 19) == 0) is_msearch = 1;
++	else if (strncmp(first_line, "NOTIFY * HTTP/1.1", 17) == 0) is_notify = 1;
++	else if (strncmp(first_line, "HTTP/1.1 200", 12) == 0) is_resp = 1;
++	else mcast_add_anom(d, "SSDP_BAD_START_LINE: '%s'", first_line);
++
++	if (len < 4 || memcmp(buf + len - 4, "\r\n\r\n", 4) != 0)
++		mcast_add_anom(d, "SSDP_MISSING_CRLFCRLF: missing standard \\r\\n\\r\\n terminator");
++
++	mcast_hdr_value(txt, "HOST", host, sizeof(host));
++	mcast_hdr_value(txt, "ST", st, sizeof(st));
++	mcast_hdr_value(txt, "NT", nt, sizeof(nt));
++	mcast_hdr_value(txt, "NTS", nts, sizeof(nts));
++	mcast_hdr_value(txt, "MAN", man, sizeof(man));
++	mcast_hdr_value(txt, "MX", mx, sizeof(mx));
++	mcast_hdr_value(txt, "LOCATION", loc, sizeof(loc));
++	mcast_hdr_value(txt, "USN", usn, sizeof(usn));
++
++	if (is_msearch) {
++		d->is_ssdp_msearch = 1;
++		safe_strncpy(d->ssdp_st, st[0] ? st : "ssdp:all", sizeof(d->ssdp_st));
++		if (!host[0]) mcast_add_anom(d, "SSDP_MISSING_HOST: M-SEARCH requires HOST header");
++		else if (strcasecmp(host, "239.255.255.250:1900") != 0
++		      && strcasecmp(host, "[ff02::c]:1900") != 0
++		      && strcasecmp(host, "[ff05::c]:1900") != 0)
++			mcast_add_anom(d, "SSDP_INVALID_HOST: HOST='%s' (expected 239.255.255.250:1900 or [ff02::c]:1900)", host);
++		if (strcasecmp(man, "\"ssdp:discover\"") != 0)
++			mcast_add_anom(d, "SSDP_BAD_MAN: MAN='%s' (expected \"ssdp:discover\")", man);
++		if (!st[0]) mcast_add_anom(d, "SSDP_MISSING_ST: M-SEARCH requires ST header");
++		if (!mx[0]) mcast_add_anom(d, "SSDP_MISSING_MX: M-SEARCH requires MX header");
++	} else if (is_notify) {
++		if (!host[0]) mcast_add_anom(d, "SSDP_MISSING_HOST: NOTIFY requires HOST header");
++		if (!nt[0]) mcast_add_anom(d, "SSDP_MISSING_NT: NOTIFY requires NT header");
++		if (!nts[0]) mcast_add_anom(d, "SSDP_MISSING_NTS: NOTIFY requires NTS header");
++		if (!usn[0]) mcast_add_anom(d, "SSDP_MISSING_USN: NOTIFY requires USN header");
++		if (strcasecmp(nts, "ssdp:alive") == 0 && !loc[0])
++			mcast_add_anom(d, "SSDP_MISSING_LOCATION: ssdp:alive NOTIFY missing LOCATION URL");
++	} else if (is_resp) {
++		if (!st[0]) mcast_add_anom(d, "SSDP_MISSING_ST: 200 OK missing ST header");
++		if (!usn[0]) mcast_add_anom(d, "SSDP_MISSING_USN: 200 OK missing USN header");
++	}
++
++	snprintf(d->summary, sizeof(d->summary), "%s %s%s%s%s",
++		is_msearch ? "M-SEARCH" : is_notify ? "NOTIFY" : is_resp ? "200-OK" : "SSDP",
++		st[0] ? "ST=" : nt[0] ? "NT=" : "",
++		st[0] ? st : nt[0] ? nt : first_line,
++		nts[0] ? " NTS=" : mx[0] ? " MX=" : "",
++		nts[0] ? nts : mx[0] ? mx : "");
++	if (loc[0])
++		snprintf(d->detail, sizeof(d->detail), "LOCATION=%s", loc);
++}
++
++static void mcast_dissect_igmp(const uint8_t *buf, size_t len, struct mcast_dissect *d)
++{
++	uint8_t type, mrt;
++	uint16_t cksum, calc;
++	char grp[INET_ADDRSTRLEN] = "0.0.0.0";
++	const char *tn = "UNKNOWN";
++
++	safe_strncpy(d->proto, "igmp", sizeof(d->proto));
++	if (len < 8) {
++		mcast_add_anom(d, "IGMP_TRUNCATED: len=%zu < 8", len);
++		snprintf(d->summary, sizeof(d->summary), "TRUNCATED (%zu bytes)", len);
++		return;
++	}
++	type = buf[0];
++	mrt = buf[1];
++	cksum = rd16(buf + 2);
++	calc = bb_mcast_rfc1071_checksum(buf, len);
++	if (calc != 0)
++		mcast_add_anom(d, "IGMP_BAD_CHECKSUM: wire=0x%04x residual=0x%04x", cksum, calc);
++
++	inet_ntop(AF_INET, buf + 4, grp, sizeof(grp));
++	if (type == 0x11) {
++		d->is_igmp_query = 1;
++		d->igmp_ver = (len >= 12) ? 3 : (mrt == 0 ? 1 : 2);
++		tn = (len >= 12) ? "V3_QUERY" : (mrt == 0 ? "V1_QUERY" : "V2_QUERY");
++	} else if (type == 0x12) {
++		d->igmp_ver = 1;
++		tn = "V1_REPORT";
++	} else if (type == 0x16) {
++		d->igmp_ver = 2;
++		tn = "V2_REPORT";
++	} else if (type == 0x17) {
++		d->igmp_ver = 2;
++		tn = "V2_LEAVE";
++	} else if (type == 0x22) {
++		uint16_t nrec = rd16(buf + 6);
++		d->igmp_ver = 3;
++		tn = "V3_REPORT";
++		if (len >= 16)
++			inet_ntop(AF_INET, buf + 12, grp, sizeof(grp));
++		snprintf(d->summary, sizeof(d->summary), "%s records=%u first=%s", tn, nrec, grp);
++		return;
++	} else {
++		mcast_add_anom(d, "IGMP_UNKNOWN_TYPE: 0x%02x", type);
++	}
++
++	if ((type == 0x12 || type == 0x16 || type == 0x17) && (buf[4] & 0xf0u) != 0xe0u)
++		mcast_add_anom(d, "IGMP_NON_MULTICAST_GROUP: %s not in 224.0.0.0/4", grp);
++
++	snprintf(d->summary, sizeof(d->summary), "%s group=%s mrt=%u", tn, grp, mrt);
++}
++
++static void mcast_dissect_mld(const uint8_t *buf, size_t len, struct mcast_dissect *d)
++{
++	uint8_t type;
++	char grp[INET6_ADDRSTRLEN] = "::";
++	const char *tn = "MLD";
++
++	safe_strncpy(d->proto, "mld", sizeof(d->proto));
++	if (len < 24) {
++		mcast_add_anom(d, "MLD_TRUNCATED: len=%zu < 24", len);
++		snprintf(d->summary, sizeof(d->summary), "TRUNCATED (%zu bytes)", len);
++		return;
++	}
++	type = buf[0];
++	if (type == 130) { tn = (len >= 28) ? "MLDv2_QUERY" : "MLDv1_QUERY"; inet_ntop(AF_INET6, buf + 8, grp, sizeof(grp)); }
++	else if (type == 131) { tn = "MLDv1_REPORT"; inet_ntop(AF_INET6, buf + 8, grp, sizeof(grp)); }
++	else if (type == 132) { tn = "MLDv1_DONE"; inet_ntop(AF_INET6, buf + 8, grp, sizeof(grp)); }
++	else if (type == 143) {
++		uint16_t nrec = rd16(buf + 6);
++		tn = "MLDv2_REPORT";
++		if (len >= 28) inet_ntop(AF_INET6, buf + 12, grp, sizeof(grp));
++		snprintf(d->summary, sizeof(d->summary), "%s records=%u first=%s", tn, nrec, grp);
++		return;
++	} else {
++		mcast_add_anom(d, "MLD_UNKNOWN_ICMPV6_TYPE: %u", type);
++	}
++	snprintf(d->summary, sizeof(d->summary), "%s group=%s", tn, grp);
++}
++
++static void mcast_dissect_rtp(const uint8_t *buf, size_t len, struct mcast_dissect *d)
++{
++	unsigned ver, pad, ext, cc, pt, m;
++	uint16_t seq;
++	uint32_t ts, ssrc;
++	size_t hdrlen;
++
++	safe_strncpy(d->proto, "rtp", sizeof(d->proto));
++	if (len < 12) {
++		mcast_add_anom(d, "RTP_TRUNCATED: len=%zu < 12", len);
++		snprintf(d->summary, sizeof(d->summary), "TRUNCATED (%zu bytes)", len);
++		return;
++	}
++	ver = (buf[0] >> 6) & 3u;
++	pad = (buf[0] >> 5) & 1u;
++	ext = (buf[0] >> 4) & 1u;
++	cc = buf[0] & 0xfu;
++	m = (buf[1] >> 7) & 1u;
++	pt = buf[1] & 0x7fu;
++	seq = rd16(buf + 2);
++	ts = rd32(buf + 4);
++	ssrc = rd32(buf + 8);
++	hdrlen = 12 + (size_t)cc * 4;
++
++	if (ver != 2)
++		mcast_add_anom(d, "RTP_BAD_VERSION: v=%u (expected 2)", ver);
++	if (hdrlen > len)
++		mcast_add_anom(d, "RTP_CC_OVERFLOW: cc=%u hdrlen=%zu > len=%zu", cc, hdrlen, len);
++	if (ext && hdrlen + 4 <= len) {
++		size_t ext_words = rd16(buf + hdrlen + 2);
++		if (hdrlen + 4 + ext_words * 4 > len)
++			mcast_add_anom(d, "RTP_EXT_OVERFLOW: ext_words=%zu exceeds len=%zu", ext_words, len);
++	}
++	if (pad) {
++		uint8_t padlen = buf[len - 1];
++		if (padlen == 0 || (size_t)padlen + hdrlen > len)
++			mcast_add_anom(d, "RTP_BAD_PADDING: padlen=%u len=%zu", padlen, len);
++	}
++
++	d->has_seq = 1;
++	d->seq = seq;
++	d->has_ssrc = 1;
++	d->ssrc = ssrc;
++	snprintf(d->summary, sizeof(d->summary), "v=%u pt=%u%s seq=%u ts=%u ssrc=0x%08x",
++		ver, pt, m ? " M" : "", seq, ts, ssrc);
++}
++
++static void mcast_dissect_ptp(const uint8_t *buf, size_t len, struct mcast_dissect *d)
++{
++	unsigned mtype, ver, dom;
++	uint16_t mlen, seq;
++	static const char *const mnames[] = {
++		"Sync", "Delay_Req", "Pdelay_Req", "Pdelay_Resp",
++		"Rsvd4", "Rsvd5", "Rsvd6", "Rsvd7",
++		"Follow_Up", "Delay_Resp", "Pdelay_Resp_FU", "Announce",
++		"Signaling", "Management", "Rsvd14", "Rsvd15"
++	};
++
++	safe_strncpy(d->proto, "ptp", sizeof(d->proto));
++	if (len < 34) {
++		mcast_add_anom(d, "PTP_TRUNCATED: len=%zu < 34", len);
++		snprintf(d->summary, sizeof(d->summary), "TRUNCATED (%zu bytes)", len);
++		return;
++	}
++	mtype = buf[0] & 0xfu;
++	ver = buf[1] & 0xfu;
++	mlen = rd16(buf + 2);
++	dom = buf[4];
++	seq = rd16(buf + 30);
++
++	if (ver != 2)
++		mcast_add_anom(d, "PTP_BAD_VERSION: v=%u (expected 2)", ver);
++	if (mlen != len)
++		mcast_add_anom(d, "PTP_LENGTH_MISMATCH: hdr_len=%u wire_len=%zu", mlen, len);
++
++	d->has_seq = 1;
++	d->seq = seq;
++	snprintf(d->summary, sizeof(d->summary), "%s v=%u domain=%u seq=%u mlen=%u",
++		mnames[mtype], ver, dom, seq, mlen);
++}
++
++static void mcast_dissect_vxlan(const uint8_t *buf, size_t len, struct mcast_dissect *d)
++{
++	uint32_t vni;
++	safe_strncpy(d->proto, "vxlan", sizeof(d->proto));
++	if (len < 8) {
++		mcast_add_anom(d, "VXLAN_TRUNCATED: len=%zu < 8", len);
++		snprintf(d->summary, sizeof(d->summary), "TRUNCATED (%zu bytes)", len);
++		return;
++	}
++	if ((buf[0] & 0x08u) == 0)
++		mcast_add_anom(d, "VXLAN_MISSING_I_FLAG: flags=0x%02x (RFC 7348 requires bit 3)", buf[0]);
++	vni = ((uint32_t)buf[4] << 16) | ((uint32_t)buf[5] << 8) | buf[6];
++	if (len < 22)
++		mcast_add_anom(d, "VXLAN_TRUNCATED_INNER_ETH: inner_len=%zu < 14", len - 8);
++	snprintf(d->summary, sizeof(d->summary), "vni=%u flags=0x%02x inner=%zuB", vni, buf[0], len - 8);
++}
++
++static void mcast_dissect_vrrp(const uint8_t *buf, size_t len, struct mcast_dissect *d)
++{
++	unsigned ver, type, vrid, prio, cnt, adv;
++	uint16_t calc;
++
++	safe_strncpy(d->proto, "vrrp", sizeof(d->proto));
++	if (len < 8) {
++		mcast_add_anom(d, "VRRP_TRUNCATED: len=%zu < 8", len);
++		snprintf(d->summary, sizeof(d->summary), "TRUNCATED (%zu bytes)", len);
++		return;
++	}
++	ver = (buf[0] >> 4) & 0xfu;
++	type = buf[0] & 0xfu;
++	vrid = buf[1];
++	prio = buf[2];
++	cnt = buf[3];
++	adv = buf[5];
++	calc = bb_mcast_rfc1071_checksum(buf, len);
++	if (ver == 2 && calc != 0)
++		mcast_add_anom(d, "VRRP_BAD_CHECKSUM: residual=0x%04x", calc);
++	if (ver != 2 && ver != 3)
++		mcast_add_anom(d, "VRRP_BAD_VERSION: v=%u", ver);
++	snprintf(d->summary, sizeof(d->summary), "v%u type=%u vrid=%u prio=%u ips=%u adv=%u",
++		ver, type, vrid, prio, cnt, adv);
++}
++
++static void mcast_dissect_ospf(const uint8_t *buf, size_t len, struct mcast_dissect *d)
++{
++	unsigned ver, type;
++	uint16_t plen;
++	char rid[INET_ADDRSTRLEN], area[INET_ADDRSTRLEN];
++	static const char *const onames[] = { "0", "Hello", "DBD", "LSR", "LSU", "LSAck" };
++
++	safe_strncpy(d->proto, "ospf", sizeof(d->proto));
++	if (len < 16) {
++		mcast_add_anom(d, "OSPF_TRUNCATED: len=%zu < 16", len);
++		snprintf(d->summary, sizeof(d->summary), "TRUNCATED (%zu bytes)", len);
++		return;
++	}
++	ver = buf[0];
++	type = buf[1];
++	plen = rd16(buf + 2);
++	inet_ntop(AF_INET, buf + 4, rid, sizeof(rid));
++	inet_ntop(AF_INET, buf + 8, area, sizeof(area));
++	if (plen > len)
++		mcast_add_anom(d, "OSPF_LENGTH_EXCEEDS_WIRE: hdr=%u wire=%zu", plen, len);
++	snprintf(d->summary, sizeof(d->summary), "v%u %s rid=%s area=%s len=%u",
++		ver, (type < ARRAY_SIZE(onames) ? onames[type] : "TYPE"), rid, area, plen);
++}
++
++static void mcast_dissect_pim(const uint8_t *buf, size_t len, struct mcast_dissect *d)
++{
++	unsigned ver, type;
++	static const char *const pnames[] = {
++		"Hello", "Register", "Register-Stop", "Join/Prune",
++		"Bootstrap", "Assert", "Graft", "Graft-Ack", "Candidate-RP"
++	};
++	safe_strncpy(d->proto, "pim", sizeof(d->proto));
++	if (len < 4) {
++		mcast_add_anom(d, "PIM_TRUNCATED: len=%zu < 4", len);
++		snprintf(d->summary, sizeof(d->summary), "TRUNCATED (%zu bytes)", len);
++		return;
++	}
++	ver = (buf[0] >> 4) & 0xfu;
++	type = buf[0] & 0xfu;
++	if (ver != 2)
++		mcast_add_anom(d, "PIM_BAD_VERSION: v=%u", ver);
++	snprintf(d->summary, sizeof(d->summary), "v%u %s len=%zu",
++		ver, (type < ARRAY_SIZE(pnames) ? pnames[type] : "TYPE"), len);
++}
++
++static void mcast_dissect_probe(const uint8_t *buf, size_t len, struct mcast_dissect *d)
++{
++	uint8_t ver, flags;
++	uint32_t seq, wire_crc, calc_crc;
++	uint64_t ts_us;
++
++	safe_strncpy(d->proto, "seq", sizeof(d->proto));
++	if (len < MCAST_PROBE_HDRLEN) {
++		mcast_add_anom(d, "PROBE_TRUNCATED: len=%zu < %d", len, MCAST_PROBE_HDRLEN);
++		snprintf(d->summary, sizeof(d->summary), "TRUNCATED (%zu bytes)", len);
++		return;
++	}
++	ver = buf[4];
++	flags = buf[5];
++	seq = rd32(buf + 8);
++	ts_us = rd64(buf + 12);
++	wire_crc = rd32(buf + 20);
++	/* CRC32 covers header[0..19] + payload[24..len-1] */
++	{
++		uint8_t tmp[MCAST_PROBE_HDRLEN];
++		uint32_t crc;
++		memcpy(tmp, buf, MCAST_PROBE_HDRLEN);
++		wr32(tmp + 20, 0);
++		crc = 0xffffffffu;
++		{
++			size_t i;
++			int b;
++			for (i = 0; i < MCAST_PROBE_HDRLEN; i++) {
++				crc ^= (uint32_t)tmp[i];
++				for (b = 0; b < 8; b++)
++					crc = (crc >> 1) ^ (0xedb88320u & (uint32_t)(-(int32_t)(crc & 1u)));
++			}
++			for (i = MCAST_PROBE_HDRLEN; i < len; i++) {
++				crc ^= (uint32_t)buf[i];
++				for (b = 0; b < 8; b++)
++					crc = (crc >> 1) ^ (0xedb88320u & (uint32_t)(-(int32_t)(crc & 1u)));
++			}
++			calc_crc = ~crc;
++		}
++	}
++	if (wire_crc != calc_crc)
++		mcast_add_anom(d, "PROBE_BAD_CRC32: wire=0x%08x calc=0x%08x", wire_crc, calc_crc);
++	if (ver != 1)
++		mcast_add_anom(d, "PROBE_BAD_VERSION: v=%u", ver);
++	d->has_seq = 1;
++	d->seq = seq;
++	d->has_ts = 1;
++	d->ts_us = ts_us;
++	snprintf(d->summary, sizeof(d->summary), "seq=%u bytes=%zu flags=0x%02x crc=%s",
++		seq, len, flags, (wire_crc == calc_crc) ? "ok" : "BAD");
++}
++
++/* Public entry point shared with lua_applet.c (`bb.mcast_decode`) */
++void FAST_FUNC bb_mcast_dissect_payload(const uint8_t *buf, size_t len,
++		const char *proto_hint, uint16_t src_port, uint16_t dst_port,
++		int af, char *out_proto, size_t out_proto_sz,
++		char *out_summary, size_t out_summary_sz,
++		char out_anoms[][128], int max_anoms, int *out_anom_cnt);
++
++static void mcast_dissect_packet(const uint8_t *buf, size_t len,
++		const char *proto_hint, uint16_t src_port, uint16_t dst_port,
++		int af, struct mcast_dissect *d)
++{
++	memset(d, 0, sizeof(*d));
++	if (len == 0) {
++		safe_strncpy(d->proto, "empty", sizeof(d->proto));
++		safe_strncpy(d->summary, "0-byte UDP datagram", sizeof(d->summary));
++		mcast_add_anom(d, "EMPTY_DATAGRAM: 0-byte multicast UDP payload");
++		return;
++	}
++
++	/* MTU / fragmentation warning on UDP datagrams */
++	if (af == AF_INET && len > 1472)
++		mcast_add_anom(d, "MTU_FRAG_RISK: IPv4 UDP payload %zuB > 1472B (likely fragmented/dropped)", len);
++	else if (af == AF_INET6 && len > 1452)
++		mcast_add_anom(d, "MTU_FRAG_RISK: IPv6 UDP payload %zuB > 1452B (likely fragmented/dropped)", len);
++
++	if (proto_hint && strcmp(proto_hint, "auto") != 0) {
++		if (strcmp(proto_hint, "mdns") == 0) { mcast_dissect_mdns(buf, len, src_port, d); return; }
++		if (strcmp(proto_hint, "ssdp") == 0) { mcast_dissect_ssdp(buf, len, d); return; }
++		if (strcmp(proto_hint, "igmp") == 0) { mcast_dissect_igmp(buf, len, d); return; }
++		if (strcmp(proto_hint, "mld") == 0) { mcast_dissect_mld(buf, len, d); return; }
++		if (strcmp(proto_hint, "rtp") == 0) { mcast_dissect_rtp(buf, len, d); return; }
++		if (strcmp(proto_hint, "ptp") == 0) { mcast_dissect_ptp(buf, len, d); return; }
++		if (strcmp(proto_hint, "vxlan") == 0) { mcast_dissect_vxlan(buf, len, d); return; }
++		if (strcmp(proto_hint, "vrrp") == 0) { mcast_dissect_vrrp(buf, len, d); return; }
++		if (strcmp(proto_hint, "ospf") == 0) { mcast_dissect_ospf(buf, len, d); return; }
++		if (strcmp(proto_hint, "pim") == 0) { mcast_dissect_pim(buf, len, d); return; }
++		if (strcmp(proto_hint, "seq") == 0) { mcast_dissect_probe(buf, len, d); return; }
++		safe_strncpy(d->proto, "raw", sizeof(d->proto));
++		snprintf(d->summary, sizeof(d->summary), "%zu bytes", len);
++		return;
++	}
++
++	/* Auto-detect by magic / port / payload shape */
++	if (len >= 4 && memcmp(buf, MCAST_PROBE_MAGIC, 4) == 0) {
++		mcast_dissect_probe(buf, len, d);
++		return;
++	}
++	if (dst_port == 5353 || src_port == 5353) {
++		mcast_dissect_mdns(buf, len, src_port, d);
++		return;
++	}
++	if (dst_port == 1900 || src_port == 1900
++	 || (len >= 8 && (memcmp(buf, "M-SEARCH", 8) == 0 || memcmp(buf, "NOTIFY *", 8) == 0))) {
++		mcast_dissect_ssdp(buf, len, d);
++		return;
++	}
++	if (dst_port == 319 || dst_port == 320 || src_port == 319 || src_port == 320) {
++		mcast_dissect_ptp(buf, len, d);
++		return;
++	}
++	if (dst_port == 4789 || src_port == 4789) {
++		mcast_dissect_vxlan(buf, len, d);
++		return;
++	}
++	if (len >= 12 && ((buf[0] >> 6) & 3u) == 2 && (buf[1] & 0x7fu) <= 127
++	 && (dst_port == 5004 || dst_port == 5005 || src_port == 5004)) {
++		mcast_dissect_rtp(buf, len, d);
++		return;
++	}
++	/* Heuristic: printable text vs binary raw */
++	safe_strncpy(d->proto, "raw", sizeof(d->proto));
++	{
++		size_t i, show = len < 60 ? len : 60;
++		int printable = 1;
++		for (i = 0; i < show; i++) {
++			if (buf[i] != '\r' && buf[i] != '\n' && buf[i] != '\t'
++			 && (buf[i] < 0x20 || buf[i] >= 0x7f)) {
++				printable = 0;
++				break;
++			}
++		}
++		if (printable) {
++			char preview[64];
++			size_t w = 0;
++			for (i = 0; i < show && w + 1 < sizeof(preview); i++)
++				preview[w++] = (buf[i] == '\r' || buf[i] == '\n') ? ' ' : (char)buf[i];
++			preview[w] = '\0';
++			snprintf(d->summary, sizeof(d->summary), "text(%zuB): \"%s\"", len, preview);
++		} else {
++			snprintf(d->summary, sizeof(d->summary), "binary(%zuB) head=%02x%02x%02x%02x",
++				len, buf[0], len > 1 ? buf[1] : 0, len > 2 ? buf[2] : 0, len > 3 ? buf[3] : 0);
++		}
++	}
++}
++
++void FAST_FUNC bb_mcast_dissect_payload(const uint8_t *buf, size_t len,
++		const char *proto_hint, uint16_t src_port, uint16_t dst_port,
++		int af, char *out_proto, size_t out_proto_sz,
++		char *out_summary, size_t out_summary_sz,
++		char out_anoms[][128], int max_anoms, int *out_anom_cnt)
++{
++	struct mcast_dissect d;
++	int i, n;
++
++	mcast_dissect_packet(buf, len, proto_hint, src_port, dst_port, af, &d);
++	if (out_proto && out_proto_sz) safe_strncpy(out_proto, d.proto, out_proto_sz);
++	if (out_summary && out_summary_sz) safe_strncpy(out_summary, d.summary, out_summary_sz);
++	n = d.anomaly_count < max_anoms ? d.anomaly_count : max_anoms;
++	for (i = 0; i < n; i++)
++		safe_strncpy(out_anoms[i], d.anomalies[i], 128);
++	if (out_anom_cnt)
++		*out_anom_cnt = n;
++}
++
++/* ==================== Packet Builders (Valid / Corrected) ==================== */
++
++static int mcast_encode_dns_name(const char *name, uint8_t *out, size_t max_out)
++{
++	size_t w = 0;
++	const char *p = name;
++
++	if (!name || !*name || (name[0] == '.' && name[1] == '\0')) {
++		if (max_out < 1) return -1;
++		out[0] = 0;
++		return 1;
++	}
++	while (*p) {
++		const char *dot = strchr(p, '.');
++		size_t l = dot ? (size_t)(dot - p) : strlen(p);
++		if (l == 0) {
++			if (!dot) break;
++			p = dot + 1;
++			continue;
++		}
++		if (l > 63 || w + 1 + l >= max_out)
++			return -1;
++		out[w++] = (uint8_t)l;
++		memcpy(out + w, p, l);
++		w += l;
++		if (!dot)
++			break;
++		p = dot + 1;
++	}
++	if (w >= max_out)
++		return -1;
++	out[w++] = 0;
++	return (int)w;
++}
++
++static uint16_t mcast_parse_qtype(const char *s)
++{
++	if (!s || !*s) return 12; /* PTR */
++	if (strcasecmp(s, "A") == 0) return 1;
++	if (strcasecmp(s, "NS") == 0) return 2;
++	if (strcasecmp(s, "CNAME") == 0) return 5;
++	if (strcasecmp(s, "PTR") == 0) return 12;
++	if (strcasecmp(s, "TXT") == 0) return 16;
++	if (strcasecmp(s, "AAAA") == 0) return 28;
++	if (strcasecmp(s, "SRV") == 0) return 33;
++	if (strcasecmp(s, "ANY") == 0) return 255;
++	return (uint16_t)strtoul(s, NULL, 10);
++}
++
++static size_t mcast_build_probe(uint8_t *out, size_t target_size, uint32_t seq)
++{
++	size_t sz = target_size < MCAST_PROBE_HDRLEN ? MCAST_PROBE_HDRLEN : target_size;
++	size_t i;
++	uint32_t crc;
++
++	if (sz > 65000) sz = 65000;
++	memcpy(out, MCAST_PROBE_MAGIC, 4);
++	out[4] = 1; /* version */
++	out[5] = 0; /* flags */
++	wr16(out + 6, 0);
++	wr32(out + 8, seq);
++	wr64(out + 12, mcast_now_us());
++	wr32(out + 20, 0);
++	for (i = MCAST_PROBE_HDRLEN; i < sz; i++)
++		out[i] = (uint8_t)((i + seq) & 0xffu);
++	crc = mcast_crc32(out, sz);
++	wr32(out + 20, crc);
++	return sz;
++}
++
++struct mcast_craft_cfg {
++	const char *proto;
++	const char *text;
++	const char *hex;
++	const char *file;
++	size_t size;
++	/* mDNS */
++	const char *name;
++	const char *qtype;
++	const char *rrtype;
++	const char *rdata;
++	uint32_t rr_ttl;
++	uint16_t srv_port;
++	const char *srv_target;
++	/* SSDP */
++	const char *st;
++	unsigned mx;
++	const char *nt;
++	const char *usn;
++	const char *location;
++	unsigned max_age;
++	const char *nts;
++	/* RTP / PTP / VXLAN / IGMP */
++	uint32_t ssrc;
++	unsigned pt;
++	uint32_t seq;
++	uint32_t rtp_ts;
++	size_t payload_bytes;
++	unsigned domain;
++	uint32_t vni;
++	const char *inner_hex;
++	const char *igmp_group;
++};
++
++static int mcast_build_payload(const struct mcast_craft_cfg *cfg, uint32_t iter,
++		uint8_t *out, size_t max_out, size_t *out_len)
++{
++	if (cfg->text) {
++		size_t n = strlen(cfg->text);
++		if (n > max_out) n = max_out;
++		memcpy(out, cfg->text, n);
++		*out_len = n;
++		return 0;
++	}
++	if (cfg->hex) {
++		int n = mcast_parse_hex(cfg->hex, out, max_out);
++		if (n < 0) return -1;
++		*out_len = (size_t)n;
++		return 0;
++	}
++	if (cfg->file) {
++		FILE *fp = (strcmp(cfg->file, "-") == 0) ? stdin : fopen(cfg->file, "rb");
++		size_t n;
++		if (!fp) return -1;
++		n = fread(out, 1, max_out, fp);
++		if (fp != stdin) fclose(fp);
++		*out_len = n;
++		return 0;
++	}
++	if (cfg->proto && strcmp(cfg->proto, "mdns-query") == 0) {
++		const char *nm = cfg->name ? cfg->name : "_services._dns-sd._udp.local";
++		uint16_t qt = mcast_parse_qtype(cfg->qtype ? cfg->qtype : "PTR");
++		int nlen;
++		memset(out, 0, 12);
++		wr16(out + 4, 1); /* QDCOUNT=1 */
++		nlen = mcast_encode_dns_name(nm, out + 12, max_out - 16);
++		if (nlen < 0) return -1;
++		wr16(out + 12 + nlen, qt);
++		wr16(out + 14 + nlen, 1); /* IN */
++		*out_len = (size_t)(16 + nlen);
++		return 0;
++	}
++	if (cfg->proto && strcmp(cfg->proto, "mdns-resp") == 0) {
++		const char *nm = cfg->name ? cfg->name : "debug.local";
++		uint16_t rt = mcast_parse_qtype(cfg->rrtype ? cfg->rrtype : "A");
++		int nlen;
++		size_t pos;
++		uint8_t rdbuf[512];
++		size_t rdlen = 0;
++
++		memset(out, 0, 12);
++		wr16(out + 2, 0x8400); /* QR=1, AA=1 */
++		wr16(out + 6, 1);      /* ANCOUNT=1 */
++		nlen = mcast_encode_dns_name(nm, out + 12, max_out - 32);
++		if (nlen < 0) return -1;
++		pos = (size_t)(12 + nlen);
++
++		if (rt == 1) {
++			struct in_addr a;
++			if (inet_pton(AF_INET, cfg->rdata ? cfg->rdata : "127.0.0.1", &a) != 1) return -1;
++			memcpy(rdbuf, &a, 4);
++			rdlen = 4;
++		} else if (rt == 28) {
++			struct in6_addr a6;
++			if (inet_pton(AF_INET6, cfg->rdata ? cfg->rdata : "::1", &a6) != 1) return -1;
++			memcpy(rdbuf, &a6, 16);
++			rdlen = 16;
++		} else if (rt == 12 || rt == 5 || rt == 2) {
++			int rl = mcast_encode_dns_name(cfg->rdata ? cfg->rdata : "service.local", rdbuf, sizeof(rdbuf));
++			if (rl < 0) return -1;
++			rdlen = (size_t)rl;
++		} else if (rt == 16) {
++			const char *t = cfg->rdata ? cfg->rdata : "debug=1";
++			size_t tl = strlen(t);
++			if (tl > 255) tl = 255;
++			rdbuf[0] = (uint8_t)tl;
++			memcpy(rdbuf + 1, t, tl);
++			rdlen = 1 + tl;
++		} else if (rt == 33) {
++			int rl;
++			wr16(rdbuf, 0);
++			wr16(rdbuf + 2, 0);
++			wr16(rdbuf + 4, cfg->srv_port ? cfg->srv_port : 8080);
++			rl = mcast_encode_dns_name(cfg->srv_target ? cfg->srv_target : "host.local", rdbuf + 6, sizeof(rdbuf) - 6);
++			if (rl < 0) return -1;
++			rdlen = (size_t)(6 + rl);
++		} else {
++			return -1;
++		}
++		if (pos + 10 + rdlen > max_out) return -1;
++		wr16(out + pos, rt);
++		wr16(out + pos + 2, 0x8001); /* cache-flush + IN */
++		wr32(out + pos + 4, cfg->rr_ttl ? cfg->rr_ttl : 120);
++		wr16(out + pos + 8, (uint16_t)rdlen);
++		memcpy(out + pos + 10, rdbuf, rdlen);
++		*out_len = pos + 10 + rdlen;
++		return 0;
++	}
++	if (cfg->proto && strcmp(cfg->proto, "ssdp-search") == 0) {
++		int n = snprintf((char *)out, max_out,
++			"M-SEARCH * HTTP/1.1\r\n"
++			"HOST: 239.255.255.250:1900\r\n"
++			"MAN: \"ssdp:discover\"\r\n"
++			"MX: %u\r\n"
++			"ST: %s\r\n"
++			"\r\n",
++			cfg->mx ? cfg->mx : 2,
++			cfg->st ? cfg->st : "ssdp:all");
++		if (n < 0 || (size_t)n >= max_out) return -1;
++		*out_len = (size_t)n;
++		return 0;
++	}
++	if (cfg->proto && strcmp(cfg->proto, "ssdp-notify") == 0) {
++		int n = snprintf((char *)out, max_out,
++			"NOTIFY * HTTP/1.1\r\n"
++			"HOST: 239.255.255.250:1900\r\n"
++			"CACHE-CONTROL: max-age=%u\r\n"
++			"LOCATION: %s\r\n"
++			"NT: %s\r\n"
++			"NTS: %s\r\n"
++			"SERVER: BusyBox-mcast/1.0 UPnP/1.1\r\n"
++			"USN: %s\r\n"
++			"\r\n",
++			cfg->max_age ? cfg->max_age : 1800,
++			cfg->location ? cfg->location : "http://127.0.0.1:8080/desc.xml",
++			cfg->nt ? cfg->nt : "upnp:rootdevice",
++			cfg->nts ? cfg->nts : "ssdp:alive",
++			cfg->usn ? cfg->usn : "uuid:bb-mcast-debug::upnp:rootdevice");
++		if (n < 0 || (size_t)n >= max_out) return -1;
++		*out_len = (size_t)n;
++		return 0;
++	}
++	if (cfg->proto && strcmp(cfg->proto, "rtp") == 0) {
++		size_t pl = cfg->payload_bytes ? cfg->payload_bytes : 160;
++		if (12 + pl > max_out) pl = max_out - 12;
++		out[0] = 0x80; /* V=2 */
++		out[1] = (uint8_t)(cfg->pt & 0x7fu);
++		wr16(out + 2, (uint16_t)(cfg->seq + iter));
++		wr32(out + 4, cfg->rtp_ts + iter * (uint32_t)pl);
++		wr32(out + 8, cfg->ssrc ? cfg->ssrc : 0x12345678u);
++		memset(out + 12, (int)(0xa0 + (iter & 0x1f)), pl);
++		*out_len = 12 + pl;
++		return 0;
++	}
++	if (cfg->proto && strcmp(cfg->proto, "ptp") == 0) {
++		uint64_t now_us = mcast_now_us();
++		memset(out, 0, 44);
++		out[0] = 0x00; /* Sync */
++		out[1] = 0x02; /* PTPv2 */
++		wr16(out + 2, 44);
++		out[4] = (uint8_t)(cfg->domain & 0xffu);
++		wr16(out + 30, (uint16_t)(cfg->seq + iter));
++		wr32(out + 36, (uint32_t)(now_us / 1000000ULL));
++		wr32(out + 40, (uint32_t)((now_us % 1000000ULL) * 1000ULL));
++		*out_len = 44;
++		return 0;
++	}
++	if (cfg->proto && strcmp(cfg->proto, "vxlan") == 0) {
++		size_t ilen = 14;
++		memset(out, 0, 8);
++		out[0] = 0x08; /* I-flag */
++		out[4] = (uint8_t)((cfg->vni >> 16) & 0xff);
++		out[5] = (uint8_t)((cfg->vni >> 8) & 0xff);
++		out[6] = (uint8_t)(cfg->vni & 0xff);
++		if (cfg->inner_hex) {
++			int n = mcast_parse_hex(cfg->inner_hex, out + 8, max_out - 8);
++			if (n < 0) return -1;
++			ilen = (size_t)n;
++		} else {
++			memset(out + 8, 0, 14);
++			out[8 + 12] = 0x08; out[8 + 13] = 0x00;
++		}
++		*out_len = 8 + ilen;
++		return 0;
++	}
++	if (cfg->proto && (strcmp(cfg->proto, "igmp-query") == 0
++	 || strcmp(cfg->proto, "igmp-report") == 0
++	 || strcmp(cfg->proto, "igmp-leave") == 0)) {
++		struct in_addr g;
++		uint16_t ck;
++		memset(out, 0, 8);
++		out[0] = (strcmp(cfg->proto, "igmp-query") == 0) ? 0x11
++			: (strcmp(cfg->proto, "igmp-report") == 0) ? 0x16 : 0x17;
++		out[1] = (out[0] == 0x11) ? 100 : 0; /* 10s max resp time for query */
++		if (cfg->igmp_group && inet_pton(AF_INET, cfg->igmp_group, &g) == 1)
++			memcpy(out + 4, &g, 4);
++		else if (out[0] != 0x11) {
++			inet_pton(AF_INET, "239.255.1.1", &g);
++			memcpy(out + 4, &g, 4);
++		}
++		ck = bb_mcast_rfc1071_checksum(out, 8);
++		wr16(out + 2, ck);
++		*out_len = 8;
++		return 0;
++	}
++
++	/* Default: sequenced probe payload */
++	*out_len = mcast_build_probe(out, cfg->size ? cfg->size : 64, cfg->seq + iter);
++	return 0;
++}
++
++/* ==================== Adversarial & Repair Mutation Engine ==================== */
++
++struct mcast_mut_result {
++	unsigned dup_count;
++	int reorder;
++	unsigned drop_every;
++};
++
++static int mcast_apply_mutations(uint8_t *buf, size_t *len, size_t max_len,
++		const char *const *specs, int nspecs, uint32_t *rng,
++		struct mcast_mut_result *mres)
++{
++	int i;
++
++	mres->dup_count = 1;
++	mres->reorder = 0;
++	mres->drop_every = 0;
++
++	for (i = 0; i < nspecs; i++) {
++		const char *s = specs[i];
++		if (strncmp(s, "truncate=", 9) == 0) {
++			long v = strtol(s + 9, NULL, 10);
++			if (v < 0) {
++				size_t chop = (size_t)(-v);
++				*len = (*len > chop) ? (*len - chop) : 0;
++			} else if ((size_t)v < *len) {
++				*len = (size_t)v;
++			}
++		} else if (strncmp(s, "pad=", 4) == 0) {
++			size_t add = (size_t)strtoul(s + 4, NULL, 10);
++			if (*len + add > max_len) add = max_len - *len;
++			memset(buf + *len, 0, add);
++			*len += add;
++		} else if (strcmp(s, "mtu-over") == 0) {
++			size_t target = 1520;
++			if (target > max_len) target = max_len;
++			if (*len < target) {
++				memset(buf + *len, 0x42, target - *len);
++				*len = target;
++			}
++		} else if (strncmp(s, "bitflip=", 8) == 0) {
++			const char *arg = s + 8;
++			if (strcmp(arg, "random") == 0) {
++				if (*len > 0) {
++					size_t off = mcast_xorshift32(rng) % *len;
++					uint8_t bit = (uint8_t)(1u << (mcast_xorshift32(rng) & 7u));
++					buf[off] ^= bit;
++				}
++			} else {
++				const char *colon = strchr(arg, ':');
++				size_t off = (size_t)strtoul(arg, NULL, 0);
++				uint8_t mask = colon ? (uint8_t)strtoul(colon + 1, NULL, 0) : 0x01;
++				if (off < *len)
++					buf[off] ^= mask;
++			}
++		} else if (strncmp(s, "set=", 4) == 0) {
++			const char *colon = strchr(s + 4, ':');
++			if (!colon) return -1;
++			{
++				size_t off = (size_t)strtoul(s + 4, NULL, 0);
++				uint8_t tmp[512];
++				int n = mcast_parse_hex(colon + 1, tmp, sizeof(tmp));
++				if (n < 0 || off + (size_t)n > max_len) return -1;
++				memcpy(buf + off, tmp, (size_t)n);
++				if (off + (size_t)n > *len) *len = off + (size_t)n;
++			}
++		} else if (strcmp(s, "corrupt-checksum") == 0) {
++			if (*len >= MCAST_PROBE_HDRLEN && memcmp(buf, MCAST_PROBE_MAGIC, 4) == 0) {
++				buf[20] ^= 0xff; buf[21] ^= 0xff;
++			} else if (*len >= 8 && (buf[0] == 0x11 || buf[0] == 0x12 || buf[0] == 0x16 || buf[0] == 0x17 || buf[0] == 0x22)) {
++				buf[2] ^= 0xff; buf[3] ^= 0xff;
++			} else if (*len >= 8) {
++				buf[*len - 1] ^= 0xff;
++			}
++		} else if (strcmp(s, "fix-checksum") == 0) {
++			if (*len >= MCAST_PROBE_HDRLEN && memcmp(buf, MCAST_PROBE_MAGIC, 4) == 0) {
++				wr32(buf + 20, 0);
++				wr32(buf + 20, mcast_crc32(buf, *len));
++			} else if (*len >= 8 && (buf[0] == 0x11 || buf[0] == 0x12 || buf[0] == 0x16 || buf[0] == 0x17 || buf[0] == 0x22)) {
++				wr16(buf + 2, 0);
++				wr16(buf + 2, bb_mcast_rfc1071_checksum(buf, *len));
++			}
++		} else if (strcmp(s, "dns-ptr-loop") == 0) {
++			/* Inject a self-referencing compression pointer at offset 12 (0xC0 0x0C) */
++			if (*len >= 14) {
++				buf[12] = 0xc0;
++				buf[13] = 0x0c;
++			}
++		} else if (strcmp(s, "dns-ptr-oob") == 0) {
++			/* Inject an out-of-bounds compression pointer at offset 12 (0xC0 0xFF) */
++			if (*len >= 14) {
++				buf[12] = 0xc0;
++				buf[13] = 0xff;
++			}
++		} else if (strcmp(s, "dns-bad-count") == 0) {
++			/* Inflate QDCOUNT & ANCOUNT far beyond wire bytes */
++			if (*len >= 12) {
++				wr16(buf + 4, 42);
++				wr16(buf + 6, 99);
++			}
++		} else if (strcmp(s, "fix-mdns") == 0) {
++			/* Normalize mDNS header: clear opcode & non-zero rcode on queries, clear TC */
++			if (*len >= 12) {
++				uint16_t fl = rd16(buf + 2);
++				unsigned qr = (fl >> 15) & 1u;
++				fl &= (uint16_t)~0x7a00u; /* clear opcode + TC */
++				if (!qr) fl &= (uint16_t)~0x000fu; /* clear rcode on query */
++				wr16(buf + 2, fl);
++				if (qr) wr16(buf, 0); /* RFC 6762 txid=0 on responses */
++			}
++		} else if (strcmp(s, "ssdp-bad-host") == 0) {
++			/* Corrupt HOST: 239.255.255.250:1900 -> HOST: 192.0.2.99:9999 */
++			char *hit = strstr((char *)buf, "239.255.255.250:1900");
++			if (hit && (size_t)(hit - (char *)buf) + 20 <= *len)
++				memcpy(hit, "192.0.2.99:9999     ", 20);
++		} else if (strcmp(s, "ssdp-no-crlf") == 0) {
++			while (*len > 0 && (buf[*len - 1] == '\r' || buf[*len - 1] == '\n'))
++				(*len)--;
++		} else if (strcmp(s, "fix-ssdp") == 0) {
++			/* Normalize LF->CRLF, ensure HOST header, ensure trailing CRLFCRLF */
++			uint8_t out2[4096];
++			size_t r = 0, w = 0;
++			int has_host = 0;
++			while (r < *len && w + 4 < sizeof(out2)) {
++				if (buf[r] == '\r' && r + 1 < *len && buf[r + 1] == '\n') {
++					out2[w++] = '\r'; out2[w++] = '\n'; r += 2;
++				} else if (buf[r] == '\n') {
++					out2[w++] = '\r'; out2[w++] = '\n'; r++;
++				} else {
++					out2[w++] = buf[r++];
++				}
++			}
++			out2[w] = '\0';
++			/* Trim trailing blank lines */
++			while (w >= 2 && out2[w - 2] == '\r' && out2[w - 1] == '\n')
++				w -= 2;
++			out2[w] = '\0';
++			if (strcasestr((char *)out2, "\nHOST:") != NULL)
++				has_host = 1;
++			if (!has_host && w + 32 < sizeof(out2)) {
++				const char *h = "\r\nHOST: 239.255.255.250:1900";
++				memcpy(out2 + w, h, strlen(h));
++				w += strlen(h);
++			}
++			if (w + 4 < sizeof(out2)) {
++				memcpy(out2 + w, "\r\n\r\n", 4);
++				w += 4;
++			}
++			if (w <= max_len) {
++				memcpy(buf, out2, w);
++				*len = w;
++			}
++		} else if (strncmp(s, "dup=", 4) == 0) {
++			unsigned d = (unsigned)strtoul(s + 4, NULL, 10);
++			if (d >= 1 && d <= 16) mres->dup_count = d;
++		} else if (strcmp(s, "reorder") == 0) {
++			mres->reorder = 1;
++		} else if (strncmp(s, "drop-every=", 11) == 0) {
++			mres->drop_every = (unsigned)strtoul(s + 11, NULL, 10);
++		} else {
++			bb_error_msg("unknown mutation '%s'", s);
++			return -1;
++		}
++	}
++	return 0;
++}
++
++/* ==================== Socket Setup (ASM & SSM, IPv4 & IPv6) ==================== */
++
++static mcast_sock_t mcast_open_rx(const struct mcast_ep *ep, const char *iface,
++		const char *ssm_src, int reuse_bind)
++{
++	mcast_sock_t fd;
++	int one = 1;
++
++	fd = socket(ep->af, SOCK_DGRAM, 0);
++	if (fd == MCAST_SOCK_INVALID)
++		return MCAST_SOCK_INVALID;
++
++	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
++#ifdef SO_REUSEPORT
++	if (reuse_bind)
++		setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, (const char *)&one, sizeof(one));
++#else
++	(void)reuse_bind;
++#endif
++
++	if (ep->af == AF_INET) {
++		struct sockaddr_in sa;
++		struct in_addr ifaddr;
++		memset(&sa, 0, sizeof(sa));
++		sa.sin_family = AF_INET;
++		sa.sin_port = htons(ep->port);
++		sa.sin_addr.s_addr = htonl(INADDR_ANY);
++		if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
++			MCAST_CLOSESOCK(fd);
++			return MCAST_SOCK_INVALID;
++		}
++		if (mcast_resolve_iface_v4(iface, &ifaddr, NULL) < 0) {
++			MCAST_CLOSESOCK(fd);
++			errno = EINVAL;
++			return MCAST_SOCK_INVALID;
++		}
++		if (mcast_is_multicast_ep(ep)) {
++#ifdef IP_ADD_SOURCE_MEMBERSHIP
++			if (ssm_src && *ssm_src) {
++				struct ip_mreq_source mreqs;
++				memset(&mreqs, 0, sizeof(mreqs));
++				mreqs.imr_multiaddr = ep->v4;
++				mreqs.imr_interface = ifaddr;
++				if (inet_pton(AF_INET, ssm_src, &mreqs.imr_sourceaddr) != 1
++				 || setsockopt(fd, IPPROTO_IP, IP_ADD_SOURCE_MEMBERSHIP,
++						(const char *)&mreqs, sizeof(mreqs)) < 0) {
++					MCAST_CLOSESOCK(fd);
++					return MCAST_SOCK_INVALID;
++				}
++			} else
++#endif
++			{
++				struct ip_mreq mreq;
++				memset(&mreq, 0, sizeof(mreq));
++				mreq.imr_multiaddr = ep->v4;
++				mreq.imr_interface = ifaddr;
++				if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP,
++						(const char *)&mreq, sizeof(mreq)) < 0) {
++					MCAST_CLOSESOCK(fd);
++					return MCAST_SOCK_INVALID;
++				}
++			}
++		}
++	} else {
++		struct sockaddr_in6 sa6;
++		unsigned ifidx = mcast_resolve_iface_idx(iface);
++		memset(&sa6, 0, sizeof(sa6));
++		sa6.sin6_family = AF_INET6;
++		sa6.sin6_port = htons(ep->port);
++		sa6.sin6_addr = in6addr_any;
++		setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&one, sizeof(one));
++		if (bind(fd, (struct sockaddr *)&sa6, sizeof(sa6)) < 0) {
++			MCAST_CLOSESOCK(fd);
++			return MCAST_SOCK_INVALID;
++		}
++		if (mcast_is_multicast_ep(ep)) {
++#if defined(MCAST_JOIN_SOURCE_GROUP) && !defined(_WIN32)
++			if (ssm_src && *ssm_src) {
++				struct group_source_req gsr;
++				struct sockaddr_in6 *g6 = (struct sockaddr_in6 *)&gsr.gsr_group;
++				struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&gsr.gsr_source;
++				memset(&gsr, 0, sizeof(gsr));
++				gsr.gsr_interface = ifidx;
++				g6->sin6_family = AF_INET6;
++				g6->sin6_addr = ep->v6;
++				s6->sin6_family = AF_INET6;
++				if (inet_pton(AF_INET6, ssm_src, &s6->sin6_addr) != 1
++				 || setsockopt(fd, IPPROTO_IPV6, MCAST_JOIN_SOURCE_GROUP,
++						&gsr, sizeof(gsr)) < 0) {
++					MCAST_CLOSESOCK(fd);
++					return MCAST_SOCK_INVALID;
++				}
++			} else
++#endif
++			{
++				struct ipv6_mreq mreq6;
++				memset(&mreq6, 0, sizeof(mreq6));
++				mreq6.ipv6mr_multiaddr = ep->v6;
++				mreq6.ipv6mr_interface = ifidx;
++				if (setsockopt(fd, IPPROTO_IPV6, IPV6_JOIN_GROUP,
++						(const char *)&mreq6, sizeof(mreq6)) < 0) {
++					MCAST_CLOSESOCK(fd);
++					return MCAST_SOCK_INVALID;
++				}
++			}
++		}
++	}
++	return fd;
++}
++
++static mcast_sock_t mcast_open_tx(int af, const char *iface, int ttl, int loop, uint16_t src_port)
++{
++	mcast_sock_t fd;
++	int one = 1;
++
++	fd = socket(af, SOCK_DGRAM, 0);
++	if (fd == MCAST_SOCK_INVALID)
++		return MCAST_SOCK_INVALID;
++
++	if (src_port > 0) {
++		setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
++#ifdef SO_REUSEPORT
++		setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, (const char *)&one, sizeof(one));
++#endif
++		if (af == AF_INET) {
++			struct sockaddr_in sa;
++			memset(&sa, 0, sizeof(sa));
++			sa.sin_family = AF_INET;
++			sa.sin_port = htons(src_port);
++			sa.sin_addr.s_addr = htonl(INADDR_ANY);
++			if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
++				MCAST_CLOSESOCK(fd);
++				return MCAST_SOCK_INVALID;
++			}
++		} else {
++			struct sockaddr_in6 sa6;
++			memset(&sa6, 0, sizeof(sa6));
++			sa6.sin6_family = AF_INET6;
++			sa6.sin6_port = htons(src_port);
++			sa6.sin6_addr = in6addr_any;
++			if (bind(fd, (struct sockaddr *)&sa6, sizeof(sa6)) < 0) {
++				MCAST_CLOSESOCK(fd);
++				return MCAST_SOCK_INVALID;
++			}
++		}
++	}
++
++	if (af == AF_INET) {
++		unsigned char ttl_c = (unsigned char)(ttl < 0 ? 1 : (ttl > 255 ? 255 : ttl));
++		unsigned char loop_c = loop ? 1 : 0;
++		setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, (const char *)&ttl_c, sizeof(ttl_c));
++		setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, (const char *)&loop_c, sizeof(loop_c));
++		if (iface && *iface) {
++			struct in_addr ifaddr;
++			if (mcast_resolve_iface_v4(iface, &ifaddr, NULL) == 0 && ifaddr.s_addr != htonl(INADDR_ANY))
++				setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, (const char *)&ifaddr, sizeof(ifaddr));
++		}
++	} else {
++		int hops = ttl < 0 ? 1 : (ttl > 255 ? 255 : ttl);
++		unsigned loop_u = loop ? 1u : 0u;
++		unsigned ifidx = mcast_resolve_iface_idx(iface);
++		setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, (const char *)&hops, sizeof(hops));
++		setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, (const char *)&loop_u, sizeof(loop_u));
++		if (ifidx > 0)
++			setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, (const char *)&ifidx, sizeof(ifidx));
++	}
++	return fd;
++}
++
++static ssize_t mcast_sendto_ep(mcast_sock_t fd, const struct mcast_ep *ep,
++		const uint8_t *buf, size_t len)
++{
++	if (ep->af == AF_INET) {
++		struct sockaddr_in sa;
++		memset(&sa, 0, sizeof(sa));
++		sa.sin_family = AF_INET;
++		sa.sin_port = htons(ep->port);
++		sa.sin_addr = ep->v4;
++		return sendto(fd, (const char *)buf, len, 0, (struct sockaddr *)&sa, sizeof(sa));
++	} else {
++		struct sockaddr_in6 sa6;
++		memset(&sa6, 0, sizeof(sa6));
++		sa6.sin6_family = AF_INET6;
++		sa6.sin6_port = htons(ep->port);
++		sa6.sin6_addr = ep->v6;
++		return sendto(fd, (const char *)buf, len, 0, (struct sockaddr *)&sa6, sizeof(sa6));
++	}
++}
++
++/* ==================== PCAP Writer & Reader ==================== */
++
++static void mcast_pcap_write_hdr(FILE *fp)
++{
++	/* Standard little-endian libpcap header, DLT_EN10MB (1) */
++	uint32_t hdr[6] = { 0xa1b2c3d4u, 0x00040002u, 0, 0, 65535u, 1u };
++	fwrite(hdr, sizeof(hdr), 1, fp);
++	fflush(fp);
++}
++
++static void mcast_pcap_write_udp(FILE *fp, uint64_t ts_us, int af,
++		const struct sockaddr_storage *src, const struct mcast_ep *dst,
++		const uint8_t *payload, size_t plen)
++{
++	uint8_t frame[14 + 40 + 8 + 4096];
++	size_t flen = 0;
++	uint32_t rec[4];
++
++	if (!fp)
++		return;
++	if (plen > 4096) plen = 4096;
++
++	memset(frame, 0, 14 + 40 + 8);
++	if (af == AF_INET) {
++		const struct sockaddr_in *s4 = (const struct sockaddr_in *)src;
++		uint16_t udplen = (uint16_t)(8 + plen);
++		uint16_t iplen = (uint16_t)(20 + udplen);
++		uint32_t daddr = ntohl(dst->v4.s_addr);
++		/* Multicast Ethernet MAC 01:00:5e:xx:xx:xx */
++		frame[0] = 0x01; frame[1] = 0x00; frame[2] = 0x5e;
++		frame[3] = (uint8_t)((daddr >> 16) & 0x7f);
++		frame[4] = (uint8_t)((daddr >> 8) & 0xff);
++		frame[5] = (uint8_t)(daddr & 0xff);
++		frame[12] = 0x08; frame[13] = 0x00;
++		/* IPv4 header */
++		frame[14] = 0x45;
++		wr16(frame + 16, iplen);
++		frame[22] = 1; /* TTL */
++		frame[23] = 17; /* UDP */
++		memcpy(frame + 26, &s4->sin_addr, 4);
++		memcpy(frame + 30, &dst->v4, 4);
++		wr16(frame + 24, bb_mcast_rfc1071_checksum(frame + 14, 20));
++		/* UDP header */
++		memcpy(frame + 34, &s4->sin_port, 2);
++		wr16(frame + 36, dst->port);
++		wr16(frame + 38, udplen);
++		memcpy(frame + 42, payload, plen);
++		flen = 42 + plen;
++	} else {
++		const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)src;
++		uint16_t udplen = (uint16_t)(8 + plen);
++		/* Multicast IPv6 Ethernet MAC 33:33:xx:xx:xx:xx */
++		frame[0] = 0x33; frame[1] = 0x33;
++		memcpy(frame + 2, dst->v6.s6_addr + 12, 4);
++		frame[12] = 0x86; frame[13] = 0xdd;
++		/* IPv6 header */
++		frame[14] = 0x60;
++		wr16(frame + 18, udplen);
++		frame[20] = 17; /* UDP */
++		frame[21] = 1;  /* Hop limit */
++		memcpy(frame + 22, &s6->sin6_addr, 16);
++		memcpy(frame + 38, &dst->v6, 16);
++		/* UDP header */
++		memcpy(frame + 54, &s6->sin6_port, 2);
++		wr16(frame + 56, dst->port);
++		wr16(frame + 58, udplen);
++		memcpy(frame + 62, payload, plen);
++		flen = 62 + plen;
++	}
++	rec[0] = (uint32_t)(ts_us / 1000000ULL);
++	rec[1] = (uint32_t)(ts_us % 1000000ULL);
++	rec[2] = (uint32_t)flen;
++	rec[3] = (uint32_t)flen;
++	fwrite(rec, sizeof(rec), 1, fp);
++	fwrite(frame, 1, flen, fp);
++	fflush(fp);
++}
++
++/* ==================== Stream Diagnostics Tracker ==================== */
++
++struct mcast_stats {
++	uint64_t pkts;
++	uint64_t bytes;
++	uint64_t anomalies;
++	uint64_t seq_seen;
++	uint64_t seq_lost;
++	uint64_t seq_dup;
++	uint64_t seq_reorder;
++	uint32_t last_seq;
++	int have_last_seq;
++	uint64_t last_arrival_us;
++	uint64_t last_tx_us;
++	double jitter_us;
++	char igmp_queriers[4][INET6_ADDRSTRLEN];
++	int igmp_querier_cnt;
++};
++
++static void mcast_stats_update(struct mcast_stats *st, const struct mcast_dissect *d,
++		const char *src_ip, uint64_t now_us, struct mcast_dissect *mut_d)
++{
++	st->pkts++;
++	if (d->has_seq) {
++		if (!st->have_last_seq) {
++			st->have_last_seq = 1;
++			st->last_seq = d->seq;
++		} else {
++			int32_t diff = (int32_t)(d->seq - st->last_seq);
++			if (diff == 0) {
++				st->seq_dup++;
++				if (mut_d) mcast_add_anom(mut_d, "STREAM_DUP_SEQ: duplicate seq=%u", d->seq);
++			} else if (diff < 0) {
++				st->seq_reorder++;
++				if (mut_d) mcast_add_anom(mut_d, "STREAM_REORDER: seq=%u arrived after %u", d->seq, st->last_seq);
++			} else {
++				if (diff > 1) {
++					st->seq_lost += (uint64_t)(diff - 1);
++					if (mut_d) mcast_add_anom(mut_d, "STREAM_SEQ_GAP: lost %d packet(s) (%u -> %u)",
++						diff - 1, st->last_seq, d->seq);
++				}
++				st->last_seq = d->seq;
++			}
++		}
++		st->seq_seen++;
++	}
++	if (d->has_ts && st->last_arrival_us > 0 && st->last_tx_us > 0) {
++		double d_rx = (double)(now_us - st->last_arrival_us);
++		double d_tx = (d->ts_us >= st->last_tx_us) ? (double)(d->ts_us - st->last_tx_us) : 0.0;
++		double delta = fabs(d_rx - d_tx);
++		st->jitter_us += (delta - st->jitter_us) / 16.0;
++	}
++	if (d->has_ts) {
++		st->last_arrival_us = now_us;
++		st->last_tx_us = d->ts_us;
++	}
++	if (d->is_igmp_query && src_ip && *src_ip) {
++		int k, found = 0;
++		for (k = 0; k < st->igmp_querier_cnt; k++)
++			if (strcmp(st->igmp_queriers[k], src_ip) == 0) found = 1;
++		if (!found && st->igmp_querier_cnt < 4) {
++			safe_strncpy(st->igmp_queriers[st->igmp_querier_cnt++], src_ip, sizeof(st->igmp_queriers[0]));
++			if (st->igmp_querier_cnt > 1 && mut_d)
++				mcast_add_anom(mut_d, "IGMP_QUERIER_CONFLICT: multiple queriers (%s vs %s)",
++					st->igmp_queriers[0], src_ip);
++		}
++	}
++}
++
++static void mcast_emit_pkt(int json, int clvl, int hex, int ascii, int verbose,
++		uint64_t ts_us, uint64_t start_us,
++		const char *src_ip, uint16_t src_port,
++		const char *dst_ip, uint16_t dst_port,
++		const uint8_t *buf, size_t len, const struct mcast_dissect *d)
++{
++	double rel_s = (ts_us >= start_us) ? (double)(ts_us - start_us) / 1e6 : 0.0;
++	int i;
++
++	if (json) {
++		fputs("{\"type\":\"packet\",\"ts_us\":", stdout);
++		printf("%llu,\"rel_s\":%.6f,\"src\":", (unsigned long long)ts_us, rel_s);
++		mcast_json_str(stdout, src_ip);
++		printf(",\"sport\":%u,\"dst\":", src_port);
++		mcast_json_str(stdout, dst_ip);
++		printf(",\"dport\":%u,\"len\":%zu,\"proto\":", dst_port, len);
++		mcast_json_str(stdout, d->proto);
++		fputs(",\"summary\":", stdout);
++		mcast_json_str(stdout, d->summary);
++		if (d->detail[0]) {
++			fputs(",\"detail\":", stdout);
++			mcast_json_str(stdout, d->detail);
++		}
++		if (d->has_seq)
++			printf(",\"seq\":%u", d->seq);
++		fputs(",\"anomalies\":[", stdout);
++		for (i = 0; i < d->anomaly_count; i++) {
++			if (i) fputc(',', stdout);
++			mcast_json_str(stdout, d->anomalies[i]);
++		}
++		fputs("]", stdout);
++		if (hex) {
++			size_t j, cap = len < 256 ? len : 256;
++			fputs(",\"hex\":\"", stdout);
++			for (j = 0; j < cap; j++) printf("%02x", buf[j]);
++			fputc('"', stdout);
++		}
++		fputs("}\n", stdout);
++		fflush(stdout);
++		return;
++	}
++
++	bb_color_fg(stdout, clvl, 130, 150, 175, 0);
++	printf("[%8.4f] ", rel_s);
++	bb_color_reset(stdout, clvl);
++	bb_color_fg(stdout, clvl, 110, 210, 255, 1);
++	printf("%-5s ", d->proto);
++	bb_color_reset(stdout, clvl);
++	printf("%s:%u -> %s:%u (%zuB) %s", src_ip, src_port, dst_ip, dst_port, len, d->summary);
++	if (verbose && d->detail[0])
++		printf(" [%s]", d->detail);
++	if (d->anomaly_count > 0) {
++		fputc(' ', stdout);
++		bb_color_fg(stdout, clvl, 255, 100, 100, 1);
++		printf("BUG[%d]", d->anomaly_count);
++		bb_color_reset(stdout, clvl);
++	}
++	fputc('\n', stdout);
++	for (i = 0; i < d->anomaly_count; i++) {
++		bb_color_fg(stdout, clvl, 255, 150, 80, 0);
++		printf("  ! %s\n", d->anomalies[i]);
++		bb_color_reset(stdout, clvl);
++	}
++	if (hex) mcast_print_hex(stdout, buf, len);
++	if (ascii) mcast_print_ascii(stdout, buf, len);
++	fflush(stdout);
++}
++
++static void mcast_emit_summary(int json, const char *mode, const struct mcast_stats *st)
++{
++	if (json) {
++		printf("{\"schema\":1,\"applet\":\"mcast\",\"type\":\"summary\",\"mode\":");
++		mcast_json_str(stdout, mode);
++		printf(",\"packets\":%llu,\"bytes\":%llu,\"anomalies\":%llu,"
++		       "\"seq_seen\":%llu,\"seq_lost\":%llu,\"seq_dup\":%llu,"
++		       "\"seq_reorder\":%llu,\"jitter_ms\":%.3f,\"igmp_queriers\":%d}\n",
++			(unsigned long long)st->pkts, (unsigned long long)st->bytes,
++			(unsigned long long)st->anomalies,
++			(unsigned long long)st->seq_seen, (unsigned long long)st->seq_lost,
++			(unsigned long long)st->seq_dup, (unsigned long long)st->seq_reorder,
++			st->jitter_us / 1000.0, st->igmp_querier_cnt);
++		return;
++	}
++	printf("mcast %s summary: packets=%llu bytes=%llu anomalies=%llu",
++		mode, (unsigned long long)st->pkts, (unsigned long long)st->bytes,
++		(unsigned long long)st->anomalies);
++	if (st->seq_seen > 0)
++		printf(" seq_seen=%llu lost=%llu dup=%llu reorder=%llu jitter=%.2fms",
++			(unsigned long long)st->seq_seen, (unsigned long long)st->seq_lost,
++			(unsigned long long)st->seq_dup, (unsigned long long)st->seq_reorder,
++			st->jitter_us / 1000.0);
++	fputc('\n', stdout);
++}
++
++/* ==================== Offline PCAP Analyzer ==================== */
++
++static int mcast_analyze_pcap(const char *path, const char *proto_hint,
++		int json, int clvl, int hex, int ascii, int verbose, int quiet,
++		int anomalies_only, const char *filter, unsigned max_cnt)
++{
++	FILE *fp = (strcmp(path, "-") == 0) ? stdin : fopen(path, "rb");
++	uint8_t ghdr[24];
++	int swap = 0;
++	uint32_t dlt;
++	struct mcast_stats st;
++	uint64_t first_ts = 0;
++
++	if (!fp) {
++		bb_perror_msg("cannot open pcap '%s'", path);
++		return 1;
++	}
++	if (fread(ghdr, 1, 24, fp) != 24) {
++		bb_error_msg("truncated pcap header: %s", path);
++		if (fp != stdin) fclose(fp);
++		return 1;
++	}
++	{
++		uint32_t magic;
++		memcpy(&magic, ghdr, 4);
++		if (magic == 0xa1b2c3d4u || magic == 0xa1b23c4du) swap = 0;
++		else if (magic == 0xd4c3b2a1u || magic == 0x4d3cb2a1u) swap = 1;
++		else {
++			bb_error_msg("not a valid pcap file: %s", path);
++			if (fp != stdin) fclose(fp);
++			return 1;
++		}
++		memcpy(&dlt, ghdr + 20, 4);
++		if (swap)
++			dlt = ((dlt & 0xffu) << 24) | ((dlt & 0xff00u) << 8) | ((dlt >> 8) & 0xff00u) | (dlt >> 24);
++	}
++
++	memset(&st, 0, sizeof(st));
++	for (;;) {
++		uint32_t rhdr[4];
++		uint8_t pkt[MCAST_MAX_PKT];
++		uint32_t ts_s, ts_u, caplen;
++		uint64_t ts_us;
++		const uint8_t *l3 = NULL;
++		size_t l3len = 0;
++		int af = 0;
++		char src_ip[INET6_ADDRSTRLEN] = "?", dst_ip[INET6_ADDRSTRLEN] = "?";
++		uint16_t sp = 0, dp = 0;
++		const uint8_t *pay = NULL;
++		size_t paylen = 0;
++		const char *poverride = proto_hint;
++		struct mcast_dissect d;
++
++		if (fread(rhdr, 1, 16, fp) != 16)
++			break;
++		ts_s = rhdr[0]; ts_u = rhdr[1]; caplen = rhdr[2];
++		if (swap) {
++			ts_s = ((ts_s & 0xffu) << 24) | ((ts_s & 0xff00u) << 8) | ((ts_s >> 8) & 0xff00u) | (ts_s >> 24);
++			ts_u = ((ts_u & 0xffu) << 24) | ((ts_u & 0xff00u) << 8) | ((ts_u >> 8) & 0xff00u) | (ts_u >> 24);
++			caplen = ((caplen & 0xffu) << 24) | ((caplen & 0xff00u) << 8) | ((caplen >> 8) & 0xff00u) | (caplen >> 24);
++		}
++		if (caplen > sizeof(pkt)) {
++			fseek(fp, (long)caplen, SEEK_CUR);
++			continue;
++		}
++		if (fread(pkt, 1, caplen, fp) != caplen)
++			break;
++		ts_us = (uint64_t)ts_s * 1000000ULL + (uint64_t)ts_u;
++		if (!first_ts) first_ts = ts_us;
++
++		if (dlt == 1 && caplen >= 14) {
++			uint16_t et = rd16(pkt + 12);
++			size_t off = 14;
++			while ((et == 0x8100 || et == 0x88a8) && off + 4 <= caplen) {
++				et = rd16(pkt + off + 2);
++				off += 4;
++			}
++			if (et == 0x0800 || et == 0x86dd) { l3 = pkt + off; l3len = caplen - off; }
++		} else if (dlt == 101 || dlt == 12) {
++			l3 = pkt; l3len = caplen;
++		}
++		if (!l3 || l3len < 20)
++			continue;
++
++		if ((l3[0] >> 4) == 4) {
++			unsigned ihl = (l3[0] & 0xfu) * 4;
++			unsigned ipproto = l3[9];
++			uint16_t tot = rd16(l3 + 2);
++			if (ihl < 20 || ihl > l3len) continue;
++			af = AF_INET;
++			inet_ntop(AF_INET, l3 + 12, src_ip, sizeof(src_ip));
++			inet_ntop(AF_INET, l3 + 16, dst_ip, sizeof(dst_ip));
++			if (tot >= ihl && tot < l3len) l3len = tot;
++			if (ipproto == 17 && l3len >= ihl + 8) {
++				sp = rd16(l3 + ihl);
++				dp = rd16(l3 + ihl + 2);
++				pay = l3 + ihl + 8;
++				paylen = l3len - ihl - 8;
++			} else if (ipproto == 2) {
++				poverride = "igmp"; pay = l3 + ihl; paylen = l3len - ihl;
++			} else if (ipproto == 89) {
++				poverride = "ospf"; pay = l3 + ihl; paylen = l3len - ihl;
++			} else if (ipproto == 103) {
++				poverride = "pim"; pay = l3 + ihl; paylen = l3len - ihl;
++			} else if (ipproto == 112) {
++				poverride = "vrrp"; pay = l3 + ihl; paylen = l3len - ihl;
++			} else {
++				continue;
++			}
++		} else if ((l3[0] >> 4) == 6 && l3len >= 40) {
++			unsigned nh = l3[6];
++			af = AF_INET6;
++			inet_ntop(AF_INET6, l3 + 8, src_ip, sizeof(src_ip));
++			inet_ntop(AF_INET6, l3 + 24, dst_ip, sizeof(dst_ip));
++			if (nh == 17 && l3len >= 48) {
++				sp = rd16(l3 + 40);
++				dp = rd16(l3 + 42);
++				pay = l3 + 48;
++				paylen = l3len - 48;
++			} else if (nh == 58 && l3len >= 48 && (l3[40] == 130 || l3[40] == 131 || l3[40] == 132 || l3[40] == 143)) {
++				poverride = "mld"; pay = l3 + 40; paylen = l3len - 40;
++			} else {
++				continue;
++			}
++		} else {
++			continue;
++		}
++
++		mcast_dissect_packet(pay, paylen, poverride, sp, dp, af, &d);
++		st.bytes += paylen;
++		mcast_stats_update(&st, &d, src_ip, ts_us, &d);
++		st.anomalies += (uint64_t)d.anomaly_count;
++
++		if (filter && *filter && !strstr(d.summary, filter) && !strstr(d.detail, filter))
++			continue;
++		if (anomalies_only && d.anomaly_count == 0)
++			continue;
++		if (!quiet)
++			mcast_emit_pkt(json, clvl, hex, ascii, verbose, ts_us, first_ts,
++				src_ip, sp, dst_ip, dp, pay, paylen, &d);
++		if (max_cnt > 0 && st.pkts >= max_cnt)
++			break;
++	}
++	if (fp != stdin) fclose(fp);
++	mcast_emit_summary(json, "pcap", &st);
++	return 0;
++}
++
++/* ==================== Subcommand: groups ==================== */
++
++static int mcast_cmd_groups(const char *iface_filter, int json, int clvl)
++{
++	int first = 1;
++
++	if (json)
++		fputs("{\"schema\":1,\"applet\":\"mcast\",\"mode\":\"groups\",\"interfaces\":[", stdout);
++	else {
++		bb_color_fg(stdout, clvl, 110, 210, 255, 1);
++		puts("Multicast-capable interfaces:");
++		bb_color_reset(stdout, clvl);
++	}
++
++#if !defined(_WIN32)
++	{
++		struct ifaddrs *ifa = NULL, *cur;
++		if (getifaddrs(&ifa) == 0) {
++			for (cur = ifa; cur; cur = cur->ifa_next) {
++				char abuf[INET6_ADDRSTRLEN] = "";
++				const char *fam = NULL;
++				int is_mc = (cur->ifa_flags & IFF_MULTICAST) ? 1 : 0;
++				int is_up = (cur->ifa_flags & IFF_UP) ? 1 : 0;
++				int is_run = (cur->ifa_flags & IFF_RUNNING) ? 1 : 0;
++
++				if (!cur->ifa_addr) continue;
++				if (iface_filter && strcmp(cur->ifa_name, iface_filter) != 0) continue;
++				if (cur->ifa_addr->sa_family == AF_INET) {
++					fam = "ipv4";
++					inet_ntop(AF_INET, &((struct sockaddr_in *)cur->ifa_addr)->sin_addr, abuf, sizeof(abuf));
++				} else if (cur->ifa_addr->sa_family == AF_INET6) {
++					fam = "ipv6";
++					inet_ntop(AF_INET6, &((struct sockaddr_in6 *)cur->ifa_addr)->sin6_addr, abuf, sizeof(abuf));
++				} else {
++					continue;
++				}
++				if (json) {
++					if (!first) fputc(',', stdout);
++					first = 0;
++					fputs("{\"name\":", stdout);
++					mcast_json_str(stdout, cur->ifa_name);
++					fputs(",\"family\":", stdout);
++					mcast_json_str(stdout, fam);
++					fputs(",\"addr\":", stdout);
++					mcast_json_str(stdout, abuf);
++					printf(",\"multicast\":%s,\"up\":%s,\"running\":%s}",
++						is_mc ? "true" : "false", is_up ? "true" : "false", is_run ? "true" : "false");
++				} else {
++					printf("  %-10s %-4s %-39s %s%s%s\n",
++						cur->ifa_name, fam, abuf,
++						is_mc ? "MULTICAST " : "no-mcast ",
++						is_up ? "UP " : "DOWN ",
++						is_run ? "RUNNING" : "");
++				}
++			}
++			freeifaddrs(ifa);
++		}
++	}
++#endif
++
++	if (json)
++		fputs("],\"memberships\":[", stdout);
++	else {
++		bb_color_fg(stdout, clvl, 110, 210, 255, 1);
++		puts("\nActive OS multicast group memberships:");
++		bb_color_reset(stdout, clvl);
++	}
++
++	first = 1;
++#if defined(__linux__)
++	{
++		/* Parse /proc/net/igmp */
++		FILE *fp = fopen("/proc/net/igmp", "r");
++		if (fp) {
++			char line[256], cur_if[32] = "";
++			while (fgets(line, sizeof(line), fp)) {
++				unsigned idx, cnt;
++				char dev[32], grp_hex[16];
++				if (line[0] != '\t' && line[0] != ' ') {
++					if (sscanf(line, "%u %31s : %u", &idx, dev, &cnt) >= 2)
++						safe_strncpy(cur_if, dev, sizeof(cur_if));
++				} else if (sscanf(line, " %8[0-9A-Fa-f]", grp_hex) == 1 && strlen(grp_hex) == 8) {
++					struct in_addr a;
++					char gstr[INET_ADDRSTRLEN];
++					a.s_addr = (uint32_t)strtoul(grp_hex, NULL, 16);
++					inet_ntop(AF_INET, &a, gstr, sizeof(gstr));
++					if (iface_filter && strcmp(cur_if, iface_filter) != 0) continue;
++					if (json) {
++						if (!first) fputc(',', stdout);
++						first = 0;
++						fputs("{\"iface\":", stdout); mcast_json_str(stdout, cur_if);
++						fputs(",\"group\":", stdout); mcast_json_str(stdout, gstr);
++						fputs(",\"family\":\"ipv4\"}", stdout);
++					} else {
++						printf("  %-10s ipv4 %s\n", cur_if, gstr);
++					}
++				}
++			}
++			fclose(fp);
++		}
++		/* Parse /proc/net/igmp6 */
++		fp = fopen("/proc/net/igmp6", "r");
++		if (fp) {
++			char line[256];
++			while (fgets(line, sizeof(line), fp)) {
++				unsigned idx;
++				char dev[32], ghex[64];
++				if (sscanf(line, "%u %31s %63s", &idx, dev, ghex) == 3 && strlen(ghex) == 32) {
++					uint8_t raw[16];
++					char gstr[INET6_ADDRSTRLEN];
++					if (iface_filter && strcmp(dev, iface_filter) != 0) continue;
++					if (mcast_parse_hex(ghex, raw, 16) == 16) {
++						inet_ntop(AF_INET6, raw, gstr, sizeof(gstr));
++						if (json) {
++							if (!first) fputc(',', stdout);
++							first = 0;
++							fputs("{\"iface\":", stdout); mcast_json_str(stdout, dev);
++							fputs(",\"group\":", stdout); mcast_json_str(stdout, gstr);
++							fputs(",\"family\":\"ipv6\"}", stdout);
++						} else {
++							printf("  %-10s ipv6 %s\n", dev, gstr);
++						}
++					}
++				}
++			}
++			fclose(fp);
++		}
++	}
++#elif defined(__APPLE__) || defined(__FreeBSD__)
++	{
++		FILE *fp = popen("/usr/sbin/netstat -gn 2>/dev/null || netstat -gn 2>/dev/null", "r");
++		if (fp) {
++			char line[256];
++			while (fgets(line, sizeof(line), fp)) {
++				char g[128], ifn[64];
++				if (sscanf(line, " %127s %63s", g, ifn) == 2) {
++					struct in_addr a4;
++					struct in6_addr a6;
++					const char *fam = NULL;
++					char *pct = strchr(g, '%');
++					if (pct) *pct = '\0';
++					if (inet_pton(AF_INET, g, &a4) == 1 && (ntohl(a4.s_addr) & 0xf0000000u) == 0xe0000000u)
++						fam = "ipv4";
++					else if (inet_pton(AF_INET6, g, &a6) == 1 && a6.s6_addr[0] == 0xff)
++						fam = "ipv6";
++					if (!fam) continue;
++					if (iface_filter && strcmp(ifn, iface_filter) != 0) continue;
++					if (json) {
++						if (!first) fputc(',', stdout);
++						first = 0;
++						fputs("{\"iface\":", stdout); mcast_json_str(stdout, ifn);
++						fputs(",\"group\":", stdout); mcast_json_str(stdout, g);
++						fputs(",\"family\":", stdout); mcast_json_str(stdout, fam);
++						fputc('}', stdout);
++					} else {
++						printf("  %-10s %-4s %s\n", ifn, fam, g);
++					}
++				}
++			}
++			pclose(fp);
++		}
++	}
++#endif
++
++	if (json)
++		fputs("]}\n", stdout);
++	return 0;
++}
++
++/* ==================== Subcommand: diagnose ==================== */
++
++static int mcast_cmd_diagnose(const struct mcast_ep *ep, const char *iface,
++		int ttl, int count, int mtu_test, int json, int clvl)
++{
++	mcast_sock_t rxfd = MCAST_SOCK_INVALID, txfd = MCAST_SOCK_INVALID;
++	int join_ok = 0, send_ok = 0, recv_ok = 0;
++	int sent = 0, recvd = 0, bad_crc = 0, out_of_order = 0;
++	double rtt_sum_ms = 0.0, rtt_min_ms = 1e9, rtt_max_ms = 0.0;
++	int mtu_pass = 0, mtu_fail = 0;
++	uint32_t last_seq = 0;
++	int have_last = 0;
++	char errbuf[128] = "";
++
++	if (count <= 0) count = 5;
++
++	rxfd = mcast_open_rx(ep, iface, NULL, 1);
++	if (rxfd == MCAST_SOCK_INVALID) {
++		snprintf(errbuf, sizeof(errbuf), "join/bind failed: %s", strerror(errno));
++	} else {
++		join_ok = 1;
++		txfd = mcast_open_tx(ep->af, iface, ttl, 1 /* loopback ON for self-test */, 0);
++		if (txfd == MCAST_SOCK_INVALID) {
++			snprintf(errbuf, sizeof(errbuf), "tx socket failed: %s", strerror(errno));
++		} else {
++			int i;
++			uint8_t txbuf[2048], rxbuf[2048];
++			for (i = 0; i < count; i++) {
++				size_t tlen = mcast_build_probe(txbuf, 64, (uint32_t)(i + 1));
++				uint64_t t0 = mcast_now_us();
++				if (mcast_sendto_ep(txfd, ep, txbuf, tlen) == (ssize_t)tlen) {
++					sent++;
++					send_ok = 1;
++				}
++#if !defined(_WIN32)
++				{
++					struct pollfd pfd;
++					pfd.fd = rxfd;
++					pfd.events = POLLIN;
++					if (poll(&pfd, 1, 250) > 0 && (pfd.revents & POLLIN)) {
++						ssize_t r = recvfrom(rxfd, (char *)rxbuf, sizeof(rxbuf), 0, NULL, NULL);
++						if (r > 0) {
++							struct mcast_dissect d;
++							uint64_t t1 = mcast_now_us();
++							mcast_dissect_packet(rxbuf, (size_t)r, "seq", 0, ep->port, ep->af, &d);
++							recvd++;
++							recv_ok = 1;
++							if (d.anomaly_count > 0) bad_crc++;
++							if (d.has_seq) {
++								if (have_last && d.seq < last_seq) out_of_order++;
++								last_seq = d.seq;
++								have_last = 1;
++							}
++							if (t1 >= t0) {
++								double rtt = (double)(t1 - t0) / 1000.0;
++								rtt_sum_ms += rtt;
++								if (rtt < rtt_min_ms) rtt_min_ms = rtt;
++								if (rtt > rtt_max_ms) rtt_max_ms = rtt;
++							}
++						}
++					}
++				}
++#endif
++				mcast_sleep_ms(20);
++			}
++			if (mtu_test) {
++				static const size_t sizes[] = { 64, 512, 1400, 1472 };
++				size_t k;
++				for (k = 0; k < ARRAY_SIZE(sizes); k++) {
++					size_t tlen = mcast_build_probe(txbuf, sizes[k], (uint32_t)(1000 + k));
++					if (mcast_sendto_ep(txfd, ep, txbuf, tlen) == (ssize_t)tlen) {
++#if !defined(_WIN32)
++						struct pollfd pfd;
++						pfd.fd = rxfd; pfd.events = POLLIN;
++						if (poll(&pfd, 1, 250) > 0 && (pfd.revents & POLLIN)) {
++							ssize_t r = recvfrom(rxfd, (char *)rxbuf, sizeof(rxbuf), 0, NULL, NULL);
++							if (r == (ssize_t)tlen) mtu_pass++;
++							else mtu_fail++;
++						} else {
++							mtu_fail++;
++						}
++#endif
++					} else {
++						mtu_fail++;
++					}
++				}
++			}
++		}
++	}
++
++	if (txfd != MCAST_SOCK_INVALID) MCAST_CLOSESOCK(txfd);
++	if (rxfd != MCAST_SOCK_INVALID) MCAST_CLOSESOCK(rxfd);
++
++	{
++		const char *verdict = (!join_ok || !send_ok) ? "fail"
++			: (!recv_ok || recvd < sent || bad_crc > 0 || mtu_fail > 0) ? "warn" : "ok";
++		if (json) {
++			printf("{\"schema\":1,\"applet\":\"mcast\",\"mode\":\"diagnose\",\"group\":");
++			mcast_json_str(stdout, ep->host);
++			printf(",\"port\":%u,\"family\":", ep->port);
++			mcast_json_str(stdout, ep->af == AF_INET ? "ipv4" : "ipv6");
++			printf(",\"verdict\":");
++			mcast_json_str(stdout, verdict);
++			printf(",\"join_ok\":%s,\"send_ok\":%s,\"loopback_recv_ok\":%s,"
++			       "\"sent\":%d,\"received\":%d,\"loss_pct\":%.1f,\"bad_crc\":%d,\"reordered\":%d,"
++			       "\"rtt_min_ms\":%.3f,\"rtt_avg_ms\":%.3f,\"rtt_max_ms\":%.3f",
++				join_ok ? "true" : "false", send_ok ? "true" : "false", recv_ok ? "true" : "false",
++				sent, recvd, sent > 0 ? 100.0 * (double)(sent - recvd) / (double)sent : 0.0,
++				bad_crc, out_of_order,
++				recvd > 0 ? rtt_min_ms : 0.0,
++				recvd > 0 ? rtt_sum_ms / (double)recvd : 0.0,
++				recvd > 0 ? rtt_max_ms : 0.0);
++			if (mtu_test)
++				printf(",\"mtu_sweep\":{\"passed\":%d,\"failed\":%d}", mtu_pass, mtu_fail);
++			if (errbuf[0]) {
++				fputs(",\"error\":", stdout);
++				mcast_json_str(stdout, errbuf);
++			}
++			fputs(",\"hints\":[", stdout);
++			{
++				int nh = 0;
++				if (!join_ok) {
++					mcast_json_str(stdout, "Verify multicast route exists (224.0.0.0/4) and specify -i IFACE on multi-homed hosts");
++					nh++;
++				} else if (!recv_ok) {
++					mcast_json_str(stdout, "Sent packets did not loop back: check host firewall (pf/iptables/nft), rp_filter, or pass -i lo0/lo");
++					nh++;
++				}
++				if (ttl <= 1) {
++					if (nh++) fputc(',', stdout);
++					mcast_json_str(stdout, "TTL=1 stays on the local L2 subnet; raise -T 4+ to cross multicast routers (PIM)");
++				}
++			}
++			fputs("]}\n", stdout);
++			return strcmp(verdict, "fail") == 0 ? 1 : 0;
++		}
++
++		bb_color_fg(stdout, clvl, 110, 210, 255, 1);
++		printf("mcast diagnose %s:%u (%s)\n", ep->host, ep->port, ep->af == AF_INET ? "ipv4" : "ipv6");
++		bb_color_reset(stdout, clvl);
++		printf("  join/bind : %s%s%s\n", join_ok ? "ok" : "FAIL", errbuf[0] ? " — " : "", errbuf);
++		printf("  send      : %s (%d probes, ttl=%d)\n", send_ok ? "ok" : "FAIL", sent, ttl);
++		printf("  loopback  : %s (%d/%d received, bad_crc=%d, reorder=%d)\n",
++			recv_ok ? "ok" : "NONE", recvd, sent, bad_crc, out_of_order);
++		if (recvd > 0)
++			printf("  rtt       : min=%.3fms avg=%.3fms max=%.3fms\n",
++				rtt_min_ms, rtt_sum_ms / (double)recvd, rtt_max_ms);
++		if (mtu_test)
++			printf("  mtu sweep : %d/4 sizes delivered (64, 512, 1400, 1472B)\n", mtu_pass);
++		printf("  verdict   : %s\n", verdict);
++		return strcmp(verdict, "fail") == 0 ? 1 : 0;
++	}
++}
++
++/* ==================== Main Entrypoint ==================== */
++
++int mcast_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int mcast_main(int argc, char **argv)
++{
++	const char *subcmd = NULL;
++	const char *ep_specs[MCAST_MAX_GROUPS];
++	int nep = 0;
++	const char *iface = NULL;
++	const char *ssm_src = NULL;
++	const char *proto_hint = "auto";
++	const char *pcap_out = NULL;
++	const char *pcap_in = NULL;
++	const char *filter = NULL;
++	const char *svc_mode = "beacon";
++	const char *target_spec = NULL;
++	const char *mutates[MCAST_MAX_MUTATES];
++	int nmut = 0;
++	double duration_s = 0.0;
++	unsigned count = 0;
++	int count_set = 0;
++	unsigned interval_ms = 0;
++	int interval_set = 0;
++	int ttl = 1;
++	int loop = 1;
++	uint16_t src_port = 0;
++	unsigned rate_limit = 100;
++	uint32_t rng_seed = 0x1337c0deu;
++	int json = 0, hex = 0, ascii = 0, verbose = 0, quiet = 0;
++	int anomalies_only = 0, dry_run = 0, mtu_test = 0;
++	int clvl = bb_color_level(STDOUT_FILENO);
++	struct mcast_craft_cfg craft;
++	int i;
++
++	memset(&craft, 0, sizeof(craft));
++	g_mcast_stop = 0;
++
++	if (argc < 2) {
++		bb_show_usage();
++		return 2;
++	}
++
++	subcmd = argv[1];
++	if (strcmp(subcmd, "-h") == 0 || strcmp(subcmd, "--help") == 0) {
++		bb_show_usage();
++		return 0;
++	}
++
++	for (i = 2; i < argc; i++) {
++		const char *a = argv[i];
++		if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) { bb_show_usage(); return 0; }
++		else if (strcmp(a, "-J") == 0 || strcmp(a, "--json") == 0) json = 1;
++		else if (strcmp(a, "-x") == 0) hex = 1;
++		else if (strcmp(a, "-A") == 0) ascii = 1;
++		else if (strcmp(a, "-v") == 0) verbose = 1;
++		else if (strcmp(a, "-q") == 0) quiet = 1;
++		else if (strcmp(a, "--anomalies-only") == 0) anomalies_only = 1;
++		else if (strcmp(a, "--dry-run") == 0) dry_run = 1;
++		else if (strcmp(a, "--mtu-test") == 0) mtu_test = 1;
++		else if ((strcmp(a, "-i") == 0 || strcmp(a, "--iface") == 0) && i + 1 < argc) iface = argv[++i];
++		else if ((strcmp(a, "-S") == 0 || strcmp(a, "--source") == 0) && i + 1 < argc) ssm_src = argv[++i];
++		else if (strcmp(a, "-g") == 0 && i + 1 < argc) {
++			if (nep < MCAST_MAX_GROUPS) ep_specs[nep++] = argv[++i];
++		}
++		else if (strcmp(a, "-p") == 0 && i + 1 < argc) proto_hint = argv[++i];
++		else if (strcmp(a, "-t") == 0 && i + 1 < argc) duration_s = strtod(argv[++i], NULL);
++		else if (strcmp(a, "-c") == 0 && i + 1 < argc) { count = (unsigned)strtoul(argv[++i], NULL, 10); count_set = 1; }
++		else if (strcmp(a, "-I") == 0 && i + 1 < argc) { interval_ms = (unsigned)strtoul(argv[++i], NULL, 10); interval_set = 1; }
++		else if (strcmp(a, "-T") == 0 && i + 1 < argc) ttl = atoi(argv[++i]);
++		else if (strcmp(a, "-L") == 0 && i + 1 < argc) loop = atoi(argv[++i]);
++		else if (strcmp(a, "-P") == 0 && i + 1 < argc) src_port = (uint16_t)strtoul(argv[++i], NULL, 10);
++		else if (strcmp(a, "-w") == 0 && i + 1 < argc) pcap_out = argv[++i];
++		else if ((strcmp(a, "-r") == 0 || strcmp(a, "--pcap") == 0) && i + 1 < argc) pcap_in = argv[++i];
++		else if (strcmp(a, "--filter") == 0 && i + 1 < argc) filter = argv[++i];
++		else if (strcmp(a, "--mode") == 0 && i + 1 < argc) svc_mode = argv[++i];
++		else if (strcmp(a, "--target") == 0 && i + 1 < argc) target_spec = argv[++i];
++		else if (strcmp(a, "--rate-limit") == 0 && i + 1 < argc) rate_limit = (unsigned)strtoul(argv[++i], NULL, 10);
++		else if (strcmp(a, "--seed") == 0 && i + 1 < argc) rng_seed = (uint32_t)strtoul(argv[++i], NULL, 0);
++		else if (strcmp(a, "--mutate") == 0 && i + 1 < argc) {
++			if (nmut < MCAST_MAX_MUTATES) mutates[nmut++] = argv[++i];
++		}
++		else if (strcmp(a, "--text") == 0 && i + 1 < argc) craft.text = argv[++i];
++		else if (strcmp(a, "--hex") == 0 && i + 1 < argc) craft.hex = argv[++i];
++		else if (strcmp(a, "--file") == 0 && i + 1 < argc) craft.file = argv[++i];
++		else if (strcmp(a, "--size") == 0 && i + 1 < argc) craft.size = (size_t)strtoul(argv[++i], NULL, 10);
++		else if (strcmp(a, "--proto") == 0 && i + 1 < argc) craft.proto = argv[++i];
++		else if (strcmp(a, "--name") == 0 && i + 1 < argc) craft.name = argv[++i];
++		else if (strcmp(a, "--qtype") == 0 && i + 1 < argc) craft.qtype = argv[++i];
++		else if (strcmp(a, "--rrtype") == 0 && i + 1 < argc) craft.rrtype = argv[++i];
++		else if (strcmp(a, "--rdata") == 0 && i + 1 < argc) craft.rdata = argv[++i];
++		else if (strcmp(a, "--rr-ttl") == 0 && i + 1 < argc) craft.rr_ttl = (uint32_t)strtoul(argv[++i], NULL, 10);
++		else if (strcmp(a, "--srv-port") == 0 && i + 1 < argc) craft.srv_port = (uint16_t)strtoul(argv[++i], NULL, 10);
++		else if (strcmp(a, "--srv-target") == 0 && i + 1 < argc) craft.srv_target = argv[++i];
++		else if (strcmp(a, "--st") == 0 && i + 1 < argc) craft.st = argv[++i];
++		else if (strcmp(a, "--mx") == 0 && i + 1 < argc) craft.mx = (unsigned)strtoul(argv[++i], NULL, 10);
++		else if (strcmp(a, "--nt") == 0 && i + 1 < argc) craft.nt = argv[++i];
++		else if (strcmp(a, "--usn") == 0 && i + 1 < argc) craft.usn = argv[++i];
++		else if (strcmp(a, "--location") == 0 && i + 1 < argc) craft.location = argv[++i];
++		else if (strcmp(a, "--max-age") == 0 && i + 1 < argc) craft.max_age = (unsigned)strtoul(argv[++i], NULL, 10);
++		else if (strcmp(a, "--nts") == 0 && i + 1 < argc) craft.nts = argv[++i];
++		else if (strcmp(a, "--ssrc") == 0 && i + 1 < argc) craft.ssrc = (uint32_t)strtoul(argv[++i], NULL, 16);
++		else if (strcmp(a, "--pt") == 0 && i + 1 < argc) craft.pt = (unsigned)strtoul(argv[++i], NULL, 10);
++		else if (strcmp(a, "--seq") == 0 && i + 1 < argc) craft.seq = (uint32_t)strtoul(argv[++i], NULL, 10);
++		else if (strcmp(a, "--ts") == 0 && i + 1 < argc) craft.rtp_ts = (uint32_t)strtoul(argv[++i], NULL, 10);
++		else if (strcmp(a, "--payload-bytes") == 0 && i + 1 < argc) craft.payload_bytes = (size_t)strtoul(argv[++i], NULL, 10);
++		else if (strcmp(a, "--domain") == 0 && i + 1 < argc) craft.domain = (unsigned)strtoul(argv[++i], NULL, 10);
++		else if (strcmp(a, "--vni") == 0 && i + 1 < argc) craft.vni = (uint32_t)strtoul(argv[++i], NULL, 10);
++		else if (strcmp(a, "--inner-hex") == 0 && i + 1 < argc) craft.inner_hex = argv[++i];
++		else if (strcmp(a, "--group") == 0 && i + 1 < argc) craft.igmp_group = argv[++i];
++		else if (a[0] != '-') {
++			if (nep < MCAST_MAX_GROUPS) ep_specs[nep++] = a;
++		} else {
++			bb_error_msg("unknown option '%s'", a);
++			return 2;
++		}
++	}
++
++	signal(SIGINT, mcast_on_sig);
++	signal(SIGTERM, mcast_on_sig);
++
++	/* ---- Subcommand: groups ---- */
++	if (strcmp(subcmd, "groups") == 0)
++		return mcast_cmd_groups(iface, json, clvl);
++
++	/* ---- Subcommand: decode ---- */
++	if (strcmp(subcmd, "decode") == 0) {
++		uint8_t buf[MCAST_MAX_PKT];
++		size_t blen = 0;
++		struct mcast_dissect d;
++		struct mcast_mut_result mres;
++
++		if (pcap_in)
++			return mcast_analyze_pcap(pcap_in, proto_hint, json, clvl, hex, ascii,
++				verbose, quiet, anomalies_only, filter, count);
++		if (mcast_build_payload(&craft, 0, buf, sizeof(buf), &blen) < 0) {
++			bb_error_msg("decode requires --hex, --file, --pcap, --text, or --proto");
++			return 2;
++		}
++		if (nmut > 0 && mcast_apply_mutations(buf, &blen, sizeof(buf), mutates, nmut, &rng_seed, &mres) < 0)
++			return 2;
++		mcast_dissect_packet(buf, blen, proto_hint, src_port, 0, AF_INET, &d);
++		mcast_emit_pkt(json, clvl, hex, ascii, verbose, mcast_now_us(), mcast_now_us(),
++			"offline", src_port, "decode", 0, buf, blen, &d);
++		return d.anomaly_count > 0 ? 1 : 0;
++	}
++
++	/* ---- Subcommand: diagnose ---- */
++	if (strcmp(subcmd, "diagnose") == 0) {
++		struct mcast_ep ep;
++		const char *spec = (nep > 0) ? ep_specs[0] : "239.255.42.42:42420";
++		if (mcast_parse_ep(spec, &ep, 42420) < 0) {
++			bb_error_msg("invalid group:port '%s'", spec);
++			return 2;
++		}
++		return mcast_cmd_diagnose(&ep, iface, ttl, count_set ? (int)count : 5, mtu_test, json, clvl);
++	}
++
++	/* ---- Subcommand: listen ---- */
++	if (strcmp(subcmd, "listen") == 0) {
++		struct mcast_ep eps[MCAST_MAX_GROUPS];
++		mcast_sock_t fds[MCAST_MAX_GROUPS];
++		FILE *wfp = NULL;
++		struct mcast_stats st;
++		uint64_t start_us, end_us = 0;
++
++		if (pcap_in)
++			return mcast_analyze_pcap(pcap_in, proto_hint, json, clvl, hex, ascii,
++				verbose, quiet, anomalies_only, filter, count);
++
++		if (nep == 0) {
++			bb_error_msg("listen requires GROUP:PORT (or -r PCAP)");
++			return 2;
++		}
++		for (i = 0; i < nep; i++) {
++			if (mcast_parse_ep(ep_specs[i], &eps[i], 0) < 0 || eps[i].port == 0) {
++				bb_error_msg("invalid GROUP:PORT '%s'", ep_specs[i]);
++				return 2;
++			}
++			fds[i] = mcast_open_rx(&eps[i], iface, ssm_src, 1);
++			if (fds[i] == MCAST_SOCK_INVALID) {
++				bb_perror_msg("cannot join/bind %s:%u", eps[i].host, eps[i].port);
++				while (i-- > 0) MCAST_CLOSESOCK(fds[i]);
++				return 1;
++			}
++		}
++		if (pcap_out) {
++			wfp = fopen(pcap_out, "wb");
++			if (!wfp) {
++				bb_perror_msg("cannot create pcap '%s'", pcap_out);
++				for (i = 0; i < nep; i++) MCAST_CLOSESOCK(fds[i]);
++				return 1;
++			}
++			mcast_pcap_write_hdr(wfp);
++		}
++
++		memset(&st, 0, sizeof(st));
++		start_us = mcast_now_us();
++		if (duration_s > 0.0)
++			end_us = start_us + (uint64_t)(duration_s * 1e6);
++
++		while (!g_mcast_stop) {
++			uint64_t now = mcast_now_us();
++			int wait_ms = 200;
++			if (end_us > 0) {
++				if (now >= end_us) break;
++				if ((end_us - now) / 1000ULL < (uint64_t)wait_ms)
++					wait_ms = (int)((end_us - now) / 1000ULL) + 1;
++			}
++#if !defined(_WIN32)
++			{
++				struct pollfd pfds[MCAST_MAX_GROUPS];
++				int ready;
++				for (i = 0; i < nep; i++) {
++					pfds[i].fd = fds[i];
++					pfds[i].events = POLLIN;
++					pfds[i].revents = 0;
++				}
++				ready = poll(pfds, (nfds_t)nep, wait_ms);
++				if (ready < 0) {
++					if (errno == EINTR) continue;
++					break;
++				}
++				if (ready == 0) continue;
++				for (i = 0; i < nep; i++) {
++					if (!(pfds[i].revents & POLLIN)) continue;
++					{
++						uint8_t buf[MCAST_MAX_PKT];
++						struct sockaddr_storage ss;
++						socklen_t slen = sizeof(ss);
++						ssize_t r = recvfrom(fds[i], (char *)buf, sizeof(buf), 0, (struct sockaddr *)&ss, &slen);
++						if (r < 0) continue;
++						{
++							char sip[INET6_ADDRSTRLEN] = "?";
++							uint16_t sp = 0;
++							uint64_t rx_us = mcast_now_us();
++							struct mcast_dissect d;
++							if (ss.ss_family == AF_INET) {
++								struct sockaddr_in *s4 = (struct sockaddr_in *)&ss;
++								inet_ntop(AF_INET, &s4->sin_addr, sip, sizeof(sip));
++								sp = ntohs(s4->sin_port);
++							} else if (ss.ss_family == AF_INET6) {
++								struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&ss;
++								inet_ntop(AF_INET6, &s6->sin6_addr, sip, sizeof(sip));
++								sp = ntohs(s6->sin6_port);
++							}
++							if (wfp)
++								mcast_pcap_write_udp(wfp, rx_us, eps[i].af, &ss, &eps[i], buf, (size_t)r);
++							mcast_dissect_packet(buf, (size_t)r, proto_hint, sp, eps[i].port, eps[i].af, &d);
++							st.bytes += (uint64_t)r;
++							mcast_stats_update(&st, &d, sip, rx_us, &d);
++							st.anomalies += (uint64_t)d.anomaly_count;
++
++							if ((!filter || !*filter || strstr(d.summary, filter) || strstr(d.detail, filter))
++							 && (!anomalies_only || d.anomaly_count > 0) && !quiet) {
++								mcast_emit_pkt(json, clvl, hex, ascii, verbose, rx_us, start_us,
++									sip, sp, eps[i].host, eps[i].port, buf, (size_t)r, &d);
++							}
++							if (count_set && count > 0 && st.pkts >= count) {
++								g_mcast_stop = 1;
++								break;
++							}
++						}
++					}
++				}
++			}
++#endif
++		}
++		if (wfp) fclose(wfp);
++		for (i = 0; i < nep; i++) MCAST_CLOSESOCK(fds[i]);
++		mcast_emit_summary(json, "listen", &st);
++		return 0;
++	}
++
++	/* ---- Subcommand: send / craft ---- */
++	if (strcmp(subcmd, "send") == 0 || strcmp(subcmd, "craft") == 0) {
++		struct mcast_ep ep;
++		mcast_sock_t txfd = MCAST_SOCK_INVALID;
++		uint64_t start_us = mcast_now_us(), end_us = 0;
++		unsigned sent = 0, dropped = 0, iter = 0;
++		unsigned target_cnt = count_set ? count : 1;
++		unsigned gap_ms = interval_set ? interval_ms : (target_cnt == 1 ? 0 : 100);
++		uint8_t hold_buf[MCAST_MAX_PKT];
++		size_t hold_len = 0;
++		int have_hold = 0;
++
++		if (nep == 0) {
++			bb_error_msg("%s requires GROUP:PORT", subcmd);
++			return 2;
++		}
++		if (mcast_parse_ep(ep_specs[0], &ep, 0) < 0 || ep.port == 0) {
++			bb_error_msg("invalid GROUP:PORT '%s'", ep_specs[0]);
++			return 2;
++		}
++		if (!dry_run) {
++			txfd = mcast_open_tx(ep.af, iface, ttl, loop, src_port);
++			if (txfd == MCAST_SOCK_INVALID) {
++				bb_perror_msg("cannot open tx socket for %s:%u", ep.host, ep.port);
++				return 1;
++			}
++		}
++		if (duration_s > 0.0)
++			end_us = start_us + (uint64_t)(duration_s * 1e6);
++
++		while (!g_mcast_stop && (target_cnt == 0 || iter < target_cnt)) {
++			uint8_t buf[MCAST_MAX_PKT];
++			size_t blen = 0;
++			struct mcast_mut_result mres;
++			struct mcast_dissect d;
++			unsigned dup;
++
++			if (end_us > 0 && mcast_now_us() >= end_us)
++				break;
++			if (mcast_build_payload(&craft, iter, buf, sizeof(buf), &blen) < 0) {
++				bb_error_msg("failed to build payload");
++				if (txfd != MCAST_SOCK_INVALID) MCAST_CLOSESOCK(txfd);
++				return 2;
++			}
++			if (nmut > 0 && mcast_apply_mutations(buf, &blen, sizeof(buf), mutates, nmut, &rng_seed, &mres) < 0) {
++				if (txfd != MCAST_SOCK_INVALID) MCAST_CLOSESOCK(txfd);
++				return 2;
++			} else if (nmut == 0) {
++				mres.dup_count = 1; mres.reorder = 0; mres.drop_every = 0;
++			}
++			iter++;
++			if (mres.drop_every > 0 && (iter % mres.drop_every) == 0) {
++				dropped++;
++				continue;
++			}
++
++			/* Optional pairwise reorder mutation: hold even packet, send odd packet first */
++			if (mres.reorder && !have_hold && (target_cnt == 0 || iter < target_cnt)) {
++				memcpy(hold_buf, buf, blen);
++				hold_len = blen;
++				have_hold = 1;
++				continue;
++			}
++
++			for (dup = 0; dup < mres.dup_count; dup++) {
++				if (!dry_run && mcast_sendto_ep(txfd, &ep, buf, blen) < 0) {
++					bb_perror_msg("sendto %s:%u", ep.host, ep.port);
++					MCAST_CLOSESOCK(txfd);
++					return 1;
++				}
++				sent++;
++				if (dry_run || verbose || hex) {
++					const char *dhint = (craft.proto && strncmp(craft.proto, "igmp", 4) == 0) ? "igmp" : proto_hint;
++					mcast_dissect_packet(buf, blen, dhint, src_port, ep.port, ep.af, &d);
++					mcast_emit_pkt(json, clvl, hex, ascii, verbose, mcast_now_us(), start_us,
++						dry_run ? "dry-run" : "local", src_port, ep.host, ep.port, buf, blen, &d);
++				}
++			}
++
++			if (have_hold) {
++				if (!dry_run && mcast_sendto_ep(txfd, &ep, hold_buf, hold_len) < 0) {
++					bb_perror_msg("sendto %s:%u", ep.host, ep.port);
++					MCAST_CLOSESOCK(txfd);
++					return 1;
++				}
++				sent++;
++				if (dry_run || verbose || hex) {
++					mcast_dissect_packet(hold_buf, hold_len, proto_hint, src_port, ep.port, ep.af, &d);
++					mcast_emit_pkt(json, clvl, hex, ascii, verbose, mcast_now_us(), start_us,
++						dry_run ? "dry-run" : "local", src_port, ep.host, ep.port, hold_buf, hold_len, &d);
++				}
++				have_hold = 0;
++			}
++
++			if (gap_ms > 0 && (target_cnt == 0 || iter < target_cnt))
++				mcast_sleep_ms(gap_ms);
++		}
++		if (txfd != MCAST_SOCK_INVALID) MCAST_CLOSESOCK(txfd);
++
++		if (json) {
++			printf("{\"schema\":1,\"applet\":\"mcast\",\"type\":\"summary\",\"mode\":\"%s\","
++			       "\"dst\":\"%s\",\"port\":%u,\"sent\":%u,\"dropped\":%u,\"dry_run\":%s,\"ttl\":%d,\"loop\":%d}\n",
++				subcmd, ep.host, ep.port, sent, dropped, dry_run ? "true" : "false", ttl, loop);
++		} else if (!quiet) {
++			printf("mcast %s: %s %u packet(s) to %s:%u (ttl=%d loop=%d dropped=%u)\n",
++				subcmd, dry_run ? "prepared (dry-run)" : "sent", sent, ep.host, ep.port, ttl, loop, dropped);
++		}
++		return 0;
++	}
++
++	/* ---- Subcommand: service (beacon / echo / mdns-responder / ssdp-responder / relay) ---- */
++	if (strcmp(subcmd, "service") == 0) {
++		struct mcast_ep ep, target_ep;
++		mcast_sock_t rxfd = MCAST_SOCK_INVALID, txfd = MCAST_SOCK_INVALID;
++		uint64_t start_us = mcast_now_us(), end_us = 0;
++		uint64_t last_tx_sec = 0;
++		unsigned tx_this_sec = 0;
++		unsigned rx_cnt = 0, tx_cnt = 0, loop_skipped = 0, rate_skipped = 0;
++		uint64_t ring_hash[MCAST_LOOP_RING];
++		uint64_t ring_ts[MCAST_LOOP_RING];
++		unsigned ring_pos = 0;
++		int is_beacon = (strcmp(svc_mode, "beacon") == 0);
++		int is_echo = (strcmp(svc_mode, "echo") == 0);
++		int is_mdns_r = (strcmp(svc_mode, "mdns-responder") == 0);
++		int is_ssdp_r = (strcmp(svc_mode, "ssdp-responder") == 0);
++		int is_relay = (strcmp(svc_mode, "relay") == 0);
++
++		if (!is_beacon && !is_echo && !is_mdns_r && !is_ssdp_r && !is_relay) {
++			bb_error_msg("unknown service --mode '%s' (beacon|echo|mdns-responder|ssdp-responder|relay)", svc_mode);
++			return 2;
++		}
++		if (nep == 0) {
++			const char *def = is_mdns_r ? "224.0.0.251:5353" : is_ssdp_r ? "239.255.255.250:1900" : NULL;
++			if (!def) { bb_error_msg("service requires GROUP:PORT"); return 2; }
++			ep_specs[nep++] = def;
++		}
++		if (mcast_parse_ep(ep_specs[0], &ep, 0) < 0 || ep.port == 0) {
++			bb_error_msg("invalid GROUP:PORT '%s'", ep_specs[0]);
++			return 2;
++		}
++		if (target_spec) {
++			if (mcast_parse_ep(target_spec, &target_ep, ep.port) < 0) {
++				bb_error_msg("invalid --target '%s'", target_spec);
++				return 2;
++			}
++		} else {
++			target_ep = ep;
++		}
++
++		memset(ring_hash, 0, sizeof(ring_hash));
++		memset(ring_ts, 0, sizeof(ring_ts));
++
++		if (!is_beacon) {
++			rxfd = mcast_open_rx(&ep, iface, ssm_src, 1);
++			if (rxfd == MCAST_SOCK_INVALID) {
++				bb_perror_msg("service rx bind/join failed for %s:%u", ep.host, ep.port);
++				return 1;
++			}
++		}
++		txfd = mcast_open_tx(target_ep.af, iface, ttl, loop, src_port);
++		if (txfd == MCAST_SOCK_INVALID) {
++			bb_perror_msg("service tx socket failed");
++			if (rxfd != MCAST_SOCK_INVALID) MCAST_CLOSESOCK(rxfd);
++			return 1;
++		}
++
++		if (duration_s > 0.0)
++			end_us = start_us + (uint64_t)(duration_s * 1e6);
++
++		if (json) {
++			printf("{\"type\":\"service_start\",\"mode\":\"%s\",\"listen\":\"%s:%u\",\"target\":\"%s:%u\",\"rate_limit\":%u}\n",
++				svc_mode, ep.host, ep.port, target_ep.host, target_ep.port, rate_limit);
++			fflush(stdout);
++		} else if (!quiet) {
++			printf("mcast service [%s] listen=%s:%u target=%s:%u rate_limit=%u/s\n",
++				svc_mode, ep.host, ep.port, target_ep.host, target_ep.port, rate_limit);
++			fflush(stdout);
++		}
++
++		if (is_beacon) {
++			unsigned gap = interval_set ? interval_ms : 1000;
++			unsigned iter = 0;
++			while (!g_mcast_stop) {
++				uint8_t buf[MCAST_MAX_PKT];
++				size_t blen = 0;
++				struct mcast_mut_result mres;
++				if (end_us > 0 && mcast_now_us() >= end_us) break;
++				if (count_set && count > 0 && tx_cnt >= count) break;
++				if (mcast_build_payload(&craft, iter++, buf, sizeof(buf), &blen) < 0) break;
++				if (nmut > 0 && mcast_apply_mutations(buf, &blen, sizeof(buf), mutates, nmut, &rng_seed, &mres) < 0) break;
++				if (mcast_sendto_ep(txfd, &target_ep, buf, blen) == (ssize_t)blen) {
++					tx_cnt++;
++					if (json) {
++						printf("{\"type\":\"beacon_tx\",\"seq\":%u,\"bytes\":%zu,\"target\":\"%s:%u\"}\n",
++							tx_cnt, blen, target_ep.host, target_ep.port);
++						fflush(stdout);
++					} else if (verbose) {
++						printf("  [beacon #%u] sent %zuB -> %s:%u\n", tx_cnt, blen, target_ep.host, target_ep.port);
++						fflush(stdout);
++					}
++				}
++				if (count_set && count > 0 && tx_cnt >= count) break;
++				mcast_sleep_ms(gap);
++			}
++		} else {
++			while (!g_mcast_stop) {
++				uint64_t now = mcast_now_us();
++				int wait_ms = 200;
++				if (end_us > 0) {
++					if (now >= end_us) break;
++					if ((end_us - now) / 1000ULL < (uint64_t)wait_ms)
++						wait_ms = (int)((end_us - now) / 1000ULL) + 1;
++				}
++#if !defined(_WIN32)
++				{
++					struct pollfd pfd;
++					uint8_t rxbuf[MCAST_MAX_PKT], txbuf[MCAST_MAX_PKT];
++					struct sockaddr_storage ss;
++					socklen_t slen = sizeof(ss);
++					ssize_t r;
++					uint64_t h;
++					int k, is_self = 0;
++
++					pfd.fd = rxfd; pfd.events = POLLIN; pfd.revents = 0;
++					if (poll(&pfd, 1, wait_ms) <= 0 || !(pfd.revents & POLLIN))
++						continue;
++					r = recvfrom(rxfd, (char *)rxbuf, sizeof(rxbuf), 0, (struct sockaddr *)&ss, &slen);
++					if (r <= 0) continue;
++
++					/* Loop-guard: ignore packets matching our own recent transmissions within 2s */
++					now = mcast_now_us();
++					h = mcast_fnv1a64(rxbuf, (size_t)r);
++					for (k = 0; k < MCAST_LOOP_RING; k++) {
++						if (ring_hash[k] == h && now - ring_ts[k] < 2000000ULL) {
++							is_self = 1;
++							break;
++						}
++					}
++					if (is_self) {
++						loop_skipped++;
++						continue;
++					}
++					rx_cnt++;
++
++					/* Rate limiter */
++					if (rate_limit > 0) {
++						uint64_t sec = now / 1000000ULL;
++						if (sec != last_tx_sec) { last_tx_sec = sec; tx_this_sec = 0; }
++						if (tx_this_sec >= rate_limit) { rate_skipped++; continue; }
++					}
++
++					{
++						struct mcast_dissect d;
++						struct mcast_mut_result mres;
++						size_t txlen = 0;
++						int should_send = 0;
++
++						mcast_dissect_packet(rxbuf, (size_t)r, proto_hint, 0, ep.port, ep.af, &d);
++
++						if (is_relay) {
++							memcpy(txbuf, rxbuf, (size_t)r);
++							txlen = (size_t)r;
++							if (nmut > 0)
++								mcast_apply_mutations(txbuf, &txlen, sizeof(txbuf), mutates, nmut, &rng_seed, &mres);
++							should_send = 1;
++						} else if (is_echo) {
++							memcpy(txbuf, rxbuf, (size_t)r);
++							txlen = (size_t)r;
++							if (txlen >= MCAST_PROBE_HDRLEN && memcmp(txbuf, MCAST_PROBE_MAGIC, 4) == 0) {
++								txbuf[5] |= 0x01; /* echo reply flag */
++								wr32(txbuf + 20, 0);
++								wr32(txbuf + 20, mcast_crc32(txbuf, txlen));
++							}
++							if (nmut > 0)
++								mcast_apply_mutations(txbuf, &txlen, sizeof(txbuf), mutates, nmut, &rng_seed, &mres);
++							should_send = 1;
++						} else if (is_mdns_r && d.is_mdns_query) {
++							if (!craft.name || strcasecmp(d.mdns_qname, craft.name) == 0
++							 || strstr(d.mdns_qname, craft.name) != NULL) {
++								struct mcast_craft_cfg rc = craft;
++								rc.proto = "mdns-resp";
++								if (!rc.name) rc.name = d.mdns_qname;
++								if (mcast_build_payload(&rc, tx_cnt, txbuf, sizeof(txbuf), &txlen) == 0) {
++									if (nmut > 0)
++										mcast_apply_mutations(txbuf, &txlen, sizeof(txbuf), mutates, nmut, &rng_seed, &mres);
++									should_send = 1;
++								}
++							}
++						} else if (is_ssdp_r && d.is_ssdp_msearch) {
++							if (!craft.st || strcasecmp(d.ssdp_st, "ssdp:all") == 0
++							 || strcasecmp(d.ssdp_st, craft.st) == 0) {
++								struct mcast_craft_cfg rc = craft;
++								rc.proto = "ssdp-notify";
++								if (mcast_build_payload(&rc, tx_cnt, txbuf, sizeof(txbuf), &txlen) == 0) {
++									if (nmut > 0)
++										mcast_apply_mutations(txbuf, &txlen, sizeof(txbuf), mutates, nmut, &rng_seed, &mres);
++									should_send = 1;
++								}
++							}
++						}
++
++						if (should_send && txlen > 0) {
++							ring_hash[ring_pos] = mcast_fnv1a64(txbuf, txlen);
++							ring_ts[ring_pos] = mcast_now_us();
++							ring_pos = (ring_pos + 1) % MCAST_LOOP_RING;
++							if (mcast_sendto_ep(txfd, &target_ep, txbuf, txlen) == (ssize_t)txlen) {
++								tx_cnt++;
++								tx_this_sec++;
++								if (json) {
++									printf("{\"type\":\"service_tx\",\"mode\":\"%s\",\"rx_bytes\":%zd,\"tx_bytes\":%zu,\"rx_anomalies\":%d,\"target\":\"%s:%u\"}\n",
++										svc_mode, r, txlen, d.anomaly_count, target_ep.host, target_ep.port);
++									fflush(stdout);
++								} else if (verbose) {
++									printf("  [%s] rx %zdB (%s, %d anom) -> tx %zuB to %s:%u\n",
++										svc_mode, r, d.proto, d.anomaly_count, txlen, target_ep.host, target_ep.port);
++									fflush(stdout);
++								}
++							}
++						}
++						if (count_set && count > 0 && tx_cnt >= count)
++							break;
++					}
++				}
++#endif
++			}
++		}
++
++		if (rxfd != MCAST_SOCK_INVALID) MCAST_CLOSESOCK(rxfd);
++		if (txfd != MCAST_SOCK_INVALID) MCAST_CLOSESOCK(txfd);
++
++		if (json) {
++			printf("{\"schema\":1,\"applet\":\"mcast\",\"type\":\"summary\",\"mode\":\"service\",\"service_mode\":\"%s\","
++			       "\"rx\":%u,\"tx\":%u,\"loop_skipped\":%u,\"rate_skipped\":%u}\n",
++				svc_mode, rx_cnt, tx_cnt, loop_skipped, rate_skipped);
++		} else if (!quiet) {
++			printf("mcast service [%s] stopped: rx=%u tx=%u loop_skipped=%u rate_skipped=%u\n",
++				svc_mode, rx_cnt, tx_cnt, loop_skipped, rate_skipped);
++		}
++		return 0;
++	}
++
++	bb_error_msg("unknown subcommand '%s' (use listen|send|craft|service|groups|diagnose|decode)", subcmd);
++	return 2;
++}
+diff --git a/networking/sniff.c b/networking/sniff.c
+--- a/networking/sniff.c
++++ b/networking/sniff.c
+@@ -469,6 +469,21 @@
+ 					| ((unsigned)p[6] << 8) | p[7];
+ 			if (len > 8)
+ 				decode_icmp_inner(pi, p + 8, len - 8, 1);
++		} else if (len >= 24 && (p[0] == 130 || p[0] == 131 || p[0] == 132 || p[0] == 143)) {
++			/* MLDv1 / MLDv2 multicast listener discovery */
++			char grp[INET6_ADDRSTRLEN] = "::";
++			pi->app_kind = "mld";
++			if (p[0] == 143) {
++				unsigned nrec = ((unsigned)p[6] << 8) | p[7];
++				if (len >= 28)
++					inet_ntop(AF_INET6, p + 12, grp, sizeof(grp));
++				snprintf(pi->app, sizeof(pi->app), "MLDv2_REPORT records=%u first=%s", nrec, grp);
++			} else {
++				const char *mt = (p[0] == 130) ? (len >= 28 ? "MLDv2_QUERY" : "MLDv1_QUERY")
++					: (p[0] == 131) ? "MLDv1_REPORT" : "MLDv1_DONE";
++				inet_ntop(AF_INET6, p + 8, grp, sizeof(grp));
++				snprintf(pi->app, sizeof(pi->app), "%s group=%s", mt, grp);
++			}
+ 		}
+ 		break;
+ 	case 4:		/* IPIP (IPv4-in-IPv4) */
+@@ -505,9 +520,72 @@
+ 			}
+ 		}
+ 		break;
+-	case 2:
++	case 2:		/* IGMPv1/v2/v3 */
+ 		pi->proto = "igmp";
++		pi->app_kind = "igmp";
++		if (len >= 8) {
++			unsigned itype = p[0], mrt = p[1];
++			char grp[INET_ADDRSTRLEN] = "0.0.0.0";
++			uint32_t csum = 0;
++			unsigned k;
++			int bad_ck = 0;
++			for (k = 0; k + 1 < len; k += 2)
++				csum += ((uint32_t)p[k] << 8) | p[k + 1];
++			if (k < len)
++				csum += (uint32_t)p[k] << 8;
++			while (csum >> 16)
++				csum = (csum & 0xffffu) + (csum >> 16);
++			bad_ck = ((~csum & 0xffffu) != 0);
++			inet_ntop(AF_INET, p + 4, grp, sizeof(grp));
++			if (itype == 0x22) {
++				unsigned nrec = ((unsigned)p[6] << 8) | p[7];
++				if (len >= 16)
++					inet_ntop(AF_INET, p + 12, grp, sizeof(grp));
++				snprintf(pi->app, sizeof(pi->app), "V3_REPORT records=%u first=%s%s",
++					nrec, grp, bad_ck ? " BAD_CKSUM" : "");
++			} else {
++				const char *itn = (itype == 0x11) ? (len >= 12 ? "V3_QUERY" : (mrt ? "V2_QUERY" : "V1_QUERY"))
++					: (itype == 0x12) ? "V1_REPORT"
++					: (itype == 0x16) ? "V2_REPORT"
++					: (itype == 0x17) ? "V2_LEAVE" : "IGMP";
++				snprintf(pi->app, sizeof(pi->app), "%s group=%s mrt=%u%s",
++					itn, grp, mrt, bad_ck ? " BAD_CKSUM" : "");
++			}
++		}
+ 		break;
++	case 89:	/* OSPF */
++		pi->proto = "ospf";
++		pi->app_kind = "ospf";
++		if (len >= 16) {
++			static const char *const onames[] = { "0", "Hello", "DBD", "LSR", "LSU", "LSAck" };
++			char rid[INET_ADDRSTRLEN], area[INET_ADDRSTRLEN];
++			inet_ntop(AF_INET, p + 4, rid, sizeof(rid));
++			inet_ntop(AF_INET, p + 8, area, sizeof(area));
++			snprintf(pi->app, sizeof(pi->app), "v%u %s rid=%s area=%s",
++				p[0], p[1] < ARRAY_SIZE(onames) ? onames[p[1]] : "TYPE", rid, area);
++		}
++		break;
++	case 103:	/* PIM */
++		pi->proto = "pim";
++		pi->app_kind = "pim";
++		if (len >= 4) {
++			static const char *const pnames[] = {
++				"Hello", "Register", "Register-Stop", "Join/Prune",
++				"Bootstrap", "Assert", "Graft", "Graft-Ack", "Candidate-RP"
++			};
++			unsigned pt = p[0] & 0x0fu;
++			snprintf(pi->app, sizeof(pi->app), "v%u %s",
++				(p[0] >> 4) & 0x0fu, pt < ARRAY_SIZE(pnames) ? pnames[pt] : "TYPE");
++		}
++		break;
++	case 112:	/* VRRP */
++		pi->proto = "vrrp";
++		pi->app_kind = "vrrp";
++		if (len >= 8) {
++			snprintf(pi->app, sizeof(pi->app), "v%u vrid=%u prio=%u adv=%u",
++				(p[0] >> 4) & 0x0fu, p[1], p[2], p[5]);
++		}
++		break;
+ 	default:
+ 		{
+ 			static char namebuf[16];
+@@ -922,9 +1000,14 @@
+ 			unsigned qd = (dp[4] << 8) | dp[5];
+ 			unsigned an = (dp[6] << 8) | dp[7];
+ 
+-			if (qd >= 1 && sniff_dns_name(dp, dn, 12, pi->app, sizeof(pi->app), &next) > 0) {
+-				pi->app_kind = "dns";
+-				if (qr) {
++			if (qd >= 1) {
++				int r = sniff_dns_name(dp, dn, 12, pi->app, sizeof(pi->app), &next);
++				pi->app_kind = (pi->sport == 5353 || pi->dport == 5353) ? "mdns" : "dns";
++				if (r < 0) {
++					safe_strncpy(pi->app, "MALFORMED/PTR_LOOP", sizeof(pi->app));
++					return;
++				}
++				if (r > 0 && qr) {
+ 					safe_strncpy(pi->dns_rcode, dns_rcode_str(rcode), sizeof(pi->dns_rcode));
+ 					/* Skip rest of question (qtype+qclass) and decode first answer */
+ 					if (next + 4 <= dn && an >= 1) {
+@@ -948,11 +1031,65 @@
+ 						}
+ 					}
+ 				}
++			} else if ((pi->sport == 5353 || pi->dport == 5353) && an >= 1) {
++				unsigned aoff = 12;
++				int r = sniff_dns_name(dp, dn, 12, pi->app, sizeof(pi->app), &aoff);
++				pi->app_kind = "mdns";
++				if (r < 0)
++					safe_strncpy(pi->app, "MALFORMED/PTR_LOOP", sizeof(pi->app));
+ 			}
+ 			return;
++		}
++	}
++
++	/* SSDP / UPnP (UDP 1900) */
++	if (strcmp(pi->proto, "udp") == 0
++	 && (pi->sport == 1900 || pi->dport == 1900)
++	 && n >= 8) {
++		const char *kind = (memcmp(p, "M-SEARCH", 8) == 0) ? "M-SEARCH"
++			: (memcmp(p, "NOTIFY *", 8) == 0) ? "NOTIFY"
++			: (memcmp(p, "HTTP/1.1", 8) == 0) ? "200-OK" : "SSDP";
++		char txt[512];
++		size_t tn = n < sizeof(txt) - 1 ? n : sizeof(txt) - 1;
++		const char *st = NULL;
++		memcpy(txt, p, tn);
++		txt[tn] = '\0';
++		st = strcasestr(txt, "\nST:");
++		if (!st) st = strcasestr(txt, "\nNT:");
++		pi->app_kind = "ssdp";
++		if (st) {
++			const char *v = st + 4;
++			const char *eol;
++			char val[80];
++			size_t vl;
++			while (*v == ' ' || *v == '\t') v++;
++			eol = strpbrk(v, "\r\n");
++			vl = eol ? (size_t)(eol - v) : strlen(v);
++			if (vl >= sizeof(val)) vl = sizeof(val) - 1;
++			memcpy(val, v, vl); val[vl] = '\0';
++			snprintf(pi->app, sizeof(pi->app), "%s %s", kind, val);
++		} else {
++			safe_strncpy(pi->app, kind, sizeof(pi->app));
+ 		}
++		return;
+ 	}
+ 
++	/* PTPv2 / IEEE 1588 (UDP 319/320) */
++	if (strcmp(pi->proto, "udp") == 0
++	 && (pi->sport == 319 || pi->dport == 319 || pi->sport == 320 || pi->dport == 320)
++	 && n >= 34) {
++		static const char *const ptpn[] = {
++			"Sync", "Delay_Req", "Pdelay_Req", "Pdelay_Resp",
++			"Rsvd4", "Rsvd5", "Rsvd6", "Rsvd7",
++			"Follow_Up", "Delay_Resp", "Pdelay_Resp_FU", "Announce",
++			"Signaling", "Management", "Rsvd14", "Rsvd15"
++		};
++		pi->app_kind = "ptp";
++		snprintf(pi->app, sizeof(pi->app), "%s v=%u dom=%u seq=%u",
++			ptpn[p[0] & 0x0fu], p[1] & 0x0fu, p[4], ((unsigned)p[30] << 8) | p[31]);
++		return;
++	}
++
+ 	/* DHCPv4 (UDP 67/68) */
+ 	if (strcmp(pi->proto, "udp") == 0
+ 	 && (pi->sport == 67 || pi->dport == 67 || pi->sport == 68 || pi->dport == 68)
+@@ -1225,6 +1362,14 @@
+ 				if (strcasecmp(tok, "sport") == 0) atom = (pi->has_ports && pi->sport == pv);
+ 				else if (strcasecmp(tok, "dport") == 0) atom = (pi->has_ports && pi->dport == pv);
+ 				else atom = (pi->has_ports && (pi->sport == pv || pi->dport == pv));
++			} else if (strcasecmp(tok, "multicast") == 0 || strcasecmp(tok, "mcast") == 0) {
++				unsigned o1 = 0;
++				if (strncasecmp(pi->dst, "[ff", 3) == 0 || strncasecmp(pi->dst, "ff", 2) == 0)
++					atom = 1;
++				else if (sscanf(pi->dst, "%u.", &o1) == 1 && o1 >= 224 && o1 <= 239)
++					atom = 1;
++				else
++					atom = 0;
+ 			} else {
+ 				atom = (strcasecmp(pi->proto, tok) == 0)
+ 				    || (strcasecmp(pi->l3, tok) == 0)
+diff --git a/miscutils/lua_applet.c b/miscutils/lua_applet.c
+--- a/miscutils/lua_applet.c
++++ b/miscutils/lua_applet.c
+@@ -67,6 +67,24 @@
+ #include "lua.h"
+ #include "lauxlib.h"
+ #include "lualib.h"
++#if ENABLE_MCAST
++# if defined(_WIN32)
++#  include <win32_net_prelude.h>
++# else
++#  include <arpa/inet.h>
++#  include <net/if.h>
++#  include <netinet/in.h>
++#  include <poll.h>
++#  include <sys/socket.h>
++#  include <sys/time.h>
++# endif
++extern uint16_t FAST_FUNC bb_mcast_rfc1071_checksum(const uint8_t *buf, size_t len);
++extern void FAST_FUNC bb_mcast_dissect_payload(const uint8_t *buf, size_t len,
++		const char *proto_hint, uint16_t src_port, uint16_t dst_port,
++		int af, char *out_proto, size_t out_proto_sz,
++		char *out_summary, size_t out_summary_sz,
++		char out_anoms[][128], int max_anoms, int *out_anom_cnt);
++#endif
+ 
+ /* ---- bb.sha256(str) ---- */
+ static int l_bb_sha256(lua_State *L)
+@@ -1621,9 +1639,404 @@
+ 			h -= p * (log(p) / log(2.0));
+ 		}
+ 	lua_pushnumber(L, h);
++	return 1;
++}
++
++#if ENABLE_MCAST
++/* ---- bb.mcast_open / bb.mcast_decode / bb.mcast_checksum ---- */
++#define BB_MCAST_MT "bb.mcast"
++
++typedef struct {
++	int fd;
++	int af;
++	char group[INET6_ADDRSTRLEN];
++	uint16_t port;
++} bb_mcast_ud;
++
++static bb_mcast_ud *bb_mcast_check(lua_State *L, int idx)
++{
++	return (bb_mcast_ud *)luaL_checkudata(L, idx, BB_MCAST_MT);
++}
++
++static int l_mcast_close(lua_State *L)
++{
++	bb_mcast_ud *u = bb_mcast_check(L, 1);
++	if (u->fd >= 0) {
++#if defined(_WIN32)
++		closesocket((SOCKET)u->fd);
++#else
++		close(u->fd);
++#endif
++		u->fd = -1;
++	}
++	return 0;
++}
++
++static int l_mcast_set_ttl(lua_State *L)
++{
++	bb_mcast_ud *u = bb_mcast_check(L, 1);
++	int ttl = (int)luaL_checkinteger(L, 2);
++	int rc;
++	if (u->fd < 0) return luaL_error(L, "closed mcast socket");
++	if (u->af == AF_INET) {
++		unsigned char c = (unsigned char)(ttl < 0 ? 1 : (ttl > 255 ? 255 : ttl));
++		rc = setsockopt(u->fd, IPPROTO_IP, IP_MULTICAST_TTL, (const char *)&c, sizeof(c));
++	} else {
++		rc = setsockopt(u->fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, (const char *)&ttl, sizeof(ttl));
++	}
++	if (rc < 0) { lua_pushnil(L); lua_pushstring(L, strerror(errno)); return 2; }
++	lua_pushboolean(L, 1);
++	return 1;
++}
++
++static int l_mcast_set_loop(lua_State *L)
++{
++	bb_mcast_ud *u = bb_mcast_check(L, 1);
++	int lp = lua_toboolean(L, 2);
++	int rc;
++	if (u->fd < 0) return luaL_error(L, "closed mcast socket");
++	if (u->af == AF_INET) {
++		unsigned char c = lp ? 1 : 0;
++		rc = setsockopt(u->fd, IPPROTO_IP, IP_MULTICAST_LOOP, (const char *)&c, sizeof(c));
++	} else {
++		unsigned v = lp ? 1u : 0u;
++		rc = setsockopt(u->fd, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, (const char *)&v, sizeof(v));
++	}
++	if (rc < 0) { lua_pushnil(L); lua_pushstring(L, strerror(errno)); return 2; }
++	lua_pushboolean(L, 1);
++	return 1;
++}
++
++static int bb_mcast_membership(lua_State *L, int add)
++{
++	bb_mcast_ud *u = bb_mcast_check(L, 1);
++	const char *grp = luaL_checkstring(L, 2);
++	const char *iface = luaL_optstring(L, 3, NULL);
++	const char *ssm = luaL_optstring(L, 4, NULL);
++	int rc = -1;
++
++	if (u->fd < 0) return luaL_error(L, "closed mcast socket");
++	if (u->af == AF_INET) {
++		struct in_addr ga, ia;
++		ia.s_addr = htonl(INADDR_ANY);
++		if (inet_pton(AF_INET, grp, &ga) != 1) {
++			lua_pushnil(L); lua_pushliteral(L, "invalid IPv4 group"); return 2;
++		}
++		if (iface && *iface) inet_pton(AF_INET, iface, &ia);
++#ifdef IP_ADD_SOURCE_MEMBERSHIP
++		if (ssm && *ssm) {
++			struct ip_mreq_source mrs;
++			memset(&mrs, 0, sizeof(mrs));
++			mrs.imr_multiaddr = ga;
++			mrs.imr_interface = ia;
++			if (inet_pton(AF_INET, ssm, &mrs.imr_sourceaddr) != 1) {
++				lua_pushnil(L); lua_pushliteral(L, "invalid IPv4 SSM source"); return 2;
++			}
++			rc = setsockopt(u->fd, IPPROTO_IP,
++				add ? IP_ADD_SOURCE_MEMBERSHIP : IP_DROP_SOURCE_MEMBERSHIP,
++				(const char *)&mrs, sizeof(mrs));
++		} else
++#endif
++		{
++			struct ip_mreq mr;
++			memset(&mr, 0, sizeof(mr));
++			mr.imr_multiaddr = ga;
++			mr.imr_interface = ia;
++			rc = setsockopt(u->fd, IPPROTO_IP,
++				add ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP,
++				(const char *)&mr, sizeof(mr));
++		}
++	} else {
++		struct ipv6_mreq mr6;
++		memset(&mr6, 0, sizeof(mr6));
++		if (inet_pton(AF_INET6, grp, &mr6.ipv6mr_multiaddr) != 1) {
++			lua_pushnil(L); lua_pushliteral(L, "invalid IPv6 group"); return 2;
++		}
++#if !defined(_WIN32)
++		if (iface && *iface) mr6.ipv6mr_interface = if_nametoindex(iface);
++#endif
++		(void)ssm;
++#ifndef IPV6_JOIN_GROUP
++# define IPV6_JOIN_GROUP IPV6_ADD_MEMBERSHIP
++#endif
++#ifndef IPV6_LEAVE_GROUP
++# define IPV6_LEAVE_GROUP IPV6_DROP_MEMBERSHIP
++#endif
++		rc = setsockopt(u->fd, IPPROTO_IPV6,
++			add ? IPV6_JOIN_GROUP : IPV6_LEAVE_GROUP,
++			(const char *)&mr6, sizeof(mr6));
++	}
++	if (rc < 0) { lua_pushnil(L); lua_pushstring(L, strerror(errno)); return 2; }
++	lua_pushboolean(L, 1);
++	return 1;
++}
++
++static int l_mcast_join(lua_State *L)  { return bb_mcast_membership(L, 1); }
++static int l_mcast_leave(lua_State *L) { return bb_mcast_membership(L, 0); }
++
++static int l_mcast_send(lua_State *L)
++{
++	bb_mcast_ud *u = bb_mcast_check(L, 1);
++	size_t len = 0;
++	const char *data = luaL_checklstring(L, 2, &len);
++	const char *grp = luaL_optstring(L, 3, u->group);
++	uint16_t port = (uint16_t)luaL_optinteger(L, 4, u->port);
++	ssize_t n;
++
++	if (u->fd < 0) return luaL_error(L, "closed mcast socket");
++	if (u->af == AF_INET) {
++		struct sockaddr_in sa;
++		memset(&sa, 0, sizeof(sa));
++		sa.sin_family = AF_INET;
++		sa.sin_port = htons(port);
++		if (inet_pton(AF_INET, grp, &sa.sin_addr) != 1) {
++			lua_pushnil(L); lua_pushliteral(L, "invalid IPv4 destination"); return 2;
++		}
++		n = sendto(u->fd, data, len, 0, (struct sockaddr *)&sa, sizeof(sa));
++	} else {
++		struct sockaddr_in6 sa6;
++		memset(&sa6, 0, sizeof(sa6));
++		sa6.sin6_family = AF_INET6;
++		sa6.sin6_port = htons(port);
++		if (inet_pton(AF_INET6, grp, &sa6.sin6_addr) != 1) {
++			lua_pushnil(L); lua_pushliteral(L, "invalid IPv6 destination"); return 2;
++		}
++		n = sendto(u->fd, data, len, 0, (struct sockaddr *)&sa6, sizeof(sa6));
++	}
++	if (n < 0) { lua_pushnil(L); lua_pushstring(L, strerror(errno)); return 2; }
++	lua_pushinteger(L, (lua_Integer)n);
++	return 1;
++}
++
++static int l_mcast_recv(lua_State *L)
++{
++	bb_mcast_ud *u = bb_mcast_check(L, 1);
++	int timeout_ms = (int)luaL_optinteger(L, 2, 1000);
++	size_t max_b = (size_t)luaL_optinteger(L, 3, 65535);
++	uint8_t *buf;
++	struct sockaddr_storage ss;
++	socklen_t slen = sizeof(ss);
++	ssize_t n;
++	char sip[INET6_ADDRSTRLEN] = "";
++	uint16_t sp = 0;
++
++	if (u->fd < 0) return luaL_error(L, "closed mcast socket");
++	if (max_b > 65536) max_b = 65536;
++#if !defined(_WIN32)
++	if (timeout_ms >= 0) {
++		struct pollfd pfd;
++		int pr;
++		pfd.fd = u->fd; pfd.events = POLLIN; pfd.revents = 0;
++		pr = poll(&pfd, 1, timeout_ms);
++		if (pr == 0) { lua_pushnil(L); lua_pushliteral(L, "timeout"); return 2; }
++		if (pr < 0) { lua_pushnil(L); lua_pushstring(L, strerror(errno)); return 2; }
++	}
++#endif
++	buf = xmalloc(max_b ? max_b : 1);
++	n = recvfrom(u->fd, (char *)buf, max_b, 0, (struct sockaddr *)&ss, &slen);
++	if (n < 0) {
++		int e = errno;
++		free(buf);
++		lua_pushnil(L);
++		lua_pushstring(L, strerror(e));
++		return 2;
++	}
++	if (ss.ss_family == AF_INET) {
++		struct sockaddr_in *s4 = (struct sockaddr_in *)&ss;
++		inet_ntop(AF_INET, &s4->sin_addr, sip, sizeof(sip));
++		sp = ntohs(s4->sin_port);
++	} else if (ss.ss_family == AF_INET6) {
++		struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&ss;
++		inet_ntop(AF_INET6, &s6->sin6_addr, sip, sizeof(sip));
++		sp = ntohs(s6->sin6_port);
++	}
++	lua_newtable(L);
++	lua_pushlstring(L, (const char *)buf, (size_t)n);
++	lua_setfield(L, -2, "data");
++	lua_pushstring(L, sip);
++	lua_setfield(L, -2, "src_ip");
++	lua_pushinteger(L, sp);
++	lua_setfield(L, -2, "src_port");
++	lua_pushinteger(L, (lua_Integer)n);
++	lua_setfield(L, -2, "len");
++	lua_pushinteger(L, (lua_Integer)monotonic_us());
++	lua_setfield(L, -2, "ts_us");
++	free(buf);
++	return 1;
++}
++
++static const luaL_Reg bb_mcast_methods[] = {
++	{ "join",     l_mcast_join },
++	{ "leave",    l_mcast_leave },
++	{ "send",     l_mcast_send },
++	{ "recv",     l_mcast_recv },
++	{ "set_ttl",  l_mcast_set_ttl },
++	{ "set_loop", l_mcast_set_loop },
++	{ "close",    l_mcast_close },
++	{ NULL, NULL }
++};
++
++static int l_bb_mcast_open(lua_State *L)
++{
++	const char *grp = NULL;
++	const char *iface = NULL;
++	const char *ssm = NULL;
++	int port = 0, ttl = 1, loop = 1, do_bind = 1, af = AF_INET;
++	int fd, one = 1;
++	struct in_addr ga4;
++	struct in6_addr ga6;
++	bb_mcast_ud *u;
++
++	if (lua_istable(L, 1)) {
++		lua_getfield(L, 1, "group"); grp = lua_tostring(L, -1); lua_pop(L, 1);
++		lua_getfield(L, 1, "port"); if (lua_isinteger(L, -1)) port = (int)lua_tointeger(L, -1); lua_pop(L, 1);
++		lua_getfield(L, 1, "iface"); iface = lua_tostring(L, -1); lua_pop(L, 1);
++		lua_getfield(L, 1, "ssm_source"); ssm = lua_tostring(L, -1); lua_pop(L, 1);
++		lua_getfield(L, 1, "ttl"); if (lua_isinteger(L, -1)) ttl = (int)lua_tointeger(L, -1); lua_pop(L, 1);
++		lua_getfield(L, 1, "loop"); if (!lua_isnil(L, -1)) loop = lua_toboolean(L, -1); lua_pop(L, 1);
++		lua_getfield(L, 1, "bind"); if (!lua_isnil(L, -1)) do_bind = lua_toboolean(L, -1); lua_pop(L, 1);
++	} else {
++		grp = luaL_checkstring(L, 1);
++		port = (int)luaL_checkinteger(L, 2);
++	}
++	if (!grp || !*grp || port < 0 || port > 65535) {
++		lua_pushnil(L); lua_pushliteral(L, "group and port (0..65535) required"); return 2;
++	}
++	if (inet_pton(AF_INET, grp, &ga4) == 1) af = AF_INET;
++	else if (inet_pton(AF_INET6, grp, &ga6) == 1) af = AF_INET6;
++	else { lua_pushnil(L); lua_pushliteral(L, "invalid multicast address"); return 2; }
++
++	fd = (int)socket(af, SOCK_DGRAM, 0);
++	if (fd < 0) { lua_pushnil(L); lua_pushstring(L, strerror(errno)); return 2; }
++
++	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
++#ifdef SO_REUSEPORT
++	setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, (const char *)&one, sizeof(one));
++#endif
++
++	if (af == AF_INET) {
++		unsigned char tc = (unsigned char)(ttl < 0 ? 1 : (ttl > 255 ? 255 : ttl));
++		unsigned char lc = loop ? 1 : 0;
++		struct in_addr ia;
++		ia.s_addr = htonl(INADDR_ANY);
++		if (iface && *iface) inet_pton(AF_INET, iface, &ia);
++		setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, (const char *)&tc, sizeof(tc));
++		setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, (const char *)&lc, sizeof(lc));
++		if (ia.s_addr != htonl(INADDR_ANY))
++			setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, (const char *)&ia, sizeof(ia));
++		if (do_bind && port > 0) {
++			struct sockaddr_in sa;
++			memset(&sa, 0, sizeof(sa));
++			sa.sin_family = AF_INET;
++			sa.sin_port = htons((uint16_t)port);
++			sa.sin_addr.s_addr = htonl(INADDR_ANY);
++			if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
++				int e = errno; close(fd); lua_pushnil(L); lua_pushstring(L, strerror(e)); return 2;
++			}
++		}
++		if ((ntohl(ga4.s_addr) & 0xf0000000u) == 0xe0000000u && do_bind) {
++#ifdef IP_ADD_SOURCE_MEMBERSHIP
++			if (ssm && *ssm) {
++				struct ip_mreq_source mrs;
++				memset(&mrs, 0, sizeof(mrs));
++				mrs.imr_multiaddr = ga4; mrs.imr_interface = ia;
++				if (inet_pton(AF_INET, ssm, &mrs.imr_sourceaddr) != 1
++				 || setsockopt(fd, IPPROTO_IP, IP_ADD_SOURCE_MEMBERSHIP, (const char *)&mrs, sizeof(mrs)) < 0) {
++					int e = errno; close(fd); lua_pushnil(L); lua_pushstring(L, strerror(e)); return 2;
++				}
++			} else
++#endif
++			{
++				struct ip_mreq mr;
++				memset(&mr, 0, sizeof(mr));
++				mr.imr_multiaddr = ga4; mr.imr_interface = ia;
++				if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char *)&mr, sizeof(mr)) < 0) {
++					int e = errno; close(fd); lua_pushnil(L); lua_pushstring(L, strerror(e)); return 2;
++				}
++			}
++		}
++	} else {
++		unsigned lv = loop ? 1u : 0u;
++		unsigned ifidx = 0;
++#if !defined(_WIN32)
++		if (iface && *iface) ifidx = if_nametoindex(iface);
++#endif
++		setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&one, sizeof(one));
++		setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, (const char *)&ttl, sizeof(ttl));
++		setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, (const char *)&lv, sizeof(lv));
++		if (ifidx > 0) setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, (const char *)&ifidx, sizeof(ifidx));
++		if (do_bind && port > 0) {
++			struct sockaddr_in6 sa6;
++			memset(&sa6, 0, sizeof(sa6));
++			sa6.sin6_family = AF_INET6;
++			sa6.sin6_port = htons((uint16_t)port);
++			sa6.sin6_addr = in6addr_any;
++			if (bind(fd, (struct sockaddr *)&sa6, sizeof(sa6)) < 0) {
++				int e = errno; close(fd); lua_pushnil(L); lua_pushstring(L, strerror(e)); return 2;
++			}
++		}
++		if (ga6.s6_addr[0] == 0xff && do_bind) {
++			struct ipv6_mreq mr6;
++			memset(&mr6, 0, sizeof(mr6));
++			mr6.ipv6mr_multiaddr = ga6;
++			mr6.ipv6mr_interface = ifidx;
++			if (setsockopt(fd, IPPROTO_IPV6, IPV6_JOIN_GROUP, (const char *)&mr6, sizeof(mr6)) < 0) {
++				int e = errno; close(fd); lua_pushnil(L); lua_pushstring(L, strerror(e)); return 2;
++			}
++		}
++	}
++
++	u = (bb_mcast_ud *)lua_newuserdata(L, sizeof(*u));
++	u->fd = fd;
++	u->af = af;
++	safe_strncpy(u->group, grp, sizeof(u->group));
++	u->port = (uint16_t)port;
++	if (luaL_newmetatable(L, BB_MCAST_MT)) {
++		luaL_newlib(L, bb_mcast_methods);
++		lua_setfield(L, -2, "__index");
++		lua_pushcfunction(L, l_mcast_close);
++		lua_setfield(L, -2, "__gc");
++	}
++	lua_setmetatable(L, -2);
+ 	return 1;
+ }
+ 
++static int l_bb_mcast_decode(lua_State *L)
++{
++	size_t len = 0;
++	const uint8_t *buf = (const uint8_t *)luaL_checklstring(L, 1, &len);
++	const char *hint = luaL_optstring(L, 2, "auto");
++	uint16_t sp = (uint16_t)luaL_optinteger(L, 3, 0);
++	uint16_t dp = (uint16_t)luaL_optinteger(L, 4, 0);
++	char proto[24], summary[256];
++	char anoms[12][128];
++	int acnt = 0, i;
++
++	bb_mcast_dissect_payload(buf, len, hint, sp, dp, AF_INET,
++		proto, sizeof(proto), summary, sizeof(summary), anoms, 12, &acnt);
++	lua_newtable(L);
++	lua_pushstring(L, proto);
++	lua_setfield(L, -2, "proto");
++	lua_pushstring(L, summary);
++	lua_setfield(L, -2, "summary");
++	lua_createtable(L, acnt, 0);
++	for (i = 0; i < acnt; i++) {
++		lua_pushstring(L, anoms[i]);
++		lua_rawseti(L, -2, i + 1);
++	}
++	lua_setfield(L, -2, "anomalies");
++	return 1;
++}
++
++static int l_bb_mcast_checksum(lua_State *L)
++{
++	size_t len = 0;
++	const uint8_t *buf = (const uint8_t *)luaL_checklstring(L, 1, &len);
++	lua_pushinteger(L, bb_mcast_rfc1071_checksum(buf, len));
++	return 1;
++}
++#endif /* ENABLE_MCAST */
++
+ static const luaL_Reg bb_funcs[] = {
+ 	{ "sha256",          l_bb_sha256 },
+ 	{ "hex_encode",      l_bb_hex_encode },
+@@ -1659,6 +2072,11 @@
+ #ifdef BB_VENDOR_LIBGIT2
+ 	{ "git_open",        l_bb_git_open },
+ #endif
++#if ENABLE_MCAST
++	{ "mcast_open",      l_bb_mcast_open },
++	{ "mcast_decode",    l_bb_mcast_decode },
++	{ "mcast_checksum",  l_bb_mcast_checksum },
++#endif
+ 	{ NULL, NULL }
+ };
+ 
+diff --git a/libbb/appletlib.c b/libbb/appletlib.c
+--- a/libbb/appletlib.c
++++ b/libbb/appletlib.c
+@@ -1343,6 +1343,7 @@
+ 		CAP_FEATURE(ENABLE_CATCH, "catch");
+ 		CAP_FEATURE(ENABLE_SSH, "ssh");
+ 		CAP_FEATURE(ENABLE_FETCH, "fetch");
++		CAP_FEATURE(ENABLE_MCAST, "mcast");
+ #ifdef BB_VENDOR_LIBGIT2
+ 		CAP_FEATURE(ENABLE_GIT, "git");
+ #endif
+diff --git a/libbb/bb_color.c b/libbb/bb_color.c
+--- a/libbb/bb_color.c
++++ b/libbb/bb_color.c
+@@ -1193,7 +1193,7 @@
+ 	/* Networking & security diagnostics */
+ 	"arp", "arping", "brctl", "conntrack", "ctraudit", "dial", "dig",
+ 	"dnsq", "ethtool", "fwstat", "grpc", "host", "http", "imds", "ipcalc",
+-	"iperf", "k8sprobe", "mdns", "mtr", "ndp", "netmap", "nslookup", "nstat",
++	"iperf", "k8sprobe", "mcast", "mdns", "mtr", "ndp", "netmap", "nslookup", "nstat",
+ 	"oci", "ping", "ping6", "proto", "pscan", "rdate", "route", "secscan",
+ 	"sniff", "sntp", "stun", "tc", "traceroute", "traceroute6", "wg", "whois",
+ 	"wireguard",

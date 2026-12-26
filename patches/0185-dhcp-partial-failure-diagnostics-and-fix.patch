@@ -1,0 +1,3528 @@
+Complex DHCPv4 & DHCPv6 partial-failure diagnostics, PCAP DORA forensics,
+multi-server split-brain comparator, live host audit, and surgical fix engine.
+
+- Upgraded `dhcpprobe` (and added `dhcpdiag` alias):
+  - Deep DHCPv4/DHCPv6 option decoders: RFC 3442 Option 121/249 classless
+    static routes, RFC 3397/3646 Option 119/24 DNS domain search lists,
+    RFC 3046 Option 82 Relay Agent Info (Circuit-ID & Remote-ID), T1/T2
+    timers, Opt 28 broadcast, Opt 42 NTP, Opt 56 NAK message, Opt 108
+    IPv6-Only Preferred, Opt 114 Captive Portal, DHCPv6 IA_NA/IA_PD/STATUS.
+  - 8-component 24-bit RGB health scorecard explicitly highlighting partial
+    failures (IP/Mask/Route/DNS/Domain/MTU/Timers/Server): detects Opt 121
+    clobbering Opt 3, gateway outside subnet, loopback/missing/dead DNS
+    (--verify live UDP/53 per-server check), non-contiguous masks, broadcast
+    mismatch, APIPA/network/broadcast IP, invalid T1>=T2 / preferred>valid,
+    DHCPv6 NoAddrsAvail/NoPrefixAvail, and RA M/O flag mismatches.
+  - Multi-server split-brain field-by-field diff matrix (live & offline).
+  - Full DORA (--full) non-destructive DISCOVER->OFFER->REQUEST->ACK/NAK+RELEASE.
+  - PCAP forensic analyzer (--pcap FILE) grouping XID transactions and
+    diagnosing unanswered DISCOVER, NAK, DECLINE IP conflicts, relay/Opt 82,
+    and split-brain races.
+  - Live host auditor (`audit`) and surgical component remediation (`fix`
+    with `--dry-run` default, `--apply`, `--only dns|route|mtu|domain|renew`,
+    atomic resolv.conf repair with rollback `.dhcpfix.bak`, and both client
+    and server config fix hints).
+- Upgraded `netaddr` (`addr dhcp opt121 <HEX>` & `addr dhcp opt82 <HEX>`).
+- Removed `dhcpprobe` from auto-wrap list in `bb_color.c` since it emits
+  semantic 24-bit RGB directly.
+
+diff --git a/networking/dhcpprobe.c b/networking/dhcpprobe.c
+--- a/networking/dhcpprobe.c
++++ b/networking/dhcpprobe.c
+@@ -1,38 +1,80 @@
+ /* vi: set sw=4 ts=4: */
+ /*
+- * dhcpprobe.c - Read-only DHCPv4 & DHCPv6 server prober and rogue-server detector.
++ * dhcpprobe.c - Comprehensive DHCPv4 & DHCPv6 prober, partial-failure
++ *               diagnostic engine, PCAP forensic analyzer, split-brain
++ *               multi-server comparator, live host auditor, and targeted
++ *               component remediation tool.
+  *
+- * Sends a DHCPv4 DISCOVER (or --v6 DHCPv6 SOLICIT) without modifying any
+- * local interface address or route, collects every responding server, decodes
+- * offered IP / mask / router / DNS / lease / MTU / domain / DUID, and flags
+- * multiple/rogue DHCP servers. Also supports offline `--decode-hex HEX`.
++ * Applets: dhcpprobe, dhcpdiag
+  *
++ * Designed specifically to pick up, pinpoint, and fix complex real-world DHCP
++ * failures where SOME components are valid and others are subtly broken:
++ *   - Gateway outside offered subnet / missing router / RFC 3442 Opt 121
++ *     clobbering Opt 3 without a 0.0.0.0/0 default route
++ *   - Partial DNS failure (primary dead, secondary alive -> 5s stalls; or
++ *     loopback 127.x handed to LAN clients; or missing DNS/search)
++ *   - Non-contiguous netmask, IP == network/broadcast, APIPA 169.254/16,
++ *     Opt 28 broadcast mismatch
++ *   - MTU black-hole (<576 v4, <1280 v6, jumbo mismatch)
++ *   - RFC 2131/8415 timer violations (T1 >= T2, T2 >= Lease, pref > valid,
++ *     renewal-storm short leases)
++ *   - Multi-server / rogue / split-brain failover field-by-field diff matrix
++ *   - Full DORA / SARR transaction forensics (PCAP + live --full DORA):
++ *     unanswered DISCOVER, OFFER-ok but REQUEST->NAK/timeout, DECLINE storms,
++ *     relay giaddr / Opt 82 Circuit-ID & Remote-ID mismatches
++ *   - DHCPv6 IA_NA/IA_PD StatusCode=NoAddrsAvail/NoPrefixAvail & RA M/O
++ *     flag cross-check
++ *   - Host-side live audit + surgical `--only dns|route|mtu|domain|all`
++ *     remediation (`fix --dry-run` / `fix --apply`) + server-side config hints
++ *
+  * Licensed under GPLv2 or later, see file LICENSE in this source tree.
+  */
+ //config:config DHCPPROBE
+-//config:	bool "dhcpprobe (read-only DHCPv4/v6 prober & rogue detector)"
++//config:	bool "dhcpprobe/dhcpdiag (DHCPv4/v6 prober, diagnostics & fix)"
+ //config:	default y
+ //config:	help
+-//config:	  Probe a LAN for DHCPv4 or DHCPv6 servers without applying a lease,
+-//config:	  decode options (router, DNS, mask, lease, MTU, domain, DUID), and
+-//config:	  alert if multiple (rogue) DHCP servers answer.
++//config:	  Probe, diagnose, and fix complex DHCPv4/DHCPv6 issues including
++//config:	  partial component failures, Opt 121/Opt 3 conflicts, split-brain
++//config:	  servers, PCAP DORA forensics, host state audit, and targeted repair.
+ 
+ //applet:IF_DHCPPROBE(APPLET(dhcpprobe, BB_DIR_USR_BIN, BB_SUID_DROP))
++//applet:IF_DHCPPROBE(APPLET_ODDNAME(dhcpdiag, dhcpprobe, BB_DIR_USR_BIN, BB_SUID_DROP, dhcpprobe))
+ 
+ //kbuild:lib-$(CONFIG_DHCPPROBE) += dhcpprobe.o
+ 
+ //usage:#define dhcpprobe_trivial_usage
+-//usage:       "[-6J] [-i IFACE] [-w SEC] [--mac MAC] [--decode-hex HEX]"
++//usage:       "[probe|analyze|diagnose|audit|fix] [OPTS]"
+ //usage:#define dhcpprobe_full_usage "\n\n"
+-//usage:       "Read-only DHCPv4 / DHCPv6 server prober and rogue-server detector\n"
+-//usage:     "\n	-6, --v6		Probe DHCPv6 (ff02::1:2 UDP/547 SOLICIT)"
+-//usage:     "\n	-i IFACE		Bind/probe interface"
+-//usage:     "\n	-w SEC			Wait seconds for offers (default 3)"
+-//usage:     "\n	--mac AA:BB:...		Client MAC to use in DISCOVER/SOLICIT"
+-//usage:     "\n	--decode-hex HEX	Decode raw DHCPv4 (or -6 DHCPv6) hex packet offline"
++//usage:       "DHCPv4/DHCPv6 prober, partial-failure diagnostician, PCAP analyzer & fixer\n"
++//usage:     "\nSubcommands:"
++//usage:     "\n	probe (default)		Probe LAN servers (DISCOVER / -6 SOLICIT)"
++//usage:     "\n	analyze|diagnose	Deep component check, multi-offer diff, or --pcap"
++//usage:     "\n	audit			Audit live host IP/GW/DNS/MTU vs DHCP offer"
++//usage:     "\n	fix			Generate/apply targeted repair for broken parts"
++//usage:     "\n"
++//usage:     "\nOptions:"
++//usage:     "\n	-6, --v6		DHCPv6 mode (ff02::1:2 UDP/547)"
++//usage:     "\n	-i IFACE		Bind/audit/fix target interface"
++//usage:     "\n	-w SEC			Wait seconds for replies (default 3)"
+ //usage:     "\n	-J, --json		Emit structured JSON (schema 1)"
++//usage:     "\n	--mac AA:BB:...		Client MAC for probes"
++//usage:     "\n	--full			Run full DORA (DISCOVER->OFFER->REQUEST->ACK/NAK)"
++//usage:     "\n	--verify		Live-test offered/host DNS (UDP/53) & gateway"
++//usage:     "\n	--decode-hex HEX	Decode & diagnose raw hex packet (repeatable to diff)"
++//usage:     "\n	--pcap FILE		Forensic DORA/SARR & component analysis of PCAP"
++//usage:     "\n	--ra-flags M,O		Cross-check DHCPv6 against RA M/O flags (e.g. 1,0)"
++//usage:     "\n	--host-state SPEC	Offline host state 'ip=X/P gw=G dns=D1,D2 mtu=M domain=S'"
++//usage:     "\n	--only COMP		Fix only: all|dns|route|mtu|domain|renew"
++//usage:     "\n	--dns IP[,IP]		Override DNS servers for fix"
++//usage:     "\n	--gw IP			Override gateway IP for fix"
++//usage:     "\n	--mtu N			Override MTU for fix"
++//usage:     "\n	--domain NAME		Override domain/search for fix"
++//usage:     "\n	--resolv-file PATH	Target resolv.conf path (default /etc/resolv.conf)"
++//usage:     "\n	--dry-run		Preview fixes without applying (default for fix)"
++//usage:     "\n	--apply			Execute surgical fixes (with rollback .bak backup)"
+ 
+ #include "libbb.h"
++#include "bb_color.h"
+ #include "json_write.h"
+ 
+ #include <ctype.h>
+@@ -52,40 +94,453 @@
+ #  define FAR
+ # endif
+ # include <windows.h>
++# include <iphlpapi.h>
+ # undef VOID
+ # undef FAR
++# ifndef NO_ERROR
++#  define NO_ERROR 0L
++# endif
+ #else
+ # include <arpa/inet.h>
++# include <fcntl.h>
++# include <ifaddrs.h>
+ # include <net/if.h>
+ # include <netinet/in.h>
+ # include <poll.h>
+ # include <sys/socket.h>
+ # include <unistd.h>
++# if defined(__APPLE__) || defined(__FreeBSD__)
++#  include <net/if_dl.h>
++#  include <net/route.h>
++#  include <sys/sysctl.h>
++# endif
+ #endif
+ 
+-struct dhcp4_offer {
++/* ---------------- Color helpers ---------------- */
++
++static int G_clvl;
++
++static void dc_fg(uint8_t r, uint8_t g, uint8_t b, int bold)
++{
++	bb_color_fg(stdout, G_clvl, r, g, b, bold);
++}
++
++static void dc_rst(void)
++{
++	bb_color_reset(stdout, G_clvl);
++}
++
++static void dc_head(const char *title)
++{
++	dc_fg(110, 205, 255, 1);
++	fputs(title, stdout);
++	dc_rst();
++	fputc('\n', stdout);
++}
++
++static void dc_badge(const char *txt, uint8_t r, uint8_t g, uint8_t b)
++{
++	dc_fg(r, g, b, 1);
++	printf("[%s]", txt);
++	dc_rst();
++}
++
++enum comp_status {
++	ST_OK = 0,
++	ST_WARN = 1,
++	ST_BROKEN = 2,
++	ST_MISSING = 3,
++	ST_NA = 4,
++};
++
++static const char *status_name(enum comp_status s)
++{
++	switch (s) {
++	case ST_OK:      return "ok";
++	case ST_WARN:    return "warn";
++	case ST_BROKEN:  return "broken";
++	case ST_MISSING: return "missing";
++	default:         return "na";
++	}
++}
++
++static void print_status_badge(enum comp_status s)
++{
++	switch (s) {
++	case ST_OK:      dc_badge("  OK   ", 105, 235, 145); break;
++	case ST_WARN:    dc_badge(" WARN  ", 255, 195, 75);  break;
++	case ST_BROKEN:  dc_badge("BROKEN ", 255, 90, 105);  break;
++	case ST_MISSING: dc_badge("MISSING", 230, 110, 255); break;
++	default:         dc_badge("  N/A  ", 130, 145, 165); break;
++	}
++}
++
++/* ---------------- Data models ---------------- */
++
++#define MAX_LIST_IPS    8
++#define MAX_OPT121      16
++#define MAX_FINDINGS    24
++#define MAX_OFFERS      16
++#define MAX_PCAP_XIDS   64
++
++struct opt121_route {
++	uint32_t net;
++	uint8_t  pfx;
++	uint32_t gw;
++};
++
++struct dhcp4_pkt {
++	uint8_t  op;
++	uint32_t xid;
++	uint16_t secs;
++	uint16_t flags;
++	uint32_t ciaddr_u32;
++	uint32_t yiaddr_u32;
++	uint32_t siaddr_u32;
++	uint32_t giaddr_u32;
++	uint8_t  chaddr[6];
++
++	char udp_src_ip[32];
+ 	char server_ip[32];
++	uint32_t server_id_u32;
++	int has_server_id;
++
+ 	char offered_ip[32];
+ 	char mask[32];
+-	char router[64];
+-	char dns[128];
++	uint32_t mask_u32;
++	int has_mask;
++	int mask_pfx;
++	int mask_contiguous;
++
++	char router[128];
++	uint32_t routers[MAX_LIST_IPS];
++	unsigned n_routers;
++
++	char dns[192];
++	uint32_t dns_ips[MAX_LIST_IPS];
++	unsigned n_dns;
++
++	char ntp[128];
++	uint32_t ntp_ips[MAX_LIST_IPS];
++	unsigned n_ntp;
++
++	char broadcast[32];
++	uint32_t bcast_u32;
++	int has_bcast;
++
+ 	char domain[128];
++	char search_list[256];
++	char hostname[64];
++	char vendor_class[64];
++	char tftp_srv[64];
++	char bootfile[128];
++	char captive_url[128];
++	char nak_msg[128];
++
++	char opt82_circuit[96];
++	char opt82_remote[96];
++	int  has_opt82;
++
++	struct opt121_route routes121[MAX_OPT121];
++	unsigned n_routes121;
++	int opt121_has_default;
++	int has_opt121;
++	int has_opt249;
++	int ipv6_only_pref;
++	unsigned ipv6_only_wait;
++
++	uint32_t req_ip_u32;
++	int has_req_ip;
++
+ 	unsigned msg_type;
+ 	unsigned lease_s;
++	int has_lease;
++	unsigned t1_s;
++	int has_t1;
++	unsigned t2_s;
++	int has_t2;
+ 	unsigned mtu;
++	uint8_t prl[32];
++	unsigned n_prl;
+ };
+ 
+-static int decode_dhcp4_pkt(const uint8_t *buf, size_t len, struct dhcp4_offer *o)
++struct dhcp6_pkt {
++	unsigned msg_type;
++	uint32_t xid;
++	char udp_src_ip[64];
++	char client_duid[128];
++	char server_duid[128];
++	unsigned pref;
++	int has_pref;
++	unsigned elapsed_cs;
++	int rapid_commit;
++
++	/* IA_NA */
++	int has_iana;
++	uint32_t iana_t1, iana_t2;
++	char ia_addr[64];
++	uint32_t ia_pref_s, ia_valid_s;
++	int iana_status_present;
++	unsigned iana_status;
++	char iana_status_msg[96];
++
++	/* IA_PD */
++	int has_iapd;
++	char ia_prefix[80];
++	unsigned ia_prefix_len;
++	uint32_t pd_pref_s, pd_valid_s;
++	int iapd_status_present;
++	unsigned iapd_status;
++	char iapd_status_msg[96];
++
++	/* Top-level status */
++	int top_status_present;
++	unsigned top_status;
++	char top_status_msg[96];
++
++	/* DNS / Search / Other */
++	char dns[256];
++	char dns_list[MAX_LIST_IPS][64];
++	unsigned n_dns;
++	char domain_list[256];
++	unsigned info_refresh_s;
++	char aftr[96];
++	char bootfile_url[128];
++};
++
++struct diag_finding {
++	enum comp_status sev;
++	char code[40];
++	char component[24];
++	char summary[192];
++	char client_fix[192];
++	char server_fix[192];
++};
++
++struct comp_score {
++	const char *name;
++	enum comp_status st;
++	char detail[160];
++};
++
++struct diag_report {
++	struct comp_score comps[8];
++	unsigned n_comps;
++	struct diag_finding findings[MAX_FINDINGS];
++	unsigned n_findings;
++	unsigned n_ok, n_warn, n_broken, n_missing;
++	int partial_failure; /* true when >=1 component OK AND >=1 component BROKEN/MISSING */
++};
++
++struct host_state {
++	char iface[64];
++	char ip_str[32];
++	uint32_t ip_u32;
++	uint32_t mask_u32;
++	int pfx;
++	int has_ip;
++	char gw_str[32];
++	uint32_t gw_u32;
++	int has_gw;
++	char dns_list[MAX_LIST_IPS][64];
++	unsigned n_dns;
++	char domain[128];
++	char search[256];
++	unsigned mtu;
++};
++
++/* ---------------- IPv4 / Bit / DNS Label Helpers ---------------- */
++
++static uint32_t be32(const uint8_t *p)
+ {
++	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
++}
++
++static uint16_t be16(const uint8_t *p)
++{
++	return (uint16_t)(((unsigned)p[0] << 8) | p[1]);
++}
++
++static void fmt_ip4(uint32_t ip, char out[32])
++{
++	snprintf(out, 32, "%u.%u.%u.%u",
++		(ip >> 24) & 0xFF, (ip >> 16) & 0xFF, (ip >> 8) & 0xFF, ip & 0xFF);
++}
++
++static int parse_ip4_u32(const char *s, uint32_t *out)
++{
++	struct in_addr a;
++	if (!s || !*s || inet_pton(AF_INET, s, &a) != 1)
++		return -1;
++	*out = ntohl(a.s_addr);
++	return 0;
++}
++
++static int check_contiguous_mask(uint32_t mask, int *pfx_out)
++{
++	uint32_t inv = ~mask;
++	int pfx = 0;
++	uint32_t m = mask;
++	if ((inv & (inv + 1U)) != 0)
++		return 0; /* non-contiguous! */
++	while (m & 0x80000000U) { pfx++; m <<= 1; }
++	if (pfx_out) *pfx_out = pfx;
++	return 1;
++}
++
++static uint32_t pfx_to_mask4(int pfx)
++{
++	if (pfx <= 0) return 0;
++	if (pfx >= 32) return 0xFFFFFFFFU;
++	return ~((1U << (32 - pfx)) - 1U);
++}
++
++/* Decode RFC 1035 / RFC 3397 / RFC 3646 compressed DNS domain search list */
++static void decode_dns_search_list(const uint8_t *opt, size_t olen, char *out, size_t outsz)
++{
++	size_t pos = 0, opos = 0;
++	out[0] = '\0';
++	while (pos < olen) {
++		size_t cur = pos;
++		int jumped = 0, hops = 0, first_label = 1;
++		if (opt[pos] == 0) { pos++; continue; }
++		if (opos > 0 && opos + 2 < outsz) out[opos++] = ',';
++		while (cur < olen && hops < 32) {
++			uint8_t lab = opt[cur];
++			if (lab == 0) {
++				if (!jumped) pos = cur + 1;
++				break;
++			}
++			if ((lab & 0xC0) == 0xC0) {
++				unsigned ptr;
++				if (cur + 1 >= olen) { pos = olen; break; }
++				ptr = (((unsigned)(lab & 0x3F)) << 8) | opt[cur + 1];
++				if (!jumped) pos = cur + 2;
++				jumped = 1;
++				if (ptr >= olen) break;
++				cur = ptr;
++				hops++;
++				continue;
++			}
++			if (lab > 63 || cur + 1 + lab > olen) { pos = olen; break; }
++			if (!first_label && opos + 2 < outsz) out[opos++] = '.';
++			first_label = 0;
++			for (unsigned k = 0; k < lab && opos + 2 < outsz; k++) {
++				char c = (char)opt[cur + 1 + k];
++				out[opos++] = ((unsigned char)c >= 0x20 && (unsigned char)c < 0x7f) ? c : '?';
++			}
++			cur += 1 + lab;
++			if (!jumped) pos = cur;
++			hops++;
++		}
++		out[opos] = '\0';
++		if (hops >= 32) break;
++	}
++}
++
++static void fmt_opt82_val(const uint8_t *p, size_t n, char *out, size_t outsz)
++{
++	int printable = 1;
++	size_t i, k = 0;
++	for (i = 0; i < n; i++) {
++		if (p[i] < 0x20 || p[i] >= 0x7f) { printable = 0; break; }
++	}
++	if (printable && n > 0) {
++		size_t cp = n < outsz - 1 ? n : outsz - 1;
++		memcpy(out, p, cp);
++		out[cp] = '\0';
++	} else {
++		for (i = 0; i < n && k + 3 < outsz; i++)
++			k += (size_t)snprintf(out + k, outsz - k, "%s%02x", i ? ":" : "", p[i]);
++	}
++}
++
++static void parse_classless_routes(const uint8_t *p, size_t n, struct dhcp4_pkt *o)
++{
++	size_t pos = 0;
++	while (pos < n && o->n_routes121 < MAX_OPT121) {
++		uint8_t pfx = p[pos++];
++		size_t sig;
++		uint8_t nb[4] = { 0, 0, 0, 0 };
++		if (pfx > 32) break;
++		sig = (size_t)((pfx + 7) / 8);
++		if (pos + sig + 4 > n) break;
++		memcpy(nb, p + pos, sig);
++		pos += sig;
++		o->routes121[o->n_routes121].net = be32(nb);
++		o->routes121[o->n_routes121].pfx = pfx;
++		o->routes121[o->n_routes121].gw  = be32(p + pos);
++		pos += 4;
++		if (pfx == 0) o->opt121_has_default = 1;
++		o->n_routes121++;
++	}
++}
++
++static const char *dhcp4_type_name(unsigned t)
++{
++	switch (t) {
++	case 1: return "DISCOVER"; case 2: return "OFFER";   case 3: return "REQUEST";
++	case 4: return "DECLINE";  case 5: return "ACK";     case 6: return "NAK";
++	case 7: return "RELEASE";  case 8: return "INFORM";  case 10: return "LEASEQUERY";
++	case 13: return "LEASEACTIVE";
++	default: return "UNKNOWN";
++	}
++}
++
++static const char *dhcp6_type_name(unsigned t)
++{
++	switch (t) {
++	case 1: return "SOLICIT";      case 2: return "ADVERTISE";   case 3: return "REQUEST";
++	case 4: return "CONFIRM";      case 5: return "RENEW";       case 6: return "REBIND";
++	case 7: return "REPLY";        case 8: return "RELEASE";     case 9: return "DECLINE";
++	case 10: return "RECONFIGURE"; case 11: return "INFO-REQ";   case 12: return "RELAY-FORW";
++	case 13: return "RELAY-REPL";
++	default: return "OTHER";
++	}
++}
++
++static const char *dhcp6_status_name(unsigned code)
++{
++	switch (code) {
++	case 0: return "Success";
++	case 1: return "UnspecFail";
++	case 2: return "NoAddrsAvail";
++	case 3: return "NoBinding";
++	case 4: return "NotOnLink";
++	case 5: return "UseMulticast";
++	case 6: return "NoPrefixAvail";
++	default: return "UnknownStatus";
++	}
++}
++
++/* ---------------- Deep Decoders ---------------- */
++
++static int decode_dhcp4_pkt(const uint8_t *buf, size_t len, struct dhcp4_pkt *o)
++{
+ 	size_t off;
+ 	memset(o, 0, sizeof(*o));
+ 	if (len < 240) return -1;
+ 	if (buf[236] != 0x63 || buf[237] != 0x82 || buf[238] != 0x53 || buf[239] != 0x63)
+ 		return -1; /* DHCP magic cookie */
+ 
+-	snprintf(o->offered_ip, sizeof(o->offered_ip), "%u.%u.%u.%u", buf[16], buf[17], buf[18], buf[19]);
+-	snprintf(o->server_ip, sizeof(o->server_ip), "%u.%u.%u.%u", buf[20], buf[21], buf[22], buf[23]);
++	o->op = buf[0];
++	o->xid = be32(buf + 4);
++	o->secs = be16(buf + 8);
++	o->flags = be16(buf + 10);
++	o->ciaddr_u32 = be32(buf + 12);
++	o->yiaddr_u32 = be32(buf + 16);
++	o->siaddr_u32 = be32(buf + 20);
++	o->giaddr_u32 = be32(buf + 24);
++	memcpy(o->chaddr, buf + 28, 6);
+ 
++	fmt_ip4(o->yiaddr_u32, o->offered_ip);
++	fmt_ip4(o->siaddr_u32, o->server_ip);
++	if (buf[108] != 0) {
++		size_t fl = strnlen((const char *)buf + 108, 127);
++		memcpy(o->bootfile, buf + 108, fl);
++		o->bootfile[fl] = '\0';
++	}
++
+ 	off = 240;
+ 	while (off < len) {
+ 		uint8_t opt = buf[off++];
+@@ -96,294 +551,2483 @@
+ 		olen = buf[off++];
+ 		if (off + olen > len) break;
+ 
+-		if (opt == 53 && olen >= 1) {
+-			o->msg_type = buf[off];
+-		} else if (opt == 54 && olen >= 4) {
+-			snprintf(o->server_ip, sizeof(o->server_ip), "%u.%u.%u.%u",
+-				buf[off], buf[off+1], buf[off+2], buf[off+3]);
+-		} else if (opt == 1 && olen >= 4) {
+-			snprintf(o->mask, sizeof(o->mask), "%u.%u.%u.%u",
+-				buf[off], buf[off+1], buf[off+2], buf[off+3]);
+-		} else if (opt == 3 && olen >= 4) {
+-			snprintf(o->router, sizeof(o->router), "%u.%u.%u.%u",
+-				buf[off], buf[off+1], buf[off+2], buf[off+3]);
+-		} else if (opt == 6 && olen >= 4) {
+-			size_t k;
+-			for (k = 0; k + 4 <= olen && strlen(o->dns) + 20 < sizeof(o->dns); k += 4) {
+-				char ip[20];
+-				snprintf(ip, sizeof(ip), "%s%u.%u.%u.%u", k ? "," : "",
+-					buf[off+k], buf[off+k+1], buf[off+k+2], buf[off+k+3]);
+-				strcat(o->dns, ip);
++		switch (opt) {
++		case 1: /* Subnet Mask */
++			if (olen >= 4) {
++				o->mask_u32 = be32(buf + off);
++				o->has_mask = 1;
++				o->mask_contiguous = check_contiguous_mask(o->mask_u32, &o->mask_pfx);
++				fmt_ip4(o->mask_u32, o->mask);
+ 			}
+-		} else if (opt == 51 && olen >= 4) {
+-			o->lease_s = ((unsigned)buf[off]<<24)|((unsigned)buf[off+1]<<16)|((unsigned)buf[off+2]<<8)|buf[off+3];
+-		} else if (opt == 26 && olen >= 2) {
+-			o->mtu = ((unsigned)buf[off]<<8)|buf[off+1];
+-		} else if (opt == 15 && olen > 0) {
+-			size_t cp = olen < sizeof(o->domain) - 1 ? olen : sizeof(o->domain) - 1;
+-			memcpy(o->domain, buf + off, cp);
+-			o->domain[cp] = '\0';
++			break;
++		case 3: /* Routers */
++			for (size_t k = 0; k + 4 <= olen && o->n_routers < MAX_LIST_IPS; k += 4) {
++				uint32_t ip = be32(buf + off + k);
++				char s[32];
++				o->routers[o->n_routers++] = ip;
++				fmt_ip4(ip, s);
++				if (strlen(o->router) + strlen(s) + 2 < sizeof(o->router)) {
++					if (o->router[0]) strcat(o->router, ",");
++					strcat(o->router, s);
++				}
++			}
++			break;
++		case 6: /* DNS */
++			for (size_t k = 0; k + 4 <= olen && o->n_dns < MAX_LIST_IPS; k += 4) {
++				uint32_t ip = be32(buf + off + k);
++				char s[32];
++				o->dns_ips[o->n_dns++] = ip;
++				fmt_ip4(ip, s);
++				if (strlen(o->dns) + strlen(s) + 2 < sizeof(o->dns)) {
++					if (o->dns[0]) strcat(o->dns, ",");
++					strcat(o->dns, s);
++				}
++			}
++			break;
++		case 12: /* Hostname */
++			{
++				size_t cp = olen < sizeof(o->hostname) - 1 ? olen : sizeof(o->hostname) - 1;
++				memcpy(o->hostname, buf + off, cp);
++				o->hostname[cp] = '\0';
++			}
++			break;
++		case 15: /* Domain Name */
++			{
++				size_t cp = olen < sizeof(o->domain) - 1 ? olen : sizeof(o->domain) - 1;
++				memcpy(o->domain, buf + off, cp);
++				o->domain[cp] = '\0';
++			}
++			break;
++		case 26: /* Interface MTU */
++			if (olen >= 2) o->mtu = be16(buf + off);
++			break;
++		case 28: /* Broadcast Address */
++			if (olen >= 4) {
++				o->bcast_u32 = be32(buf + off);
++				o->has_bcast = 1;
++				fmt_ip4(o->bcast_u32, o->broadcast);
++			}
++			break;
++		case 42: /* NTP Servers */
++			for (size_t k = 0; k + 4 <= olen && o->n_ntp < MAX_LIST_IPS; k += 4) {
++				uint32_t ip = be32(buf + off + k);
++				char s[32];
++				o->ntp_ips[o->n_ntp++] = ip;
++				fmt_ip4(ip, s);
++				if (strlen(o->ntp) + strlen(s) + 2 < sizeof(o->ntp)) {
++					if (o->ntp[0]) strcat(o->ntp, ",");
++					strcat(o->ntp, s);
++				}
++			}
++			break;
++		case 50: /* Requested IP */
++			if (olen >= 4) { o->req_ip_u32 = be32(buf + off); o->has_req_ip = 1; }
++			break;
++		case 51: /* Lease Time */
++			if (olen >= 4) { o->lease_s = be32(buf + off); o->has_lease = 1; }
++			break;
++		case 53: /* Message Type */
++			if (olen >= 1) o->msg_type = buf[off];
++			break;
++		case 54: /* Server Identifier */
++			if (olen >= 4) {
++				o->server_id_u32 = be32(buf + off);
++				o->has_server_id = 1;
++				fmt_ip4(o->server_id_u32, o->server_ip);
++			}
++			break;
++		case 55: /* Parameter Request List */
++			o->n_prl = olen < sizeof(o->prl) ? olen : sizeof(o->prl);
++			memcpy(o->prl, buf + off, o->n_prl);
++			break;
++		case 56: /* Message (often NAK reason) */
++			{
++				size_t cp = olen < sizeof(o->nak_msg) - 1 ? olen : sizeof(o->nak_msg) - 1;
++				memcpy(o->nak_msg, buf + off, cp);
++				o->nak_msg[cp] = '\0';
++			}
++			break;
++		case 58: /* Renewal Time T1 */
++			if (olen >= 4) { o->t1_s = be32(buf + off); o->has_t1 = 1; }
++			break;
++		case 59: /* Rebinding Time T2 */
++			if (olen >= 4) { o->t2_s = be32(buf + off); o->has_t2 = 1; }
++			break;
++		case 60: /* Vendor Class */
++			{
++				size_t cp = olen < sizeof(o->vendor_class) - 1 ? olen : sizeof(o->vendor_class) - 1;
++				memcpy(o->vendor_class, buf + off, cp);
++				o->vendor_class[cp] = '\0';
++			}
++			break;
++		case 66: /* TFTP Server */
++			{
++				size_t cp = olen < sizeof(o->tftp_srv) - 1 ? olen : sizeof(o->tftp_srv) - 1;
++				memcpy(o->tftp_srv, buf + off, cp);
++				o->tftp_srv[cp] = '\0';
++			}
++			break;
++		case 67: /* Bootfile */
++			{
++				size_t cp = olen < sizeof(o->bootfile) - 1 ? olen : sizeof(o->bootfile) - 1;
++				memcpy(o->bootfile, buf + off, cp);
++				o->bootfile[cp] = '\0';
++			}
++			break;
++		case 82: /* Relay Agent Info (RFC 3046) */
++			o->has_opt82 = 1;
++			{
++				size_t sp = 0;
++				while (sp + 2 <= olen) {
++					uint8_t sc = buf[off + sp], sl = buf[off + sp + 1];
++					sp += 2;
++					if (sp + sl > olen) break;
++					if (sc == 1) fmt_opt82_val(buf + off + sp, sl, o->opt82_circuit, sizeof(o->opt82_circuit));
++					else if (sc == 2) fmt_opt82_val(buf + off + sp, sl, o->opt82_remote, sizeof(o->opt82_remote));
++					sp += sl;
++				}
++			}
++			break;
++		case 108: /* IPv6-Only Preferred (RFC 8925) */
++			if (olen >= 4) { o->ipv6_only_pref = 1; o->ipv6_only_wait = be32(buf + off); }
++			break;
++		case 114: /* Captive Portal (RFC 8910) */
++			{
++				size_t cp = olen < sizeof(o->captive_url) - 1 ? olen : sizeof(o->captive_url) - 1;
++				memcpy(o->captive_url, buf + off, cp);
++				o->captive_url[cp] = '\0';
++			}
++			break;
++		case 119: /* Domain Search List (RFC 3397) */
++			decode_dns_search_list(buf + off, olen, o->search_list, sizeof(o->search_list));
++			break;
++		case 121: /* Classless Static Routes (RFC 3442) */
++			o->has_opt121 = 1;
++			parse_classless_routes(buf + off, olen, o);
++			break;
++		case 249: /* MS Classless Static Routes */
++			o->has_opt249 = 1;
++			if (!o->has_opt121) parse_classless_routes(buf + off, olen, o);
++			break;
++		default:
++			break;
+ 		}
+ 		off += olen;
+ 	}
+ 	return 0;
+ }
+ 
+-static const char *dhcp4_type_name(unsigned t)
++static int decode_dhcp6_struct(const uint8_t *buf, size_t len, struct dhcp6_pkt *p)
+ {
+-	switch (t) {
+-	case 1: return "DISCOVER"; case 2: return "OFFER"; case 3: return "REQUEST";
+-	case 4: return "DECLINE";  case 5: return "ACK";   case 6: return "NAK";
+-	case 7: return "RELEASE";  case 8: return "INFORM";
+-	default: return "UNKNOWN";
+-	}
+-}
+-
+-static void print_dhcp4_offer(const struct dhcp4_offer *o, int json, int idx)
+-{
+-	if (json) {
+-		if (idx) fputc(',', stdout);
+-		fputs("{\"type\":", stdout); bb_json_write_str(stdout, dhcp4_type_name(o->msg_type));
+-		fputs(",\"server\":", stdout); bb_json_write_str(stdout, o->server_ip);
+-		fputs(",\"offered_ip\":", stdout); bb_json_write_str(stdout, o->offered_ip);
+-		fputs(",\"mask\":", stdout); bb_json_write_str(stdout, o->mask);
+-		fputs(",\"router\":", stdout); bb_json_write_str(stdout, o->router);
+-		fputs(",\"dns\":", stdout); bb_json_write_str(stdout, o->dns);
+-		fputs(",\"domain\":", stdout); bb_json_write_str(stdout, o->domain);
+-		fprintf(stdout, ",\"lease_s\":%u,\"mtu\":%u}", o->lease_s, o->mtu);
+-	} else {
+-		printf("  [%d] %s from server=%s  offered=%s  mask=%s  router=%s  dns=%s  lease=%us",
+-			idx + 1, dhcp4_type_name(o->msg_type), o->server_ip, o->offered_ip,
+-			o->mask[0] ? o->mask : "-", o->router[0] ? o->router : "-",
+-			o->dns[0] ? o->dns : "-", o->lease_s);
+-		if (o->mtu) printf("  mtu=%u", o->mtu);
+-		if (o->domain[0]) printf("  domain=%s", o->domain);
+-		fputc('\n', stdout);
+-	}
+-}
+-
+-static int decode_dhcp6_pkt(const uint8_t *buf, size_t len, int json)
+-{
+-	unsigned mtype;
+-	uint32_t xid;
+ 	size_t off = 4;
+-	char server_duid[128] = "", dns6[128] = "", ia_addr[64] = "";
+-	unsigned pref = 0;
+-	const char *mname;
+-
++	memset(p, 0, sizeof(*p));
+ 	if (len < 4) return -1;
+-	mtype = buf[0];
+-	xid = ((uint32_t)buf[1]<<16)|((uint32_t)buf[2]<<8)|buf[3];
+-	mname = (mtype == 1) ? "SOLICIT" : (mtype == 2) ? "ADVERTISE" : (mtype == 3) ? "REQUEST"
+-		: (mtype == 7) ? "REPLY" : "OTHER";
++	p->msg_type = buf[0];
++	p->xid = ((uint32_t)buf[1] << 16) | ((uint32_t)buf[2] << 8) | buf[3];
+ 
+ 	while (off + 4 <= len) {
+-		unsigned code = ((unsigned)buf[off]<<8)|buf[off+1];
+-		unsigned olen = ((unsigned)buf[off+2]<<8)|buf[off+3];
++		unsigned code = be16(buf + off);
++		unsigned olen = be16(buf + off + 2);
+ 		off += 4;
+ 		if (off + olen > len) break;
+-		if (code == 2 && olen > 0) {
++
++		if (code == 1 && olen > 0) {
+ 			size_t k, n = 0;
+-			for (k = 0; k < olen && n + 3 < sizeof(server_duid); k++)
+-				n += (size_t)snprintf(server_duid + n, sizeof(server_duid) - n, "%02x", buf[off + k]);
++			for (k = 0; k < olen && n + 3 < sizeof(p->client_duid); k++)
++				n += (size_t)snprintf(p->client_duid + n, sizeof(p->client_duid) - n, "%02x", buf[off + k]);
++		} else if (code == 2 && olen > 0) {
++			size_t k, n = 0;
++			for (k = 0; k < olen && n + 3 < sizeof(p->server_duid); k++)
++				n += (size_t)snprintf(p->server_duid + n, sizeof(p->server_duid) - n, "%02x", buf[off + k]);
++		} else if (code == 3 && olen >= 12) { /* IA_NA */
++			size_t sub = off + 12;
++			p->has_iana = 1;
++			p->iana_t1 = be32(buf + off + 4);
++			p->iana_t2 = be32(buf + off + 8);
++			while (sub + 4 <= off + olen) {
++				unsigned sc = be16(buf + sub);
++				unsigned sl = be16(buf + sub + 2);
++				sub += 4;
++				if (sub + sl > off + olen) break;
++				if (sc == 5 && sl >= 24) {
++					inet_ntop(AF_INET6, buf + sub, p->ia_addr, sizeof(p->ia_addr));
++					p->ia_pref_s  = be32(buf + sub + 16);
++					p->ia_valid_s = be32(buf + sub + 20);
++				} else if (sc == 13 && sl >= 2) {
++					size_t ml = sl > 2 ? (sl - 2 < sizeof(p->iana_status_msg) - 1 ? sl - 2 : sizeof(p->iana_status_msg) - 1) : 0;
++					p->iana_status_present = 1;
++					p->iana_status = be16(buf + sub);
++					if (ml) { memcpy(p->iana_status_msg, buf + sub + 2, ml); p->iana_status_msg[ml] = '\0'; }
++				}
++				sub += sl;
++			}
+ 		} else if (code == 7 && olen >= 1) {
+-			pref = buf[off];
++			p->pref = buf[off]; p->has_pref = 1;
++		} else if (code == 8 && olen >= 2) {
++			p->elapsed_cs = be16(buf + off);
++		} else if (code == 13 && olen >= 2) {
++			size_t ml = olen > 2 ? (olen - 2 < sizeof(p->top_status_msg) - 1 ? olen - 2 : sizeof(p->top_status_msg) - 1) : 0;
++			p->top_status_present = 1;
++			p->top_status = be16(buf + off);
++			if (ml) { memcpy(p->top_status_msg, buf + off + 2, ml); p->top_status_msg[ml] = '\0'; }
++		} else if (code == 14) {
++			p->rapid_commit = 1;
+ 		} else if (code == 23 && olen >= 16) {
+-			inet_ntop(AF_INET6, buf + off, dns6, sizeof(dns6));
+-		} else if (code == 3 && olen >= 12) {
+-			/* Look for nested IAADDR (code 5) inside IA_NA */
++			for (size_t k = 0; k + 16 <= olen && p->n_dns < MAX_LIST_IPS; k += 16) {
++				char s[64];
++				inet_ntop(AF_INET6, buf + off + k, s, sizeof(s));
++				safe_strncpy(p->dns_list[p->n_dns++], s, 64);
++				if (strlen(p->dns) + strlen(s) + 2 < sizeof(p->dns)) {
++					if (p->dns[0]) strcat(p->dns, ",");
++					strcat(p->dns, s);
++				}
++			}
++		} else if (code == 24 && olen > 0) {
++			decode_dns_search_list(buf + off, olen, p->domain_list, sizeof(p->domain_list));
++		} else if (code == 25 && olen >= 12) { /* IA_PD */
+ 			size_t sub = off + 12;
++			p->has_iapd = 1;
+ 			while (sub + 4 <= off + olen) {
+-				unsigned sc = ((unsigned)buf[sub]<<8)|buf[sub+1];
+-				unsigned sl = ((unsigned)buf[sub+2]<<8)|buf[sub+3];
++				unsigned sc = be16(buf + sub);
++				unsigned sl = be16(buf + sub + 2);
+ 				sub += 4;
+-				if (sc == 5 && sl >= 16 && sub + sl <= off + olen)
+-					inet_ntop(AF_INET6, buf + sub, ia_addr, sizeof(ia_addr));
++				if (sub + sl > off + olen) break;
++				if (sc == 26 && sl >= 25) {
++					char pstr[64];
++					p->pd_pref_s  = be32(buf + sub);
++					p->pd_valid_s = be32(buf + sub + 4);
++					p->ia_prefix_len = buf[sub + 8];
++					inet_ntop(AF_INET6, buf + sub + 9, pstr, sizeof(pstr));
++					snprintf(p->ia_prefix, sizeof(p->ia_prefix), "%s/%u", pstr, p->ia_prefix_len);
++				} else if (sc == 13 && sl >= 2) {
++					size_t ml = sl > 2 ? (sl - 2 < sizeof(p->iapd_status_msg) - 1 ? sl - 2 : sizeof(p->iapd_status_msg) - 1) : 0;
++					p->iapd_status_present = 1;
++					p->iapd_status = be16(buf + sub);
++					if (ml) { memcpy(p->iapd_status_msg, buf + sub + 2, ml); p->iapd_status_msg[ml] = '\0'; }
++				}
+ 				sub += sl;
+ 			}
++		} else if (code == 32 && olen >= 4) {
++			p->info_refresh_s = be32(buf + off);
++		} else if (code == 59 && olen > 0) {
++			size_t cp = olen < sizeof(p->bootfile_url) - 1 ? olen : sizeof(p->bootfile_url) - 1;
++			memcpy(p->bootfile_url, buf + off, cp);
++			p->bootfile_url[cp] = '\0';
++		} else if (code == 64 && olen > 0) {
++			decode_dns_search_list(buf + off, olen, p->aftr, sizeof(p->aftr));
+ 		}
+ 		off += olen;
+ 	}
+-
+-	if (json) {
+-		fputs("{\"type\":", stdout); bb_json_write_str(stdout, mname);
+-		fprintf(stdout, ",\"xid\":\"0x%06x\",\"preference\":%u,\"server_duid\":", xid, pref);
+-		bb_json_write_str(stdout, server_duid);
+-		fputs(",\"ia_addr\":", stdout); bb_json_write_str(stdout, ia_addr);
+-		fputs(",\"dns\":", stdout); bb_json_write_str(stdout, dns6);
+-		fputc('}', stdout);
+-	} else {
+-		printf("  DHCPv6 %s xid=0x%06x pref=%u server_duid=%s ia_addr=%s dns=%s\n",
+-			mname, xid, pref, server_duid[0] ? server_duid : "-",
+-			ia_addr[0] ? ia_addr : "-", dns6[0] ? dns6 : "-");
+-	}
+ 	return 0;
+ }
+ 
+-static size_t parse_hex_str(const char *hex, uint8_t *out, size_t max_len)
+-{
+-	size_t n = 0;
+-	const char *p = hex;
+-	while (*p && n < max_len) {
+-		if (*p == ' ' || *p == ':' || *p == '-' || *p == '\n') { p++; continue; }
+-		if (!isxdigit((unsigned char)p[0]) || !isxdigit((unsigned char)p[1])) break;
+-		{
+-			char pair[3] = { p[0], p[1], '\0' };
+-			out[n++] = (uint8_t)strtoul(pair, NULL, 16);
+-		}
+-		p += 2;
+-	}
+-	return n;
+-}
++/* ---------------- Live Component Verifiers (DNS UDP/53 & Gateway) ---------------- */
+ 
+-int dhcpprobe_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+-int dhcpprobe_main(int argc, char **argv)
++/* Probe a single DNS server (IPv4 or IPv6) with a minimal root NS UDP/53 query.
++ * Returns >=0 RTT in ms on valid DNS reply, -1 on timeout/error. */
++static int probe_dns_server(const char *ip, unsigned timeout_ms, double *rtt_ms)
+ {
+-	int v6 = 0, json = 0;
+-	unsigned wait_s = 3;
+-	const char *iface = NULL, *decode_hex = NULL;
+-	uint8_t mac[6] = { 0x02, 0xbb, 0x00, 0x00, 0x00, 0x01 };
+-	int i;
++	int is_v6 = (strchr(ip, ':') != NULL);
++	int fd = socket(is_v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, 0);
++	/* Minimal DNS query: ID=0x42bb, RD=1, QDCOUNT=1, QNAME=. (0x00), QTYPE=NS(2), QCLASS=IN(1) */
++	uint8_t q[17] = {
++		0x42, 0xbb, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++		0x00, 0x00, 0x02, 0x00, 0x01
++	};
++	uint8_t rbuf[512];
++	uint64_t t0;
++	int ok = -1;
+ 
+-	for (i = 1; i < argc; i++) {
+-		const char *a = argv[i];
+-		if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) bb_show_usage();
+-		else if (strcmp(a, "-6") == 0 || strcmp(a, "--v6") == 0) v6 = 1;
+-		else if (strcmp(a, "-J") == 0 || strcmp(a, "--json") == 0) json = 1;
+-		else if (strcmp(a, "-i") == 0 && i + 1 < argc) iface = argv[++i];
+-		else if (strcmp(a, "-w") == 0 && i + 1 < argc) wait_s = xatou_range(argv[++i], 1, 30);
+-		else if (strcmp(a, "--decode-hex") == 0 && i + 1 < argc) decode_hex = argv[++i];
+-		else if (strcmp(a, "--mac") == 0 && i + 1 < argc) {
+-			unsigned m0,m1,m2,m3,m4,m5;
+-			if (sscanf(argv[++i], "%x:%x:%x:%x:%x:%x", &m0,&m1,&m2,&m3,&m4,&m5) != 6)
+-				bb_simple_error_msg_and_die("invalid --mac");
+-			mac[0]=(uint8_t)m0; mac[1]=(uint8_t)m1; mac[2]=(uint8_t)m2;
+-			mac[3]=(uint8_t)m3; mac[4]=(uint8_t)m4; mac[5]=(uint8_t)m5;
+-		} else bb_error_msg_and_die("unrecognized option: %s", a);
++	if (fd < 0) return -1;
++	if (is_v6) {
++		struct sockaddr_in6 sa;
++		memset(&sa, 0, sizeof(sa));
++		sa.sin6_family = AF_INET6;
++		sa.sin6_port = htons(53);
++		if (inet_pton(AF_INET6, ip, &sa.sin6_addr) != 1) { close(fd); return -1; }
++		t0 = monotonic_us();
++		if (sendto(fd, (const char *)q, sizeof(q), 0, (struct sockaddr *)&sa, sizeof(sa)) < 0) { close(fd); return -1; }
++	} else {
++		struct sockaddr_in sa;
++		memset(&sa, 0, sizeof(sa));
++		sa.sin_family = AF_INET;
++		sa.sin_port = htons(53);
++		if (inet_pton(AF_INET, ip, &sa.sin_addr) != 1) { close(fd); return -1; }
++		t0 = monotonic_us();
++		if (sendto(fd, (const char *)q, sizeof(q), 0, (struct sockaddr *)&sa, sizeof(sa)) < 0) { close(fd); return -1; }
+ 	}
+ 
+-	if (decode_hex) {
+-		uint8_t raw[1500];
+-		size_t rlen = parse_hex_str(decode_hex, raw, sizeof(raw));
+-		if (v6) {
+-			if (json) fputs("{\"schema\":1,\"applet\":\"dhcpprobe\",\"v6\":true,\"packet\":", stdout);
+-			if (decode_dhcp6_pkt(raw, rlen, json) != 0)
+-				bb_simple_error_msg_and_die("invalid DHCPv6 packet");
+-			if (json) fputs("}\n", stdout);
+-		} else {
+-			struct dhcp4_offer o;
+-			if (decode_dhcp4_pkt(raw, rlen, &o) != 0)
+-				bb_simple_error_msg_and_die("invalid DHCPv4 packet (need >=240 bytes + magic cookie)");
+-			if (json) fputs("{\"schema\":1,\"applet\":\"dhcpprobe\",\"v6\":false,\"offers\":[", stdout);
+-			print_dhcp4_offer(&o, json, 0);
+-			if (json) fputs("]}\n", stdout);
++#if defined(_WIN32)
++	{
++		DWORD tv = timeout_ms;
++		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
++		ssize_t rn = recv(fd, (char *)rbuf, sizeof(rbuf), 0);
++		if (rn >= 12 && rbuf[0] == 0x42 && rbuf[1] == 0xbb && (rbuf[2] & 0x80)) {
++			if (rtt_ms) *rtt_ms = (double)(monotonic_us() - t0) / 1000.0;
++			ok = 0;
+ 		}
+-		return 0;
+ 	}
+-
+-	if (v6) {
+-		/* Send DHCPv6 SOLICIT to ff02::1:2 port 547 */
+-		int fd = socket(AF_INET6, SOCK_DGRAM, 0);
+-		struct sockaddr_in6 dst;
+-		uint8_t sol[32];
+-		uint32_t xid = (uint32_t)(time(NULL) ^ (unsigned)getpid()) & 0xFFFFFFU;
+-		int one = 1;
+-		unsigned found = 0;
+-		uint64_t t0;
+-
+-		if (fd < 0) bb_perror_msg_and_die("socket");
+-		(void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
+-		memset(&dst, 0, sizeof(dst));
+-		dst.sin6_family = AF_INET6;
+-		dst.sin6_port = htons(547);
+-		inet_pton(AF_INET6, "ff02::1:2", &dst.sin6_addr);
+-#if !defined(_WIN32)
+-		if (iface) dst.sin6_scope_id = if_nametoindex(iface);
+ #else
+-		(void)iface;
++	{
++		struct pollfd pfd = { fd, POLLIN, 0 };
++		if (poll(&pfd, 1, (int)timeout_ms) > 0 && (pfd.revents & POLLIN)) {
++			ssize_t rn = recv(fd, rbuf, sizeof(rbuf), 0);
++			if (rn >= 12 && rbuf[0] == 0x42 && rbuf[1] == 0xbb && (rbuf[2] & 0x80)) {
++				if (rtt_ms) *rtt_ms = (double)(monotonic_us() - t0) / 1000.0;
++				ok = 0;
++			}
++		}
++	}
+ #endif
+-		memset(sol, 0, sizeof(sol));
+-		sol[0] = 1; /* SOLICIT */
+-		sol[1] = (uint8_t)(xid >> 16); sol[2] = (uint8_t)(xid >> 8); sol[3] = (uint8_t)xid;
+-		/* Client ID (opt 1, len 10): DUID-LL(3) + Ether(1) + MAC */
+-		sol[4]=0; sol[5]=1; sol[6]=0; sol[7]=10;
+-		sol[8]=0; sol[9]=3; sol[10]=0; sol[11]=1;
+-		memcpy(sol + 12, mac, 6);
+-		/* ORO (opt 6, len 4): DNS(23), DOMAIN(24) */
+-		sol[18]=0; sol[19]=6; sol[20]=0; sol[21]=4;
+-		sol[22]=0; sol[23]=23; sol[24]=0; sol[25]=24;
++	close(fd);
++	return ok;
++}
+ 
+-		(void)sendto(fd, (const char *)sol, 26, 0, (struct sockaddr *)&dst, sizeof(dst));
+-		if (json) fputs("{\"schema\":1,\"applet\":\"dhcpprobe\",\"v6\":true,\"servers\":[", stdout);
+-		else printf("dhcpprobe (DHCPv6): sent SOLICIT xid=0x%06x, waiting %us...\n", xid, wait_s);
+-
+-		t0 = monotonic_ms();
+-		while (monotonic_ms() - t0 < wait_s * 1000) {
+-#if !defined(_WIN32)
+-			struct pollfd pfd = { fd, POLLIN, 0 };
+-			if (poll(&pfd, 1, 200) <= 0) continue;
++/* Quick non-blocking TCP connect probe to check if gateway answers (open OR ECONNREFUSED = host alive!) */
++static int probe_gw_alive(const char *ip, unsigned timeout_ms)
++{
++#if defined(_WIN32)
++	(void)ip; (void)timeout_ms;
++	return 0; /* indeterminate on win32 without ICMP */
+ #else
+-			break;
+-#endif
+-			{
+-				uint8_t rb[1500];
+-				ssize_t rn = recv(fd, (char *)rb, sizeof(rb), 0);
+-				if (rn >= 4 && rb[0] == 2) {
+-					if (json && found) fputc(',', stdout);
+-					decode_dhcp6_pkt(rb, (size_t)rn, json);
+-					found++;
+-				}
++	static const uint16_t ports[3] = { 53, 80, 443 };
++	int pi;
++	for (pi = 0; pi < 3; pi++) {
++		int fd = socket(AF_INET, SOCK_STREAM, 0);
++		struct sockaddr_in sa;
++		int fl, rc, err = 0;
++		socklen_t el = sizeof(err);
++		struct pollfd pfd;
++		if (fd < 0) continue;
++		fl = fcntl(fd, F_GETFL, 0);
++		if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
++		memset(&sa, 0, sizeof(sa));
++		sa.sin_family = AF_INET;
++		sa.sin_port = htons(ports[pi]);
++		if (inet_pton(AF_INET, ip, &sa.sin_addr) != 1) { close(fd); return -1; }
++		rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
++		if (rc == 0) { close(fd); return 1; }
++		if (errno == ECONNREFUSED) { close(fd); return 1; } /* RST proves L2/L3 gateway is alive! */
++		if (errno == EINPROGRESS) {
++			pfd.fd = fd; pfd.events = POLLOUT; pfd.revents = 0;
++			if (poll(&pfd, 1, (int)(timeout_ms / 3 ? timeout_ms / 3 : 200)) > 0) {
++				getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el);
++				close(fd);
++				if (err == 0 || err == ECONNREFUSED) return 1;
++				continue;
+ 			}
+ 		}
+-		if (json) fprintf(stdout, "],\"count\":%u,\"rogue_alert\":%s}\n", found, found > 1 ? "true" : "false");
+-		else if (found > 1) printf("WARNING: %u DHCPv6 servers responded (possible rogue server!)\n", found);
+ 		close(fd);
+-		return found > 0 ? 0 : 1;
+ 	}
++	return 0; /* no reply (could still be filtered firewall, not definitive dead) */
++#endif
++}
++
++/* ---------------- Diagnostic Engine (Partial Failure Scorecard) ---------------- */
++
++static void diag_add_comp(struct diag_report *r, const char *name, enum comp_status st, const char *fmt, ...)
++{
++	va_list ap;
++	struct comp_score *c;
++	if (r->n_comps >= ARRAY_SIZE(r->comps)) return;
++	c = &r->comps[r->n_comps++];
++	c->name = name;
++	c->st = st;
++	va_start(ap, fmt);
++	vsnprintf(c->detail, sizeof(c->detail), fmt, ap);
++	va_end(ap);
++	if (st == ST_OK) r->n_ok++;
++	else if (st == ST_WARN) r->n_warn++;
++	else if (st == ST_BROKEN) r->n_broken++;
++	else if (st == ST_MISSING) r->n_missing++;
++}
++
++static void diag_add_finding(struct diag_report *r, enum comp_status sev,
++	const char *code, const char *comp, const char *summary,
++	const char *client_fix, const char *server_fix)
++{
++	struct diag_finding *f;
++	if (r->n_findings >= MAX_FINDINGS) return;
++	f = &r->findings[r->n_findings++];
++	memset(f, 0, sizeof(*f));
++	f->sev = sev;
++	safe_strncpy(f->code, code, sizeof(f->code));
++	safe_strncpy(f->component, comp, sizeof(f->component));
++	safe_strncpy(f->summary, summary, sizeof(f->summary));
++	if (client_fix) safe_strncpy(f->client_fix, client_fix, sizeof(f->client_fix));
++	if (server_fix) safe_strncpy(f->server_fix, server_fix, sizeof(f->server_fix));
++}
++
++static void diag_finalize(struct diag_report *r)
++{
++	r->partial_failure = (r->n_ok > 0 && (r->n_broken > 0 || r->n_missing > 0));
++}
++
++static void diagnose_dhcp4_offer(const struct dhcp4_pkt *o, int do_verify, struct diag_report *r)
++{
++	uint32_t net = 0, bcast = 0;
++	enum comp_status ip_st = ST_OK, mask_st = ST_OK, gw_st = ST_OK, dns_st = ST_OK;
++	enum comp_status dom_st = ST_OK, mtu_st = ST_OK, tmr_st = ST_OK, srv_st = ST_OK;
++	char ip_det[160] = "", mask_det[160] = "", gw_det[160] = "", dns_det[160] = "";
++	char dom_det[160] = "", mtu_det[160] = "", tmr_det[160] = "", srv_det[160] = "";
++
++	memset(r, 0, sizeof(*r));
++
++	/* Handle NAK directly */
++	if (o->msg_type == 6) {
++		char msg[192];
++		snprintf(msg, sizeof(msg), "Server %s sent DHCPNAK%s%s",
++			o->server_ip[0] ? o->server_ip : "-",
++			o->nak_msg[0] ? ": " : "", o->nak_msg);
++		diag_add_comp(r, "Lease", ST_BROKEN, "%s", msg);
++		diag_add_finding(r, ST_BROKEN, "DHCP_NAK", "lease", msg,
++			"Release stale lease and trigger fresh DISCOVER (dhcpprobe fix --only renew)",
++			"Check DHCP pool range, VLAN/relay giaddr subnet mapping, and static reservation MAC");
++		diag_finalize(r);
++		return;
++	}
++
++	/* 1. IP Address check */
++	if (o->yiaddr_u32 == 0) {
++		ip_st = ST_MISSING;
++		safe_strncpy(ip_det, "0.0.0.0 (no IP offered)", sizeof(ip_det));
++		diag_add_finding(r, ST_MISSING, "IP_ZERO", "ip",
++			"Offered yiaddr is 0.0.0.0 (pool may be exhausted or INFORM reply)",
++			"Check interface lease; verify DHCP pool availability",
++			"Expand DHCP pool range or shorten stale lease timers");
++	} else if ((o->yiaddr_u32 & 0xFFFF0000U) == 0xA9FE0000U) {
++		ip_st = ST_BROKEN;
++		snprintf(ip_det, sizeof(ip_det), "%s (APIPA 169.254.0.0/16!)", o->offered_ip);
++		diag_add_finding(r, ST_BROKEN, "IP_APIPA", "ip",
++			"Offered IP is in link-local APIPA range 169.254.0.0/16",
++			"Verify VLAN tagging and DHCP relay reachability",
++			"Fix DHCP server subnet range (never allocate 169.254.0.0/16)");
++	} else if ((o->yiaddr_u32 >> 24) == 127 || (o->yiaddr_u32 >> 24) >= 224) {
++		ip_st = ST_BROKEN;
++		snprintf(ip_det, sizeof(ip_det), "%s (loopback/multicast/reserved!)", o->offered_ip);
++		diag_add_finding(r, ST_BROKEN, "IP_INVALID_CLASS", "ip",
++			"Offered IP is in loopback (127/8) or multicast/reserved (>=224/4) space",
++			"Reject broken lease; assign valid static/DHCP address",
++			"Fix DHCP server pool range to valid unicast subnet");
++	} else {
++		snprintf(ip_det, sizeof(ip_det), "%s", o->offered_ip);
++	}
++
++	/* 2. Subnet Mask & Broadcast check */
++	if (!o->has_mask) {
++		mask_st = ST_MISSING;
++		safe_strncpy(mask_det, "Option 1 (Subnet Mask) missing", sizeof(mask_det));
++		diag_add_finding(r, ST_MISSING, "MASK_MISSING", "mask",
++			"DHCP Option 1 (Subnet Mask) is missing — host cannot compute subnet boundaries",
++			"Configure interface prefix manually until server is fixed",
++			"Add subnet-mask (Option 1) to DHCP scope");
++	} else if (!o->mask_contiguous || o->mask_pfx == 0) {
++		mask_st = ST_BROKEN;
++		snprintf(mask_det, sizeof(mask_det), "%s (NON-CONTIGUOUS INVALID MASK!)", o->mask);
++		diag_add_finding(r, ST_BROKEN, "MASK_NONCONTIGUOUS", "mask",
++			"Subnet mask bits are non-contiguous (invalid CIDR netmask)",
++			"Override interface netmask manually",
++			"Fix Option 1 subnet-mask in DHCP server scope");
++	} else {
++		net = o->yiaddr_u32 & o->mask_u32;
++		bcast = net | ~o->mask_u32;
++		snprintf(mask_det, sizeof(mask_det), "%s (/%d)", o->mask, o->mask_pfx);
++		/* Check if IP == network or broadcast (except /31 RFC 3021 or /32) */
++		if (o->yiaddr_u32 != 0 && o->mask_pfx < 31) {
++			if (o->yiaddr_u32 == net) {
++				ip_st = ST_BROKEN;
++				snprintf(ip_det, sizeof(ip_det), "%s == NETWORK ADDRESS of /%d!", o->offered_ip, o->mask_pfx);
++				diag_add_finding(r, ST_BROKEN, "IP_IS_NETWORK", "ip",
++					"Offered IP equals the subnet network address (unusable host IP)",
++					"Request a different IP or release lease",
++					"Adjust DHCP pool start address above network base");
++			} else if (o->yiaddr_u32 == bcast) {
++				ip_st = ST_BROKEN;
++				snprintf(ip_det, sizeof(ip_det), "%s == BROADCAST ADDRESS of /%d!", o->offered_ip, o->mask_pfx);
++				diag_add_finding(r, ST_BROKEN, "IP_IS_BROADCAST", "ip",
++					"Offered IP equals the subnet broadcast address (unusable host IP)",
++					"Request a different IP or release lease",
++					"Adjust DHCP pool end address below subnet broadcast");
++			}
++		}
++		if (o->has_bcast && o->bcast_u32 != bcast) {
++			char exp_bc[32];
++			fmt_ip4(bcast, exp_bc);
++			mask_st = ST_BROKEN;
++			snprintf(mask_det, sizeof(mask_det), "%s (/%d) BUT Opt 28 bcast=%s != expected %s!",
++				o->mask, o->mask_pfx, o->broadcast, exp_bc);
++			diag_add_finding(r, ST_BROKEN, "BCAST_MISMATCH", "mask",
++				"Option 28 Broadcast Address does not match (yiaddr & mask) | ~mask",
++				"Ignore Option 28 or fix interface broadcast address",
++				"Remove hardcoded Option 28 or set broadcast-address to match subnet mask");
++		}
++	}
++
++	/* 3. Gateway / Routing check (including RFC 3442 Option 121 clobber!) */
++	if (o->has_opt121 && !o->opt121_has_default && o->n_routers > 0) {
++		char cf[192];
++		gw_st = ST_BROKEN;
++		snprintf(gw_det, sizeof(gw_det), "Opt 121 (%u route(s)) CLOBBERS Opt 3 (%s) — NO 0.0.0.0/0!",
++			o->n_routes121, o->router);
++		snprintf(cf, sizeof(cf), "ip route replace default via %s (or dhcpprobe fix --only route --gw %s --apply)",
++			o->router, o->router);
++		diag_add_finding(r, ST_BROKEN, "OPT121_CLOBBERS_ROUTER", "route",
++			"RFC 3442 §4: Option 121 is present WITHOUT a 0.0.0.0/0 entry — compliant clients IGNORE Option 3 and lose default gateway!",
++			cf,
++			"Include 0.0.0.0/0 -> <router> inside Option 121 (rfc3442-classless-static-routes), or remove Option 121");
++	} else if (o->n_routers == 0 && !o->opt121_has_default) {
++		gw_st = ST_MISSING;
++		safe_strncpy(gw_det, "No Option 3 Router and no Option 121 default route (L2-only!)", sizeof(gw_det));
++		diag_add_finding(r, ST_MISSING, "GW_MISSING", "route",
++			"No default gateway offered (Option 3 & Option 121 0/0 both absent) — host gets IP but zero off-subnet routing",
++			"Add default route manually: dhcpprobe fix --only route --gw <GATEWAY> --apply",
++			"Configure Option 3 (routers) in DHCP server scope");
++	} else {
++		uint32_t gw = o->n_routers > 0 ? o->routers[0] : 0;
++		char gws[32] = "";
++		if (o->has_opt121 && o->opt121_has_default) {
++			for (unsigned k = 0; k < o->n_routes121; k++) {
++				if (o->routes121[k].pfx == 0) { gw = o->routes121[k].gw; break; }
++			}
++		}
++		fmt_ip4(gw, gws);
++		if (o->has_mask && o->mask_contiguous && o->yiaddr_u32 != 0 && gw != 0 && o->mask_pfx < 32) {
++			if ((gw & o->mask_u32) != (o->yiaddr_u32 & o->mask_u32)) {
++				char exp_net[32];
++				fmt_ip4(o->yiaddr_u32 & o->mask_u32, exp_net);
++				gw_st = ST_BROKEN;
++				snprintf(gw_det, sizeof(gw_det), "%s is OUTSIDE subnet %s/%d!", gws, exp_net, o->mask_pfx);
++				diag_add_finding(r, ST_BROKEN, "GW_OUT_OF_SUBNET", "route",
++					"Offered default gateway is outside the offered IP/subnet — host cannot ARP for gateway",
++					"Use an on-subnet gateway (dhcpprobe fix --only route --gw <ON_SUBNET_GW> --apply)",
++					"Fix Option 3 router IP to belong to the offered subnet, or widen subnet mask");
++			} else if (gw == o->yiaddr_u32) {
++				gw_st = ST_BROKEN;
++				snprintf(gw_det, sizeof(gw_det), "%s equals client's own offered IP!", gws);
++				diag_add_finding(r, ST_BROKEN, "GW_EQUALS_CLIENT_IP", "route",
++					"Offered gateway equals the offered client IP (routing loop / pool includes router IP!)",
++					"Release lease and exclude router IP from pool",
++					"Exclude gateway IP from DHCP dynamic pool range");
++			} else {
++				snprintf(gw_det, sizeof(gw_det), "%s%s", gws,
++					o->has_opt121 ? " (via Opt 121 + Opt 3)" : "");
++				if (do_verify) {
++					int alive = probe_gw_alive(gws, 600);
++					if (alive == 1) strncat(gw_det, " [REACHABLE]", sizeof(gw_det) - strlen(gw_det) - 1);
++				}
++			}
++		} else {
++			snprintf(gw_det, sizeof(gw_det), "%s", gws);
++		}
++	}
++
++	/* 4. DNS Resolvers check */
++	if (o->n_dns == 0) {
++		dns_st = ST_MISSING;
++		safe_strncpy(dns_det, "Option 6 (DNS Servers) missing — IPs work, hostnames fail!", sizeof(dns_det));
++		diag_add_finding(r, ST_MISSING, "DNS_MISSING", "dns",
++			"Option 6 (DNS Servers) not provided — IP connectivity works but all DNS resolution fails",
++			"Repair resolv.conf: dhcpprobe fix --only dns --dns 1.1.1.1,8.8.8.8 --apply",
++			"Configure Option 6 (domain-name-servers) in DHCP scope");
++	} else {
++		unsigned bad_loop = 0, dead = 0, alive = 0;
++		for (unsigned k = 0; k < o->n_dns; k++) {
++			if ((o->dns_ips[k] >> 24) == 127 || o->dns_ips[k] == 0)
++				bad_loop++;
++		}
++		if (bad_loop == o->n_dns) {
++			dns_st = ST_BROKEN;
++			snprintf(dns_det, sizeof(dns_det), "%s (loopback/zero handed to LAN client!)", o->dns);
++			diag_add_finding(r, ST_BROKEN, "DNS_LOOPBACK", "dns",
++				"Server offered 127.x/0.0.0.0 as DNS — LAN clients will query themselves and fail",
++				"Override DNS: dhcpprobe fix --only dns --dns 1.1.1.1,8.8.8.8 --apply",
++				"Replace 127.0.0.1/0.0.0.0 in DHCP Option 6 with reachable resolver IP");
++		} else if (bad_loop > 0) {
++			dns_st = ST_WARN;
++			snprintf(dns_det, sizeof(dns_det), "%s (contains loopback/zero entry!)", o->dns);
++			diag_add_finding(r, ST_WARN, "DNS_PARTIAL_LOOPBACK", "dns",
++				"One of the offered DNS servers is loopback/0.0.0.0 (causes lookup stalls)",
++				"Remove invalid DNS entry from resolv.conf",
++				"Clean up Option 6 list on DHCP server");
++		} else if (do_verify) {
++			char vbuf[160] = "";
++			int first_dead = 0;
++			for (unsigned k = 0; k < o->n_dns; k++) {
++				char ds[32];
++				double rtt = 0;
++				fmt_ip4(o->dns_ips[k], ds);
++				if (probe_dns_server(ds, 800, &rtt) == 0) {
++					char item[48];
++					snprintf(item, sizeof(item), "%s%s(%.0fms)", k ? "," : "", ds, rtt);
++					strncat(vbuf, item, sizeof(vbuf) - strlen(vbuf) - 1);
++					alive++;
++				} else {
++					char item[48];
++					snprintf(item, sizeof(item), "%s%s(DEAD)", k ? "," : "", ds);
++					strncat(vbuf, item, sizeof(vbuf) - strlen(vbuf) - 1);
++					if (k == 0) first_dead = 1;
++					dead++;
++				}
++			}
++			safe_strncpy(dns_det, vbuf, sizeof(dns_det));
++			if (alive == 0) {
++				dns_st = ST_BROKEN;
++				diag_add_finding(r, ST_BROKEN, "DNS_ALL_UNREACHABLE", "dns",
++					"All offered DNS servers failed live UDP/53 health probe",
++					"Replace broken DNS: dhcpprobe fix --only dns --dns 1.1.1.1,8.8.8.8 --apply",
++					"Check DNS service/firewall on offered resolver IPs or update Option 6");
++			} else if (dead > 0) {
++				dns_st = ST_WARN;
++				diag_add_finding(r, ST_WARN, first_dead ? "DNS_PRIMARY_DEAD" : "DNS_SECONDARY_DEAD", "dns",
++					first_dead
++					  ? "Primary DNS server is DEAD while secondary responds — causes 5s stall on every lookup!"
++					  : "Secondary DNS server is unreachable (reduced redundancy)",
++					"Reorder/prune dead resolver with dhcpprobe fix --only dns --apply",
++					"Remove or repair the dead DNS server in DHCP Option 6");
++			}
++		} else {
++			snprintf(dns_det, sizeof(dns_det), "%s (%u server%s)", o->dns, o->n_dns, o->n_dns == 1 ? "" : "s");
++		}
++	}
++
++	/* 5. Domain / Search List */
++	if (!o->domain[0] && !o->search_list[0]) {
++		dom_st = ST_WARN;
++		safe_strncpy(dom_det, "(none — Opt 15 / Opt 119 absent; short hostnames won't resolve)", sizeof(dom_det));
++	} else {
++		const char *d = o->search_list[0] ? o->search_list : o->domain;
++		snprintf(dom_det, sizeof(dom_det), "%s%s%s",
++			o->domain[0] ? o->domain : "",
++			(o->domain[0] && o->search_list[0]) ? " | search=" : "",
++			o->search_list[0] ? o->search_list : "");
++		if (strstr(d, ".local") != NULL || strcmp(d, "local") == 0) {
++			dom_st = ST_WARN;
++			diag_add_finding(r, ST_WARN, "DOMAIN_MDNS_LOCAL", "domain",
++				"Domain uses '.local' which collides with RFC 6762 mDNS (causes macOS/Linux lookup delays)",
++				"Prefer FQDN or non-.local search domain",
++				"Migrate DHCP Option 15/119 from .local to .internal / .home.arpa (RFC 8375)");
++		}
++	}
++
++	/* 6. MTU */
++	if (o->mtu == 0) {
++		mtu_st = ST_OK;
++		safe_strncpy(mtu_det, "default 1500 (Opt 26 not set)", sizeof(mtu_det));
++	} else if (o->mtu < 576) {
++		mtu_st = ST_BROKEN;
++		snprintf(mtu_det, sizeof(mtu_det), "%u (ILLEGAL < 576 IPv4 min!)", o->mtu);
++		diag_add_finding(r, ST_BROKEN, "MTU_TOO_SMALL", "mtu",
++			"Option 26 MTU is below IPv4 minimum (576 bytes)",
++			"Reset interface MTU: dhcpprobe fix --only mtu --mtu 1500 --apply",
++			"Fix Option 26 (interface-mtu) to >= 1280 (typically 1500 or 1420/1450 for tunnels)");
++	} else if (o->mtu < 1280) {
++		mtu_st = ST_WARN;
++		snprintf(mtu_det, sizeof(mtu_det), "%u (< 1280 breaks IPv6 & modern TLS!)", o->mtu);
++		diag_add_finding(r, ST_WARN, "MTU_BELOW_IPV6_MIN", "mtu",
++			"Option 26 MTU is below 1280 bytes (breaks IPv6 on dual-stack hosts)",
++			"Set MTU >= 1280 if link supports it",
++			"Raise Option 26 MTU to >= 1280");
++	} else if (o->mtu > 1500) {
++		mtu_st = ST_WARN;
++		snprintf(mtu_det, sizeof(mtu_det), "%u (Jumbo — black-holes if switch/path is 1500!)", o->mtu);
++		diag_add_finding(r, ST_WARN, "MTU_JUMBO", "mtu",
++			"Jumbo MTU (>1500) offered — verify end-to-end L2/L3 support with `pmtu`",
++			"Clamp interface MTU to 1500 if large transfers hang: dhcpprobe fix --only mtu --mtu 1500 --apply",
++			"Ensure all switches/routers on VLAN support jumbo frames or set Option 26 to 1500");
++	} else {
++		snprintf(mtu_det, sizeof(mtu_det), "%u", o->mtu);
++	}
++
++	/* 7. Lease & T1/T2 Timers */
++	if (!o->has_lease || o->lease_s == 0) {
++		tmr_st = ST_MISSING;
++		safe_strncpy(tmr_det, "Option 51 (Lease Time) missing/zero!", sizeof(tmr_det));
++		diag_add_finding(r, ST_MISSING, "LEASE_MISSING", "timers",
++			"Option 51 (IP Address Lease Time) is missing or zero (RFC 2131 requires it in OFFER/ACK)",
++			"Inspect DHCP client behavior; static fallback if leases drop",
++			"Configure default-lease-time (Option 51) in DHCP server scope");
++	} else {
++		uint32_t eff_t1 = o->has_t1 ? o->t1_s : (o->lease_s / 2);
++		uint32_t eff_t2 = o->has_t2 ? o->t2_s : (uint32_t)(((uint64_t)o->lease_s * 7ULL) / 8ULL);
++		snprintf(tmr_det, sizeof(tmr_det), "lease=%us T1=%us%s T2=%us%s",
++			o->lease_s, eff_t1, o->has_t1 ? "" : "(def)", eff_t2, o->has_t2 ? "" : "(def)");
++		if ((o->has_t1 && o->t1_s >= o->lease_s)
++		 || (o->has_t2 && o->t2_s >= o->lease_s)
++		 || (o->has_t1 && o->has_t2 && o->t1_s >= o->t2_s)) {
++			tmr_st = ST_BROKEN;
++			diag_add_finding(r, ST_BROKEN, "TIMER_ORDER_INVALID", "timers",
++				"RFC 2131 violation: must satisfy T1 < T2 < Lease (causes renewal storms or abrupt lease expiry!)",
++				"Watch lease renewals carefully; expect drops until server timers fixed",
++				"Set Option 58 (T1) = 50% of lease and Option 59 (T2) = 87.5% of lease");
++		} else if (o->lease_s < 60) {
++			tmr_st = ST_WARN;
++			diag_add_finding(r, ST_WARN, "LEASE_VERY_SHORT", "timers",
++				"Lease time < 60s causes constant DHCP renewal churn and brief glitches",
++				"No client fix needed",
++				"Raise Option 51 lease time to >= 300s (typically 3600-86400s)");
++		}
++	}
++
++	/* 8. Server ID / Relay / Opt 82 / IPv6-Only */
++	if (!o->has_server_id) {
++		srv_st = ST_MISSING;
++		safe_strncpy(srv_det, "Option 54 (Server Identifier) missing (clients cannot REQUEST!)", sizeof(srv_det));
++		diag_add_finding(r, ST_MISSING, "SERVER_ID_MISSING", "server",
++			"Option 54 (Server Identifier) is missing — RFC 2131 requires it so clients can build DHCPREQUEST",
++			"Client may stall in SELECTING state after receiving OFFER",
++			"Fix DHCP server to emit Option 54 (dhcp-server-identifier)");
++	} else {
++		char gi[32] = "";
++		if (o->giaddr_u32) fmt_ip4(o->giaddr_u32, gi);
++		snprintf(srv_det, sizeof(srv_det), "id=%s%s%s%s%s",
++			o->server_ip,
++			o->giaddr_u32 ? " relay=" : "", gi,
++			o->has_opt82 ? " opt82=yes" : "",
++			o->ipv6_only_pref ? " IPv6-ONLY(Opt108)" : "");
++		if (o->udp_src_ip[0] && strcmp(o->udp_src_ip, o->server_ip) != 0 && !o->giaddr_u32) {
++			srv_st = ST_WARN;
++			diag_add_finding(r, ST_WARN, "SERVER_ID_SRC_MISMATCH", "server",
++				"Option 54 Server Identifier differs from UDP source IP without a relay (giaddr=0.0.0.0) — possible misconfigured relay, NAT, or spoofed server",
++				"Verify UDP source vs Option 54; unicast renewals may fail!",
++				"Ensure DHCP server binds/advertises its primary interface IP in Option 54 (or configure relay giaddr)");
++		}
++		if (o->ipv6_only_pref) {
++			diag_add_finding(r, ST_WARN, "IPV6_ONLY_PREFERRED", "server",
++				"Option 108 (RFC 8925 IPv6-Only Preferred) advertised — modern clients (macOS/Linux/iOS/Android) will SKIP IPv4 completely!",
++				"Expected on IPv6-only/NAT64 networks; if IPv4 is needed, remove Option 108",
++				"Only send Option 108 when NAT64/DNS64 (PREF64) is fully operational");
++		}
++	}
++
++	diag_add_comp(r, "IP",     ip_st,   "%s", ip_det);
++	diag_add_comp(r, "Mask",   mask_st, "%s", mask_det);
++	diag_add_comp(r, "Route",  gw_st,   "%s", gw_det);
++	diag_add_comp(r, "DNS",    dns_st,  "%s", dns_det);
++	diag_add_comp(r, "Domain", dom_st,  "%s", dom_det);
++	diag_add_comp(r, "MTU",    mtu_st,  "%s", mtu_det);
++	diag_add_comp(r, "Timers", tmr_st,  "%s", tmr_det);
++	diag_add_comp(r, "Server", srv_st,  "%s", srv_det);
++	diag_finalize(r);
++}
++
++static void diagnose_dhcp6_pkt(const struct dhcp6_pkt *p, int ra_m, int ra_o, int do_verify, struct diag_report *r)
++{
++	enum comp_status ip_st = ST_OK, pd_st = ST_NA, dns_st = ST_OK, dom_st = ST_OK, tmr_st = ST_OK, srv_st = ST_OK;
++	char ip_det[160] = "", pd_det[160] = "not requested/delegated", dns_det[160] = "", dom_det[160] = "", tmr_det[160] = "", srv_det[160] = "";
++
++	memset(r, 0, sizeof(*r));
++
++	/* Top-level status code */
++	if (p->top_status_present && p->top_status != 0) {
++		char msg[192];
++		snprintf(msg, sizeof(msg), "DHCPv6 StatusCode=%u (%s) %s",
++			p->top_status, dhcp6_status_name(p->top_status), p->top_status_msg);
++		diag_add_finding(r, ST_BROKEN, "DHCP6_TOP_STATUS_ERR", "server", msg,
++			"Re-run SOLICIT or verify link/prefix configuration",
++			"Inspect DHCPv6 server pool & subnet bindings for this link");
++	}
++
++	/* 1. IA_NA Address */
++	if (p->iana_status_present && p->iana_status != 0) {
++		ip_st = ST_BROKEN;
++		snprintf(ip_det, sizeof(ip_det), "ERROR %u (%s) %s",
++			p->iana_status, dhcp6_status_name(p->iana_status), p->iana_status_msg);
++		diag_add_finding(r, ST_BROKEN,
++			p->iana_status == 2 ? "DHCP6_NO_ADDRS_AVAIL" : "DHCP6_IANA_ERR",
++			"ip", ip_det,
++			"Check if SLAAC (RA A=1) is available as fallback",
++			"Expand DHCPv6 IA_NA address pool or check client DUID reservation");
++	} else if (p->ia_addr[0]) {
++		snprintf(ip_det, sizeof(ip_det), "%s (pref=%us valid=%us)", p->ia_addr, p->ia_pref_s, p->ia_valid_s);
++		if (p->ia_valid_s > 0 && p->ia_pref_s > p->ia_valid_s) {
++			tmr_st = ST_BROKEN;
++			diag_add_finding(r, ST_BROKEN, "DHCP6_PREF_GT_VALID", "timers",
++				"RFC 8415 violation: IAADDR preferred_lifetime > valid_lifetime (clients must discard address!)",
++				"Address will be ignored by RFC-compliant clients",
++				"Ensure preferred-lifetime <= valid-lifetime in DHCPv6 server config");
++		}
++	} else if (ra_m == 1) {
++		ip_st = ST_BROKEN;
++		safe_strncpy(ip_det, "RA M=1 (Managed) BUT server offered NO IA_NA address!", sizeof(ip_det));
++		diag_add_finding(r, ST_BROKEN, "RA_M1_NO_IANA", "ip",
++			"Router Advertisement sets M=1 (Managed DHCPv6) but DHCPv6 server returned no IA_NA address",
++			"Hosts will lack global IPv6 unless SLAAC A-flag is also set",
++			"Configure an IA_NA pool on DHCPv6 server or set RA M=0 if SLAAC-only");
++	} else {
++		ip_st = ST_NA;
++		safe_strncpy(ip_det, "stateless / no IA_NA (SLAAC handles address)", sizeof(ip_det));
++	}
++
++	/* 2. IA_PD Prefix Delegation */
++	if (p->iapd_status_present && p->iapd_status != 0) {
++		pd_st = ST_BROKEN;
++		snprintf(pd_det, sizeof(pd_det), "ERROR %u (%s) %s",
++			p->iapd_status, dhcp6_status_name(p->iapd_status), p->iapd_status_msg);
++		diag_add_finding(r, ST_BROKEN, "DHCP6_NO_PREFIX_AVAIL", "prefix", pd_det,
++			"Downstream LANs will not receive delegated IPv6 prefixes",
++			"Expand ISP/upstream DHCPv6 IA_PD prefix pool or check requested prefix length");
++	} else if (p->ia_prefix[0]) {
++		pd_st = ST_OK;
++		snprintf(pd_det, sizeof(pd_det), "%s (pref=%us valid=%us)", p->ia_prefix, p->pd_pref_s, p->pd_valid_s);
++		if (p->pd_valid_s > 0 && p->pd_pref_s > p->pd_valid_s) {
++			tmr_st = ST_BROKEN;
++			diag_add_finding(r, ST_BROKEN, "DHCP6_PD_PREF_GT_VALID", "timers",
++				"IAPREFIX preferred_lifetime > valid_lifetime (RFC 8415 violation)",
++				"Prefix delegation will be rejected by routers",
++				"Ensure preferred-lifetime <= valid-lifetime on IA_PD pool");
++		}
++	}
++
++	/* 3. DNS (Opt 23) */
++	if (p->n_dns == 0) {
++		if (ra_o == 1 || ra_m == 1) {
++			dns_st = ST_MISSING;
++			safe_strncpy(dns_det, "Opt 23 DNS_SERVERS missing (RA expects DHCPv6 DNS!)", sizeof(dns_det));
++			diag_add_finding(r, ST_MISSING, "DHCP6_DNS_MISSING", "dns",
++				"RA M/O flag requests DHCPv6 config, but Option 23 (DNS_SERVERS) is missing",
++				"Check RA RDNSS or add IPv6 DNS via dhcpprobe fix --only dns --dns 2606:4700:4700::1111",
++				"Add option dhcp6.name-servers (Opt 23) to DHCPv6 server");
++		} else {
++			dns_st = ST_WARN;
++			safe_strncpy(dns_det, "Opt 23 DNS_SERVERS absent (relying on RA RDNSS or IPv4 DNS)", sizeof(dns_det));
++		}
++	} else if (do_verify) {
++		unsigned alive = 0, dead = 0;
++		char vbuf[160] = "";
++		for (unsigned k = 0; k < p->n_dns; k++) {
++			double rtt = 0;
++			char item[80];
++			if (probe_dns_server(p->dns_list[k], 800, &rtt) == 0) {
++				snprintf(item, sizeof(item), "%s%s(%.0fms)", k ? "," : "", p->dns_list[k], rtt);
++				alive++;
++			} else {
++				snprintf(item, sizeof(item), "%s%s(DEAD)", k ? "," : "", p->dns_list[k]);
++				dead++;
++			}
++			strncat(vbuf, item, sizeof(vbuf) - strlen(vbuf) - 1);
++		}
++		safe_strncpy(dns_det, vbuf, sizeof(dns_det));
++		if (alive == 0) {
++			dns_st = ST_BROKEN;
++			diag_add_finding(r, ST_BROKEN, "DHCP6_DNS_DEAD", "dns",
++				"All offered IPv6 DNS servers failed live UDP/53 probe",
++				"Override DNS with reachable resolver",
++				"Verify IPv6 reachability and firewall on DNS_SERVERS");
++		} else if (dead > 0) {
++			dns_st = ST_WARN;
++			diag_add_finding(r, ST_WARN, "DHCP6_DNS_PARTIAL_DEAD", "dns",
++				"Some offered IPv6 DNS servers are unreachable",
++				"Prune dead resolver",
++				"Remove dead IPv6 address from Option 23");
++		}
++	} else {
++		snprintf(dns_det, sizeof(dns_det), "%s (%u server%s)", p->dns, p->n_dns, p->n_dns == 1 ? "" : "s");
++	}
++
++	/* 4. Domain Search (Opt 24) */
++	if (p->domain_list[0]) {
++		snprintf(dom_det, sizeof(dom_det), "%s", p->domain_list);
++	} else {
++		dom_st = ST_WARN;
++		safe_strncpy(dom_det, "(Opt 24 DOMAIN_LIST absent)", sizeof(dom_det));
++	}
++
++	/* 5. Timers */
++	if (p->has_iana && p->iana_t1 && p->iana_t2 && p->iana_t1 >= p->iana_t2) {
++		tmr_st = ST_BROKEN;
++		snprintf(tmr_det, sizeof(tmr_det), "IA_NA T1=%us >= T2=%us (INVALID!)", p->iana_t1, p->iana_t2);
++		diag_add_finding(r, ST_BROKEN, "DHCP6_T1_GE_T2", "timers",
++			"RFC 8415 violation: IA_NA T1 >= T2",
++			"Clients will discard IA_NA T1/T2",
++			"Set IA_NA T1 < T2");
++	} else if (tmr_st == ST_OK) {
++		snprintf(tmr_det, sizeof(tmr_det), "IA_NA T1=%us T2=%us refresh=%us",
++			p->iana_t1, p->iana_t2, p->info_refresh_s);
++	}
++
++	/* 6. Server DUID & RA M/O mismatch */
++	if (!p->server_duid[0]) {
++		srv_st = ST_MISSING;
++		safe_strncpy(srv_det, "Option 2 (Server DUID) missing!", sizeof(srv_det));
++		diag_add_finding(r, ST_MISSING, "DHCP6_NO_SERVER_DUID", "server",
++			"Server DUID (Option 2) missing — invalid RFC 8415 ADVERTISE/REPLY",
++			"Clients cannot send REQUEST without Server DUID",
++			"Fix DHCPv6 server DUID configuration");
++	} else {
++		snprintf(srv_det, sizeof(srv_det), "duid=%s pref=%u%s",
++			p->server_duid, p->pref, p->rapid_commit ? " rapid-commit" : "");
++		if (ra_m == 0 && ra_o == 0) {
++			srv_st = ST_WARN;
++			diag_add_finding(r, ST_WARN, "RA_M0_O0_WITH_DHCP6", "server",
++				"Router Advertisement has M=0, O=0 (SLAAC-only) — clients will NEVER query this DHCPv6 server!",
++				"Verify RA flags with `ndp ra -I IFACE`",
++				"Set Managed (M=1) or Other (O=1) flag in router RA config (radvd/bird/router)");
++		}
++	}
++
++	diag_add_comp(r, "IA_NA",  ip_st,  "%s", ip_det);
++	diag_add_comp(r, "IA_PD",  pd_st,  "%s", pd_det);
++	diag_add_comp(r, "DNS",    dns_st, "%s", dns_det);
++	diag_add_comp(r, "Domain", dom_st, "%s", dom_det);
++	diag_add_comp(r, "Timers", tmr_st, "%s", tmr_det);
++	diag_add_comp(r, "Server", srv_st, "%s", srv_det);
++	diag_finalize(r);
++}
++
++/* ---------------- Multi-Server Split-Brain Field-by-Field Diff ---------------- */
++
++struct split_diff {
++	int subnet_diff;
++	int mask_diff;
++	int router_diff;
++	int dns_diff;
++	int domain_diff;
++	int mtu_diff;
++	int lease_diff;
++	int any_diff;
++};
++
++static void compare_dhcp4_offers(const struct dhcp4_pkt *offers, unsigned n, struct split_diff *d)
++{
++	unsigned k;
++	memset(d, 0, sizeof(*d));
++	if (n < 2) return;
++	for (k = 1; k < n; k++) {
++		uint32_t net0 = offers[0].has_mask ? (offers[0].yiaddr_u32 & offers[0].mask_u32) : 0;
++		uint32_t netk = offers[k].has_mask ? (offers[k].yiaddr_u32 & offers[k].mask_u32) : 0;
++		if (net0 != netk) d->subnet_diff = 1;
++		if (strcmp(offers[0].mask, offers[k].mask) != 0) d->mask_diff = 1;
++		if (strcmp(offers[0].router, offers[k].router) != 0) d->router_diff = 1;
++		if (strcmp(offers[0].dns, offers[k].dns) != 0) d->dns_diff = 1;
++		if (strcmp(offers[0].domain, offers[k].domain) != 0) d->domain_diff = 1;
++		if (offers[0].mtu != offers[k].mtu) d->mtu_diff = 1;
++		if (offers[0].lease_s != offers[k].lease_s) d->lease_diff = 1;
++	}
++	d->any_diff = d->subnet_diff || d->mask_diff || d->router_diff || d->dns_diff
++		|| d->domain_diff || d->mtu_diff || d->lease_diff;
++}
++
++static void print_split_brain_text(const struct dhcp4_pkt *offers, unsigned n, const struct split_diff *d)
++{
++	unsigned k;
++	if (n < 2) return;
++	fputc('\n', stdout);
++	dc_head("=== Multi-Server / Split-Brain Field-by-Field Diff ===");
++	if (d->subnet_diff)
++		dc_badge("ROGUE / DIFFERENT SUBNETS!", 255, 85, 100);
++	else if (d->any_diff)
++		dc_badge("SPLIT-BRAIN PARAMETER MISMATCH!", 255, 185, 70);
++	else
++		dc_badge("REDUNDANT FAILOVER (PARAMETERS MATCH)", 105, 235, 145);
++	printf("  (%u responding servers)\n", n);
++
++	{
++		struct { const char *name; int diff; } fields[7] = {
++			{ "Subnet", d->subnet_diff },
++			{ "Mask",   d->mask_diff   },
++			{ "Router", d->router_diff },
++			{ "DNS",    d->dns_diff    },
++			{ "Domain", d->domain_diff },
++			{ "MTU",    d->mtu_diff    },
++			{ "Lease",  d->lease_diff  },
++		};
++		for (int fi = 0; fi < 7; fi++) {
++			printf("  %-8s ", fields[fi].name);
++			if (fields[fi].diff) dc_badge("DIVERGE", 255, 90, 105);
++			else                 dc_badge(" MATCH ", 105, 235, 145);
++			fputs("  ", stdout);
++			for (k = 0; k < n; k++) {
++				if (k) fputs("  vs  ", stdout);
++				printf("S%u(%s)=", k + 1, offers[k].server_ip);
++				switch (fi) {
++				case 0: {
++					char ns[32];
++					fmt_ip4(offers[k].has_mask ? (offers[k].yiaddr_u32 & offers[k].mask_u32) : offers[k].yiaddr_u32, ns);
++					printf("%s/%d", ns, offers[k].mask_pfx);
++					break;
++				}
++				case 1: printf("%s", offers[k].mask[0] ? offers[k].mask : "-"); break;
++				case 2: printf("%s", offers[k].router[0] ? offers[k].router : "-"); break;
++				case 3: printf("%s", offers[k].dns[0] ? offers[k].dns : "-"); break;
++				case 4: printf("%s", offers[k].domain[0] ? offers[k].domain : "-"); break;
++				case 5: printf("%u", offers[k].mtu ? offers[k].mtu : 1500); break;
++				case 6: printf("%us", offers[k].lease_s); break;
++				}
++			}
++			fputc('\n', stdout);
++		}
++	}
++	if (d->any_diff) {
++		dc_fg(255, 200, 90, 1);
++		fputs("  Impact: ", stdout);
++		dc_rst();
++		fputs("Clients racing between servers get inconsistent ", stdout);
++		{
++			int first = 1;
++			if (d->subnet_diff) { printf("%ssubnet", first ? "" : "/"); first = 0; }
++			if (d->mask_diff)   { printf("%smask",   first ? "" : "/"); first = 0; }
++			if (d->router_diff) { printf("%srouter", first ? "" : "/"); first = 0; }
++			if (d->dns_diff)    { printf("%sDNS",    first ? "" : "/"); first = 0; }
++			if (d->domain_diff) { printf("%sdomain", first ? "" : "/"); first = 0; }
++			if (d->mtu_diff)    { printf("%sMTU",    first ? "" : "/"); first = 0; }
++			if (d->lease_diff)  { printf("%slease",  first ? "" : "/"); first = 0; }
++		}
++		fputs(" — synchronize failover scopes or enable DHCP Snooping on switches!\n", stdout);
++	}
++}
++
++static void print_split_brain_json(const struct split_diff *d)
++{
++	fprintf(stdout, ",\"split_brain\":{\"any_divergence\":%s,\"subnet\":%s,\"mask\":%s,\"router\":%s,\"dns\":%s,\"domain\":%s,\"mtu\":%s,\"lease\":%s}",
++		d->any_diff ? "true" : "false",
++		d->subnet_diff ? "true" : "false",
++		d->mask_diff ? "true" : "false",
++		d->router_diff ? "true" : "false",
++		d->dns_diff ? "true" : "false",
++		d->domain_diff ? "true" : "false",
++		d->mtu_diff ? "true" : "false",
++		d->lease_diff ? "true" : "false");
++}
++
++/* ---------------- Report Printers (Text RGB + JSON) ---------------- */
++
++static void print_diag_text(const struct diag_report *r)
++{
++	unsigned k;
++	fputs("  Component Health Scorecard: ", stdout);
++	if (r->n_broken == 0 && r->n_missing == 0 && r->n_warn == 0)
++		dc_badge("ALL COMPONENTS HEALTHY", 105, 235, 145);
++	else if (r->partial_failure)
++		dc_badge("PARTIAL DHCP FAILURE", 255, 95, 105);
++	else if (r->n_broken > 0 || r->n_missing > 0)
++		dc_badge("DHCP FAILURE", 255, 95, 105);
++	else
++		dc_badge("WARNINGS", 255, 195, 75);
++	printf("  (ok=%u warn=%u broken=%u missing=%u)\n",
++		r->n_ok, r->n_warn, r->n_broken, r->n_missing);
++
++	for (k = 0; k < r->n_comps; k++) {
++		printf("    %-8s ", r->comps[k].name);
++		print_status_badge(r->comps[k].st);
++		printf(" %s\n", r->comps[k].detail);
++	}
++	if (r->n_findings > 0) {
++		fputs("  Diagnosis & Remediation Hints:\n", stdout);
++		for (k = 0; k < r->n_findings; k++) {
++			const struct diag_finding *f = &r->findings[k];
++			fputs("    ", stdout);
++			print_status_badge(f->sev);
++			dc_fg(120, 215, 255, 1); printf(" %s", f->code); dc_rst();
++			printf(": %s\n", f->summary);
++			if (f->client_fix[0]) {
++				dc_fg(105, 235, 145, 0); fputs("            Client fix: ", stdout); dc_rst();
++				printf("%s\n", f->client_fix);
++			}
++			if (f->server_fix[0]) {
++				dc_fg(255, 200, 90, 0);  fputs("            Server fix: ", stdout); dc_rst();
++				printf("%s\n", f->server_fix);
++			}
++		}
++	}
++}
++
++static void print_diag_json_fields(const struct diag_report *r)
++{
++	unsigned k;
++	fprintf(stdout, ",\"health\":%s,\"partial_failure\":%s,\"summary\":{\"ok\":%u,\"warn\":%u,\"broken\":%u,\"missing\":%u},\"components\":[",
++		(r->n_broken == 0 && r->n_missing == 0) ? (r->n_warn ? "\"warn\"" : "\"ok\"") : "\"fail\"",
++		r->partial_failure ? "true" : "false",
++		r->n_ok, r->n_warn, r->n_broken, r->n_missing);
++	for (k = 0; k < r->n_comps; k++) {
++		if (k) fputc(',', stdout);
++		fputs("{\"name\":", stdout); bb_json_write_str(stdout, r->comps[k].name);
++		fputs(",\"status\":", stdout); bb_json_write_str(stdout, status_name(r->comps[k].st));
++		fputs(",\"detail\":", stdout); bb_json_write_str(stdout, r->comps[k].detail);
++		fputc('}', stdout);
++	}
++	fputs("],\"findings\":[", stdout);
++	for (k = 0; k < r->n_findings; k++) {
++		const struct diag_finding *f = &r->findings[k];
++		if (k) fputc(',', stdout);
++		fputs("{\"severity\":", stdout); bb_json_write_str(stdout, status_name(f->sev));
++		fputs(",\"code\":", stdout); bb_json_write_str(stdout, f->code);
++		fputs(",\"component\":", stdout); bb_json_write_str(stdout, f->component);
++		fputs(",\"summary\":", stdout); bb_json_write_str(stdout, f->summary);
++		fputs(",\"client_fix\":", stdout); bb_json_write_str(stdout, f->client_fix);
++		fputs(",\"server_fix\":", stdout); bb_json_write_str(stdout, f->server_fix);
++		fputc('}', stdout);
++	}
++	fputc(']', stdout);
++}
++
++static void print_dhcp4_offer(const struct dhcp4_pkt *o, const struct diag_report *rep, int json, int idx)
++{
++	if (json) {
++		if (idx) fputc(',', stdout);
++		fputs("{\"type\":", stdout); bb_json_write_str(stdout, dhcp4_type_name(o->msg_type));
++		fprintf(stdout, ",\"xid\":\"0x%08x\"", o->xid);
++		fputs(",\"server\":", stdout); bb_json_write_str(stdout, o->server_ip);
++		fputs(",\"offered_ip\":", stdout); bb_json_write_str(stdout, o->offered_ip);
++		fputs(",\"mask\":", stdout); bb_json_write_str(stdout, o->mask);
++		fputs(",\"router\":", stdout); bb_json_write_str(stdout, o->router);
++		fputs(",\"dns\":", stdout); bb_json_write_str(stdout, o->dns);
++		fputs(",\"domain\":", stdout); bb_json_write_str(stdout, o->domain);
++		if (o->search_list[0]) { fputs(",\"search_list\":", stdout); bb_json_write_str(stdout, o->search_list); }
++		if (o->ntp[0])         { fputs(",\"ntp\":", stdout); bb_json_write_str(stdout, o->ntp); }
++		if (o->broadcast[0])   { fputs(",\"broadcast\":", stdout); bb_json_write_str(stdout, o->broadcast); }
++		if (o->nak_msg[0])     { fputs(",\"nak_msg\":", stdout); bb_json_write_str(stdout, o->nak_msg); }
++		if (o->has_opt82) {
++			fputs(",\"opt82_circuit\":", stdout); bb_json_write_str(stdout, o->opt82_circuit);
++			fputs(",\"opt82_remote\":", stdout);  bb_json_write_str(stdout, o->opt82_remote);
++		}
++		if (o->n_routes121 > 0) {
++			fputs(",\"opt121_routes\":[", stdout);
++			for (unsigned k = 0; k < o->n_routes121; k++) {
++				char ns[32], gs[32];
++				fmt_ip4(o->routes121[k].net, ns);
++				fmt_ip4(o->routes121[k].gw, gs);
++				if (k) fputc(',', stdout);
++				fprintf(stdout, "{\"dst\":\"%s/%u\",\"gw\":\"%s\"}", ns, o->routes121[k].pfx, gs);
++			}
++			fputc(']', stdout);
++		}
++		fprintf(stdout, ",\"lease_s\":%u,\"t1_s\":%u,\"t2_s\":%u,\"mtu\":%u",
++			o->lease_s, o->t1_s, o->t2_s, o->mtu);
++		if (rep) print_diag_json_fields(rep);
++		fputc('}', stdout);
++	} else {
++		dc_fg(120, 215, 255, 1);
++		printf("  [%d] %s", idx + 1, dhcp4_type_name(o->msg_type));
++		dc_rst();
++		printf(" xid=0x%08x  server=%s  offered=%s  mask=%s  router=%s  dns=%s  lease=%us",
++			o->xid, o->server_ip, o->offered_ip,
++			o->mask[0] ? o->mask : "-", o->router[0] ? o->router : "-",
++			o->dns[0] ? o->dns : "-", o->lease_s);
++		if (o->mtu) printf("  mtu=%u", o->mtu);
++		if (o->domain[0]) printf("  domain=%s", o->domain);
++		if (o->search_list[0]) printf("  search=%s", o->search_list);
++		if (o->ntp[0]) printf("  ntp=%s", o->ntp);
++		fputc('\n', stdout);
++		if (o->n_routes121 > 0) {
++			fputs("      Opt 121 Classless Routes: ", stdout);
++			for (unsigned k = 0; k < o->n_routes121; k++) {
++				char ns[32], gs[32];
++				fmt_ip4(o->routes121[k].net, ns);
++				fmt_ip4(o->routes121[k].gw, gs);
++				printf("%s%s/%u->%s", k ? ", " : "", ns, o->routes121[k].pfx, gs);
++			}
++			fputc('\n', stdout);
++		}
++		if (o->has_opt82)
++			printf("      Opt 82 Relay: circuit=%s  remote=%s\n",
++				o->opt82_circuit[0] ? o->opt82_circuit : "-",
++				o->opt82_remote[0] ? o->opt82_remote : "-");
++		if (rep) print_diag_text(rep);
++	}
++}
++
++static void print_dhcp6_pkt_out(const struct dhcp6_pkt *p, const struct diag_report *rep, int json)
++{
++	if (json) {
++		fputs("{\"type\":", stdout); bb_json_write_str(stdout, dhcp6_type_name(p->msg_type));
++		fprintf(stdout, ",\"xid\":\"0x%06x\",\"preference\":%u,\"server_duid\":", p->xid, p->pref);
++		bb_json_write_str(stdout, p->server_duid);
++		fputs(",\"ia_addr\":", stdout); bb_json_write_str(stdout, p->ia_addr);
++		if (p->ia_prefix[0]) { fputs(",\"ia_prefix\":", stdout); bb_json_write_str(stdout, p->ia_prefix); }
++		fputs(",\"dns\":", stdout); bb_json_write_str(stdout, p->dns);
++		if (p->domain_list[0]) { fputs(",\"domain_list\":", stdout); bb_json_write_str(stdout, p->domain_list); }
++		if (p->iana_status_present) fprintf(stdout, ",\"iana_status\":%u", p->iana_status);
++		if (p->iapd_status_present) fprintf(stdout, ",\"iapd_status\":%u", p->iapd_status);
++		if (rep) print_diag_json_fields(rep);
++		fputc('}', stdout);
++	} else {
++		dc_fg(120, 215, 255, 1);
++		printf("  DHCPv6 %s", dhcp6_type_name(p->msg_type));
++		dc_rst();
++		printf(" xid=0x%06x  pref=%u  server_duid=%s  ia_addr=%s",
++			p->xid, p->pref, p->server_duid[0] ? p->server_duid : "-",
++			p->ia_addr[0] ? p->ia_addr : "-");
++		if (p->ia_prefix[0]) printf("  ia_pd=%s", p->ia_prefix);
++		printf("  dns=%s", p->dns[0] ? p->dns : "-");
++		if (p->domain_list[0]) printf("  search=%s", p->domain_list);
++		fputc('\n', stdout);
++		if (rep) print_diag_text(rep);
++	}
++}
++
++/* ---------------- Live Host State Collector & Auditor ---------------- */
++
++static void parse_host_state_spec(const char *spec, struct host_state *hs)
++{
++	char buf[512];
++	char *p = buf;
++	memset(hs, 0, sizeof(*hs));
++	safe_strncpy(hs->iface, "eth0", sizeof(hs->iface));
++	safe_strncpy(buf, spec, sizeof(buf));
++	while (*p) {
++		char *tok, *eq;
++		while (*p && isspace((unsigned char)*p)) p++;
++		if (!*p) break;
++		tok = p;
++		while (*p && !isspace((unsigned char)*p)) p++;
++		if (*p) *p++ = '\0';
++		eq = strchr(tok, '=');
++		if (!eq) continue;
++		*eq++ = '\0';
++		if (strcmp(tok, "iface") == 0) {
++			safe_strncpy(hs->iface, eq, sizeof(hs->iface));
++		} else if (strcmp(tok, "ip") == 0) {
++			char *sl = strchr(eq, '/');
++			if (sl) {
++				*sl++ = '\0';
++				hs->pfx = (int)strtol(sl, NULL, 10);
++				hs->mask_u32 = pfx_to_mask4(hs->pfx);
++			} else {
++				hs->pfx = 24;
++				hs->mask_u32 = pfx_to_mask4(24);
++			}
++			if (parse_ip4_u32(eq, &hs->ip_u32) == 0) {
++				safe_strncpy(hs->ip_str, eq, sizeof(hs->ip_str));
++				hs->has_ip = 1;
++			}
++		} else if (strcmp(tok, "gw") == 0 || strcmp(tok, "router") == 0) {
++			if (parse_ip4_u32(eq, &hs->gw_u32) == 0) {
++				safe_strncpy(hs->gw_str, eq, sizeof(hs->gw_str));
++				hs->has_gw = 1;
++			}
++		} else if (strcmp(tok, "dns") == 0) {
++			char *cur = eq;
++			while (*cur && hs->n_dns < MAX_LIST_IPS) {
++				char *c = strchr(cur, ',');
++				if (c) *c = '\0';
++				if (*cur) safe_strncpy(hs->dns_list[hs->n_dns++], cur, 64);
++				if (!c) break;
++				cur = c + 1;
++			}
++		} else if (strcmp(tok, "mtu") == 0) {
++			hs->mtu = (unsigned)strtoul(eq, NULL, 10);
++		} else if (strcmp(tok, "domain") == 0) {
++			safe_strncpy(hs->domain, eq, sizeof(hs->domain));
++		} else if (strcmp(tok, "search") == 0) {
++			safe_strncpy(hs->search, eq, sizeof(hs->search));
++		}
++	}
++}
++
++static void read_resolv_conf(const char *path, struct host_state *hs)
++{
++	FILE *fp = fopen(path ? path : "/etc/resolv.conf", "r");
++	char line[256];
++	if (!fp) return;
++	while (fgets(line, sizeof(line), fp)) {
++		char *p = line;
++		while (*p && isspace((unsigned char)*p)) p++;
++		if (*p == '#' || *p == ';' || !*p) continue;
++		if (strncmp(p, "nameserver", 10) == 0 && isspace((unsigned char)p[10])) {
++			char ns[64];
++			if (sscanf(p + 10, "%63s", ns) == 1 && hs->n_dns < MAX_LIST_IPS)
++				safe_strncpy(hs->dns_list[hs->n_dns++], ns, 64);
++		} else if (strncmp(p, "domain", 6) == 0 && isspace((unsigned char)p[6])) {
++			sscanf(p + 6, "%127s", hs->domain);
++		} else if (strncmp(p, "search", 6) == 0 && isspace((unsigned char)p[6])) {
++			char *s = p + 6;
++			char *nl;
++			while (*s && isspace((unsigned char)*s)) s++;
++			nl = strpbrk(s, "\r\n");
++			if (nl) *nl = '\0';
++			safe_strncpy(hs->search, s, sizeof(hs->search));
++		}
++	}
++	fclose(fp);
++}
++
++static void collect_live_host_state(const char *want_iface, const char *resolv_path, struct host_state *hs)
++{
++	memset(hs, 0, sizeof(*hs));
++	if (want_iface) safe_strncpy(hs->iface, want_iface, sizeof(hs->iface));
++
++#if defined(_WIN32)
++	{
++		ULONG sz = 16384;
++		PIP_ADAPTER_ADDRESSES addrs = xmalloc(sz), cur;
++		if (GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_INCLUDE_PREFIX, NULL, addrs, &sz) == ERROR_BUFFER_OVERFLOW) {
++			free(addrs); addrs = xmalloc(sz);
++		}
++		if (GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_INCLUDE_PREFIX, NULL, addrs, &sz) == ERROR_SUCCESS) {
++			for (cur = addrs; cur; cur = cur->Next) {
++				if (cur->IfType == IF_TYPE_SOFTWARE_LOOPBACK || cur->OperStatus != IfOperStatusUp) continue;
++				if (cur->FirstUnicastAddress && cur->FirstUnicastAddress->Address.lpSockaddr->sa_family == AF_INET) {
++					struct sockaddr_in *sa = (struct sockaddr_in *)cur->FirstUnicastAddress->Address.lpSockaddr;
++					hs->ip_u32 = ntohl(sa->sin_addr.s_addr);
++					fmt_ip4(hs->ip_u32, hs->ip_str);
++					hs->pfx = cur->FirstUnicastAddress->OnLinkPrefixLength;
++					hs->mask_u32 = pfx_to_mask4(hs->pfx);
++					hs->has_ip = 1;
++					hs->mtu = (unsigned)cur->Mtu;
++					if (cur->FirstGatewayAddress && cur->FirstGatewayAddress->Address.lpSockaddr->sa_family == AF_INET) {
++						struct sockaddr_in *ga = (struct sockaddr_in *)cur->FirstGatewayAddress->Address.lpSockaddr;
++						hs->gw_u32 = ntohl(ga->sin_addr.s_addr);
++						fmt_ip4(hs->gw_u32, hs->gw_str);
++						hs->has_gw = 1;
++					}
++					for (PIP_ADAPTER_DNS_SERVER_ADDRESS da = cur->FirstDnsServerAddress; da && hs->n_dns < MAX_LIST_IPS; da = da->Next) {
++						if (da->Address.lpSockaddr && da->Address.lpSockaddr->sa_family == AF_INET) {
++							char ds[32];
++							inet_ntop(AF_INET, &((struct sockaddr_in *)da->Address.lpSockaddr)->sin_addr, ds, sizeof(ds));
++							safe_strncpy(hs->dns_list[hs->n_dns++], ds, 64);
++						}
++					}
++					break;
++				}
++			}
++		}
++		free(addrs);
++	}
++#else
++	{
++		struct ifaddrs *ifap = NULL, *ifa;
++		if (getifaddrs(&ifap) == 0) {
++			for (ifa = ifap; ifa; ifa = ifa->ifa_next) {
++				if (!ifa->ifa_name || !ifa->ifa_addr) continue;
++				if (ifa->ifa_addr->sa_family != AF_INET) continue;
++				if (want_iface && strcmp(ifa->ifa_name, want_iface) != 0) continue;
++				if (!want_iface && (ifa->ifa_flags & IFF_LOOPBACK)) continue;
++				if (!(ifa->ifa_flags & IFF_UP)) continue;
++				safe_strncpy(hs->iface, ifa->ifa_name, sizeof(hs->iface));
++				hs->ip_u32 = ntohl(((struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr);
++				fmt_ip4(hs->ip_u32, hs->ip_str);
++				hs->has_ip = 1;
++				if (ifa->ifa_netmask && ifa->ifa_netmask->sa_family == AF_INET) {
++					hs->mask_u32 = ntohl(((struct sockaddr_in *)ifa->ifa_netmask)->sin_addr.s_addr);
++					check_contiguous_mask(hs->mask_u32, &hs->pfx);
++				}
++				break;
++			}
++			/* Pick up MTU on BSD/Darwin via AF_LINK or default 1500 */
++# if defined(__APPLE__) || defined(__FreeBSD__)
++			for (ifa = ifap; ifa; ifa = ifa->ifa_next) {
++				if (ifa->ifa_name && hs->iface[0] && strcmp(ifa->ifa_name, hs->iface) == 0
++				 && ifa->ifa_addr && ifa->ifa_addr->sa_family == AF_LINK && ifa->ifa_data) {
++					hs->mtu = (unsigned)((struct if_data *)ifa->ifa_data)->ifi_mtu;
++					break;
++				}
++			}
++# endif
++			freeifaddrs(ifap);
++		}
++	}
++# if defined(__linux__)
++	/* Read MTU from /sys/class/net/<if>/mtu and default gateway from /proc/net/route */
++	if (hs->iface[0]) {
++		char mpath[128];
++		FILE *mf;
++		snprintf(mpath, sizeof(mpath), "/sys/class/net/%s/mtu", hs->iface);
++		mf = fopen(mpath, "r");
++		if (mf) { (void)fscanf(mf, "%u", &hs->mtu); fclose(mf); }
++	}
++	{
++		FILE *rf = fopen("/proc/net/route", "r");
++		char line[256];
++		if (rf) {
++			if (fgets(line, sizeof(line), rf)) { /* skip header */ }
++			while (fgets(line, sizeof(line), rf)) {
++				char ifn[64];
++				unsigned long dest = 0, gw = 0, flags = 0;
++				if (sscanf(line, "%63s %lx %lx %lx", ifn, &dest, &gw, &flags) == 4) {
++					if (dest == 0 && (flags & 0x2)) {
++						if (!hs->iface[0] || strcmp(ifn, hs->iface) == 0) {
++							hs->gw_u32 = ntohl((uint32_t)gw);
++							fmt_ip4(hs->gw_u32, hs->gw_str);
++							hs->has_gw = 1;
++							break;
++						}
++					}
++				}
++			}
++			fclose(rf);
++		}
++	}
++# elif defined(__APPLE__) || defined(__FreeBSD__)
++	/* Read default route via sysctl NET_RT_DUMP */
++	{
++		int mib[6] = { CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_DUMP, 0 };
++		size_t need = 0;
++		if (sysctl(mib, 6, NULL, &need, NULL, 0) == 0 && need > 0) {
++			uint8_t *buf = xmalloc(need);
++			if (sysctl(mib, 6, buf, &need, NULL, 0) == 0) {
++				size_t off = 0;
++				while (off + sizeof(struct rt_msghdr) <= need) {
++					struct rt_msghdr *rtm = (struct rt_msghdr *)(buf + off);
++					if (rtm->rtm_msglen == 0) break;
++					if ((rtm->rtm_addrs & (RTA_DST | RTA_GATEWAY)) == (RTA_DST | RTA_GATEWAY)) {
++						struct sockaddr *sa = (struct sockaddr *)(rtm + 1);
++						struct sockaddr *dst = NULL, *gw = NULL;
++						uint8_t *p = (uint8_t *)sa;
++						for (int bit = 1; bit <= RTA_GATEWAY; bit <<= 1) {
++							if (rtm->rtm_addrs & bit) {
++								struct sockaddr *cur = (struct sockaddr *)p;
++								if (bit == RTA_DST) dst = cur;
++								else if (bit == RTA_GATEWAY) gw = cur;
++								size_t step = cur->sa_len ? ((cur->sa_len + sizeof(long) - 1) & ~(sizeof(long) - 1)) : sizeof(long);
++								p += step;
++							}
++						}
++						if (dst && dst->sa_family == AF_INET && ((struct sockaddr_in *)dst)->sin_addr.s_addr == 0
++						 && gw && gw->sa_family == AF_INET) {
++							hs->gw_u32 = ntohl(((struct sockaddr_in *)gw)->sin_addr.s_addr);
++							fmt_ip4(hs->gw_u32, hs->gw_str);
++							hs->has_gw = 1;
++							break;
++						}
++					}
++					off += rtm->rtm_msglen;
++				}
++			}
++			free(buf);
++		}
++	}
++# endif
++	read_resolv_conf(resolv_path, hs);
++#endif
++	if (hs->mtu == 0) hs->mtu = 1500;
++}
++
++static void audit_host_state(const struct host_state *hs, const struct dhcp4_pkt *ref_offer,
++	int do_verify, struct diag_report *r)
++{
++	enum comp_status ip_st = ST_OK, gw_st = ST_OK, dns_st = ST_OK, mtu_st = ST_OK, dom_st = ST_OK;
++	char ip_det[160] = "", gw_det[160] = "", dns_det[160] = "", mtu_det[160] = "", dom_det[160] = "";
++
++	memset(r, 0, sizeof(*r));
++
++	/* 1. Host IP */
++	if (!hs->has_ip) {
++		ip_st = ST_MISSING;
++		safe_strncpy(ip_det, "No IPv4 address assigned", sizeof(ip_det));
++		diag_add_finding(r, ST_MISSING, "HOST_NO_IP", "ip",
++			"Interface has no IPv4 address (DHCP DISCOVER/ACK failed or interface down)",
++			"Trigger DHCP renewal: dhcpprobe fix --only renew --apply",
++			"Verify switch VLAN, DHCP relay, and pool availability");
++	} else if ((hs->ip_u32 & 0xFFFF0000U) == 0xA9FE0000U) {
++		ip_st = ST_BROKEN;
++		snprintf(ip_det, sizeof(ip_det), "%s/%d (APIPA fallback — DHCP failed!)", hs->ip_str, hs->pfx);
++		diag_add_finding(r, ST_BROKEN, "HOST_APIPA_FALLBACK", "ip",
++			"Host fell back to APIPA 169.254.x.x because no DHCP server answered",
++			"Run `dhcpprobe -i IFACE` to verify DHCP reachability, then `dhcpprobe fix --only renew --apply`",
++			"Check DHCP server daemon, VLAN/port config, and ip helper-address");
++	} else {
++		snprintf(ip_det, sizeof(ip_det), "%s/%d on %s", hs->ip_str, hs->pfx, hs->iface[0] ? hs->iface : "-");
++		if (ref_offer && ref_offer->has_mask && ref_offer->yiaddr_u32 != 0) {
++			uint32_t hnet = hs->ip_u32 & hs->mask_u32;
++			uint32_t onet = ref_offer->yiaddr_u32 & ref_offer->mask_u32;
++			if (hnet != onet || hs->mask_u32 != ref_offer->mask_u32) {
++				ip_st = ST_WARN;
++				diag_add_finding(r, ST_WARN, "HOST_SUBNET_DRIFT", "ip",
++					"Host IP/mask subnet differs from DHCP server's offered subnet (stale lease or VLAN move!)",
++					"Renew lease: dhcpprobe fix --only renew --apply",
++					"Verify host is on intended VLAN");
++			}
++		}
++	}
++
++	/* 2. Host Default Gateway */
++	if (!hs->has_gw) {
++		gw_st = ST_MISSING;
++		safe_strncpy(gw_det, "No default gateway installed!", sizeof(gw_det));
++		diag_add_finding(r, ST_MISSING, "HOST_NO_GW", "route",
++			"Host has an IP address but NO default route (common when Opt 3 missing or Opt 121 clobbered Opt 3!)",
++			ref_offer && ref_offer->router[0]
++			  ? "Install missing default route from DHCP offer: dhcpprobe fix --only route --apply"
++			  : "Install default route: dhcpprobe fix --only route --gw <GATEWAY> --apply",
++			"Ensure DHCP server sends Option 3 (or 0.0.0.0/0 inside Option 121)");
++	} else if (hs->has_ip && hs->pfx < 32 && (hs->gw_u32 & hs->mask_u32) != (hs->ip_u32 & hs->mask_u32)) {
++		gw_st = ST_BROKEN;
++		snprintf(gw_det, sizeof(gw_det), "%s is OUTSIDE host subnet %s/%d!", hs->gw_str, hs->ip_str, hs->pfx);
++		diag_add_finding(r, ST_BROKEN, "HOST_GW_OUT_OF_SUBNET", "route",
++			"Installed default gateway is outside the host's subnet",
++			"Replace default route with on-subnet gateway: dhcpprobe fix --only route --gw <GW> --apply",
++			"Fix DHCP Option 3 router address");
++	} else {
++		snprintf(gw_det, sizeof(gw_det), "%s", hs->gw_str);
++		if (ref_offer && ref_offer->n_routers > 0 && ref_offer->routers[0] != hs->gw_u32) {
++			gw_st = ST_WARN;
++			snprintf(gw_det, sizeof(gw_det), "%s (DRIFT: DHCP offers %s)", hs->gw_str, ref_offer->router);
++			diag_add_finding(r, ST_WARN, "HOST_GW_DRIFT", "route",
++				"Installed gateway differs from DHCP server's offered router",
++				"Align route with DHCP offer: dhcpprobe fix --only route --apply",
++				"Verify no conflicting static route or rogue DHCP server");
++		} else if (do_verify) {
++			if (probe_gw_alive(hs->gw_str, 600) == 1)
++				strncat(gw_det, " [REACHABLE]", sizeof(gw_det) - strlen(gw_det) - 1);
++		}
++	}
++
++	/* 3. Host DNS */
++	if (hs->n_dns == 0) {
++		dns_st = ST_MISSING;
++		safe_strncpy(dns_det, "No nameservers configured in resolv.conf!", sizeof(dns_det));
++		diag_add_finding(r, ST_MISSING, "HOST_NO_DNS", "dns",
++			"Host has IP/routing but zero DNS nameservers — IP pings work, all hostnames fail!",
++			"Repair DNS immediately: dhcpprobe fix --only dns --apply",
++			"Configure DHCP Option 6 (domain-name-servers)");
++	} else {
++		unsigned alive = 0, dead = 0;
++		char vbuf[160] = "";
++		for (unsigned k = 0; k < hs->n_dns; k++) {
++			if (do_verify) {
++				double rtt = 0;
++				char item[64];
++				if (probe_dns_server(hs->dns_list[k], 800, &rtt) == 0) {
++					snprintf(item, sizeof(item), "%s%s(%.0fms)", k ? "," : "", hs->dns_list[k], rtt);
++					alive++;
++				} else {
++					snprintf(item, sizeof(item), "%s%s(DEAD)", k ? "," : "", hs->dns_list[k]);
++					dead++;
++				}
++				strncat(vbuf, item, sizeof(vbuf) - strlen(vbuf) - 1);
++			} else {
++				if (k) strncat(vbuf, ",", sizeof(vbuf) - strlen(vbuf) - 1);
++				strncat(vbuf, hs->dns_list[k], sizeof(vbuf) - strlen(vbuf) - 1);
++			}
++		}
++		safe_strncpy(dns_det, vbuf, sizeof(dns_det));
++		if (do_verify && alive == 0) {
++			dns_st = ST_BROKEN;
++			diag_add_finding(r, ST_BROKEN, "HOST_DNS_ALL_DEAD", "dns",
++				"All configured DNS servers failed live UDP/53 query — IP/route work, DNS broken!",
++				"Replace dead DNS: dhcpprobe fix --only dns --dns 1.1.1.1,8.8.8.8 --apply",
++				"Repair upstream DNS resolvers or update DHCP Option 6");
++		} else if (do_verify && dead > 0) {
++			dns_st = ST_WARN;
++			diag_add_finding(r, ST_WARN, "HOST_DNS_PARTIAL_DEAD", "dns",
++				"Some configured DNS servers are DEAD while others respond (causes intermittent 5s stalls!)",
++				"Prune dead nameserver: dhcpprobe fix --only dns --apply",
++				"Remove dead resolver IP from DHCP Option 6");
++		} else if (ref_offer && ref_offer->dns[0]) {
++			/* Compare against offered DNS */
++			if (strstr(ref_offer->dns, hs->dns_list[0]) == NULL) {
++				dns_st = ST_WARN;
++				diag_add_finding(r, ST_WARN, "HOST_DNS_DRIFT", "dns",
++					"Host DNS does not match DHCP server's Option 6 DNS list",
++					"Sync DNS from DHCP offer: dhcpprobe fix --only dns --apply",
++					"Check if local resolv.conf override or split-brain DHCP server exists");
++			}
++		}
++	}
+ 
+-	/* DHCPv4 DISCOVER broadcast on UDP/67 */
+-	{
+-		int fd = socket(AF_INET, SOCK_DGRAM, 0);
+-		int one = 1;
+-		struct sockaddr_in bind_sa, dst;
+-		uint8_t pkt[300];
+-		uint32_t xid = (uint32_t)(time(NULL) ^ ((unsigned)getpid() << 8));
+-		struct dhcp4_offer offers[16];
+-		unsigned noffers = 0;
+-		uint64_t t0;
++	/* 4. Host MTU */
++	if (ref_offer && ref_offer->mtu > 0 && hs->mtu != ref_offer->mtu) {
++		mtu_st = ST_WARN;
++		snprintf(mtu_det, sizeof(mtu_det), "host=%u vs DHCP offered=%u (MISMATCH!)", hs->mtu, ref_offer->mtu);
++		diag_add_finding(r, ST_WARN, "HOST_MTU_MISMATCH", "mtu",
++			"Interface MTU does not match DHCP Option 26 (can cause PMTUD black-holes on VPN/VXLAN!)",
++			"Align interface MTU: dhcpprobe fix --only mtu --apply",
++			"Ensure DHCP client honors Option 26 (interface-mtu)");
++	} else {
++		snprintf(mtu_det, sizeof(mtu_det), "%u", hs->mtu);
++	}
+ 
+-		if (fd < 0) bb_perror_msg_and_die("socket");
+-		(void)setsockopt(fd, SOL_SOCKET, SO_BROADCAST, (const char *)&one, sizeof(one));
+-		(void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
+-#if defined(SO_BINDTODEVICE)
+-		if (iface) (void)setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, iface, (socklen_t)strlen(iface));
++	/* 5. Domain / Search */
++	if (!hs->domain[0] && !hs->search[0]) {
++		if (ref_offer && (ref_offer->domain[0] || ref_offer->search_list[0])) {
++			dom_st = ST_MISSING;
++			snprintf(dom_det, sizeof(dom_det), "missing on host (DHCP offers '%s')",
++				ref_offer->search_list[0] ? ref_offer->search_list : ref_offer->domain);
++			diag_add_finding(r, ST_MISSING, "HOST_DOMAIN_MISSING", "domain",
++				"DHCP server offers domain/search suffix, but host resolv.conf lacks it",
++				"Sync domain/search: dhcpprobe fix --only domain --apply",
++				"Verify DHCP client requests Option 15 & Option 119");
++		} else {
++			dom_st = ST_OK;
++			safe_strncpy(dom_det, "(none)", sizeof(dom_det));
++		}
++	} else {
++		snprintf(dom_det, sizeof(dom_det), "%s%s%s",
++			hs->domain, (hs->domain[0] && hs->search[0]) ? " | search=" : "", hs->search);
++	}
++
++	diag_add_comp(r, "IP",     ip_st,  "%s", ip_det);
++	diag_add_comp(r, "Route",  gw_st,  "%s", gw_det);
++	diag_add_comp(r, "DNS",    dns_st, "%s", dns_det);
++	diag_add_comp(r, "MTU",    mtu_st, "%s", mtu_det);
++	diag_add_comp(r, "Domain", dom_st, "%s", dom_det);
++	diag_finalize(r);
++}
++
++/* ---------------- Surgical Component Fix Engine ---------------- */
++
++struct fix_action {
++	char component[24];
++	char reason[160];
++	char cmd[256];
++	int applied;
++	int ok;
++};
++
++static int write_resolv_atomic(const char *path, const char *dns_csv, const char *domain, const char *search)
++{
++	char bak[280], tmp[280];
++	FILE *in, *out;
++
++	snprintf(bak, sizeof(bak), "%s.dhcpfix.bak", path);
++	snprintf(tmp, sizeof(tmp), "%s.dhcpfix.tmp", path);
++
++	/* Backup original if it exists */
++	in = fopen(path, "r");
++	if (in) {
++		FILE *bf = fopen(bak, "w");
++		if (bf) {
++			char buf[1024];
++			size_t n;
++			while ((n = fread(buf, 1, sizeof(buf), in)) > 0)
++				fwrite(buf, 1, n, bf);
++			fclose(bf);
++		}
++		fclose(in);
++	}
++
++	out = fopen(tmp, "w");
++	if (!out) return -1;
++	fputs("# Generated by busybox dhcpprobe fix (backup saved as *.dhcpfix.bak)\n", out);
++	if (search && search[0]) {
++		/* Convert commas to spaces for resolv.conf search line */
++		fputs("search ", out);
++		for (const char *p = search; *p; p++)
++			fputc(*p == ',' ? ' ' : *p, out);
++		fputc('\n', out);
++	} else if (domain && domain[0]) {
++		fprintf(out, "search %s\n", domain);
++	}
++	if (dns_csv && dns_csv[0]) {
++		char buf[256];
++		char *cur = buf;
++		safe_strncpy(buf, dns_csv, sizeof(buf));
++		while (*cur) {
++			char *c = strchr(cur, ',');
++			if (c) *c = '\0';
++			while (*cur && isspace((unsigned char)*cur)) cur++;
++			if (*cur) fprintf(out, "nameserver %s\n", cur);
++			if (!c) break;
++			cur = c + 1;
++		}
++	}
++	if (fclose(out) != 0) return -1;
++	return rename(tmp, path);
++}
++
++static int run_fix_engine(const struct host_state *hs, const struct dhcp4_pkt *ref,
++	const struct diag_report *rep, const char *only, const char *ovr_dns,
++	const char *ovr_gw, unsigned ovr_mtu, const char *ovr_dom,
++	const char *resolv_path, int do_apply, int json)
++{
++	struct fix_action acts[8];
++	unsigned n_acts = 0;
++	const char *iface = hs->iface[0] ? hs->iface : "eth0";
++	const char *rpath = resolv_path ? resolv_path : "/etc/resolv.conf";
++	int want_all   = (!only || strcmp(only, "all") == 0);
++	int want_dns   = want_all || strcmp(only, "dns") == 0;
++	int want_dom   = want_all || strcmp(only, "domain") == 0;
++	int want_route = want_all || strcmp(only, "route") == 0;
++	int want_mtu   = want_all || strcmp(only, "mtu") == 0;
++	int want_renew = (only && strcmp(only, "renew") == 0);
++
++	int need_dns = (ovr_dns && ovr_dns[0]) ? 1 : 0;
++	int need_dom = (ovr_dom && ovr_dom[0]) ? 1 : 0;
++	int need_gw  = (ovr_gw && ovr_gw[0]) ? 1 : 0;
++	int need_mtu = (ovr_mtu > 0) ? 1 : 0;
++	int need_renew = want_renew;
++
++	for (unsigned k = 0; k < rep->n_comps; k++) {
++		if (rep->comps[k].st == ST_BROKEN || rep->comps[k].st == ST_MISSING || rep->comps[k].st == ST_WARN) {
++			if (strcmp(rep->comps[k].name, "DNS") == 0)    need_dns = 1;
++			if (strcmp(rep->comps[k].name, "Domain") == 0) need_dom = 1;
++			if (strcmp(rep->comps[k].name, "Route") == 0)  need_gw = 1;
++			if (strcmp(rep->comps[k].name, "MTU") == 0)    need_mtu = 1;
++			if (strcmp(rep->comps[k].name, "IP") == 0 && (rep->comps[k].st == ST_BROKEN || rep->comps[k].st == ST_MISSING))
++				need_renew = 1;
++		}
++	}
++
++	/* 1. DNS + Domain fix */
++	if ((want_dns && need_dns) || (want_dom && need_dom)) {
++		char target_dns[256] = "";
++		char target_dom[128] = "";
++		char target_search[256] = "";
++		struct fix_action *a = &acts[n_acts++];
++		memset(a, 0, sizeof(*a));
++		strcpy(a->component, (want_dns && need_dns) ? "dns" : "domain");
++
++		if (ovr_dns && ovr_dns[0]) safe_strncpy(target_dns, ovr_dns, sizeof(target_dns));
++		else if (ref && ref->dns[0]) safe_strncpy(target_dns, ref->dns, sizeof(target_dns));
++		else if (hs->n_dns > 0 && !need_dns) {
++			for (unsigned k = 0; k < hs->n_dns; k++) {
++				if (k) strncat(target_dns, ",", sizeof(target_dns) - strlen(target_dns) - 1);
++				strncat(target_dns, hs->dns_list[k], sizeof(target_dns) - strlen(target_dns) - 1);
++			}
++		} else safe_strncpy(target_dns, "1.1.1.1,8.8.8.8", sizeof(target_dns));
++
++		if (ovr_dom && ovr_dom[0]) safe_strncpy(target_dom, ovr_dom, sizeof(target_dom));
++		else if (ref && ref->search_list[0]) safe_strncpy(target_search, ref->search_list, sizeof(target_search));
++		else if (ref && ref->domain[0]) safe_strncpy(target_dom, ref->domain, sizeof(target_dom));
++		else if (hs->search[0]) safe_strncpy(target_search, hs->search, sizeof(target_search));
++		else if (hs->domain[0]) safe_strncpy(target_dom, hs->domain, sizeof(target_dom));
++
++		snprintf(a->reason, sizeof(a->reason), "Repair %s with nameservers=%s%s%s",
++			rpath, target_dns,
++			(target_search[0] || target_dom[0]) ? " search=" : "",
++			target_search[0] ? target_search : target_dom);
++		snprintf(a->cmd, sizeof(a->cmd), "atomic-write %s (backup %s.dhcpfix.bak)", rpath, rpath);
++		if (do_apply) {
++			a->applied = 1;
++			a->ok = (write_resolv_atomic(rpath, target_dns, target_dom, target_search) == 0);
++		}
++	}
++
++	/* 2. Gateway / Default Route fix */
++	if (want_route && need_gw) {
++		const char *gw = (ovr_gw && ovr_gw[0]) ? ovr_gw : (ref && ref->router[0] ? ref->router : NULL);
++		if (gw) {
++			char first_gw[32];
++			const char *comma = strchr(gw, ',');
++			size_t gl = comma ? (size_t)(comma - gw) : strlen(gw);
++			struct fix_action *a = &acts[n_acts++];
++			memset(a, 0, sizeof(*a));
++			if (gl >= sizeof(first_gw)) gl = sizeof(first_gw) - 1;
++			memcpy(first_gw, gw, gl); first_gw[gl] = '\0';
++			strcpy(a->component, "route");
++			snprintf(a->reason, sizeof(a->reason), "Install/repair default gateway -> %s via %s", first_gw, iface);
++#if defined(__linux__)
++			snprintf(a->cmd, sizeof(a->cmd), "ip route replace default via %s dev %s", first_gw, iface);
++#elif defined(__APPLE__) || defined(__FreeBSD__)
++			snprintf(a->cmd, sizeof(a->cmd), "route -n change default %s || route -n add default %s", first_gw, first_gw);
++#elif defined(_WIN32)
++			snprintf(a->cmd, sizeof(a->cmd), "route change 0.0.0.0 mask 0.0.0.0 %s", first_gw);
+ #endif
+-		memset(&bind_sa, 0, sizeof(bind_sa));
+-		bind_sa.sin_family = AF_INET;
+-		bind_sa.sin_port = htons(68);
+-		bind_sa.sin_addr.s_addr = INADDR_ANY;
+-		(void)bind(fd, (struct sockaddr *)&bind_sa, sizeof(bind_sa)); /* best-effort; works unpriv on ephemeral port too */
++			if (do_apply) {
++				a->applied = 1;
++				a->ok = (system(a->cmd) == 0);
++			}
++		}
++	}
+ 
+-		memset(pkt, 0, sizeof(pkt));
+-		pkt[0] = 1; pkt[1] = 1; pkt[2] = 6; /* BOOTREQUEST, Ethernet, hlen=6 */
+-		pkt[4] = (uint8_t)(xid >> 24); pkt[5] = (uint8_t)(xid >> 16);
+-		pkt[6] = (uint8_t)(xid >> 8);  pkt[7] = (uint8_t)xid;
+-		pkt[10] = 0x80; /* Broadcast flag so replies reach us */
+-		memcpy(pkt + 28, mac, 6);
+-		pkt[236] = 0x63; pkt[237] = 0x82; pkt[238] = 0x53; pkt[239] = 0x63;
+-		/* Opt 53: DISCOVER (1), Opt 55: PRL (1,3,6,15,26,51), Opt 255: END */
+-		pkt[240]=53; pkt[241]=1; pkt[242]=1;
+-		pkt[243]=55; pkt[244]=6; pkt[245]=1; pkt[246]=3; pkt[247]=6; pkt[248]=15; pkt[249]=26; pkt[250]=51;
+-		pkt[251]=255;
++	/* 3. MTU fix */
++	if (want_mtu && need_mtu) {
++		unsigned tmtu = ovr_mtu ? ovr_mtu : (ref && ref->mtu >= 576 ? ref->mtu : 1500);
++		struct fix_action *a = &acts[n_acts++];
++		memset(a, 0, sizeof(*a));
++		strcpy(a->component, "mtu");
++		snprintf(a->reason, sizeof(a->reason), "Adjust %s MTU %u -> %u", iface, hs->mtu, tmtu);
++#if defined(__linux__)
++		snprintf(a->cmd, sizeof(a->cmd), "ip link set dev %s mtu %u", iface, tmtu);
++#elif defined(__APPLE__) || defined(__FreeBSD__)
++		snprintf(a->cmd, sizeof(a->cmd), "ifconfig %s mtu %u", iface, tmtu);
++#elif defined(_WIN32)
++		snprintf(a->cmd, sizeof(a->cmd), "netsh interface ipv4 set subinterface \"%s\" mtu=%u store=active", iface, tmtu);
++#endif
++		if (do_apply) {
++			a->applied = 1;
++			a->ok = (system(a->cmd) == 0);
++		}
++	}
+ 
++	/* 4. Full DHCP Lease Renew */
++	if (want_renew || (want_all && need_renew)) {
++		struct fix_action *a = &acts[n_acts++];
++		memset(a, 0, sizeof(*a));
++		strcpy(a->component, "renew");
++		snprintf(a->reason, sizeof(a->reason), "Release stale lease and trigger fresh DHCP renewal on %s", iface);
++#if defined(__linux__)
++		snprintf(a->cmd, sizeof(a->cmd), "udhcpc -i %s -n -q -t 5", iface);
++#elif defined(__APPLE__)
++		snprintf(a->cmd, sizeof(a->cmd), "ipconfig set %s DHCP", iface);
++#elif defined(__FreeBSD__)
++		snprintf(a->cmd, sizeof(a->cmd), "dhclient %s", iface);
++#elif defined(_WIN32)
++		snprintf(a->cmd, sizeof(a->cmd), "ipconfig /renew");
++#endif
++		if (do_apply) {
++			a->applied = 1;
++			a->ok = (system(a->cmd) == 0);
++		}
++	}
++
++	if (json) {
++		fputs("{\"schema\":1,\"applet\":\"dhcpprobe\",\"subcmd\":\"fix\"", stdout);
++		fprintf(stdout, ",\"mode\":%s,\"actions_count\":%u",
++			do_apply ? "\"apply\"" : "\"dry-run\"", n_acts);
++		print_diag_json_fields(rep);
++		fputs(",\"actions\":[", stdout);
++		for (unsigned k = 0; k < n_acts; k++) {
++			if (k) fputc(',', stdout);
++			fputs("{\"component\":", stdout); bb_json_write_str(stdout, acts[k].component);
++			fputs(",\"reason\":", stdout); bb_json_write_str(stdout, acts[k].reason);
++			fputs(",\"command\":", stdout); bb_json_write_str(stdout, acts[k].cmd);
++			fprintf(stdout, ",\"applied\":%s,\"ok\":%s}",
++				acts[k].applied ? "true" : "false",
++				acts[k].applied ? (acts[k].ok ? "true" : "false") : "null");
++		}
++		fputs("]}\n", stdout);
++	} else {
++		dc_head(do_apply ? "=== DHCP Surgical Fix (APPLY) ===" : "=== DHCP Surgical Fix Plan (DRY-RUN) ===");
++		print_diag_text(rep);
++		fputc('\n', stdout);
++		if (n_acts == 0) {
++			dc_badge("NO FIX NEEDED", 105, 235, 145);
++			fputs(" All targeted DHCP components are healthy.\n", stdout);
++		} else {
++			printf("  Targeted Actions (%u):\n", n_acts);
++			for (unsigned k = 0; k < n_acts; k++) {
++				printf("    [%u] %-6s ", k + 1, acts[k].component);
++				if (acts[k].applied)
++					dc_badge(acts[k].ok ? "APPLIED" : "FAILED ", acts[k].ok ? 105 : 255, acts[k].ok ? 235 : 90, acts[k].ok ? 145 : 105);
++				else
++					dc_badge("PREVIEW", 110, 205, 255);
++				printf(" %s\n", acts[k].reason);
++				dc_fg(150, 165, 185, 0);
++				printf("               cmd: %s\n", acts[k].cmd);
++				dc_rst();
++			}
++			if (!do_apply) {
++				dc_fg(255, 205, 85, 1);
++				fputs("  Re-run with --apply to execute these surgical fixes (resolv.conf backup is automatic).\n", stdout);
++				dc_rst();
++			}
++		}
++	}
++
++	if (do_apply) {
++		for (unsigned k = 0; k < n_acts; k++) {
++			if (acts[k].applied && !acts[k].ok) return 1;
++		}
++	}
++	return 0;
++}
++
++/* ---------------- PCAP Forensic DHCPv4/DHCPv6 Analyzer ---------------- */
++
++struct xid_flow {
++	int is_v6;
++	uint32_t xid;
++	char seq[192];
++	unsigned n_discover, n_offer, n_request, n_ack, n_nak, n_decline;
++	double t_first, t_offer, t_ack;
++	struct dhcp4_pkt offers4[8];
++	unsigned n_offers4;
++	struct dhcp6_pkt replies6[4];
++	unsigned n_replies6;
++	char nak_reason[128];
++	char relay_ip[32];
++	char opt82[128];
++};
++
++static uint32_t pcap_u32(const uint8_t *p, int le)
++{
++	if (le) return (uint32_t)p[0] | ((uint32_t)p[1]<<8) | ((uint32_t)p[2]<<16) | ((uint32_t)p[3]<<24);
++	return be32(p);
++}
++
++static struct xid_flow *find_or_add_flow(struct xid_flow *flows, unsigned *nf, int is_v6, uint32_t xid, double ts)
++{
++	for (unsigned k = 0; k < *nf; k++) {
++		if (flows[k].is_v6 == is_v6 && flows[k].xid == xid)
++			return &flows[k];
++	}
++	if (*nf >= MAX_PCAP_XIDS) return NULL;
++	{
++		struct xid_flow *f = &flows[(*nf)++];
++		memset(f, 0, sizeof(*f));
++		f->is_v6 = is_v6;
++		f->xid = xid;
++		f->t_first = ts;
++		return f;
++	}
++}
++
++static int analyze_pcap_file(const char *path, int ra_m, int ra_o, int json)
++{
++	FILE *fp = (strcmp(path, "-") == 0) ? stdin : fopen(path, "rb");
++	uint8_t gh[24];
++	int le = 1, nsec = 0;
++	uint32_t magic, dlt;
++	struct xid_flow *flows;
++	unsigned nflows = 0, total_dhcp = 0;
++	int any_issue = 0;
++
++	if (!fp) bb_perror_msg_and_die("cannot open pcap %s", path);
++	if (fread(gh, 1, 24, fp) != 24)
++		bb_simple_error_msg_and_die("truncated pcap global header");
++
++	magic = pcap_u32(gh, 1);
++	if (magic == 0xa1b2c3d4U) { le = 1; nsec = 0; }
++	else if (magic == 0xd4c3b2a1U) { le = 0; nsec = 0; }
++	else if (magic == 0xa1b23c4dU) { le = 1; nsec = 1; }
++	else if (magic == 0x4d3cb2a1U) { le = 0; nsec = 1; }
++	else bb_simple_error_msg_and_die("not a valid pcap file");
++	dlt = pcap_u32(gh + 20, le);
++
++	flows = xzalloc(MAX_PCAP_XIDS * sizeof(flows[0]));
++
++	for (;;) {
++		uint8_t rh[16];
++		uint32_t sec, sub, caplen;
++		uint8_t pkt[4096];
++		size_t off = 0, l3_off = 0;
++		uint16_t etype = 0;
++		double ts;
++
++		if (fread(rh, 1, 16, fp) != 16) break;
++		sec = pcap_u32(rh, le);
++		sub = pcap_u32(rh + 4, le);
++		caplen = pcap_u32(rh + 8, le);
++		ts = (double)sec + (nsec ? (double)sub / 1e9 : (double)sub / 1e6);
++
++		if (caplen > sizeof(pkt)) {
++			if (fseek(fp, (long)caplen, SEEK_CUR) != 0) break;
++			continue;
++		}
++		if (fread(pkt, 1, caplen, fp) != caplen) break;
++
++		if (dlt == 1) { /* Ethernet */
++			if (caplen < 14) continue;
++			etype = be16(pkt + 12);
++			off = 14;
++			while ((etype == 0x8100 || etype == 0x88a8) && off + 4 <= caplen) {
++				etype = be16(pkt + off + 2);
++				off += 4;
++			}
++			l3_off = off;
++		} else if (dlt == 113) { /* Linux SLL */
++			if (caplen < 16) continue;
++			etype = be16(pkt + 14);
++			l3_off = 16;
++		} else if (dlt == 101 || dlt == 12) { /* Raw IP */
++			if (caplen < 1) continue;
++			etype = ((pkt[0] >> 4) == 6) ? 0x86DD : 0x0800;
++			l3_off = 0;
++		} else if (dlt == 0 || dlt == 108) { /* BSD NULL/LOOP */
++			if (caplen < 4) continue;
++			l3_off = 4;
++			etype = ((pkt[4] >> 4) == 6) ? 0x86DD : 0x0800;
++		} else continue;
++
++		if (etype == 0x0800 && l3_off + 28 <= caplen) {
++			unsigned ihl = (unsigned)(pkt[l3_off] & 0x0F) * 4;
++			uint8_t proto = pkt[l3_off + 9];
++			size_t uoff = l3_off + ihl;
++			if (proto == 17 && ihl >= 20 && uoff + 8 <= caplen) {
++				uint16_t sp = be16(pkt + uoff), dp = be16(pkt + uoff + 2);
++				if (sp == 67 || sp == 68 || dp == 67 || dp == 68) {
++					struct dhcp4_pkt d4;
++					if (decode_dhcp4_pkt(pkt + uoff + 8, caplen - (uoff + 8), &d4) == 0) {
++						struct xid_flow *fl;
++						fmt_ip4(be32(pkt + l3_off + 12), d4.udp_src_ip);
++						total_dhcp++;
++						fl = find_or_add_flow(flows, &nflows, 0, d4.xid, ts);
++						if (fl) {
++							const char *tn = dhcp4_type_name(d4.msg_type);
++							if (strlen(fl->seq) + strlen(tn) + 4 < sizeof(fl->seq)) {
++								if (fl->seq[0]) strcat(fl->seq, "->");
++								strcat(fl->seq, tn);
++							}
++							if (d4.giaddr_u32) fmt_ip4(d4.giaddr_u32, fl->relay_ip);
++							if (d4.has_opt82)
++								snprintf(fl->opt82, sizeof(fl->opt82), "cid=%s rid=%s",
++									d4.opt82_circuit[0] ? d4.opt82_circuit : "-",
++									d4.opt82_remote[0] ? d4.opt82_remote : "-");
++							if (d4.msg_type == 1) fl->n_discover++;
++							else if (d4.msg_type == 2) {
++								fl->n_offer++;
++								if (fl->t_offer == 0) fl->t_offer = ts;
++								if (fl->n_offers4 < ARRAY_SIZE(fl->offers4)) fl->offers4[fl->n_offers4++] = d4;
++							} else if (d4.msg_type == 3) fl->n_request++;
++							else if (d4.msg_type == 4) fl->n_decline++;
++							else if (d4.msg_type == 5) {
++								fl->n_ack++;
++								if (fl->t_ack == 0) fl->t_ack = ts;
++								if (fl->n_offers4 == 0) fl->offers4[fl->n_offers4++] = d4;
++							} else if (d4.msg_type == 6) {
++								fl->n_nak++;
++								if (d4.nak_msg[0]) safe_strncpy(fl->nak_reason, d4.nak_msg, sizeof(fl->nak_reason));
++							}
++						}
++					}
++				}
++			}
++		} else if (etype == 0x86DD && l3_off + 48 <= caplen) {
++			uint8_t nxt = pkt[l3_off + 6];
++			size_t uoff = l3_off + 40;
++			if (nxt == 17 && uoff + 8 <= caplen) {
++				uint16_t sp = be16(pkt + uoff), dp = be16(pkt + uoff + 2);
++				if (sp == 546 || sp == 547 || dp == 546 || dp == 547) {
++					struct dhcp6_pkt d6;
++					if (decode_dhcp6_struct(pkt + uoff + 8, caplen - (uoff + 8), &d6) == 0) {
++						struct xid_flow *fl;
++						inet_ntop(AF_INET6, pkt + l3_off + 8, d6.udp_src_ip, sizeof(d6.udp_src_ip));
++						total_dhcp++;
++						fl = find_or_add_flow(flows, &nflows, 1, d6.xid, ts);
++						if (fl) {
++							const char *tn = dhcp6_type_name(d6.msg_type);
++							if (strlen(fl->seq) + strlen(tn) + 4 < sizeof(fl->seq)) {
++								if (fl->seq[0]) strcat(fl->seq, "->");
++								strcat(fl->seq, tn);
++							}
++							if (d6.msg_type == 1) fl->n_discover++;
++							else if (d6.msg_type == 2) { fl->n_offer++; if (fl->n_replies6 < 4) fl->replies6[fl->n_replies6++] = d6; }
++							else if (d6.msg_type == 3) fl->n_request++;
++							else if (d6.msg_type == 7) { fl->n_ack++; if (fl->n_replies6 < 4) fl->replies6[fl->n_replies6++] = d6; }
++							else if (d6.msg_type == 9) fl->n_decline++;
++						}
++					}
++				}
++			}
++		}
++	}
++	if (fp != stdin) fclose(fp);
++
++	if (json) {
++		fputs("{\"schema\":1,\"applet\":\"dhcpprobe\",\"subcmd\":\"pcap\"", stdout);
++		fprintf(stdout, ",\"dhcp_packets\":%u,\"transactions_count\":%u,\"transactions\":[", total_dhcp, nflows);
++	} else {
++		dc_head("=== DHCPv4 / DHCPv6 PCAP Forensic Analysis ===");
++		printf("  File: %s   DHCP packets: %u   Transactions (XIDs): %u\n", path, total_dhcp, nflows);
++	}
++
++	for (unsigned k = 0; k < nflows; k++) {
++		struct xid_flow *fl = &flows[k];
++		const char *verdict = "COMPLETE";
++		const char *diagnosis = "Healthy DORA/SARR exchange";
++		enum comp_status vst = ST_OK;
++		struct split_diff sd;
++		struct diag_report rep;
++		int have_rep = 0;
++
++		memset(&sd, 0, sizeof(sd));
++		if (fl->n_decline > 0) {
++			verdict = "IP_CONFLICT_DECLINE";
++			diagnosis = "Client sent DECLINE — offered IP is already in use on LAN (ARP conflict / static overlap)!";
++			vst = ST_BROKEN; any_issue = 1;
++		} else if (fl->n_nak > 0) {
++			verdict = "REJECTED_NAK";
++			diagnosis = fl->nak_reason[0] ? fl->nak_reason : "Server rejected REQUEST with NAK (wrong subnet/VLAN/stale lease/pool change)";
++			vst = ST_BROKEN; any_issue = 1;
++		} else if (fl->n_discover > 0 && fl->n_offer == 0 && fl->n_ack == 0) {
++			verdict = "NO_SERVER_RESPONSE";
++			diagnosis = "Unanswered DISCOVER/SOLICIT — server down, VLAN mismatch, or broken relay (ip helper-address)";
++			vst = ST_BROKEN; any_issue = 1;
++		} else if (fl->n_offer > 0 && fl->n_request == 0 && fl->n_ack == 0) {
++			verdict = "OFFER_REJECTED_BY_CLIENT";
++			diagnosis = "Server sent OFFER/ADVERTISE but client never sent REQUEST (likely malformed mask/router/options or Opt 108)";
++			vst = ST_WARN; any_issue = 1;
++		} else if (fl->n_request > 0 && fl->n_ack == 0) {
++			verdict = "REQUEST_TIMEOUT";
++			diagnosis = "OFFER received & REQUEST sent, but NO ACK — check failover partner, Option 54 unicast firewall, or Option 82 relay";
++			vst = ST_BROKEN; any_issue = 1;
++		}
++
++		if (!fl->is_v6 && fl->n_offers4 > 0) {
++			diagnose_dhcp4_offer(&fl->offers4[0], 0, &rep);
++			have_rep = 1;
++			if (rep.n_broken > 0 || rep.n_missing > 0) any_issue = 1;
++			if (fl->n_offers4 > 1) {
++				compare_dhcp4_offers(fl->offers4, fl->n_offers4, &sd);
++				if (sd.any_diff) {
++					if (vst != ST_BROKEN) { verdict = "SPLIT_BRAIN_OFFERS"; diagnosis = "Multiple DHCP servers raced on this XID with diverging options!"; vst = ST_BROKEN; }
++					any_issue = 1;
++				}
++			}
++		} else if (fl->is_v6 && fl->n_replies6 > 0) {
++			diagnose_dhcp6_pkt(&fl->replies6[0], ra_m, ra_o, 0, &rep);
++			have_rep = 1;
++			if (rep.n_broken > 0 || rep.n_missing > 0) any_issue = 1;
++		}
++
++		if (json) {
++			if (k) fputc(',', stdout);
++			fprintf(stdout, "{\"v6\":%s,\"xid\":\"0x%08x\",\"sequence\":", fl->is_v6 ? "true" : "false", fl->xid);
++			bb_json_write_str(stdout, fl->seq);
++			fputs(",\"verdict\":", stdout); bb_json_write_str(stdout, verdict);
++			fputs(",\"diagnosis\":", stdout); bb_json_write_str(stdout, diagnosis);
++			if (fl->relay_ip[0]) { fputs(",\"relay_ip\":", stdout); bb_json_write_str(stdout, fl->relay_ip); }
++			if (fl->opt82[0])    { fputs(",\"opt82\":", stdout);    bb_json_write_str(stdout, fl->opt82); }
++			if (fl->n_offers4 > 1) print_split_brain_json(&sd);
++			if (have_rep) print_diag_json_fields(&rep);
++			fputc('}', stdout);
++		} else {
++			fputc('\n', stdout);
++			printf("  Transaction #%u (%s XID=0x%08x): ", k + 1, fl->is_v6 ? "DHCPv6" : "DHCPv4", fl->xid);
++			print_status_badge(vst);
++			printf(" %s\n", verdict);
++			printf("    Flow:      %s", fl->seq);
++			if (fl->t_offer > fl->t_first) printf("  (offer=%.1fms)", (fl->t_offer - fl->t_first) * 1000.0);
++			if (fl->t_ack > fl->t_first)   printf("  (total=%.1fms)", (fl->t_ack - fl->t_first) * 1000.0);
++			fputc('\n', stdout);
++			printf("    Diagnosis: %s\n", diagnosis);
++			if (fl->relay_ip[0] || fl->opt82[0])
++				printf("    Relay:     giaddr=%s  %s\n", fl->relay_ip[0] ? fl->relay_ip : "-", fl->opt82);
++			if (have_rep) print_diag_text(&rep);
++			if (!fl->is_v6 && fl->n_offers4 > 1) print_split_brain_text(fl->offers4, fl->n_offers4, &sd);
++		}
++	}
++
++	if (json) fputs("]}\n", stdout);
++	free(flows);
++	return any_issue ? 1 : 0;
++}
++
++/* ---------------- Hex Parsing ---------------- */
++
++static size_t parse_hex_str(const char *hex, uint8_t *out, size_t max_len)
++{
++	size_t n = 0;
++	const char *p = hex;
++	while (*p && n < max_len) {
++		if (*p == ' ' || *p == ':' || *p == '-' || *p == '\n' || *p == '\r') { p++; continue; }
++		if (!isxdigit((unsigned char)p[0]) || !isxdigit((unsigned char)p[1])) break;
++		{
++			char pair[3] = { p[0], p[1], '\0' };
++			out[n++] = (uint8_t)strtoul(pair, NULL, 16);
++		}
++		p += 2;
++	}
++	return n;
++}
++
++/* ---------------- Live DHCPv4 Probe (DISCOVER + optional --full DORA) ---------------- */
++
++static unsigned run_live_dhcp4_probe(const char *iface, const uint8_t mac[6], unsigned wait_s,
++	int full_dora, struct dhcp4_pkt *offers, unsigned max_offers,
++	int *dora_ack_out, char *dora_note, size_t dora_note_sz)
++{
++	int fd = socket(AF_INET, SOCK_DGRAM, 0);
++	int one = 1;
++	struct sockaddr_in bind_sa, dst;
++	uint8_t pkt[320];
++	uint32_t xid = (uint32_t)(time(NULL) ^ ((unsigned)getpid() << 8));
++	unsigned noffers = 0;
++	uint64_t t0;
++
++	if (dora_ack_out) *dora_ack_out = -1;
++	if (dora_note && dora_note_sz) dora_note[0] = '\0';
++	if (fd < 0) bb_perror_msg_and_die("socket");
++
++	(void)setsockopt(fd, SOL_SOCKET, SO_BROADCAST, (const char *)&one, sizeof(one));
++	(void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
++#if defined(SO_BINDTODEVICE)
++	if (iface) (void)setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, iface, (socklen_t)strlen(iface));
++#else
++	(void)iface;
++#endif
++	memset(&bind_sa, 0, sizeof(bind_sa));
++	bind_sa.sin_family = AF_INET;
++	bind_sa.sin_port = htons(68);
++	bind_sa.sin_addr.s_addr = INADDR_ANY;
++	(void)bind(fd, (struct sockaddr *)&bind_sa, sizeof(bind_sa));
++
++	memset(pkt, 0, sizeof(pkt));
++	pkt[0] = 1; pkt[1] = 1; pkt[2] = 6;
++	pkt[4] = (uint8_t)(xid >> 24); pkt[5] = (uint8_t)(xid >> 16);
++	pkt[6] = (uint8_t)(xid >> 8);  pkt[7] = (uint8_t)xid;
++	pkt[10] = 0x80; /* Broadcast flag */
++	memcpy(pkt + 28, mac, 6);
++	pkt[236] = 0x63; pkt[237] = 0x82; pkt[238] = 0x53; pkt[239] = 0x63;
++	/* Opt 53: DISCOVER, Opt 55: PRL (1,3,6,15,26,28,42,51,58,59,119,121), Opt 255 */
++	pkt[240]=53; pkt[241]=1; pkt[242]=1;
++	pkt[243]=55; pkt[244]=12;
++	pkt[245]=1; pkt[246]=3; pkt[247]=6; pkt[248]=15; pkt[249]=26; pkt[250]=28;
++	pkt[251]=42; pkt[252]=51; pkt[253]=58; pkt[254]=59; pkt[255]=119; pkt[256]=121;
++	pkt[257]=255;
++
++	memset(&dst, 0, sizeof(dst));
++	dst.sin_family = AF_INET;
++	dst.sin_port = htons(67);
++	dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
++	(void)sendto(fd, (const char *)pkt, 258, 0, (struct sockaddr *)&dst, sizeof(dst));
++
++	t0 = monotonic_ms();
++	while (monotonic_ms() - t0 < wait_s * 1000 && noffers < max_offers) {
++#if !defined(_WIN32)
++		struct pollfd pfd = { fd, POLLIN, 0 };
++		if (poll(&pfd, 1, 200) <= 0) continue;
++#else
++		break;
++#endif
++		{
++			uint8_t rb[1500];
++			struct sockaddr_in from;
++			socklen_t fl = sizeof(from);
++			ssize_t rn = recvfrom(fd, (char *)rb, sizeof(rb), 0, (struct sockaddr *)&from, &fl);
++			if (rn >= 240 && rb[0] == 2 && be32(rb + 4) == xid) {
++				if (decode_dhcp4_pkt(rb, (size_t)rn, &offers[noffers]) == 0) {
++					inet_ntop(AF_INET, &from.sin_addr, offers[noffers].udp_src_ip, sizeof(offers[noffers].udp_src_ip));
++					noffers++;
++				}
++			}
++		}
++	}
++
++	/* Optional --full DORA: send DHCPREQUEST for first offer, check ACK vs NAK vs timeout, then send RELEASE */
++	if (full_dora && noffers > 0 && offers[0].yiaddr_u32 != 0 && offers[0].has_server_id) {
++		uint8_t req[320];
++		size_t pos = 240;
++		uint64_t tr;
++		int got_reply = 0;
++
++		memset(req, 0, sizeof(req));
++		req[0] = 1; req[1] = 1; req[2] = 6;
++		req[4] = (uint8_t)(xid >> 24); req[5] = (uint8_t)(xid >> 16);
++		req[6] = (uint8_t)(xid >> 8);  req[7] = (uint8_t)xid;
++		req[10] = 0x80;
++		memcpy(req + 28, mac, 6);
++		req[236] = 0x63; req[237] = 0x82; req[238] = 0x53; req[239] = 0x63;
++		req[pos++]=53; req[pos++]=1; req[pos++]=3; /* REQUEST */
++		req[pos++]=50; req[pos++]=4;
++		req[pos++]=(uint8_t)(offers[0].yiaddr_u32>>24); req[pos++]=(uint8_t)(offers[0].yiaddr_u32>>16);
++		req[pos++]=(uint8_t)(offers[0].yiaddr_u32>>8);  req[pos++]=(uint8_t)offers[0].yiaddr_u32;
++		req[pos++]=54; req[pos++]=4;
++		req[pos++]=(uint8_t)(offers[0].server_id_u32>>24); req[pos++]=(uint8_t)(offers[0].server_id_u32>>16);
++		req[pos++]=(uint8_t)(offers[0].server_id_u32>>8);  req[pos++]=(uint8_t)offers[0].server_id_u32;
++		req[pos++]=255;
++
++		(void)sendto(fd, (const char *)req, pos, 0, (struct sockaddr *)&dst, sizeof(dst));
++		tr = monotonic_ms();
++		while (monotonic_ms() - tr < 2500 && !got_reply) {
++#if !defined(_WIN32)
++			struct pollfd pfd = { fd, POLLIN, 0 };
++			if (poll(&pfd, 1, 150) <= 0) continue;
++#else
++			break;
++#endif
++			{
++				uint8_t rb[1500];
++				ssize_t rn = recv(fd, (char *)rb, sizeof(rb), 0);
++				struct dhcp4_pkt ack;
++				if (rn >= 240 && rb[0] == 2 && be32(rb + 4) == xid && decode_dhcp4_pkt(rb, (size_t)rn, &ack) == 0) {
++					if (ack.msg_type == 5) {
++						got_reply = 1;
++						if (dora_ack_out) *dora_ack_out = 1;
++						if (dora_note) snprintf(dora_note, dora_note_sz, "DORA COMPLETE: ACK received for %s (sent RELEASE to keep test non-destructive)", ack.offered_ip);
++						/* Cleanly send DHCPRELEASE so we don't consume a pool IP */
++						req[12] = (uint8_t)(ack.yiaddr_u32>>24); req[13] = (uint8_t)(ack.yiaddr_u32>>16);
++						req[14] = (uint8_t)(ack.yiaddr_u32>>8);  req[15] = (uint8_t)ack.yiaddr_u32;
++						req[242] = 7; /* RELEASE */
++						(void)sendto(fd, (const char *)req, pos, 0, (struct sockaddr *)&dst, sizeof(dst));
++					} else if (ack.msg_type == 6) {
++						got_reply = 1;
++						if (dora_ack_out) *dora_ack_out = 0;
++						if (dora_note) snprintf(dora_note, dora_note_sz, "OFFER->REQUEST->NAK! Server offered %s then REJECTED REQUEST: %s",
++							offers[0].offered_ip, ack.nak_msg[0] ? ack.nak_msg : "(no reason)");
++					}
++				}
++			}
++		}
++		if (!got_reply) {
++			if (dora_ack_out) *dora_ack_out = 0;
++			if (dora_note) snprintf(dora_note, dora_note_sz, "OFFER->REQUEST TIMEOUT! Server answered DISCOVER but dropped REQUEST (check Opt 54 / relay / failover)");
++		}
++	}
++
++	close(fd);
++	return noffers;
++}
++
++/* ---------------- Main Entrypoint ---------------- */
++
++int dhcpprobe_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int dhcpprobe_main(int argc, char **argv)
++{
++	const char *subcmd = "probe";
++	int v6 = 0, json = 0, do_verify = 0, full_dora = 0, do_apply = 0;
++	unsigned wait_s = 3;
++	const char *iface = NULL, *pcap_file = NULL, *host_spec = NULL;
++	const char *only_comp = "all", *ovr_dns = NULL, *ovr_gw = NULL, *ovr_dom = NULL, *resolv_path = NULL;
++	unsigned ovr_mtu = 0;
++	int ra_m = -1, ra_o = -1;
++	const char *decode_hex[8];
++	unsigned n_hex = 0;
++	uint8_t mac[6] = { 0x02, 0xbb, 0x00, 0x00, 0x00, 0x01 };
++	int i = 1;
++
++	if (argc > 1 && argv[1][0] != '-') {
++		if (strcmp(argv[1], "probe") == 0 || strcmp(argv[1], "analyze") == 0
++		 || strcmp(argv[1], "diagnose") == 0 || strcmp(argv[1], "audit") == 0
++		 || strcmp(argv[1], "fix") == 0) {
++			subcmd = argv[1];
++			i = 2;
++		}
++	}
++
++	for (; i < argc; i++) {
++		const char *a = argv[i];
++		if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) bb_show_usage();
++		else if (strcmp(a, "-6") == 0 || strcmp(a, "--v6") == 0) v6 = 1;
++		else if (strcmp(a, "-J") == 0 || strcmp(a, "--json") == 0) json = 1;
++		else if (strcmp(a, "--verify") == 0) do_verify = 1;
++		else if (strcmp(a, "--full") == 0) full_dora = 1;
++		else if (strcmp(a, "--apply") == 0) do_apply = 1;
++		else if (strcmp(a, "--dry-run") == 0) do_apply = 0;
++		else if (strcmp(a, "-i") == 0 && i + 1 < argc) iface = argv[++i];
++		else if (strcmp(a, "-w") == 0 && i + 1 < argc) wait_s = xatou_range(argv[++i], 1, 30);
++		else if (strcmp(a, "--pcap") == 0 && i + 1 < argc) pcap_file = argv[++i];
++		else if (strcmp(a, "--host-state") == 0 && i + 1 < argc) host_spec = argv[++i];
++		else if (strcmp(a, "--only") == 0 && i + 1 < argc) only_comp = argv[++i];
++		else if (strcmp(a, "--dns") == 0 && i + 1 < argc) ovr_dns = argv[++i];
++		else if (strcmp(a, "--gw") == 0 && i + 1 < argc) ovr_gw = argv[++i];
++		else if (strcmp(a, "--mtu") == 0 && i + 1 < argc) ovr_mtu = xatou_range(argv[++i], 576, 9216);
++		else if (strcmp(a, "--domain") == 0 && i + 1 < argc) ovr_dom = argv[++i];
++		else if (strcmp(a, "--resolv-file") == 0 && i + 1 < argc) resolv_path = argv[++i];
++		else if (strcmp(a, "--ra-flags") == 0 && i + 1 < argc) {
++			unsigned m = 0, o = 0;
++			if (sscanf(argv[++i], "%u,%u", &m, &o) != 2)
++				bb_simple_error_msg_and_die("invalid --ra-flags (expected M,O like 1,0)");
++			ra_m = m ? 1 : 0; ra_o = o ? 1 : 0;
++		} else if (strcmp(a, "--decode-hex") == 0 && i + 1 < argc) {
++			if (n_hex < ARRAY_SIZE(decode_hex)) decode_hex[n_hex++] = argv[++i];
++		} else if (strcmp(a, "--mac") == 0 && i + 1 < argc) {
++			unsigned m0,m1,m2,m3,m4,m5;
++			if (sscanf(argv[++i], "%x:%x:%x:%x:%x:%x", &m0,&m1,&m2,&m3,&m4,&m5) != 6)
++				bb_simple_error_msg_and_die("invalid --mac");
++			mac[0]=(uint8_t)m0; mac[1]=(uint8_t)m1; mac[2]=(uint8_t)m2;
++			mac[3]=(uint8_t)m3; mac[4]=(uint8_t)m4; mac[5]=(uint8_t)m5;
++		} else if (strcmp(a, "probe") == 0 || strcmp(a, "analyze") == 0
++		        || strcmp(a, "diagnose") == 0 || strcmp(a, "audit") == 0
++		        || strcmp(a, "fix") == 0) {
++			subcmd = a;
++		} else {
++			bb_error_msg_and_die("unrecognized option: %s", a);
++		}
++	}
++
++	G_clvl = json ? 0 : bb_color_level(STDOUT_FILENO);
++
++	/* 1. PCAP forensic analyzer */
++	if (pcap_file)
++		return analyze_pcap_file(pcap_file, ra_m, ra_o, json);
++
++	/* 2. Host audit or surgical fix */
++	if (strcmp(subcmd, "audit") == 0 || strcmp(subcmd, "fix") == 0) {
++		struct host_state hs;
++		struct dhcp4_pkt ref_pkt;
++		int have_ref = 0;
++		struct diag_report rep;
++
++		if (host_spec) parse_host_state_spec(host_spec, &hs);
++		else collect_live_host_state(iface, resolv_path, &hs);
++
++		if (n_hex > 0) {
++			uint8_t raw[1500];
++			size_t rl = parse_hex_str(decode_hex[0], raw, sizeof(raw));
++			if (decode_dhcp4_pkt(raw, rl, &ref_pkt) == 0) have_ref = 1;
++		}
++
++		audit_host_state(&hs, have_ref ? &ref_pkt : NULL, do_verify, &rep);
++
++		if (strcmp(subcmd, "fix") == 0) {
++			return run_fix_engine(&hs, have_ref ? &ref_pkt : NULL, &rep,
++				only_comp, ovr_dns, ovr_gw, ovr_mtu, ovr_dom, resolv_path, do_apply, json);
++		}
++
++		if (json) {
++			fputs("{\"schema\":1,\"applet\":\"dhcpprobe\",\"subcmd\":\"audit\",\"host\":{\"iface\":", stdout);
++			bb_json_write_str(stdout, hs.iface);
++			fputs(",\"ip\":", stdout); bb_json_write_str(stdout, hs.ip_str);
++			fprintf(stdout, ",\"prefix\":%d,\"gw\":", hs.pfx);
++			bb_json_write_str(stdout, hs.gw_str);
++			fprintf(stdout, ",\"mtu\":%u,\"dns_count\":%u}", hs.mtu, hs.n_dns);
++			print_diag_json_fields(&rep);
++			fputs("}\n", stdout);
++		} else {
++			dc_head("=== Live Host DHCP Component Audit ===");
++			printf("  Interface: %s  IP: %s/%d  GW: %s  MTU: %u\n",
++				hs.iface[0] ? hs.iface : "-", hs.ip_str[0] ? hs.ip_str : "(none)",
++				hs.pfx, hs.gw_str[0] ? hs.gw_str : "(none)", hs.mtu);
++			print_diag_text(&rep);
++		}
++		return (rep.n_broken > 0 || rep.n_missing > 0) ? 1 : 0;
++	}
++
++	/* 3. Offline --decode-hex (single OR multi-offer split-brain diff!) */
++	if (n_hex > 0) {
++		if (v6) {
++			uint8_t raw[1500];
++			size_t rlen = parse_hex_str(decode_hex[0], raw, sizeof(raw));
++			struct dhcp6_pkt p6;
++			struct diag_report rep;
++			if (decode_dhcp6_struct(raw, rlen, &p6) != 0)
++				bb_simple_error_msg_and_die("invalid DHCPv6 packet");
++			diagnose_dhcp6_pkt(&p6, ra_m, ra_o, do_verify, &rep);
++			if (json) {
++				fputs("{\"schema\":1,\"applet\":\"dhcpprobe\",\"v6\":true,\"packet\":", stdout);
++				print_dhcp6_pkt_out(&p6, &rep, 1);
++				fputs("}\n", stdout);
++			} else {
++				dc_head("=== DHCPv6 Packet Diagnostic ===");
++				print_dhcp6_pkt_out(&p6, &rep, 0);
++			}
++			return 0;
++		} else {
++			struct dhcp4_pkt pkts[8];
++			struct diag_report reps[8];
++			struct split_diff sd;
++			for (unsigned k = 0; k < n_hex; k++) {
++				uint8_t raw[1500];
++				size_t rlen = parse_hex_str(decode_hex[k], raw, sizeof(raw));
++				if (decode_dhcp4_pkt(raw, rlen, &pkts[k]) != 0)
++					bb_simple_error_msg_and_die("invalid DHCPv4 packet (need >=240 bytes + magic cookie)");
++				diagnose_dhcp4_offer(&pkts[k], do_verify, &reps[k]);
++			}
++			compare_dhcp4_offers(pkts, n_hex, &sd);
++			if (json) {
++				fputs("{\"schema\":1,\"applet\":\"dhcpprobe\",\"v6\":false,\"offers\":[", stdout);
++				for (unsigned k = 0; k < n_hex; k++)
++					print_dhcp4_offer(&pkts[k], &reps[k], 1, (int)k);
++				fprintf(stdout, "],\"count\":%u,\"rogue_alert\":%s",
++					n_hex, n_hex > 1 ? "true" : "false");
++				if (n_hex > 1) print_split_brain_json(&sd);
++				fputs("}\n", stdout);
++			} else {
++				dc_head(n_hex > 1 ? "=== DHCPv4 Multi-Offer Diagnostic & Diff ===" : "=== DHCPv4 Packet Diagnostic ===");
++				for (unsigned k = 0; k < n_hex; k++)
++					print_dhcp4_offer(&pkts[k], &reps[k], 0, (int)k);
++				if (n_hex > 1) print_split_brain_text(pkts, n_hex, &sd);
++			}
++			return 0;
++		}
++	}
++
++	/* 4. Live DHCPv6 SOLICIT probe */
++	if (v6) {
++		int fd = socket(AF_INET6, SOCK_DGRAM, 0);
++		struct sockaddr_in6 dst;
++		uint8_t sol[32];
++		uint32_t xid = (uint32_t)(time(NULL) ^ (unsigned)getpid()) & 0xFFFFFFU;
++		int one = 1;
++		unsigned found = 0;
++		uint64_t t0;
++
++		if (fd < 0) bb_perror_msg_and_die("socket");
++		(void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
+ 		memset(&dst, 0, sizeof(dst));
+-		dst.sin_family = AF_INET;
+-		dst.sin_port = htons(67);
+-		dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+-		(void)sendto(fd, (const char *)pkt, 252, 0, (struct sockaddr *)&dst, sizeof(dst));
++		dst.sin6_family = AF_INET6;
++		dst.sin6_port = htons(547);
++		inet_pton(AF_INET6, "ff02::1:2", &dst.sin6_addr);
++#if !defined(_WIN32)
++		if (iface) dst.sin6_scope_id = if_nametoindex(iface);
++#endif
++		memset(sol, 0, sizeof(sol));
++		sol[0] = 1;
++		sol[1] = (uint8_t)(xid >> 16); sol[2] = (uint8_t)(xid >> 8); sol[3] = (uint8_t)xid;
++		sol[4]=0; sol[5]=1; sol[6]=0; sol[7]=10;
++		sol[8]=0; sol[9]=3; sol[10]=0; sol[11]=1;
++		memcpy(sol + 12, mac, 6);
++		sol[18]=0; sol[19]=6; sol[20]=0; sol[21]=4;
++		sol[22]=0; sol[23]=23; sol[24]=0; sol[25]=24;
+ 
++		(void)sendto(fd, (const char *)sol, 26, 0, (struct sockaddr *)&dst, sizeof(dst));
++		if (json) fputs("{\"schema\":1,\"applet\":\"dhcpprobe\",\"v6\":true,\"servers\":[", stdout);
++		else printf("dhcpprobe (DHCPv6): sent SOLICIT xid=0x%06x, waiting %us...\n", xid, wait_s);
++
+ 		t0 = monotonic_ms();
+-		while (monotonic_ms() - t0 < wait_s * 1000 && noffers < ARRAY_SIZE(offers)) {
++		while (monotonic_ms() - t0 < wait_s * 1000) {
+ #if !defined(_WIN32)
+ 			struct pollfd pfd = { fd, POLLIN, 0 };
+ 			if (poll(&pfd, 1, 200) <= 0) continue;
+@@ -393,29 +3037,61 @@
+ 			{
+ 				uint8_t rb[1500];
+ 				ssize_t rn = recv(fd, (char *)rb, sizeof(rb), 0);
+-				if (rn >= 240 && rb[0] == 2) {
+-					uint32_t rxid = ((uint32_t)rb[4]<<24)|((uint32_t)rb[5]<<16)|((uint32_t)rb[6]<<8)|rb[7];
+-					if (rxid == xid && decode_dhcp4_pkt(rb, (size_t)rn, &offers[noffers]) == 0)
+-						noffers++;
++				if (rn >= 4 && rb[0] == 2) {
++					struct dhcp6_pkt p6;
++					struct diag_report rep;
++					if (decode_dhcp6_struct(rb, (size_t)rn, &p6) == 0) {
++						diagnose_dhcp6_pkt(&p6, ra_m, ra_o, do_verify, &rep);
++						if (json && found) fputc(',', stdout);
++						print_dhcp6_pkt_out(&p6, &rep, json);
++						found++;
++					}
+ 				}
+ 			}
+ 		}
++		if (json) fprintf(stdout, "],\"count\":%u,\"rogue_alert\":%s}\n", found, found > 1 ? "true" : "false");
++		else if (found > 1) printf("WARNING: %u DHCPv6 servers responded (possible rogue server!)\n", found);
+ 		close(fd);
++		return found > 0 ? 0 : 1;
++	}
+ 
++	/* 5. Live DHCPv4 DISCOVER (+ optional --full DORA) probe */
++	{
++		struct dhcp4_pkt offers[MAX_OFFERS];
++		struct diag_report reps[MAX_OFFERS];
++		struct split_diff sd;
++		int dora_ack = -1;
++		char dora_note[192] = "";
++		unsigned noffers = run_live_dhcp4_probe(iface, mac, wait_s, full_dora,
++			offers, MAX_OFFERS, &dora_ack, dora_note, sizeof(dora_note));
++
++		for (unsigned k = 0; k < noffers; k++)
++			diagnose_dhcp4_offer(&offers[k], do_verify, &reps[k]);
++		compare_dhcp4_offers(offers, noffers, &sd);
++
+ 		if (json) {
+-			unsigned k;
+ 			fputs("{\"schema\":1,\"applet\":\"dhcpprobe\",\"v6\":false,\"offers\":[", stdout);
+-			for (k = 0; k < noffers; k++)
+-				print_dhcp4_offer(&offers[k], 1, (int)k);
+-			fprintf(stdout, "],\"count\":%u,\"rogue_alert\":%s}\n",
++			for (unsigned k = 0; k < noffers; k++)
++				print_dhcp4_offer(&offers[k], &reps[k], 1, (int)k);
++			fprintf(stdout, "],\"count\":%u,\"rogue_alert\":%s",
+ 				noffers, noffers > 1 ? "true" : "false");
++			if (noffers > 1) print_split_brain_json(&sd);
++			if (full_dora && dora_note[0]) {
++				fprintf(stdout, ",\"dora_ack\":%s,\"dora_note\":", dora_ack == 1 ? "true" : "false");
++				bb_json_write_str(stdout, dora_note);
++			}
++			fputs("}\n", stdout);
+ 		} else {
+-			unsigned k;
+-			printf("dhcpprobe (DHCPv4): %u offer(s) received\n", noffers);
+-			for (k = 0; k < noffers; k++)
+-				print_dhcp4_offer(&offers[k], 0, (int)k);
+-			if (noffers > 1)
+-				printf("WARNING: %u distinct DHCP servers responded (possible rogue DHCP server!)\n", noffers);
++			dc_head("=== DHCPv4 LAN Probe & Component Diagnosis ===");
++			printf("  Offers received: %u\n", noffers);
++			for (unsigned k = 0; k < noffers; k++)
++				print_dhcp4_offer(&offers[k], &reps[k], 0, (int)k);
++			if (noffers > 1) print_split_brain_text(offers, noffers, &sd);
++			if (full_dora && dora_note[0]) {
++				fputs("  Full DORA Check: ", stdout);
++				dc_badge(dora_ack == 1 ? "ACK OK" : "FAILED", dora_ack == 1 ? 105 : 255, dora_ack == 1 ? 235 : 90, dora_ack == 1 ? 145 : 105);
++				printf(" %s\n", dora_note);
++			}
+ 		}
+ 		return noffers > 0 ? 0 : 1;
+ 	}
+diff --git a/networking/netaddr.c b/networking/netaddr.c
+--- a/networking/netaddr.c
++++ b/networking/netaddr.c
+@@ -1720,8 +1720,116 @@
+ 		c_key("Type:"); printf("Unknown/Short DUID type %u\n", dtype);
+ 	}
+ 	return 0;
++}
++
++static size_t na_parse_hex(const char *hex, uint8_t *out, size_t max_len)
++{
++	size_t len = 0;
++	const char *p = hex;
++	while (*p && len < max_len) {
++		if (*p == ':' || *p == '-' || *p == ' ') { p++; continue; }
++		if (!isxdigit((unsigned char)p[0]) || !isxdigit((unsigned char)p[1]))
++			bb_error_msg_and_die("invalid hex string: %s", hex);
++		{
++			char pair[3] = { p[0], p[1], '\0' };
++			out[len++] = (uint8_t)strtoul(pair, NULL, 16);
++		}
++		p += 2;
++	}
++	return len;
++}
++
++static int decode_dhcp_opt121(const char *hex)
++{
++	uint8_t b[256];
++	size_t len = na_parse_hex(hex, b, sizeof(b));
++	size_t pos = 0;
++	int has_default = 0, nroutes = 0;
++
++	if (G_json) fputs("{\"schema\":1,\"kind\":\"dhcp_opt121\",\"routes\":[", stdout);
++	else c_head("=== DHCP Option 121 (RFC 3442 Classless Static Routes) ===");
++
++	while (pos < len) {
++		uint8_t pfx = b[pos++];
++		size_t sig = (size_t)((pfx + 7) / 8);
++		uint8_t nb[4] = { 0, 0, 0, 0 };
++		char ns[32], gs[32];
++		if (pfx > 32 || pos + sig + 4 > len) break;
++		memcpy(nb, b + pos, sig);
++		pos += sig;
++		snprintf(ns, sizeof(ns), "%u.%u.%u.%u", nb[0], nb[1], nb[2], nb[3]);
++		snprintf(gs, sizeof(gs), "%u.%u.%u.%u", b[pos], b[pos+1], b[pos+2], b[pos+3]);
++		pos += 4;
++		if (pfx == 0) has_default = 1;
++		if (G_json) {
++			if (nroutes) fputc(',', stdout);
++			fprintf(stdout, "{\"dst\":\"%s/%u\",\"gw\":\"%s\",\"default\":%s}",
++				ns, pfx, gs, pfx == 0 ? "true" : "false");
++		} else {
++			printf("  [%d] ", nroutes + 1);
++			c_fg(110, 220, 255, 1); printf("%-18s", ns); c_rst();
++			printf("/%-2u  via  ", pfx);
++			c_fg(110, 235, 155, 1); printf("%s", gs); c_rst();
++			if (pfx == 0) { fputs("  ", stdout); c_badge("DEFAULT ROUTE", 110, 235, 155); }
++			fputc('\n', stdout);
++		}
++		nroutes++;
++	}
++	if (G_json) {
++		fprintf(stdout, "],\"count\":%d,\"has_default\":%s,\"clobbers_opt3_warning\":%s}\n",
++			nroutes, has_default ? "true" : "false", (nroutes > 0 && !has_default) ? "true" : "false");
++	} else if (nroutes > 0 && !has_default) {
++		fputs("  ", stdout);
++		c_badge("RFC 3442 WARNING", 255, 95, 105);
++		fputs(" No 0.0.0.0/0 route in Opt 121 — compliant clients will IGNORE Option 3 (Router)!\n", stdout);
++	}
++	return nroutes > 0 ? 0 : 1;
+ }
+ 
++static int decode_dhcp_opt82(const char *hex)
++{
++	uint8_t b[256];
++	size_t len = na_parse_hex(hex, b, sizeof(b));
++	size_t pos = 0;
++	int nsub = 0;
++
++	if (G_json) fputs("{\"schema\":1,\"kind\":\"dhcp_opt82\",\"suboptions\":[", stdout);
++	else c_head("=== DHCP Option 82 (RFC 3046 Relay Agent Info) ===");
++
++	while (pos + 2 <= len) {
++		uint8_t sc = b[pos], sl = b[pos + 1];
++		const char *sn = (sc == 1) ? "Circuit-ID" : (sc == 2) ? "Remote-ID" : (sc == 5) ? "Link-Selection"
++			: (sc == 9) ? "Vendor-Specific" : (sc == 11) ? "Server-ID-Override" : "Sub-Option";
++		char val[128] = "";
++		int printable = 1;
++		pos += 2;
++		if (pos + sl > len) break;
++		for (uint8_t k = 0; k < sl; k++) if (b[pos + k] < 0x20 || b[pos + k] >= 0x7f) { printable = 0; break; }
++		if (printable && sl > 0) {
++			size_t cp = sl < sizeof(val) - 1 ? sl : sizeof(val) - 1;
++			memcpy(val, b + pos, cp); val[cp] = '\0';
++		} else {
++			size_t o = 0;
++			for (uint8_t k = 0; k < sl && o + 3 < sizeof(val); k++)
++				o += (size_t)snprintf(val + o, sizeof(val) - o, "%s%02x", k ? ":" : "", b[pos + k]);
++		}
++		pos += sl;
++		if (G_json) {
++			if (nsub) fputc(',', stdout);
++			fprintf(stdout, "{\"code\":%u,\"name\":", sc); bb_json_write_str(stdout, sn);
++			fputs(",\"value\":", stdout); bb_json_write_str(stdout, val);
++			fputc('}', stdout);
++		} else {
++			c_fg(255, 205, 85, 1); printf("  Sub-Opt %-3u ", sc); c_rst();
++			c_fg(110, 220, 255, 1); printf("%-18s ", sn); c_rst();
++			printf("%s\n", val);
++		}
++		nsub++;
++	}
++	if (G_json) fputs("]}\n", stdout);
++	return nsub > 0 ? 0 : 1;
++}
++
+ static int cmd_dhcp(int is_v6, const char **args, size_t nargs)
+ {
+ 	const struct opt_desc *tbl = is_v6 ? G_dhcp6_opts : G_dhcp4_opts;
+@@ -1732,6 +1840,10 @@
+ 
+ 	if (is_v6 && nargs >= 2 && strcmp(args[0], "duid") == 0)
+ 		return decode_duid(args[1]);
++	if (!is_v6 && nargs >= 2 && strcmp(args[0], "opt121") == 0)
++		return decode_dhcp_opt121(args[1]);
++	if (!is_v6 && nargs >= 2 && strcmp(args[0], "opt82") == 0)
++		return decode_dhcp_opt82(args[1]);
+ 
+ 	if (G_json) {
+ 		fprintf(stdout, "{\"schema\":1,\"kind\":\"%s\",\"options\":[", is_v6 ? "dhcpv6" : "dhcp");
+diff --git a/libbb/bb_color.c b/libbb/bb_color.c
+--- a/libbb/bb_color.c
++++ b/libbb/bb_color.c
+@@ -1191,7 +1191,7 @@
+ 	"term", "ts", "tty", "ttysize", "uname", "uptime", "vmstat", "volname",
+ 	"wc", "which", "who", "whoami",
+ 	/* Networking & security diagnostics */
+-	"arp", "arping", "brctl", "conntrack", "ctraudit", "dhcpprobe", "dial", "dig",
++	"arp", "arping", "brctl", "conntrack", "ctraudit", "dial", "dig",
+ 	"dnsq", "ethtool", "fwstat", "grpc", "host", "http", "imds", "ipcalc",
+ 	"iperf", "k8sprobe", "mdns", "mtr", "ndp", "netmap", "nslookup", "nstat",
+ 	"oci", "ping", "ping6", "proto", "pscan", "rdate", "route", "secscan",

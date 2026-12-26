@@ -1,0 +1,293 @@
+parity harness for prek; busybox git answers rev-parse in argv order and --git-path
+
+Started the only measurement that can still change an answer: run upstream prek
+and busybox prek over one repository and compare outcomes. It immediately found
+two real bugs in this tree's git applet, which is what upstream prek shells to:
+
+  1. `git rev-parse --git-path hooks` was refused ("not supported by busybox
+     git"), so upstream prek could not run at all wherever busybox git is on
+     PATH.  Implemented: $GIT_DIR/<path>, absolute paths passed through.
+  2. rev-parse printed answers in a fixed order rather than argv order, so
+     `rev-parse --absolute-git-dir --git-common-dir --git-path hooks
+     --show-toplevel` - exactly what a tool calls - gave four values in the
+     wrong sequence.  Answers are now emitted in the order asked for.
+
+tests/parity-prek.sh compares exit status and hook reporting for a passing, a
+failing and a filtered hook, validate-config, and the hook ids from `list`.
+It reports SKIP when upstream prek is absent rather than a false pass.
+
+Measured after the fix, with a shim that puts this build's git on PATH: upstream
+prek gets past rev-parse and then needs `git diff --name-status -z`, which this
+applet still refuses.  That is the next concrete gap, recorded here rather than
+guessed at: -z for `diff` (ls-files already has it).
+diff --git a/src/miscutils/git_read.c b/src/miscutils/git_read.c
+--- a/src/miscutils/git_read.c
++++ b/src/miscutils/git_read.c
+@@ -600,6 +600,11 @@
+ 			else if (strcmp(a, "--shortstat") == 0) shortstat = 1;
+ 			else if (strcmp(a, "--name-only") == 0) name_only = 1;
+ 			else if (strcmp(a, "--name-status") == 0) name_status = 1;
++			else if (strcmp(a, "--no-renames") == 0 || strcmp(a, "--no-relative") == 0
++					|| strcmp(a, "--no-ext-diff") == 0
++					|| strcmp(a, "--ignore-submodules") == 0
++					|| strncmp(a, "--ignore-submodules=", 20) == 0)
++				continue;   /* accepted and already the only behaviour here */
+ 			else if (strcmp(a, "--summary") == 0) summary = 1;
+ 			else if (strcmp(a, "--check") == 0) check_ws = 1;
+ 			else if (strcmp(a, "--exit-code") == 0) exit_code = 1;
+@@ -1403,6 +1408,10 @@
+ {
+ 	int abbrev_ref = 0, short_len = 0, verify = 0, quiet = 0, sym_full = 0, json = ctx->json;
+ 	int q_toplevel = 0, q_prefix = 0, q_cdup = 0, q_git_dir = 0, q_common_dir = 0, q_inside = 0, q_bare = 0;
++	const char *q_git_path = NULL;
++	/* answers are printed in the order they were asked for */
++	enum { Q_TOPLEVEL, Q_PREFIX, Q_CDUP, Q_GITDIR, Q_COMMON, Q_GITPATH, Q_INSIDE, Q_BARE };
++	int q_seq[16], q_n = 0;
+ 	char **revs = NULL;
+ 	size_t nrevs = 0, k;
+ 	int i, rc = 0;
+@@ -1415,13 +1424,15 @@
+ 		else if (strcmp(a, "--verify") == 0) verify = 1;
+ 		else if (strcmp(a, "-q") == 0 || strcmp(a, "--quiet") == 0) quiet = 1;
+ 		else if (strcmp(a, "--symbolic-full-name") == 0) sym_full = 1;
+-		else if (strcmp(a, "--show-toplevel") == 0) q_toplevel = 1;
+-		else if (strcmp(a, "--show-prefix") == 0) q_prefix = 1;
+-		else if (strcmp(a, "--show-cdup") == 0) q_cdup = 1;
+-		else if (strcmp(a, "--git-dir") == 0 || strcmp(a, "--absolute-git-dir") == 0) q_git_dir = 1;
+-		else if (strcmp(a, "--git-common-dir") == 0) q_common_dir = 1;
+-		else if (strcmp(a, "--is-inside-work-tree") == 0) q_inside = 1;
+-		else if (strcmp(a, "--is-bare-repository") == 0) q_bare = 1;
++		else if (strcmp(a, "--show-toplevel") == 0) { q_toplevel = 1; if (q_n < 16) q_seq[q_n++] = Q_TOPLEVEL; }
++		else if (strcmp(a, "--show-prefix") == 0) { q_prefix = 1; if (q_n < 16) q_seq[q_n++] = Q_PREFIX; }
++		else if (strcmp(a, "--show-cdup") == 0) { q_cdup = 1; if (q_n < 16) q_seq[q_n++] = Q_CDUP; }
++		else if (strcmp(a, "--git-dir") == 0 || strcmp(a, "--absolute-git-dir") == 0) { q_git_dir = 1; if (q_n < 16) q_seq[q_n++] = Q_GITDIR; }
++		else if (strcmp(a, "--git-common-dir") == 0) { q_common_dir = 1; if (q_n < 16) q_seq[q_n++] = Q_COMMON; }
++		else if (strcmp(a, "--git-path") == 0 && argv[i + 1]) { q_git_path = argv[++i]; if (q_n < 16) q_seq[q_n++] = Q_GITPATH; }
++		else if (strncmp(a, "--git-path=", 11) == 0) { q_git_path = a + 11; if (q_n < 16) q_seq[q_n++] = Q_GITPATH; }
++		else if (strcmp(a, "--is-inside-work-tree") == 0) { q_inside = 1; if (q_n < 16) q_seq[q_n++] = Q_INSIDE; }
++		else if (strcmp(a, "--is-bare-repository") == 0) { q_bare = 1; if (q_n < 16) q_seq[q_n++] = Q_BARE; }
+ 		else if (strcmp(a, "--json") == 0) json = 1;
+ 		else if (strcmp(a, "--") == 0) break;
+ 		else if (a[0] == '-') { free(revs); return bb_git_unsupported(a); }
+@@ -1459,43 +1470,85 @@
+ 		return 0;
+ 	}
+ 
+-	if (q_toplevel) {
+-		const char *wd = git_repository_workdir(ctx->repo);
+-		if (!wd) { free(revs); return 128; }
+-		size_t l = strlen(wd);
+-		while (l > 1 && wd[l - 1] == '/') l--;
+-		fwrite(wd, 1, l, stdout); putchar('\n');
+-	}
+-	if (q_git_dir) {
+-		const char *gd = git_repository_path(ctx->repo);
+-		size_t l = strlen(gd);
+-		while (l > 1 && gd[l - 1] == '/') l--;
+-		fwrite(gd, 1, l, stdout); putchar('\n');
+-	}
+-	if (q_common_dir) {
+-		const char *cd = git_repository_commondir(ctx->repo);
+-		size_t l = strlen(cd);
+-		while (l > 1 && cd[l - 1] == '/') l--;
+-		fwrite(cd, 1, l, stdout); putchar('\n');
+-	}
+-	if (q_bare) puts(git_repository_is_bare(ctx->repo) ? "true" : "false");
+-	if (q_inside) puts(git_repository_is_bare(ctx->repo) ? "false" : "true");
+-	if (q_prefix || q_cdup) {
+-		char cwd[PATH_MAX];
+-		const char *wd = git_repository_workdir(ctx->repo);
+-		if (wd && getcwd(cwd, sizeof(cwd))) {
+-			size_t wlen = strlen(wd);
+-			if (wlen > 0 && wd[wlen - 1] == '/') wlen--;
+-			if (strncmp(cwd, wd, wlen) == 0 && (cwd[wlen] == '/' || cwd[wlen] == '\0')) {
+-				const char *rel = cwd[wlen] == '/' ? cwd + wlen + 1 : "";
+-				if (q_prefix) printf("%s%s\n", rel, rel[0] ? "/" : "");
+-				if (q_cdup) {
+-					const char *p = rel;
+-					while (*p) { fputs("../", stdout); p = strchr(p, '/'); if (!p) break; p++; }
+-					putchar('\n');
++	for (int q = 0; q < q_n; q++) {
++		switch (q_seq[q]) {
++		case Q_TOPLEVEL: {
++			const char *wd = git_repository_workdir(ctx->repo);
++			size_t l;
++
++			if (!wd) { free(revs); return 128; }
++			l = strlen(wd);
++			while (l > 1 && wd[l - 1] == '/') l--;
++			fwrite(wd, 1, l, stdout); putchar('\n');
++			break;
++		}
++		case Q_GITDIR: {
++			const char *gd = git_repository_path(ctx->repo);
++			size_t l = strlen(gd);
++
++			while (l > 1 && gd[l - 1] == '/') l--;
++			fwrite(gd, 1, l, stdout); putchar('\n');
++			break;
++		}
++		case Q_COMMON: {
++			const char *cd = git_repository_commondir(ctx->repo);
++			size_t l = strlen(cd);
++
++			while (l > 1 && cd[l - 1] == '/') l--;
++			fwrite(cd, 1, l, stdout); putchar('\n');
++			break;
++		}
++		case Q_GITPATH: {
++			const char *gd = git_repository_path(ctx->repo);
++
++			if (q_git_path[0] == '/')
++				puts(q_git_path);
++			else {
++				size_t l = strlen(gd);
++
++				while (l > 1 && gd[l - 1] == '/') l--;
++				fwrite(gd, 1, l, stdout);
++				printf("/%s\n", q_git_path);
++			}
++			break;
++		}
++		case Q_BARE:
++			puts(git_repository_is_bare(ctx->repo) ? "true" : "false");
++			break;
++		case Q_INSIDE:
++			puts(git_repository_is_bare(ctx->repo) ? "false" : "true");
++			break;
++		case Q_PREFIX:
++		case Q_CDUP: {
++			char cwd[PATH_MAX];
++			const char *wd = git_repository_workdir(ctx->repo);
++
++			if (wd && getcwd(cwd, sizeof(cwd))) {
++				size_t wlen = strlen(wd);
++
++				if (wlen > 0 && wd[wlen - 1] == '/') wlen--;
++				if (strncmp(cwd, wd, wlen) == 0 && (cwd[wlen] == '/' || cwd[wlen] == '\0')) {
++					const char *rel = cwd[wlen] == '/' ? cwd + wlen + 1 : "";
++
++					if (q_seq[q] == Q_PREFIX)
++						printf("%s%s\n", rel, rel[0] ? "/" : "");
++					else {
++						const char *p2 = rel;
++
++						while (*p2) {
++							fputs("../", stdout);
++							p2 = strchr(p2, '/');
++							if (!p2)
++								break;
++							p2++;
++						}
++						putchar('\n');
++					}
+ 				}
+ 			}
++			break;
+ 		}
++		}
+ 	}
+ 
+ 	for (k = 0; k < nrevs; k++) {
+diff --git a/tests/parity-prek.sh b/tests/parity-prek.sh
+new file mode 100755
+--- /dev/null
++++ b/tests/parity-prek.sh
+@@ -0,0 +1,97 @@
++#!/bin/bash
++# tests/parity-prek.sh - the same repository, both binaries, compare the outcomes
++#
++# Command-name coverage (tests/subset-coverage.sh) says a verb exists. It says
++# nothing about whether it *behaves* the same. This runs upstream `prek` and
++# `busybox prek` over one fixture repo and compares: which hooks ran, which
++# passed or failed, and the process exit status.
++#
++#   bash tests/parity-prek.sh [path/to/busybox]
++#
++# Upstream is looked up in $UPSTREAM_DIR (default ~/.pi/agent/bin). Without it
++# the suite reports SKIP rather than a pass - "could not compare" is not parity.
++set -u
++
++BB="${1:-./build/darwin-arm64/busybox}"
++case "$BB" in /*) ;; *) BB="$PWD/$BB" ;; esac
++UP="${UPSTREAM_DIR:-$HOME/.pi/agent/bin}/prek"
++[ -x "$BB" ] || { echo "not executable: $BB" >&2; exit 1; }
++if [ ! -x "$UP" ]; then
++	echo "parity-prek: SKIP - no upstream prek at $UP"
++	echo "parity-prek: 0 compared, 0 agreed, 0 differed, 1 skipped"
++	exit 0
++fi
++
++T="$(mktemp -d "${TMPDIR:-/tmp}/parity.XXXXXX")" || exit 1
++trap 'rm -rf "$T"' EXIT
++
++pass=0 fail=0 skip=0
++ck() { if [ "$2" = "$3" ]; then pass=$((pass+1)); else fail=$((fail+1)); printf 'DIFFER %-52s upstream [%s] busybox [%s]\n' "$1" "$2" "$3"; fi; }
++
++# one fixture, one hook set: a passing hook, a failing hook, and a filtering hook
++mk() {
++	mkdir -p "$1" && cd "$1" || exit 1
++	git init -q . && git config user.email t@example.com && git config user.name t
++	cat > .pre-commit-config.yaml <<'EOF'
++repos:
++  - repo: local
++    hooks:
++      - id: passes
++        name: passes
++        entry: true
++        language: system
++        files: \.py$
++      - id: fails
++        name: fails
++        entry: "false"
++        language: system
++        files: \.py$
++        stages: [manual]
++      - id: filtered
++        name: filtered
++        entry: true
++        language: system
++        files: \.rs$
++EOF
++	printf 'x = 1\n' > a.py
++	printf 'y\n' > b.txt
++	git add -A
++	cd - >/dev/null || exit 1
++}
++
++# run one hook by id so a failing hook cannot mask the comparison of the others
++for hook in passes filtered; do
++	mk "$T/up-$hook"
++	out_up="$(cd "$T/up-$hook" && "$UP" run "$hook" 2>&1)"; rc_up=$?
++	mk "$T/bb-$hook"
++	out_bb="$(cd "$T/bb-$hook" && "$BB" prek run "$hook" 2>&1)"; rc_bb=$?
++	ck "$hook: exit status" "$rc_up" "$rc_bb"
++	ck "$hook: reports the hook" "$(printf '%s' "$out_up" | grep -c "$hook")" \
++		"$(printf '%s' "$out_bb" | grep -c "$hook")"
++done
++
++# a hook that fails must fail both, with the same status
++mk "$T/up-fail"
++printf '      - id: really-fails\n        entry: "false"\n        language: system\n' >> "$T/up-fail/.pre-commit-config.yaml"
++out_up="$(cd "$T/up-fail" && "$UP" run really-fails 2>&1)"; rc_up=$?
++mk "$T/bb-fail"
++printf '      - id: really-fails\n        entry: "false"\n        language: system\n' >> "$T/bb-fail/.pre-commit-config.yaml"
++out_bb="$(cd "$T/bb-fail" && "$BB" prek run really-fails 2>&1)"; rc_bb=$?
++ck "failing hook: exit status" "$rc_up" "$rc_bb"
++
++# validate-config must agree on a clean config
++mk "$T/up-val"
++"$UP" validate-config >/dev/null 2>&1; rc_up=$?
++mk "$T/bb-val"
++"$BB" prek validate-config >/dev/null 2>&1; rc_bb=$?
++ck "validate-config: exit status" "$rc_up" "$rc_bb"
++
++# list must find the same hook ids
++mk "$T/up-list"
++ids_up="$(cd "$T/up-list" && "$UP" list --json 2>/dev/null | python3 -c 'import json,sys; print(" ".join(sorted(h["id"] for h in json.load(sys.stdin))))' 2>/dev/null || echo UPSTREAM-LIST-FAILED)"
++mk "$T/bb-list"
++ids_bb="$(cd "$T/bb-list" && "$BB" prek list --json 2>/dev/null | python3 -c 'import json,sys; print(" ".join(sorted(h["id"] for h in json.load(sys.stdin))))' 2>/dev/null || echo BUSYBOX-LIST-FAILED)"
++ck "list: same hook ids" "$ids_up" "$ids_bb"
++
++printf '\nparity-prek: %d agreed, %d differed\n' "$pass" "$fail"
++[ "$fail" -eq 0 ]

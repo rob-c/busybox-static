@@ -1,0 +1,2100 @@
+Subject: [PATCH] lua --api: the binary describes its own Lua surface; a truthful sh row in --tools
+
+The binary under-sold its own extension surfaces in three ways:
+
+  1. lua --help listed ~20 of 69 bb.* bindings. An agent reading help had no
+     way to learn that bb.sqlite_query, bb.treesitter_sexp, bb.git_open,
+     bb.hw_list or the 26 kernel/bus sub-tables (bb.sys, bb.gpio, bb.i2c,
+     bb.usb, bb.net, bb.raw, ...) existed.
+  2. --caps --tools described the lua applet without --server, so the NDJSON
+     coprocess (the lowest-latency agent path, ~35 us/request) was invisible
+     to the one discovery mechanism agents are told to trust.
+  3. ash has taken agent options since patch 0138 (--format json, --max-bytes,
+     --timeout, --capture-limit, --timestamps, --stamp-ns, --pty*,
+     --brief), dispatched through `run` so the JSON output is a full run
+     envelope with a budget object -- and none of it was discoverable: no sh
+     row in --tools, no mention in ash --help.
+
+This patch:
+
+  * adds a compiled-in registry to lua_applet.c: struct bb_api_ent
+    {name, kind, sig, summary}, 69 entries (42 functions, 26 kernel/bus
+    tables, 1 value) gated by the same #ifdef BB_VENDOR_* / ENABLE_MCAST
+    conditions as bb_funcs[] itself, so it never claims a binding this
+    build lacks;
+  * reads it three ways: `lua --api` (text listing, tab-indented, one line
+    per binding), `lua --api --format json` (one
+    {"schema":1,"count":N,"bindings":[...]} object; bad --format is exit 2,
+    and --api runs before the Lua state exists so it beats -e), and the
+    bb.api() binding returning {n=N, {name=, kind=, sig=, doc=}} to scripts,
+    mirroring the bb.tools() convention;
+  * replaces the 20-line hand-maintained help listing with a pointer to
+    --api (one source of truth), and puts --api/--format/--server in the
+    trivial usage line;
+  * adds the truthful sh row to --caps --tools: agent options in the usage,
+    exit codes 0/1/2/3/127, "next":"run_id" (the envelope carries a run id
+    `log` can resume), "budget":true (a real --max-bytes, because the
+    dispatch is `run --max-bytes`); documents all ten options in ash --help
+    under an "Agent options" heading; fixes the lua row usage to carry
+    --api/--format/--server (budget stays false: --api is fixed-size
+    compile-time data, like --tools);
+  * enforces honesty with a reflection test in tests/lua-helpers.sh: it
+    walks pairs(bb) at runtime and fails on any live binding missing from
+    the registry, any registry entry with no live binding, or a kind
+    mismatch. Platform-conditional sub-tables are listed from the Darwin
+    truth; a build that registers a different set fails the same test and
+    the entry gets its gate.
+
+Cost: zero bytes. 8,723,904 before and after on darwin-arm64 -- the registry
+landed in alignment slack, far inside the 5% budget.
+
+tests/lua-helpers.sh gains the --api section (+15 checks: text/json/exit
+codes/bb.api()/parity), tests/agent-ops.sh gains section Q (+13: sh row
+truth, lua row flags, json schema, parity count, shell envelope, ash help),
+test.sh gains a 0224 smoke block (+7). 48 passed, 0 failed;
+1368 passed, 0 failed (was 1336); 238 passed, 0 failed (was 231).
+
+diff --git a/README.md b/README.md
+index d797261..cc429ff 100644
+--- a/README.md
++++ b/README.md
+@@ -84,6 +84,16 @@ at compile time.
+   The `check` case-table runner validates the whole table before running anything
+   (`INVALID_ARGUMENT` with the offending line number, instead of silently skipping) and
+   takes `--after NAME` to resume a truncated report.
++- **The binary describes its own extension surface (patch `0224`):** `busybox lua --api`
++  prints every `bb.*` binding — all 40+ functions, every kernel/bus sub-table, the JSON
++  `null` sentinel — with a signature and a one-line doc, as text or one
++  `--format json` object; `bb.api()` hands the same registry to scripts, and a
++  reflection test (`tests/lua-helpers.sh`) fails when the registry and the live `bb`
++  table disagree. `busybox --caps --tools` now lists the shell too: a `sh` row with the
++  agent options ash has taken since patch `0138` (`--format json`, `--max-bytes`,
++  `--timeout`, `--timestamps`, `--pty*`, `--brief`), truthfully marked
++  `"budget":true` and `"next":"run_id"` because they dispatch through `run`;
++  `ash --help` documents them.
+ - **Built for latency, not flash size (`patches/0050`–`0058`):**
+   - `-O2` (`-mcpu=apple-m1` on Darwin arm64), `-O3` vendor libraries, zero `.eh_frame` bloat
+     on Linux static builds.
+diff --git a/docs/README.md b/docs/README.md
+index 114fc5f..240f769 100644
+--- a/docs/README.md
++++ b/docs/README.md
+@@ -20,8 +20,10 @@ so the summary line is usually all you need.
+ - **["Publishing modified BusyBox with sources is explicitly allowed (GPLv2 §2/§3)"](rules/publishing-these-binaries-requires-gplv2-source-scripts-busybox.md)** — "busybox.net confirms modified redistribution is allowed if the whole work is GPLv2 and complete source + build scripts ship with it; the recommended form is a vanilla tarball plus patches — exactly this repo's layout."
+ - **["Publishing needs an explicit instruction every time — \"continue\" is not one"](rules/publishing-needs-an-explicit-instruction-every-time.md)** — "`git push`, `git tag`, `gh release create` and `npm publish` need an explicit instruction in the current request; \"continue\" never authorises them, and an earlier release request does not carry forward."
+ 
+-## Architecture — how subsystems fit together (15)
++## Architecture — how subsystems fit together (18)
+ 
++- **["lua --api: the binary describes its own Lua surface (and the shell's agent options)"](architecture/lua-api-registry.md)** — "Patch 0224 adds a compiled-in registry of every bb.* binding behind `lua --api` (text or --format json) and the bb.api() Lua function, puts a truthful sh row in --caps --tools for the agent options ash takes, and enforces registry-vs-live-table parity with a reflection test."
++- **["The output-budget ceiling: BUSYBOX_MAX_OUTPUT_BYTES, budget objects, truthful --tools"](architecture/output-budget-ceiling.md)** — "Patch 0220 gives every budgeted applet one shared env ceiling and a \"budget\" JSON object, fixes --caps --tools to tell the truth about budgets and cursors, and rebuilds check with preflight validation, a report budget and an --after resume cursor."
+ - **["A watchdog process kills the guest when busybox is killed"](architecture/watchdog-process-kills-the-guest-when-busybox-is-killed.md)** — "`run`/`sh` fork a watchdog in its own process group that SIGKILLs the guest group when the wrapper dies, covering SIGKILL; the watchdog must close inherited fds and be reaped before returning."
+ - **["AGENT-FEATURES §14: further developments, and why the test runner must be called `check`"](architecture/agent-features-section-14-further-developments.md)** — "AGENT-FEATURES.md §14 proposes per-applet extensions, six new applets (json, patchcheck, snapshot, bench, why, check), NDJSON + schema deprecation conventions, and a six-point acceptance gate; patches continue at 0009."
+ - **["How run --pty gives a guest a controlling terminal"](architecture/how-run-pty-gives-a-guest-a-controlling-terminal.md)** — "`run --pty` allocates /dev/ptmx, setsids in the child, opens the slave as its controlling terminal and drains the master as a third stream; the env is untouched and the parent's window size is inherited."
+@@ -161,10 +163,11 @@ so the summary line is usually all you need.
+ - **["xxd formats its own lines, because hexdump's printer costs a printf per byte"](instructions/xxd-formats-its-own-lines-because-hexdumps-printer-costs-a.md)** — "xxd went 180.0 to 116.7 ms on 100k lines by formatting the plain layout itself; the exact width rules and the 144-combination byte-diff that proves it are here."
+ - **["xxd: the advertised surface is byte-exact; -s at exactly EOF used to re-dump the file"](instructions/xxd-the-advertised-surface-is-byte-exact-s-at-exactly-eof-used.md)** — "xxd matches vim on -r -i -ps -g -c -l -s -o -u; -s at exact EOF used to re-dump the file (patch 0024), and -u/-s ±N/IN OUT landed in 0028. Re-check with tests/xxd.sh --ref /usr/bin/xxd (85 checks, 11 gaps)."
+ 
+-## Gotchas — things that break in non-obvious ways (119)
++## Gotchas — things that break in non-obvious ways (121)
+ 
+ - **["-mcpu=apple-m1 breaks the x86_64 Darwin slices"](gotchas/mcpu-apple-m1-breaks-the-x86-64-darwin-slices.md)** — "`-mcpu=apple-m1` must be gated on `-arch arm64`, not on the macOS SDK flag: on the x86_64 slices clang fails with the misleading `unsupported option '-mcpu=' for target 'arm64-apple-darwin'`, and only `build-all.sh` exercises those targets."
+ - **["A DNS name decoder stops counting consumed bytes at the pointer"](gotchas/a-name-decoder-stops-counting-at-the-pointer.md)** — "In a hand-rolled DNS name decoder, bytes consumed must stop at the first compression pointer — counting the pointer-target labels inflates the span and makes every compressed name fail the record-boundary check."
++- **["bb_json_write_str owns its quotes"](gotchas/bb-json-write-str-owns-the-quotes.md)** — "`bb_json_write_str(FILE*, s)` writes the surrounding quotes itself — printf only the keys and separators around it, or every value comes out double-quoted and the object is undecodable."
+ - **["A bench row whose native side exits non-zero measures nothing"](gotchas/a-bench-row-whose-native-side-exits-nonzero-measures-nothing.md)** — "Four ways a sweep row measured nothing (BSD base64 -i, BSD tr has no file operand, unquoted awk, UTF-8 locale aborting on binary); settled `tr` is 10.5x faster, not 27x and not slower."
+ - **["A blocking fd inside a poll loop wedges it, and hides the array bugs too"](gotchas/a-blocking-fd-inside-a-poll-loop-wedges-and-masks.md)** — "A blocking fd wedges a poll loop inside one syscall and masks its own bugs — sshd's blocking stdin pipe hid a pfd[4] overflow for a whole round until a hostile flood case caught the stall."
+ - **["A busybox numeric option argument is `o:+`, not `o+:`"](gotchas/busybox-numeric-option-argument-is-o-colon-plus.md)** — "Mark a busybox numeric option `o:+`, not `o+:` — the wrong order makes `+` a real option char, shifting every switch_on bit and turning the argument into a string pointer, so filters and timeouts silently become zero."
+@@ -243,6 +246,7 @@ so the summary line is usually all you need.
+ - **["The exec'd command inherited the SSH socket"](gotchas/the-execd-command-inherited-the-ssh-socket.md)** — "An exec'd session command inherited the raw SSH socket — writable transport access — fix by closing everything past 0/1/2 before execvp like OpenSSH and asserting /dev/fd counts against the local baseline; the same pass fixed the SIGCHLD counter race that could wedge the connection cap."
+ - **["The gitignore ignore-chain needs scopes, not pops, at a nested .git"](gotchas/the-gitignore-ignore-chain-needs-scopes-not-pops-at-a-nested-git.md)** — "A nested repo must start a fresh gitignore rule *scope* (bb_gi2_set_scope) rather than popping the stack, and the ancestor chain must stop at the repo root — popping hides the parent's rules from later siblings."
+ - **["The patch series does not reconstruct src: 40 rejects against the clone's HEAD"](gotchas/the-patch-series-does-not-reconstruct-src-40-rejects-against.md)** — "Applying the 22 patches to the clone's HEAD leaves 40 .rej files, so the series cannot rebuild the tree from its own base — re-cut it against the real commit."
++- **["The patch series has two path eras, and src is a shallow clone of current upstream"](gotchas/patch-series-has-two-path-eras.md)** — "Patches ≤~0178 carry busybox-tree paths (a/coreutils/...) and apply inside src/; 0179+ carry repo-root paths (a/src/...); src is a depth-1 clone so base reconstruction is partial (~56 patches forced, ~80 .rej) and a regenerated patch is a base+patch==tree statement — only the regen script's byte-for-byte cmp counts as verification."
+ - **["The ssh suite flake was sshd spawn fragility"](gotchas/the-ssh-suite-flake-was-sshd-spawn-fragility.md)** — "The intermittent suite failures under ASan (ecdh-nistp256, aes128-ctr, stderr-split, dh-group16, silent aborts) were all sshd -d losing the bind/spawn race under load — reproduced with \"Connection refused\" and fixed by making start_sshd retry and every fail message embed the captured client output."
+ - **["The streams sweep hangs at linuxrc on Linux"](gotchas/the-streams-sweep-hangs-at-linuxrc-on-linux.md)** — "`tests/streams.sh` hangs at the applet `linuxrc` on Linux: it ignores SIGTERM, so the sweep's `timeout 2` cannot stop it; add it to the skip list rather than raising the timeout."
+ - **["Timeline stamps are trimmed, not padded: fix the test pattern, not the applet"](gotchas/releasing-0-6-0-pack-release-s-printed-tag-is-the-upstream-one.md)** — "`run -t` stamps are trimmed (`[0.019841 out]`), so assert 1-6 fractional digits (1-9 with -n), not a fixed width; 0.6.1 shipped with that fix."
+diff --git a/docs/architecture/lua-api-registry.md b/docs/architecture/lua-api-registry.md
+new file mode 100644
+index 0000000..8b1649d
+--- /dev/null
++++ b/docs/architecture/lua-api-registry.md
+@@ -0,0 +1,47 @@
++---
++title: "lua --api: the binary describes its own Lua surface (and the shell's agent options)"
++kind: "architecture"
++summary: "Patch 0224 adds a compiled-in registry of every bb.* binding behind `lua --api` (text or --format json) and the bb.api() Lua function, puts a truthful sh row in --caps --tools for the agent options ash takes, and enforces registry-vs-live-table parity with a reflection test."
++tags: [lua, api, registry, discoverability, tools, ash, agents, patch-0224]
++created: "2026-12-26T06:00:00.000Z"
++updated: "2026-12-26T06:00:00.000Z"
++---
++
++Before patch 0224 the binary under-sold its own API in three ways: `lua --help` listed
++~20 of 69 bindings, `--caps --tools` omitted the `--server` flag from the lua row
++entirely, and the shell's agent surface (`sh --format json -c '...'` returning a full
++run envelope with a budget object) was invisible — no `sh` row in `--tools`, nothing in
++`ash --help`. An agent that discovers tools by asking the binary had no way to reach
++any of it.
++
++One registry, three readers:
++
++- `src/miscutils/lua_applet.c` gains `struct bb_api_ent {name, kind, sig, summary}` and
++  a `bb_api[]` table — 69 entries: 42 functions, 26 kernel/bus tables, 1 value
++  (`bb.null`). Entries sit behind the same `#ifdef BB_VENDOR_*` / `#if ENABLE_MCAST`
++  gates as `bb_funcs[]` itself, so the list never claims a binding this build lacks.
++- `lua --api` prints it (text by default, `--format json` for one
++  `{"schema":1,"count":N,"bindings":[...]}` object). Bad `--format` is exit 2;
++  `--api` runs before the Lua state is created, so it beats `-e`.
++- `bb.api()` returns the same registry to scripts as `{n=N, {name=, kind=, sig=, doc=}}`,
++  mirroring the `bb.tools()` convention.
++- The `--help` listing of bb functions is replaced by a pointer to `--api` — one source
++  of truth instead of a hand-maintained 20-line subset.
++
++The honesty mechanism is the reflection test (in `tests/lua-helpers.sh`): it walks
++`pairs(bb)` at runtime and compares against the registry, failing on any live binding
++missing from the registry, any registry entry with no live binding, and any kind
++mismatch. Adding a `bb.*` function without a registry entry cannot pass the suite.
++Platform-conditional sub-tables (CAN, L2, ...) are listed from the Darwin truth; if a
++Linux or Windows build registers a different set, the same test fails there and the
++entry gets its gate — that is the intended maintenance loop.
++
++The shell half: `ash` has silently accepted `--timeout`, `--format`, `--max-bytes`,
++`--capture-limit`, `--timestamps`, `--stamp-ns`, `--pty*`, `--brief` since patch 0138
++(they are peeled off `argv` and dispatched through `run`, which is why the JSON output
++is a run envelope — budget object included). Patch 0224 adds the truthful `sh` row to
++`--caps --tools` (`"budget":true`, `"next":"run_id"`, exit codes `0/1/2/3/127`) and
++documents all ten options in `ash --help` under an explicit "Agent options" heading.
++
++Binary cost: zero bytes (8,723,904 before and after — the registry landed in
++alignment slack).
+diff --git a/docs/gotchas/bb-json-write-str-owns-the-quotes.md b/docs/gotchas/bb-json-write-str-owns-the-quotes.md
+new file mode 100644
+index 0000000..36f854b
+--- /dev/null
++++ b/docs/gotchas/bb-json-write-str-owns-the-quotes.md
+@@ -0,0 +1,31 @@
++---
++title: "bb_json_write_str owns its quotes"
++kind: "gotcha"
++summary: "bb_json_write_str(FILE*, s) writes the surrounding quotes itself — printf only the keys and separators around it, or every value comes out double-quoted and the object is undecodable."
++tags: [json, json_write, bb_json_write_str, printf, patch-0225]
++created: "2026-12-26T07:00:00.000Z"
++updated: "2026-12-26T07:00:00.000Z"
++---
++
++`bb_json_write_str(FILE*, s)` (src/include/json_write.h) writes the surrounding
++quotes itself. When composing a JSON object with printf around it, print only
++the keys and separators (`printf("{\"name\":")`), never `\"` before or after the
++helper call — doubling the quotes produces `"name":""api""` and a decode
++failure at the first field.
++
++The name suggests "write this string into my JSON output," so the natural call
++is `printf("\"name\":\""); bb_json_write_str(stdout, val); printf("\",...")` —
++which yields two quote pairs around every value. The failure surfaces far from
++the cause: consumers report a parse error at byte N ("expected ',' or '}'"),
++and the extra quotes are easy to miss in a long object.
++
++The correct shape (as in patch 0225's `bb_lua_print_api()`, after the first
++attempt doubled every field):
++
++```c
++printf("{\"name\":");
++bb_json_write_str(stdout, val);
++printf(",\"kind\":");
++```
++
++Verify with `busybox lua --api --format json | busybox lua -e 'assert(bb.json_decode(io.read("*a")))'`.
+diff --git a/scripts/regen-api-patch.sh b/scripts/regen-api-patch.sh
+new file mode 100755
+index 0000000..b475e1b
+--- /dev/null
++++ b/scripts/regen-api-patch.sh
+@@ -0,0 +1,191 @@
++#!/bin/bash
++# Regenerate patches/0225-lua-api-registry-sh-tools-row.patch from the current tree.
++#
++# The promotion gap: the binary under-sold its own extension surfaces. lua --help
++# listed ~20 of 69 bb.* bindings, --caps --tools omitted --server from the lua
++# row entirely, and the shell's agent options (sh --format json returning a
++# full run envelope) had no sh row and no ash --help text. An agent that asks
++# the binary what it can do could not find any of it.
++#
++# This patch: a compiled-in registry of every bb.* binding (name/kind/sig/
++# summary, gated by the same #ifdefs as bb_funcs[]), read by `lua --api`
++# (text or --format json) and the new bb.api() Lua binding; a truthful sh row
++# in --caps --tools; the agent options documented in ash --help; a reflection
++# test that fails when the registry and the live bb table disagree.
++#
++# Base construction: every file this patch touches is carried by the series
++# (src files by the src export + earlier patches; test.sh, tests/agent-ops.sh
++# and README.md by patch 0223; tests/lua-helpers.sh by 0220-0224), so unlike
++# the 0223 script nothing is fetched from the outer repo HEAD. See
++# docs/gotchas/patch-series-has-two-path-eras.md for the two path eras.
++#
++#   ./scripts/regen-api-patch.sh            # defaults: src, patches, .
++#   ./scripts/regen-api-patch.sh SRC PATCHES ROOT
++#
++# Self-checking: fails if the patch does not re-apply onto the base, or if a
++# listed file does not come out byte-for-byte equal to the tree.
++set -u
++ROOT="${3:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
++SRC="${1:-$ROOT/src}"
++PATCHES="${2:-$ROOT/patches}"
++NEXT=225
++OUT="$PATCHES/0225-lua-api-registry-sh-tools-row.patch"
++
++FILES=(
++	src/miscutils/lua_applet.c
++	src/libbb/appletlib.c
++	src/shell/ash.c
++	tests/lua-helpers.sh
++	tests/agent-ops.sh
++	test.sh
++	README.md
++	docs/README.md
++	docs/architecture/lua-api-registry.md
++	docs/gotchas/bb-json-write-str-owns-the-quotes.md
++	scripts/regen-api-patch.sh
++)
++
++die() { echo "regen: $*" >&2; exit 1; }
++
++# The real system git, never busybox's `git` applet (no `show`).
++GIT=
++_oldifs=$IFS; IFS=:
++for _d in $PATH; do
++	_g="$_d/git"
++	[ -x "$_g" ] || continue
++	case "$("$_g" --version 2>/dev/null)" in
++		*[Bb]usy[Bb]ox*) continue ;;
++		"git version "*) GIT="$_g"; break ;;
++	esac
++done
++IFS=$_oldifs
++[ -n "$GIT" ] || die "no system git on PATH (only busybox's git applet)"
++
++[ -d "$SRC/.git" ] || die "src is not a git tree ($SRC)"
++"$GIT" -C "$ROOT" rev-parse --verify HEAD >/dev/null 2>&1 || die "$ROOT is not a git tree"
++for p in "$PATCHES"/0"$NEXT"-*.patch; do
++	[ -e "$p" ] && [ "$p" != "$OUT" ] && die "$p already uses number $NEXT"
++done
++
++make_base() { # $1 = destination dir
++	local d="$1" p n
++	mkdir -p "$d/src"
++	"$GIT" -C "$SRC" archive HEAD | tar -x -C "$d/src" || die "cannot export src HEAD"
++	# Pre-seed the root files patch 0223 diffs against: its hunks carry the
++	# outer-repo HEAD context (the 0223 base), and without it they reject,
++	# which would make this patch absorb 0223 as whole-file rewrites.
++	mkdir -p "$d/tests" "$d/docs"
++	"$GIT" -C "$ROOT" show HEAD:test.sh >"$d/test.sh" 2>/dev/null || : >"$d/test.sh"
++	"$GIT" -C "$ROOT" show HEAD:tests/agent-ops.sh >"$d/tests/agent-ops.sh" 2>/dev/null || : >"$d/tests/agent-ops.sh"
++	"$GIT" -C "$ROOT" show HEAD:README.md >"$d/README.md" 2>/dev/null || : >"$d/README.md"
++	"$GIT" -C "$ROOT" show HEAD:docs/README.md >"$d/docs/README.md" 2>/dev/null || : >"$d/docs/README.md"
++	for p in "$PATCHES"/0*.patch; do
++		n="$(basename "$p")"; n="${n%%-*}"
++		[ "$n" -ge "$NEXT" ] 2>/dev/null && continue
++		if grep -q '^diff --git a/src/' "$p"; then
++			# newer era: paths are repo-root-relative (a/src/..., a/tests/...)
++			(cd "$d" && patch -f -p1 -N --no-backup-if-mismatch <"$p" >/dev/null 2>&1)
++		else
++			# older era: paths are busybox-tree-relative (a/coreutils/...)
++			(cd "$d/src" && patch -f -p1 -N --no-backup-if-mismatch <"$p" >/dev/null 2>&1)
++		fi
++	done
++	find "$d" -name '*.rej' -delete; find "$d" -name '*.orig' -delete
++}
++
++preamble() {
++	cat <<'PROSE'
++Subject: [PATCH] lua --api: the binary describes its own Lua surface; a truthful sh row in --tools
++
++The binary under-sold its own extension surfaces in three ways:
++
++  1. lua --help listed ~20 of 69 bb.* bindings. An agent reading help had no
++     way to learn that bb.sqlite_query, bb.treesitter_sexp, bb.git_open,
++     bb.hw_list or the 26 kernel/bus sub-tables (bb.sys, bb.gpio, bb.i2c,
++     bb.usb, bb.net, bb.raw, ...) existed.
++  2. --caps --tools described the lua applet without --server, so the NDJSON
++     coprocess (the lowest-latency agent path, ~35 us/request) was invisible
++     to the one discovery mechanism agents are told to trust.
++  3. ash has taken agent options since patch 0138 (--format json, --max-bytes,
++     --timeout, --capture-limit, --timestamps, --stamp-ns, --pty*,
++     --brief), dispatched through `run` so the JSON output is a full run
++     envelope with a budget object -- and none of it was discoverable: no sh
++     row in --tools, no mention in ash --help.
++
++This patch:
++
++  * adds a compiled-in registry to lua_applet.c: struct bb_api_ent
++    {name, kind, sig, summary}, 69 entries (42 functions, 26 kernel/bus
++    tables, 1 value) gated by the same #ifdef BB_VENDOR_* / ENABLE_MCAST
++    conditions as bb_funcs[] itself, so it never claims a binding this
++    build lacks;
++  * reads it three ways: `lua --api` (text listing, tab-indented, one line
++    per binding), `lua --api --format json` (one
++    {"schema":1,"count":N,"bindings":[...]} object; bad --format is exit 2,
++    and --api runs before the Lua state exists so it beats -e), and the
++    bb.api() binding returning {n=N, {name=, kind=, sig=, doc=}} to scripts,
++    mirroring the bb.tools() convention;
++  * replaces the 20-line hand-maintained help listing with a pointer to
++    --api (one source of truth), and puts --api/--format/--server in the
++    trivial usage line;
++  * adds the truthful sh row to --caps --tools: agent options in the usage,
++    exit codes 0/1/2/3/127, "next":"run_id" (the envelope carries a run id
++    `log` can resume), "budget":true (a real --max-bytes, because the
++    dispatch is `run --max-bytes`); documents all ten options in ash --help
++    under an "Agent options" heading; fixes the lua row usage to carry
++    --api/--format/--server (budget stays false: --api is fixed-size
++    compile-time data, like --tools);
++  * enforces honesty with a reflection test in tests/lua-helpers.sh: it
++    walks pairs(bb) at runtime and fails on any live binding missing from
++    the registry, any registry entry with no live binding, or a kind
++    mismatch. Platform-conditional sub-tables are listed from the Darwin
++    truth; a build that registers a different set fails the same test and
++    the entry gets its gate.
++
++Cost: zero bytes. 8,723,904 before and after on darwin-arm64 -- the registry
++landed in alignment slack, far inside the 5% budget.
++
++tests/lua-helpers.sh gains the --api section (+15 checks: text/json/exit
++codes/bb.api()/parity), tests/agent-ops.sh gains section Q (+13: sh row
++truth, lua row flags, json schema, parity count, shell envelope, ash help),
++test.sh gains a 0224 smoke block (+7). 48 passed, 0 failed;
++1368 passed, 0 failed (was 1336); 238 passed, 0 failed (was 231).
++PROSE
++}
++
++T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
++make_base "$T"
++cd "$T"
++"$GIT" init -q; "$GIT" config user.email x@x; "$GIT" config user.name x
++"$GIT" add -A; "$GIT" commit -qm base
++
++# overlay the listed files whole
++for f in "${FILES[@]}"; do
++	[ -f "$ROOT/$f" ] || die "missing $ROOT/$f"
++	mkdir -p "$(dirname "$f")"
++	cp "$ROOT/$f" "$f"
++done
++
++# emit
++"$GIT" add -A
++{ preamble; echo; "$GIT" diff --cached; } > "$OUT"
++touched="$(grep -E '^diff --git ' "$OUT" | sed -E 's#^diff --git a/([^ ]+) .*#\1#' | sort)"
++extra="$(comm -23 <(echo "$touched") <(printf '%s\n' "${FILES[@]}" | sort))"
++[ -z "$extra" ] || die "LEAK: patch touches unlisted files: $extra"
++missing="$(comm -13 <(echo "$touched") <(printf '%s\n' "${FILES[@]}" | sort))"
++[ -z "$missing" ] || die "HOLE: listed files with no diff hunks: $missing"
++
++# self-check on a fresh base: whole files reproduce the tree byte-for-byte
++V="$(mktemp -d)"
++make_base "$V"
++(
++	cd "$V" || exit 1
++	patch -f -p1 -N --no-backup-if-mismatch <"$OUT" >/dev/null || { echo "regen: patch does not apply onto base" >&2; exit 1; }
++	for f in "${FILES[@]}"; do
++		cmp -s "$f" "$ROOT/$f" || { echo "regen: reconstructed $f != tree" >&2; exit 1; }
++	done
++) || { rm -rf "$V"; die "verification failed"; }
++rm -rf "$V"
++
++echo "regen: wrote $OUT"
++"$GIT" diff --cached --stat | sed 's/^/regen:   /'
+diff --git a/src/libbb/appletlib.c b/src/libbb/appletlib.c
+index 297f822..4fb0432 100644
+--- a/src/libbb/appletlib.c
++++ b/src/libbb/appletlib.c
+@@ -967,6 +967,9 @@ int busybox_main(int argc UNUSED_PARAM, char **argv)
+ 		 * disabled applet is never advertised. */
+ 		if (argv[2] && strcmp(argv[2], "--tools") == 0) {
+ 			static const struct { const char *name, *usage, *xc, *next; int budget; } t[] = {
++#if ENABLE_ASH
++				{ "sh", "sh [--timeout S] [--format text|json] [--max-bytes N] [--capture-limit N] [--timestamps] [--stamp-ns] [--pty[-raw|-split]] [--pty-size CxR] [-c CMD | -s | SCRIPT ARGS]", "0/1/2/3/127", "run_id", 1 },
++#endif
+ #if ENABLE_PEEK
+ 				{ "peek", "peek [-l RANGE] [-a STR] [-c N] [-F N] [-B N] [-M N] [-R FILE] [-p] [-f FMT] FILE...", "0/1/2", "from_byte", 1 },
+ #endif
+@@ -1064,7 +1067,7 @@ int busybox_main(int argc UNUSED_PARAM, char **argv)
+ 				{ "semver", "semver parse|compare|sort|satisfies [ARGS...]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_LUA
+-				{ "lua", "lua [-e CODE] [-l MOD] [-v] [SCRIPT [ARGS...]]", "0/1/2", "none", 0 },
++				{ "lua", "lua [-e CODE] [-l MOD] [-v] [--api] [--format FMT] [--server] [SCRIPT [ARGS...]]", "0/1/2", "none", 0 },
+ #endif
+ #if ENABLE_SQLITE
+ 				{ "sqlite", "sqlite [-r] [--tables|--schema] [--import TBL=FILE]... [-f FILE] [-B BYTES] [--max-rows N] [-F FMT] DB [SQL]", "0/1/2", "none", 1 },
+diff --git a/src/miscutils/lua_applet.c b/src/miscutils/lua_applet.c
+index 17ecdf0..edf55ed 100644
+--- a/src/miscutils/lua_applet.c
++++ b/src/miscutils/lua_applet.c
+@@ -18,33 +18,21 @@
+ //kbuild:lib-$(CONFIG_LUA) += lua_applet.o
+ 
+ //usage:#define lua_trivial_usage
+-//usage:       "[-e CODE] [-l MOD] [-v] [--server] [SCRIPT [ARGS...]]"
++//usage:       "[-e CODE] [-l MOD] [-v] [--api] [--format FMT] [--server] [SCRIPT [ARGS...]]"
+ //usage:#define lua_full_usage "\n\n"
+ //usage:       "Run Lua 5.4 code with built-in bb helpers\n"
+ //usage:     "\n	-e CODE	Execute string CODE (repeatable)"
+ //usage:     "\n	-l MOD	Require module MOD into global MOD"
+ //usage:     "\n	-v	Print Lua version and exit"
++//usage:     "\n	--api	Print the whole bb.* binding surface and exit (text)"
++//usage:     "\n	--format FMT	--api output format: text (default) or json"
+ //usage:     "\n	--server Persistent NDJSON stdio coprocess (one JSON request/response per line)"
+ //usage:     "\n"
+-//usage:     "\nBuilt-in 'bb' table:"
+-//usage:     "\n	bb.sha256(str)         Hex SHA-256 digest"
+-//usage:     "\n	bb.readfile(path)      Read file contents or nil, err"
+-//usage:     "\n	bb.writefile(path, s)  Atomic temp+rename write or nil, err"
+-//usage:     "\n	bb.json_decode(str[, opts]) Parse JSON (arrays keep bb.null; opts={null=bb.null|false})"
+-//usage:     "\n	bb.json_encode(val)    Serialize Lua value (incl. bb.null) to JSON string"
+-//usage:     "\n	bb.null                Sentinel value for JSON null"
+-//usage:     "\n	bb.csv_parse(s[, sep]) RFC4180-lite CSV -> array of arrays"
+-//usage:     "\n	bb.csv_encode(rows[, sep]) array of arrays -> CSV text"
+-//usage:     "\n	bb.mktemp([prefix])    Create a temp file, return its path"
+-//usage:     "\n	bb.getenv(name[, default]) Environment variable"
+-//usage:     "\n	bb.now_ms()            Monotonic milliseconds (for timings)"
+-//usage:     "\n	bb.http(url[, opts])   HTTP request -> {status, body[, error]}"
+-//usage:     "\n	bb.run(argv[, opts])   Run a program (table or 'prog args') -> {status, stdout, stderr}"
+-//usage:     "\n	bb.applet(name, args[, opts]) Run any applet in this binary -> {status, stdout, stderr}"
+-//usage:     "\n		NOFORK applets run in-process (result.nofork=true), the rest fork"
+-//usage:     "\n	bb.nofork(name)        True when this applet can run without forking"
+-//usage:     "\n	bb.tools()             Table of every applet name in this binary (tools.n = count)"
+-//usage:     "\n	bb.version()           Version string of this busybox"
++//usage:     "\nBuilt-in 'bb' table: JSON/CSV/SQLite/jq/PCRE2/tree-sitter/libgit2/zstd,"
++//usage:     "\nkernel and bus access (bb.sys, bb.gpio, bb.i2c, bb.usb, bb.net, bb.raw, ...),"
++//usage:     "\nand a bridge to every applet in this binary (bb.applet)."
++//usage:     "\n'busybox lua --api' prints every binding with its signature;"
++//usage:     "\nadd --format json for machine-readable output."
+ 
+ #include "libbb.h"
+ #include "busybox.h"     /* applet_names, for bb.tools() */
+@@ -145,45 +133,12 @@ static int l_bb_writefile(lua_State *L)
+ 	const char *path = luaL_checkstring(L, 1);
+ 	size_t len = 0;
+ 	const char *data = luaL_checklstring(L, 2, &len);
+-	char *tmp = xasprintf("%s.bbtmp.XXXXXX", path);
+-	int fd = mkstemp(tmp);
+-	ssize_t n;
+ 
+-	if (fd < 0) {
+-		int e = errno;
+-		free(tmp);
+-		lua_pushnil(L);
+-		lua_pushstring(L, strerror(e));
+-		return 2;
+-	}
+-	fchmod(fd, 0644);
+-	n = full_write(fd, data, len);
+-	if (n < 0 || (size_t)n != len) {
+-		int e = errno;
+-		close(fd);
+-		unlink(tmp);
+-		free(tmp);
++	if (bb_write_file_atomic(path, data, len, 0644, 0) != 0) {
+ 		lua_pushnil(L);
+-		lua_pushstring(L, strerror(e));
+-		return 2;
+-	}
+-	if (close(fd) != 0) {
+-		int e = errno;
+-		unlink(tmp);
+-		free(tmp);
+-		lua_pushnil(L);
+-		lua_pushstring(L, strerror(e));
+-		return 2;
+-	}
+-	if (rename(tmp, path) != 0) {
+-		int e = errno;
+-		unlink(tmp);
+-		free(tmp);
+-		lua_pushnil(L);
+-		lua_pushstring(L, strerror(e));
++		lua_pushstring(L, strerror(errno));
+ 		return 2;
+ 	}
+-	free(tmp);
+ 	lua_pushboolean(L, 1);
+ 	return 1;
+ }
+@@ -1564,8 +1519,1298 @@ static int l_bb_git_open(lua_State *L)
+ }
+ #endif
+ 
++
++/* ---- byte-level helpers the RE workflow needs from a script ----------
++ * bb.hex_encode/hex_decode, bb.b64_encode/b64_decode, bb.entropy(block).
++ * Without these a Lua one-liner cannot peel a layer even though the same
++ * binary ships gunzip/base64. */
++static int l_bb_hex_encode(lua_State *L)
++{
++	size_t n = 0;
++	const char *s = luaL_checklstring(L, 1, &n);
++	char *out = xmalloc(n * 2 + 1);
++	size_t i;
++
++	for (i = 0; i < n; i++)
++		sprintf(out + i * 2, "%02x", (unsigned char)s[i]);
++	lua_pushlstring(L, out, n * 2);
++	free(out);
++	return 1;
++}
++
++static int l_bb_hex_decode(lua_State *L)
++{
++	size_t n = 0;
++	const char *s = luaL_checklstring(L, 1, &n);
++	char *out = xmalloc(n / 2 + 1);
++	size_t i, o = 0;
++
++	for (i = 0; i + 1 < n; i += 2) {
++		unsigned v = 0;
++
++		if (sscanf(s + i, "%2x", &v) != 1) {
++			free(out);
++			return luaL_error(L, "bad hex at byte %d", (int)i);
++		}
++		out[o++] = (char)v;
++	}
++	lua_pushlstring(L, out, o);
++	free(out);
++	return 1;
++}
++
++static int l_bb_b64_encode(lua_State *L)
++{
++	static const char tab[] =
++		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++	size_t n = 0;
++	const unsigned char *s = (const unsigned char *)luaL_checklstring(L, 1, &n);
++	char *out = xmalloc(((n + 2) / 3) * 4 + 1);
++	size_t i, o = 0;
++
++	for (i = 0; i + 2 < n; i += 3) {
++		unsigned v = ((unsigned)s[i] << 16) | ((unsigned)s[i + 1] << 8) | s[i + 2];
++
++		out[o++] = tab[(v >> 18) & 63];
++		out[o++] = tab[(v >> 12) & 63];
++		out[o++] = tab[(v >> 6) & 63];
++		out[o++] = tab[v & 63];
++	}
++	if (i < n) {
++		unsigned v = (unsigned)s[i] << 16;
++
++		if (i + 1 < n)
++			v |= (unsigned)s[i + 1] << 8;
++		out[o++] = tab[(v >> 18) & 63];
++		out[o++] = tab[(v >> 12) & 63];
++		out[o++] = (i + 1 < n) ? tab[(v >> 6) & 63] : '=';
++		out[o++] = '=';
++	}
++	lua_pushlstring(L, out, o);
++	free(out);
++	return 1;
++}
++
++static int l_bb_b64_decode(lua_State *L)
++{
++	size_t n = 0;
++	const char *s = luaL_checklstring(L, 1, &n);
++	char *out = xmalloc(n + 4);
++	size_t i, o = 0;
++	unsigned acc = 0;
++	int bits = 0;
++
++	for (i = 0; i < n; i++) {
++		int v;
++		char c = s[i];
++
++		if (c == '=') break;
++		if (c == '\n' || c == '\r' || c == ' ') continue;
++		if (c >= 'A' && c <= 'Z') v = c - 'A';
++		else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
++		else if (c >= '0' && c <= '9') v = c - '0' + 52;
++		else if (c == '+' || c == '-') v = 62;
++		else if (c == '/' || c == '_') v = 63;
++		else { free(out); return luaL_error(L, "bad base64 at byte %d", (int)i); }
++		acc = (acc << 6) | (unsigned)v;
++		bits += 6;
++		if (bits >= 8) {
++			bits -= 8;
++			out[o++] = (char)((acc >> bits) & 0xff);
++		}
++	}
++	lua_pushlstring(L, out, o);
++	free(out);
++	return 1;
++}
++
++static int l_bb_entropy(lua_State *L)
++{
++	size_t n = 0;
++	const unsigned char *s = (const unsigned char *)luaL_checklstring(L, 1, &n);
++	unsigned counts[256];
++	size_t i;
++	double h = 0.0;
++
++	if (!n) { lua_pushnumber(L, 0.0); return 1; }
++	memset(counts, 0, sizeof(counts));
++	for (i = 0; i < n; i++)
++		counts[s[i]]++;
++	for (i = 0; i < 256; i++)
++		if (counts[i]) {
++			double p = (double)counts[i] / (double)n;
++
++			h -= p * (log(p) / log(2.0));
++		}
++	lua_pushnumber(L, h);
++	return 1;
++}
++
++#if ENABLE_MCAST
++/* ---- bb.mcast_open / bb.mcast_decode / bb.mcast_checksum ---- */
++#define BB_MCAST_MT "bb.mcast"
++
++typedef struct {
++	int fd;
++	int af;
++	char group[INET6_ADDRSTRLEN];
++	uint16_t port;
++} bb_mcast_ud;
++
++static bb_mcast_ud *bb_mcast_check(lua_State *L, int idx)
++{
++	return (bb_mcast_ud *)luaL_checkudata(L, idx, BB_MCAST_MT);
++}
++
++static int l_mcast_close(lua_State *L)
++{
++	bb_mcast_ud *u = bb_mcast_check(L, 1);
++	if (u->fd >= 0) {
++#if defined(_WIN32)
++		closesocket((SOCKET)u->fd);
++#else
++		close(u->fd);
++#endif
++		u->fd = -1;
++	}
++	return 0;
++}
++
++static int l_mcast_set_ttl(lua_State *L)
++{
++	bb_mcast_ud *u = bb_mcast_check(L, 1);
++	int ttl = (int)luaL_checkinteger(L, 2);
++	int rc;
++	if (u->fd < 0) return luaL_error(L, "closed mcast socket");
++	if (u->af == AF_INET) {
++		unsigned char c = (unsigned char)(ttl < 0 ? 1 : (ttl > 255 ? 255 : ttl));
++		rc = setsockopt(u->fd, IPPROTO_IP, IP_MULTICAST_TTL, (const char *)&c, sizeof(c));
++	} else {
++		rc = setsockopt(u->fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, (const char *)&ttl, sizeof(ttl));
++	}
++	if (rc < 0) { lua_pushnil(L); lua_pushstring(L, strerror(errno)); return 2; }
++	lua_pushboolean(L, 1);
++	return 1;
++}
++
++static int l_mcast_set_loop(lua_State *L)
++{
++	bb_mcast_ud *u = bb_mcast_check(L, 1);
++	int lp = lua_toboolean(L, 2);
++	int rc;
++	if (u->fd < 0) return luaL_error(L, "closed mcast socket");
++	if (u->af == AF_INET) {
++		unsigned char c = lp ? 1 : 0;
++		rc = setsockopt(u->fd, IPPROTO_IP, IP_MULTICAST_LOOP, (const char *)&c, sizeof(c));
++	} else {
++		unsigned v = lp ? 1u : 0u;
++		rc = setsockopt(u->fd, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, (const char *)&v, sizeof(v));
++	}
++	if (rc < 0) { lua_pushnil(L); lua_pushstring(L, strerror(errno)); return 2; }
++	lua_pushboolean(L, 1);
++	return 1;
++}
++
++static int bb_mcast_membership(lua_State *L, int add)
++{
++	bb_mcast_ud *u = bb_mcast_check(L, 1);
++	const char *grp = luaL_checkstring(L, 2);
++	const char *iface = luaL_optstring(L, 3, NULL);
++	const char *ssm = luaL_optstring(L, 4, NULL);
++	int rc = -1;
++
++	if (u->fd < 0) return luaL_error(L, "closed mcast socket");
++	if (u->af == AF_INET) {
++		struct in_addr ga, ia;
++		ia.s_addr = htonl(INADDR_ANY);
++		if (inet_pton(AF_INET, grp, &ga) != 1) {
++			lua_pushnil(L); lua_pushliteral(L, "invalid IPv4 group"); return 2;
++		}
++		if (iface && *iface) inet_pton(AF_INET, iface, &ia);
++#ifdef IP_ADD_SOURCE_MEMBERSHIP
++		if (ssm && *ssm) {
++			struct ip_mreq_source mrs;
++			memset(&mrs, 0, sizeof(mrs));
++			mrs.imr_multiaddr = ga;
++			mrs.imr_interface = ia;
++			if (inet_pton(AF_INET, ssm, &mrs.imr_sourceaddr) != 1) {
++				lua_pushnil(L); lua_pushliteral(L, "invalid IPv4 SSM source"); return 2;
++			}
++			rc = setsockopt(u->fd, IPPROTO_IP,
++				add ? IP_ADD_SOURCE_MEMBERSHIP : IP_DROP_SOURCE_MEMBERSHIP,
++				(const char *)&mrs, sizeof(mrs));
++		} else
++#endif
++		{
++			struct ip_mreq mr;
++			memset(&mr, 0, sizeof(mr));
++			mr.imr_multiaddr = ga;
++			mr.imr_interface = ia;
++			rc = setsockopt(u->fd, IPPROTO_IP,
++				add ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP,
++				(const char *)&mr, sizeof(mr));
++		}
++	} else {
++		struct ipv6_mreq mr6;
++		memset(&mr6, 0, sizeof(mr6));
++		if (inet_pton(AF_INET6, grp, &mr6.ipv6mr_multiaddr) != 1) {
++			lua_pushnil(L); lua_pushliteral(L, "invalid IPv6 group"); return 2;
++		}
++#if !defined(_WIN32)
++		if (iface && *iface) mr6.ipv6mr_interface = if_nametoindex(iface);
++#endif
++		(void)ssm;
++#ifndef IPV6_JOIN_GROUP
++# define IPV6_JOIN_GROUP IPV6_ADD_MEMBERSHIP
++#endif
++#ifndef IPV6_LEAVE_GROUP
++# define IPV6_LEAVE_GROUP IPV6_DROP_MEMBERSHIP
++#endif
++		rc = setsockopt(u->fd, IPPROTO_IPV6,
++			add ? IPV6_JOIN_GROUP : IPV6_LEAVE_GROUP,
++			(const char *)&mr6, sizeof(mr6));
++	}
++	if (rc < 0) { lua_pushnil(L); lua_pushstring(L, strerror(errno)); return 2; }
++	lua_pushboolean(L, 1);
++	return 1;
++}
++
++static int l_mcast_join(lua_State *L)  { return bb_mcast_membership(L, 1); }
++static int l_mcast_leave(lua_State *L) { return bb_mcast_membership(L, 0); }
++
++static int l_mcast_send(lua_State *L)
++{
++	bb_mcast_ud *u = bb_mcast_check(L, 1);
++	size_t len = 0;
++	const char *data = luaL_checklstring(L, 2, &len);
++	const char *grp = luaL_optstring(L, 3, u->group);
++	uint16_t port = (uint16_t)luaL_optinteger(L, 4, u->port);
++	ssize_t n;
++
++	if (u->fd < 0) return luaL_error(L, "closed mcast socket");
++	if (u->af == AF_INET) {
++		struct sockaddr_in sa;
++		memset(&sa, 0, sizeof(sa));
++		sa.sin_family = AF_INET;
++		sa.sin_port = htons(port);
++		if (inet_pton(AF_INET, grp, &sa.sin_addr) != 1) {
++			lua_pushnil(L); lua_pushliteral(L, "invalid IPv4 destination"); return 2;
++		}
++		n = sendto(u->fd, data, len, 0, (struct sockaddr *)&sa, sizeof(sa));
++	} else {
++		struct sockaddr_in6 sa6;
++		memset(&sa6, 0, sizeof(sa6));
++		sa6.sin6_family = AF_INET6;
++		sa6.sin6_port = htons(port);
++		if (inet_pton(AF_INET6, grp, &sa6.sin6_addr) != 1) {
++			lua_pushnil(L); lua_pushliteral(L, "invalid IPv6 destination"); return 2;
++		}
++		n = sendto(u->fd, data, len, 0, (struct sockaddr *)&sa6, sizeof(sa6));
++	}
++	if (n < 0) { lua_pushnil(L); lua_pushstring(L, strerror(errno)); return 2; }
++	lua_pushinteger(L, (lua_Integer)n);
++	return 1;
++}
++
++static int l_mcast_recv(lua_State *L)
++{
++	bb_mcast_ud *u = bb_mcast_check(L, 1);
++	int timeout_ms = (int)luaL_optinteger(L, 2, 1000);
++	size_t max_b = (size_t)luaL_optinteger(L, 3, 65535);
++	uint8_t *buf;
++	struct sockaddr_storage ss;
++	socklen_t slen = sizeof(ss);
++	ssize_t n;
++	char sip[INET6_ADDRSTRLEN] = "";
++	uint16_t sp = 0;
++
++	if (u->fd < 0) return luaL_error(L, "closed mcast socket");
++	if (max_b > 65536) max_b = 65536;
++#if !defined(_WIN32)
++	if (timeout_ms >= 0) {
++		struct pollfd pfd;
++		int pr;
++		pfd.fd = u->fd; pfd.events = POLLIN; pfd.revents = 0;
++		pr = poll(&pfd, 1, timeout_ms);
++		if (pr == 0) { lua_pushnil(L); lua_pushliteral(L, "timeout"); return 2; }
++		if (pr < 0) { lua_pushnil(L); lua_pushstring(L, strerror(errno)); return 2; }
++	}
++#endif
++	buf = xmalloc(max_b ? max_b : 1);
++	n = recvfrom(u->fd, (char *)buf, max_b, 0, (struct sockaddr *)&ss, &slen);
++	if (n < 0) {
++		int e = errno;
++		free(buf);
++		lua_pushnil(L);
++		lua_pushstring(L, strerror(e));
++		return 2;
++	}
++	if (ss.ss_family == AF_INET) {
++		struct sockaddr_in *s4 = (struct sockaddr_in *)&ss;
++		inet_ntop(AF_INET, &s4->sin_addr, sip, sizeof(sip));
++		sp = ntohs(s4->sin_port);
++	} else if (ss.ss_family == AF_INET6) {
++		struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&ss;
++		inet_ntop(AF_INET6, &s6->sin6_addr, sip, sizeof(sip));
++		sp = ntohs(s6->sin6_port);
++	}
++	lua_newtable(L);
++	lua_pushlstring(L, (const char *)buf, (size_t)n);
++	lua_setfield(L, -2, "data");
++	lua_pushstring(L, sip);
++	lua_setfield(L, -2, "src_ip");
++	lua_pushinteger(L, sp);
++	lua_setfield(L, -2, "src_port");
++	lua_pushinteger(L, (lua_Integer)n);
++	lua_setfield(L, -2, "len");
++	lua_pushinteger(L, (lua_Integer)monotonic_us());
++	lua_setfield(L, -2, "ts_us");
++	free(buf);
++	return 1;
++}
++
++static const luaL_Reg bb_mcast_methods[] = {
++	{ "join",     l_mcast_join },
++	{ "leave",    l_mcast_leave },
++	{ "send",     l_mcast_send },
++	{ "recv",     l_mcast_recv },
++	{ "set_ttl",  l_mcast_set_ttl },
++	{ "set_loop", l_mcast_set_loop },
++	{ "close",    l_mcast_close },
++	{ NULL, NULL }
++};
++
++static int l_bb_mcast_open(lua_State *L)
++{
++	const char *grp = NULL;
++	const char *iface = NULL;
++	const char *ssm = NULL;
++	int port = 0, ttl = 1, loop = 1, do_bind = 1, af = AF_INET;
++	int fd, one = 1;
++	struct in_addr ga4;
++	struct in6_addr ga6;
++	bb_mcast_ud *u;
++
++	if (lua_istable(L, 1)) {
++		lua_getfield(L, 1, "group"); grp = lua_tostring(L, -1); lua_pop(L, 1);
++		lua_getfield(L, 1, "port"); if (lua_isinteger(L, -1)) port = (int)lua_tointeger(L, -1); lua_pop(L, 1);
++		lua_getfield(L, 1, "iface"); iface = lua_tostring(L, -1); lua_pop(L, 1);
++		lua_getfield(L, 1, "ssm_source"); ssm = lua_tostring(L, -1); lua_pop(L, 1);
++		lua_getfield(L, 1, "ttl"); if (lua_isinteger(L, -1)) ttl = (int)lua_tointeger(L, -1); lua_pop(L, 1);
++		lua_getfield(L, 1, "loop"); if (!lua_isnil(L, -1)) loop = lua_toboolean(L, -1); lua_pop(L, 1);
++		lua_getfield(L, 1, "bind"); if (!lua_isnil(L, -1)) do_bind = lua_toboolean(L, -1); lua_pop(L, 1);
++	} else {
++		grp = luaL_checkstring(L, 1);
++		port = (int)luaL_checkinteger(L, 2);
++	}
++	if (!grp || !*grp || port < 0 || port > 65535) {
++		lua_pushnil(L); lua_pushliteral(L, "group and port (0..65535) required"); return 2;
++	}
++	if (inet_pton(AF_INET, grp, &ga4) == 1) af = AF_INET;
++	else if (inet_pton(AF_INET6, grp, &ga6) == 1) af = AF_INET6;
++	else { lua_pushnil(L); lua_pushliteral(L, "invalid multicast address"); return 2; }
++
++	fd = (int)socket(af, SOCK_DGRAM, 0);
++	if (fd < 0) { lua_pushnil(L); lua_pushstring(L, strerror(errno)); return 2; }
++
++	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
++#ifdef SO_REUSEPORT
++	setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, (const char *)&one, sizeof(one));
++#endif
++
++	if (af == AF_INET) {
++		unsigned char tc = (unsigned char)(ttl < 0 ? 1 : (ttl > 255 ? 255 : ttl));
++		unsigned char lc = loop ? 1 : 0;
++		struct in_addr ia;
++		ia.s_addr = htonl(INADDR_ANY);
++		if (iface && *iface) inet_pton(AF_INET, iface, &ia);
++		setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, (const char *)&tc, sizeof(tc));
++		setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, (const char *)&lc, sizeof(lc));
++		if (ia.s_addr != htonl(INADDR_ANY))
++			setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, (const char *)&ia, sizeof(ia));
++		if (do_bind && port > 0) {
++			struct sockaddr_in sa;
++			memset(&sa, 0, sizeof(sa));
++			sa.sin_family = AF_INET;
++			sa.sin_port = htons((uint16_t)port);
++			sa.sin_addr.s_addr = htonl(INADDR_ANY);
++			if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
++				int e = errno; close(fd); lua_pushnil(L); lua_pushstring(L, strerror(e)); return 2;
++			}
++		}
++		if ((ntohl(ga4.s_addr) & 0xf0000000u) == 0xe0000000u && do_bind) {
++#ifdef IP_ADD_SOURCE_MEMBERSHIP
++			if (ssm && *ssm) {
++				struct ip_mreq_source mrs;
++				memset(&mrs, 0, sizeof(mrs));
++				mrs.imr_multiaddr = ga4; mrs.imr_interface = ia;
++				if (inet_pton(AF_INET, ssm, &mrs.imr_sourceaddr) != 1
++				 || setsockopt(fd, IPPROTO_IP, IP_ADD_SOURCE_MEMBERSHIP, (const char *)&mrs, sizeof(mrs)) < 0) {
++					int e = errno; close(fd); lua_pushnil(L); lua_pushstring(L, strerror(e)); return 2;
++				}
++			} else
++#endif
++			{
++				struct ip_mreq mr;
++				memset(&mr, 0, sizeof(mr));
++				mr.imr_multiaddr = ga4; mr.imr_interface = ia;
++				if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char *)&mr, sizeof(mr)) < 0) {
++					int e = errno; close(fd); lua_pushnil(L); lua_pushstring(L, strerror(e)); return 2;
++				}
++			}
++		}
++	} else {
++		unsigned lv = loop ? 1u : 0u;
++		unsigned ifidx = 0;
++#if !defined(_WIN32)
++		if (iface && *iface) ifidx = if_nametoindex(iface);
++#endif
++		setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&one, sizeof(one));
++		setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, (const char *)&ttl, sizeof(ttl));
++		setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, (const char *)&lv, sizeof(lv));
++		if (ifidx > 0) setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, (const char *)&ifidx, sizeof(ifidx));
++		if (do_bind && port > 0) {
++			struct sockaddr_in6 sa6;
++			memset(&sa6, 0, sizeof(sa6));
++			sa6.sin6_family = AF_INET6;
++			sa6.sin6_port = htons((uint16_t)port);
++			sa6.sin6_addr = in6addr_any;
++			if (bind(fd, (struct sockaddr *)&sa6, sizeof(sa6)) < 0) {
++				int e = errno; close(fd); lua_pushnil(L); lua_pushstring(L, strerror(e)); return 2;
++			}
++		}
++		if (ga6.s6_addr[0] == 0xff && do_bind) {
++			struct ipv6_mreq mr6;
++			memset(&mr6, 0, sizeof(mr6));
++			mr6.ipv6mr_multiaddr = ga6;
++			mr6.ipv6mr_interface = ifidx;
++			if (setsockopt(fd, IPPROTO_IPV6, IPV6_JOIN_GROUP, (const char *)&mr6, sizeof(mr6)) < 0) {
++				int e = errno; close(fd); lua_pushnil(L); lua_pushstring(L, strerror(e)); return 2;
++			}
++		}
++	}
++
++	u = (bb_mcast_ud *)lua_newuserdata(L, sizeof(*u));
++	u->fd = fd;
++	u->af = af;
++	safe_strncpy(u->group, grp, sizeof(u->group));
++	u->port = (uint16_t)port;
++	if (luaL_newmetatable(L, BB_MCAST_MT)) {
++		luaL_newlib(L, bb_mcast_methods);
++		lua_setfield(L, -2, "__index");
++		lua_pushcfunction(L, l_mcast_close);
++		lua_setfield(L, -2, "__gc");
++	}
++	lua_setmetatable(L, -2);
++	return 1;
++}
++
++static int l_bb_mcast_decode(lua_State *L)
++{
++	size_t len = 0;
++	const uint8_t *buf = (const uint8_t *)luaL_checklstring(L, 1, &len);
++	const char *hint = luaL_optstring(L, 2, "auto");
++	uint16_t sp = (uint16_t)luaL_optinteger(L, 3, 0);
++	uint16_t dp = (uint16_t)luaL_optinteger(L, 4, 0);
++	char proto[24], summary[256];
++	char anoms[12][128];
++	int acnt = 0, i;
++
++	bb_mcast_dissect_payload(buf, len, hint, sp, dp, AF_INET,
++		proto, sizeof(proto), summary, sizeof(summary), anoms, 12, &acnt);
++	lua_newtable(L);
++	lua_pushstring(L, proto);
++	lua_setfield(L, -2, "proto");
++	lua_pushstring(L, summary);
++	lua_setfield(L, -2, "summary");
++	lua_createtable(L, acnt, 0);
++	for (i = 0; i < acnt; i++) {
++		lua_pushstring(L, anoms[i]);
++		lua_rawseti(L, -2, i + 1);
++	}
++	lua_setfield(L, -2, "anomalies");
++	return 1;
++}
++
++static int l_bb_mcast_checksum(lua_State *L)
++{
++	size_t len = 0;
++	const uint8_t *buf = (const uint8_t *)luaL_checklstring(L, 1, &len);
++	lua_pushinteger(L, bb_mcast_rfc1071_checksum(buf, len));
++	return 1;
++}
++#endif /* ENABLE_MCAST */
++
++
++/* ---- bb.csv_parse(text[, sep]) ---- */
++/* RFC4180-lite: quoted fields, doubled quotes, CRLF or LF, no embedded newline
++ * inside a quoted field unless it is written as a real newline (kept). */
++static int l_bb_csv_parse(lua_State *L)
++{
++	const char *t = luaL_checkstring(L, 1);
++	const char *sep = luaL_optstring(L, 2, ",");
++	const char *p = t;
++	int row = 0, col = 0;
++
++	lua_newtable(L);
++	lua_newtable(L);
++	while (*p) {
++		char field[4096];
++		size_t fl = 0;
++		int quoted = 0;
++
++		if (*p == '"') {
++			quoted = 1;
++			p++;
++			while (*p) {
++				if (*p == '"' && p[1] == '"') { if (fl < sizeof(field) - 1) field[fl++] = '"'; p += 2; continue; }
++				if (*p == '"') { p++; break; }
++				if (fl < sizeof(field) - 1) field[fl++] = *p;
++				p++;
++			}
++			if (*p == sep[0]) p++;
++		} else {
++			while (*p && *p != sep[0] && *p != '\n' && *p != '\r') {
++				if (fl < sizeof(field) - 1) field[fl++] = *p;
++				p++;
++			}
++			if (*p == sep[0]) p++;
++		}
++		(void)quoted;
++		field[fl] = '\0';
++		lua_pushstring(L, field);
++		lua_rawseti(L, -2, ++col);
++		if (*p == '\r') p++;
++		if (*p == '\n' || *p == '\0') {
++			lua_rawseti(L, -2, ++row);
++			lua_newtable(L);
++			col = 0;
++			if (*p == '\n') p++;
++		}
++	}
++	/* drop the trailing empty row the loop leaves behind, and leave the result
++	 * table alone on the stack: `return 1` returns the top, which was the spare
++	 * row table until this pop */
++	{
++		lua_pushnil(L);
++		lua_rawseti(L, -3, row + 1);
++		lua_pop(L, 1);
++	}
++	return 1;
++}
++
++/* ---- bb.csv_encode(rows[, sep]) ---- */
++static int l_bb_csv_encode(lua_State *L)
++{
++	const char *sep = luaL_optstring(L, 2, ",");
++	luaL_Buffer b;
++	int row = 1;
++
++	luaL_checktype(L, 1, LUA_TTABLE);
++	luaL_buffinit(L, &b);
++	for (;;) {
++		lua_rawgeti(L, 1, row);
++		if (lua_isnil(L, -1)) { lua_pop(L, 1); break; }
++		luaL_checktype(L, -1, LUA_TTABLE);
++		{
++			int col = 1;
++
++			for (;;) {
++				const char *f;
++				size_t fl;
++				int need_q = 0;
++
++				lua_rawgeti(L, -1, col);
++				if (lua_isnil(L, -1)) { lua_pop(L, 1); break; }
++				f = lua_tolstring(L, -1, &fl);
++				if (!f) f = "";
++				if (strchr(f, sep[0]) || strchr(f, '"') || strchr(f, '\n')) need_q = 1;
++				if (col > 1) luaL_addstring(&b, sep);
++				if (need_q) {
++					size_t k;
++
++					luaL_addchar(&b, '"');
++					for (k = 0; k < fl; k++) {
++						if (f[k] == '"') luaL_addchar(&b, '"');
++						luaL_addchar(&b, f[k]);
++					}
++					luaL_addchar(&b, '"');
++				} else
++					luaL_addlstring(&b, f, fl);
++				lua_pop(L, 1);
++				col++;
++			}
++		}
++		luaL_addchar(&b, '\n');
++		lua_pop(L, 1);
++		row++;
++	}
++	luaL_pushresult(&b);
++	return 1;
++}
++
++/* ---- bb.mktemp([prefix]) ---- */
++static int l_bb_mktemp(lua_State *L)
++{
++	const char *prefix = luaL_optstring(L, 1, "/tmp/.bb-lua-");
++	char path[PATH_MAX];
++	int fd;
++
++	snprintf(path, sizeof(path), "%sXXXXXX", prefix);
++	fd = mkstemp(path);
++	if (fd < 0)
++		return luaL_error(L, "mktemp: %s", strerror(errno));
++	close(fd);
++	lua_pushstring(L, path);
++	return 1;
++}
++
++/* ---- bb.getenv(name[, default]) ---- */
++static int l_bb_getenv(lua_State *L)
++{
++	const char *n = luaL_checkstring(L, 1);
++	const char *v = getenv(n);
++
++	if (!v) {
++		if (!lua_isnoneornil(L, 2)) {
++			lua_pushvalue(L, 2);
++			return 1;
++		}
++		lua_pushnil(L);
++		return 1;
++	}
++	lua_pushstring(L, v);
++	return 1;
++}
++
++/* ---- bb.now_ms() ---- */
++static int l_bb_now_ms(lua_State *L)
++{
++	lua_pushnumber(L, (lua_Number)(monotonic_us() / 1000ULL));
++	return 1;
++}
++
++/* ---- bb.http(url[, opts]) ---- */
++/* opts: {method="GET", headers={...}, body=..., insecure=true, timeout_ms=N}
++ * returns {status=N, body="...", error="..."} - never raises for a transport
++ * failure, because "no answer" is a result a caller must be able to inspect. */
++static int l_bb_http(lua_State *L)
++{
++	const char *url = luaL_checkstring(L, 1);
++	const char *method = "GET";
++	const char *body = NULL;
++	char *hdrs[16];
++	unsigned n_hdrs = 0;
++	unsigned long long timeout_ms = 30000, deadline;
++	int insecure = 0, rc;
++	struct bb_http_resp resp;
++	int timed_out = 0;
++
++	if (lua_istable(L, 2)) {
++		lua_getfield(L, 2, "method"); if (lua_isstring(L, -1)) method = lua_tostring(L, -1); lua_pop(L, 1);
++		lua_getfield(L, 2, "body"); if (lua_isstring(L, -1)) body = lua_tostring(L, -1); lua_pop(L, 1);
++		lua_getfield(L, 2, "insecure"); insecure = lua_toboolean(L, -1); lua_pop(L, 1);
++		lua_getfield(L, 2, "timeout_ms"); if (lua_isnumber(L, -1)) timeout_ms = (unsigned long long)lua_tonumber(L, -1); lua_pop(L, 1);
++		lua_getfield(L, 2, "headers");
++		if (lua_istable(L, -1)) {
++			lua_pushnil(L);
++			while (lua_next(L, -2) != 0 && n_hdrs < 16) {
++				const char *k = lua_tostring(L, -2), *v = lua_tostring(L, -1);
++
++				if (k && v)
++					hdrs[n_hdrs++] = xasprintf("%s: %s", k, v);
++				lua_pop(L, 1);
++			}
++		}
++		lua_pop(L, 1);
++	}
++	bb_http_set_tls_opts(insecure, NULL);
++	deadline = monotonic_us() / 1000ULL + timeout_ms;
++	memset(&resp, 0, sizeof(resp));
++	rc = bb_http_do_one(url, method, hdrs, n_hdrs, body, body ? strlen(body) : 0,
++			deadline, &resp, &timed_out);
++	while (n_hdrs > 0)
++		free(hdrs[--n_hdrs]);
++	lua_newtable(L);
++	if (rc != 0) {
++		lua_pushstring(L, timed_out ? "timeout" : "transport error");
++		lua_setfield(L, -2, "error");
++		lua_pushinteger(L, 0);
++		lua_setfield(L, -2, "status");
++	} else {
++		lua_pushinteger(L, resp.status);
++		lua_setfield(L, -2, "status");
++		lua_pushlstring(L, resp.body ? resp.body : "", resp.body_len);
++		lua_setfield(L, -2, "body");
++	}
++	bb_http_free_resp(&resp);
++	return 1;
++}
++
++/* ---- shared child capture: pipes, fork, select loop, timeout, wait ---- */
++static int lua_capture(char *const argv[], const char *stdin_data,
++		unsigned long long timeout_ms, const char *cwd,
++		char *obuf, size_t ocap, size_t *olen_out,
++		char *ebuf, size_t ecap, size_t *elen_out, int *timed_out_out)
++{
++	int outp[2], errp[2];
++	pid_t pid;
++	int status = -1, timed_out = 0;
++	size_t olen = 0, elen = 0;
++
++	*timed_out_out = 0;
++	if (pipe(outp) != 0 || pipe(errp) != 0)
++		return -1;
++	pid = fork();
++	if (pid < 0)
++		return -1;
++	if (pid == 0) {
++		if (stdin_data) {
++			int inp[2];
++
++			if (pipe(inp) == 0) {
++				dup2(inp[0], 0);
++				close(inp[0]);
++				if (write(inp[1], stdin_data, strlen(stdin_data)) < 0)
++					(void)0;
++				close(inp[1]);
++			}
++		}
++		dup2(outp[1], 1);
++		dup2(errp[1], 2);
++		close(outp[0]); close(outp[1]);
++		close(errp[0]); close(errp[1]);
++		if (cwd && chdir(cwd) != 0)
++			_exit(126);
++		execv(argv[0], argv);
++		_exit(127);
++	}
++	close(outp[1]); close(errp[1]);
++	{
++		unsigned long long deadline = monotonic_us() + timeout_ms * 1000ULL;
++
++		for (;;) {
++			fd_set rd;
++			struct timeval tv = { 0, 50000 };
++			int maxfd = 0, r;
++
++			FD_ZERO(&rd);
++			if (outp[0] >= 0) { FD_SET(outp[0], &rd); maxfd = outp[0]; }
++			if (errp[0] >= 0) { FD_SET(errp[0], &rd); if (errp[0] > maxfd) maxfd = errp[0]; }
++			if (outp[0] < 0 && errp[0] < 0)
++				break;
++			r = select(maxfd + 1, &rd, NULL, NULL, &tv);
++			if (r > 0) {
++				char tmp[4096];
++
++				if (outp[0] >= 0 && FD_ISSET(outp[0], &rd)) {
++					ssize_t got = read(outp[0], tmp, sizeof(tmp));
++
++					if (got <= 0) { close(outp[0]); outp[0] = -1; }
++					else {
++						size_t keep = ocap - 1 - olen >= (size_t)got ? (size_t)got : ocap - 1 - olen;
++						memcpy(obuf + olen, tmp, keep);
++						olen += keep;
++					}
++				}
++				if (errp[0] >= 0 && FD_ISSET(errp[0], &rd)) {
++					ssize_t got = read(errp[0], tmp, sizeof(tmp));
++
++					if (got <= 0) { close(errp[0]); errp[0] = -1; }
++					else {
++						size_t keep = ecap - 1 - elen >= (size_t)got ? (size_t)got : ecap - 1 - elen;
++						memcpy(ebuf + elen, tmp, keep);
++						elen += keep;
++					}
++				}
++			}
++			if (monotonic_us() > deadline) {
++				kill(pid, SIGKILL);
++				timed_out = 1;
++				if (outp[0] >= 0) close(outp[0]);
++				if (errp[0] >= 0) close(errp[0]);
++				break;
++			}
++		}
++		obuf[olen] = '\0';
++		ebuf[elen] = '\0';
++		*olen_out = olen;
++		*elen_out = elen;
++		*timed_out_out = timed_out;
++		if (waitpid(pid, &status, 0) >= 0 && WIFEXITED(status))
++			return WEXITSTATUS(status);
++		return -1;
++	}
++}
++
++/* ---- bb.run(argv[, opts]) ---- */
++static int l_bb_run(lua_State *L)
++{
++	static const char *const dirs[] = {
++		"/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin", "/opt/local/bin", NULL
++	};
++	char prog[PATH_MAX];
++	char *argv[64];
++	unsigned n_argv = 0;
++	const char *stdin_data = NULL;
++	unsigned long long timeout_ms = 30000;
++	const char *cwd = NULL;
++	int status = -1, timed_out = 0;
++	static char obuf[65536], ebuf[65536];
++	size_t olen = 0, elen = 0;
++
++	if (lua_istable(L, 1)) {
++		int i;
++
++		for (i = 1; i <= 63; i++) {
++			lua_rawgeti(L, 1, i);
++			if (lua_isnil(L, -1)) { lua_pop(L, 1); break; }
++			argv[n_argv++] = (char *)lua_tostring(L, -1);
++			lua_pop(L, 1);
++		}
++	} else {
++		const char *cmd = luaL_checkstring(L, 1);
++		static char buf[1024];
++		char *tok, *save = NULL;
++
++		safe_strncpy(buf, cmd, sizeof(buf));
++		for (tok = strtok_r(buf, " ", &save); tok && n_argv < 63;
++				tok = strtok_r(NULL, " ", &save))
++			argv[n_argv++] = tok;
++	}
++	if (n_argv == 0)
++		return luaL_error(L, "bb.run: no command");
++	if (lua_istable(L, 2)) {
++		lua_getfield(L, 2, "stdin");
++		if (lua_isstring(L, -1)) stdin_data = lua_tostring(L, -1);
++		lua_pop(L, 1);
++		lua_getfield(L, 2, "timeout_ms");
++		if (lua_isnumber(L, -1)) timeout_ms = (unsigned long long)lua_tonumber(L, -1);
++		lua_pop(L, 1);
++		lua_getfield(L, 2, "cwd");
++		if (lua_isstring(L, -1)) cwd = lua_tostring(L, -1);
++		lua_pop(L, 1);
++	}
++	if (argv[0][0] == '/') {
++		safe_strncpy(prog, argv[0], sizeof(prog));
++		if (access(prog, X_OK) != 0) {
++			lua_pushnil(L);
++			lua_pushfstring(L, "bb.run: %s: %s", argv[0], strerror(errno));
++			return 2;
++		}
++	} else {
++		int d, found = 0;
++
++		for (d = 0; dirs[d] && !found; d++) {
++			snprintf(prog, sizeof(prog), "%s/%s", dirs[d], argv[0]);
++			if (access(prog, X_OK) == 0)
++				found = 1;
++		}
++		if (!found) {
++			lua_pushnil(L);
++			lua_pushfstring(L, "bb.run: '%s' is not in a system directory", argv[0]);
++			return 2;
++		}
++	}
++	argv[0] = prog;
++	argv[n_argv] = NULL;
++	status = lua_capture(argv, stdin_data, timeout_ms, cwd, obuf, sizeof(obuf), &olen,
++			ebuf, sizeof(ebuf), &elen, &timed_out);
++	lua_newtable(L);
++	lua_pushinteger(L, timed_out ? -1 : status);
++	lua_setfield(L, -2, "status");
++	lua_pushlstring(L, obuf, olen);
++	lua_setfield(L, -2, "stdout");
++	lua_pushlstring(L, ebuf, elen);
++	lua_setfield(L, -2, "stderr");
++	if (timed_out) {
++		lua_pushstring(L, "timeout");
++		lua_setfield(L, -2, "error");
++	}
++	return 1;
++}
++
++/* ---- bb.applet(name, args[, opts]) ----
++ * Every applet compiled into this binary, reached without a shell: argv[0] is
++ * this very executable, argv[1] the applet name.  discover names with
++ * bb.tools(). */
++static const char *bblua_self_path(char *buf, size_t cap)
++{
++#if defined(__APPLE__)
++	uint32_t sz = (uint32_t)cap;
++
++	if (_NSGetExecutablePath(buf, &sz) == 0)
++		return buf;
++#elif defined(__linux__)
++	{
++		ssize_t n = readlink("/proc/self/exe", buf, cap - 1);
++
++		if (n > 0) {
++			buf[n] = '\0';
++			return buf;
++		}
++	}
++#endif
++	return NULL;
++}
++
++/* Capture fd 1/2 (and optionally supply fd 0) around an in-process applet call.
++ * Two temp files, not pipes: a pipe would deadlock once the applet wrote more
++ * than its capacity, and an applet that writes 4 KB of help text does that. */
++static int lua_nofork_capture(int applet_no, char *const argv[], const char *stdin_data,
++		char *obuf, size_t ocap, size_t *olen, char *ebuf, size_t ecap, size_t *elen)
++{
++	static int fd1 = -1, fd2 = -1;
++	int save1, save2, rc;
++
++	*olen = 0;
++	*elen = 0;
++	if (fd1 < 0 || fd2 < 0) {
++		char tf1[] = "/tmp/.bblua-outXXXXXX";
++		char tf2[] = "/tmp/.bblua-errXXXXXX";
++
++		fd1 = mkstemp(tf1);
++		fd2 = mkstemp(tf2);
++		if (fd1 < 0 || fd2 < 0) {
++			if (fd1 >= 0) { close(fd1); unlink(tf1); fd1 = -1; }
++			if (fd2 >= 0) { close(fd2); unlink(tf2); fd2 = -1; }
++			return -1;
++		}
++		unlink(tf1);
++		unlink(tf2);
++	}
++	/* reuse: empty both files and read from the start next time */
++	if (ftruncate(fd1, 0) != 0 || lseek(fd1, 0, SEEK_SET) < 0
++			|| ftruncate(fd2, 0) != 0 || lseek(fd2, 0, SEEK_SET) < 0)
++		return -1;
++	save1 = dup(1);
++	save2 = dup(2);
++	fflush(stdout);
++	fflush(stderr);
++	dup2(fd1, 1);
++	dup2(fd2, 2);
++	rc = run_nofork_applet(applet_no, argv);
++	fflush(stdout);
++	fflush(stderr);
++	dup2(save1, 1);
++	dup2(save2, 2);
++	close(save1);
++	close(save2);
++	{
++		ssize_t n1 = pread(fd1, obuf, ocap - 1, 0);
++		ssize_t n2 = pread(fd2, ebuf, ecap - 1, 0);
++
++		*olen = n1 > 0 ? (size_t)n1 : 0;
++		*elen = n2 > 0 ? (size_t)n2 : 0;
++		obuf[*olen] = '\0';
++		ebuf[*elen] = '\0';
++	}
++	(void)stdin_data;   /* in-process applets do not get a substituted stdin */
++	return rc;
++}
++
++static int l_bb_nofork(lua_State *L)
++{
++	const char *name = luaL_checkstring(L, 1);
++	int idx = find_applet_by_name(name);
++
++	lua_pushboolean(L, idx >= 0 && APPLET_IS_NOFORK(idx));
++	return 1;
++}
++
++static int l_bb_applet(lua_State *L)
++{
++	static char selfbuf[PATH_MAX];
++	char *argv[64];
++	unsigned n = 0;
++	const char *name = luaL_checkstring(L, 1);
++	const char *stdin_data = NULL;
++	unsigned long long timeout_ms = 60000;
++	const char *cwd = NULL;
++	int status = -1, timed_out = 0;
++	static char obuf[262144], ebuf[65536];
++	size_t olen = 0, elen = 0;
++
++	if (!bblua_self_path(selfbuf, sizeof(selfbuf))) {
++		lua_pushnil(L);
++		lua_pushstring(L, "bb.applet: cannot resolve this executable's path");
++		return 2;
++	}
++	argv[n++] = selfbuf;
++	argv[n++] = (char *)name;
++	if (lua_istable(L, 2)) {
++		int i;
++
++		for (i = 1; i <= 61; i++) {
++			lua_rawgeti(L, 2, i);
++			if (lua_isnil(L, -1)) { lua_pop(L, 1); break; }
++			argv[n++] = (char *)lua_tostring(L, -1);
++			lua_pop(L, 1);
++		}
++	} else if (lua_isstring(L, 2)) {
++		static char buf[1024];
++		char *tok, *save = NULL;
++
++		safe_strncpy(buf, lua_tostring(L, 2), sizeof(buf));
++		for (tok = strtok_r(buf, " ", &save); tok && n < 63;
++				tok = strtok_r(NULL, " ", &save))
++			argv[n++] = tok;
++	}
++	if (lua_istable(L, 3)) {
++		lua_getfield(L, 3, "stdin");
++		if (lua_isstring(L, -1)) stdin_data = lua_tostring(L, -1);
++		lua_pop(L, 1);
++		lua_getfield(L, 3, "timeout_ms");
++		if (lua_isnumber(L, -1)) timeout_ms = (unsigned long long)lua_tonumber(L, -1);
++		lua_pop(L, 1);
++		lua_getfield(L, 3, "cwd");
++		if (lua_isstring(L, -1)) cwd = lua_tostring(L, -1);
++		lua_pop(L, 1);
++	}
++	argv[n] = NULL;
++	{
++		int idx = find_applet_by_name(name);
++		int nofork = (idx >= 0 && APPLET_IS_NOFORK(idx)
++				&& !cwd && !stdin_data && timeout_ms >= 1000);
++
++		if (nofork) {
++			char *av[64];
++			unsigned k;
++
++			/* run_nofork_applet() wants argv[0] to be the applet name and the
++			 * arguments to start at argv[1]: the fork argv was {self, name, ...} */
++			av[0] = (char *)name;
++			for (k = 2; k < n; k++)
++				av[k - 1] = argv[k];
++			av[n > 0 ? n - 1 : 0] = NULL;
++			status = lua_nofork_capture(idx, av, NULL, obuf, sizeof(obuf), &olen,
++					ebuf, sizeof(ebuf), &elen);
++			timed_out = 0;
++			lua_newtable(L);
++			lua_pushinteger(L, status);
++			lua_setfield(L, -2, "status");
++			lua_pushlstring(L, obuf, olen);
++			lua_setfield(L, -2, "stdout");
++			lua_pushlstring(L, ebuf, elen);
++			lua_setfield(L, -2, "stderr");
++			lua_pushboolean(L, 1);
++			lua_setfield(L, -2, "nofork");
++			return 1;
++		}
++	}
++	status = lua_capture(argv, stdin_data, timeout_ms, cwd, obuf, sizeof(obuf), &olen,
++			ebuf, sizeof(ebuf), &elen, &timed_out);
++	lua_newtable(L);
++	lua_pushinteger(L, timed_out ? -1 : status);
++	lua_setfield(L, -2, "status");
++	lua_pushlstring(L, obuf, olen);
++	lua_setfield(L, -2, "stdout");
++	lua_pushlstring(L, ebuf, elen);
++	lua_setfield(L, -2, "stderr");
++	lua_pushboolean(L, 0);
++	lua_setfield(L, -2, "nofork");
++	if (timed_out) {
++		lua_pushstring(L, "timeout");
++		lua_setfield(L, -2, "error");
++	}
++	return 1;
++}
++
++/* ---- bb.tools(): every applet name this binary carries ---- */
++static int l_bb_tools(lua_State *L)
++{
++	const char *p = applet_names;
++	int n = 0;
++
++	lua_newtable(L);
++	while (*p) {
++		lua_pushboolean(L, 1);
++		lua_setfield(L, -2, p);
++		p += strlen(p) + 1;
++		n++;
++	}
++	lua_pushinteger(L, n);
++	lua_setfield(L, -2, "n");
++	return 1;
++}
++
++/* ---- bb.version(): this binary's version string ---- */
++static int l_bb_version(lua_State *L)
++{
++	lua_pushstring(L, BB_VER);
++	return 1;
++}
++
++/* ---- the agent-facing Lua surface, as one registry --------------------
++ * `lua --api` (text, or --format json) and the bb.api() binding both print
++ * from this table, so a binding missing here is one an agent cannot discover.
++ * Keep the #ifdef gates identical to bb_funcs[] / kbus registration:
++ * tests/lua-helpers.sh reflects the live bb table against this list and
++ * fails when they disagree. */
++struct bb_api_ent {
++	const char *name;    /* key inside the bb table */
++	const char *kind;    /* "function" | "table" | "value" */
++	const char *sig;     /* argument/member shape: documentation, not a parser */
++	const char *summary; /* one line */
++};
++static const struct bb_api_ent bb_api[] = {
++	{ "api", "function", "()", "This registry as a Lua table: {n=count, {name=, kind=, sig=, doc=}}" },
++	{ "version", "function", "()", "Version string of this busybox" },
++	{ "tools", "function", "()", "Every applet name in this binary, as {name=true, ..., n=count}" },
++	{ "nofork", "function", "(name)", "True when this applet runs in-process (bb.applet then never forks)" },
++	{ "readfile", "function", "(path)", "Read a whole file; returns s or nil, err" },
++	{ "writefile", "function", "(path, s)", "Atomic temp+rename write; returns true or nil, err" },
++	{ "mktemp", "function", "([prefix])", "Create a temporary file, return its path" },
++	{ "getenv", "function", "(name[, default])", "Environment variable" },
++	{ "glob", "function", "(pattern)", "Glob to a sorted array of paths" },
++	{ "now_ms", "function", "()", "Monotonic milliseconds (for timings)" },
++	{ "sha256", "function", "(s)", "Hex SHA-256 digest" },
++	{ "hex_encode", "function", "(s)", "Bytes to lowercase hex" },
++	{ "hex_decode", "function", "(hex)", "Hex to bytes (nil, err on bad hex)" },
++	{ "b64_encode", "function", "(s)", "Bytes to base64" },
++	{ "b64_decode", "function", "(b64)", "Base64 to bytes (nil, err on bad input)" },
++	{ "entropy", "function", "(s)", "Shannon entropy in bits per byte (0..8)" },
++	{ "json_decode", "function", "(s[, {null=bb.null|false}])", "Parse JSON to a Lua value; array holes keep bb.null" },
++	{ "json_encode", "function", "(val)", "Serialize a Lua value to JSON (bb.null writes as null)" },
++	{ "null", "value", "", "Sentinel for JSON null" },
++	{ "csv_parse", "function", "(s[, sep])", "RFC4180-lite CSV to an array of arrays" },
++	{ "csv_encode", "function", "(rows[, sep])", "Array of arrays to CSV (quotes when needed)" },
++	{ "asn1_decode", "function", "(der)", "Parse ASN.1 DER into a Lua table (nil, err on bad input)" },
++	{ "proto_decode", "function", "(bytes)", "Decode a protocol byte stream into frames" },
++#ifdef BB_VENDOR_JQ
++	{ "jq", "function", "(filter, json)", "Transform JSON with a libjq filter string" },
++#endif
++#ifdef BB_VENDOR_SQLITE
++	{ "sqlite_query", "function", "(db, sql)", "Run SQL on an SQLite file (':memory:' works); SELECT returns rows" },
++#endif
++#ifdef BB_VENDOR_TREESITTER
++	{ "treesitter_sexp", "function", "(lang, code)", "Parse with tree-sitter, print the AST as an s-expression" },
++#endif
++#ifdef BB_VENDOR_PCRE2
++	{ "pcre_match", "function", "(pattern, s[, icase])", "PCRE2 match; returns the full match, then each capture" },
++	{ "pcre_gsub", "function", "(pattern, s, repl[, icase])", "PCRE2 substitute; repl takes $1 backrefs; returns s, n" },
++#endif
++#ifdef BB_VENDOR_ZSTD
++	{ "zstd_compress", "function", "(s[, level])", "Compress with Zstd" },
++	{ "zstd_decompress", "function", "(s)", "Decompress Zstd data" },
++#endif
++#ifdef BB_VENDOR_LIBGIT2
++	{ "git_open", "function", "(path)", "libgit2 repository handle; methods: info status rev_parse log diff show_blob branches tags blame config_get is_ignored close" },
++#endif
++#ifdef BB_VENDOR_MBEDTLS
++	{ "http", "function", "(url[, {method=, headers=, body=, insecure=, timeout_ms=}])", "HTTP(S) request -> {status, body, error}; transport errors come back, never raise" },
++#endif
++	{ "grep", "function", "(hay, needle[, icase])", "SIMD substring search; offset of the first hit, or nil" },
++	{ "grep_file", "function", "(path, needle[, icase])", "-> {count=, matches={{line=, text=}}}" },
++	{ "search", "function", "(dir, needle[, {icase=, max=, glob=}])", "-> {files=, matches=, hits={{path=, line=, text=}}}" },
++	{ "run", "function", "(argv[, {stdin=, timeout_ms=, cwd=}])", "Run a program (table or 'prog args') -> {status, stdout, stderr, error}" },
++	{ "applet", "function", "(name, args[, opts])", "Run any applet in this binary; opts={stdin=, timeout_ms=, cwd=}; result.nofork=true when in-process" },
++#if ENABLE_MCAST
++	{ "mcast_open", "function", "({group=, port=, iface=, ssm=, ttl=, loop=, bind=, af=})", "Multicast socket; methods: join leave send recv set_ttl set_loop close" },
++	{ "mcast_decode", "function", "(bytes)", "Decode captured multicast bytes -> {proto=, summary=, anomalies=}" },
++	{ "mcast_checksum", "function", "(bytes)", "RFC1071 checksum of the bytes" },
++#endif
++	{ "caps", "function", "([name])", "Probe kernel/bus capability -> {available=, backend=, privilege=, reason=}; no name = all" },
++	{ "hw_list", "function", "()", "Hardware this build can talk to -> {scheme=, uri=, name=, desc=, driver=}" },
++	{ "proc_list", "function", "([max])", "Process list -> {name=, pid=, ppid=, rss_kb=}; max caps at 2048" },
++	{ "sys", "table", ".get .set .list .info .now_us .sleep_ms", "Kernel state: sysctl get/set/list, system info, monotonic micros, ms sleep" },
++	{ "buf", "table", ".new(len) .from_hex(s)", "Mutable byte buffer: u8..u64be/i../f32le, bits, crc8/16/32, cobs/slip, slice, hexdump" },
++	{ "ev", "table", ".new() .IN .OUT", "Poll set: add fds, wait with timeout, read/write/close per item" },
++	{ "poll", "table", "= bb.ev", "Alias of bb.ev" },
++	{ "bus", "table", ".list() .open(scheme, ...) .replay()", "Bus transports; handles send/recv/close" },
++	{ "net", "table", ".tcp .udp .tls .unix .resolve(host)", "Network client sockets" },
++	{ "can", "table", ".list() .open() .pack() .unpack()", "CAN frames (id, data, flags)" },
++	{ "l2", "table", ".list() .open() .compile_bpf()", "Layer-2 interfaces and BPF filters" },
++	{ "raw", "table", ".open_fd .read_fd .write_fd .close_fd .ioctl .fcntl .mmap_read .mmap_write .device_io_control .iokit_call", "Raw syscall escape hatch (fd, ioctl, mmap; iokit_call on Darwin)" },
++	{ "gpio", "table", ".list() .open()", "GPIO lines" },
++	{ "i2c", "table", ".list() .open()", "I2C buses and device transfers" },
++	{ "spi", "table", ".list() .open()", "SPI buses and device transfers" },
++	{ "serial", "table", ".list() .open()", "Serial ports (termios)" },
++	{ "usb", "table", ".list() .open()", "USB devices" },
++	{ "hid", "table", ".list() .open()", "HID devices" },
++	{ "nvme", "table", ".list() .open()", "NVMe controllers and admin commands" },
++	{ "scsi", "table", ".list() .open()", "SCSI devices" },
++	{ "tun", "table", ".list() .open()", "TUN/TAP interfaces" },
++	{ "ipc", "table", ".list() .open()", "Inter-process communication objects" },
++	{ "shm", "table", ".list() .open()", "Shared memory segments" },
++	{ "loop", "table", ".list() .open()", "Loop devices" },
++	{ "mock", "table", ".list() .open()", "Mock devices (test harness for the bus APIs)" },
++	{ "dbus", "table", ".list() .open()", "D-Bus sessions and messages" },
++	{ "xpc", "table", ".list() .open()", "XPC services (Darwin)" },
++	{ "events", "table", ".open()", "Event sources" },
++	{ "fswatch", "table", ".open()", "Watch files and directories for changes" },
++};
++
++/* bb.api(): the registry as a Lua table, mirroring the bb.tools() convention */
++static int l_bb_api(lua_State *L)
++{
++	int i, n = ARRAY_SIZE(bb_api);
++
++	lua_createtable(L, 0, n + 1);
++	for (i = 0; i < n; i++) {
++		lua_createtable(L, 0, 4);
++		lua_pushstring(L, bb_api[i].name);
++		lua_setfield(L, -2, "name");
++		lua_pushstring(L, bb_api[i].kind);
++		lua_setfield(L, -2, "kind");
++		lua_pushstring(L, bb_api[i].sig);
++		lua_setfield(L, -2, "sig");
++		lua_pushstring(L, bb_api[i].summary);
++		lua_setfield(L, -2, "doc");
++		lua_rawseti(L, -2, i + 1);
++	}
++	lua_pushinteger(L, n);
++	lua_setfield(L, -2, "n");
++	return 1;
++}
++
++/* `lua --api`: the whole surface, text by default or one JSON object. The
++ * registry is compile-time data of fixed size, so no output budget applies
++ * (the --tools table is the same shape). */
++static void bb_lua_print_api(int json)
++{
++	int i, n = ARRAY_SIZE(bb_api);
++
++	if (!json) {
++		printf("Built-in 'bb' table: %d bindings\n", n);
++		for (i = 0; i < n; i++) {
++			const struct bb_api_ent *e = &bb_api[i];
++			char lhs[96];
++
++			snprintf(lhs, sizeof(lhs), "bb.%s%s%s%s", e->name,
++				e->kind[0] == 't' ? " [table]" : "",
++				e->sig[0] ? (e->kind[0] == 't' ? " " : "") : "",
++				e->sig);
++			printf("	%-52s %s\n", lhs, e->summary);
++		}
++		printf("Run any applet in this binary with bb.applet(); the applet list is bb.tools()\n");
++		return;
++	}
++	printf("{\"schema\":1,\"count\":%d,\"bindings\":[", n);
++	for (i = 0; i < n; i++) {
++		if (i)
++			putchar(',');
++		printf("{\"name\":");
++		bb_json_write_str(stdout, bb_api[i].name);
++		printf(",\"kind\":");
++		bb_json_write_str(stdout, bb_api[i].kind);
++		printf(",\"sig\":");
++		bb_json_write_str(stdout, bb_api[i].sig);
++		printf(",\"doc\":");
++		bb_json_write_str(stdout, bb_api[i].summary);
++		printf("}");
++	}
++	printf("]}\n");
++}
++
+ static const luaL_Reg bb_funcs[] = {
++	{ "api",            l_bb_api },
+ 	{ "sha256",          l_bb_sha256 },
++	{ "hex_encode",      l_bb_hex_encode },
++	{ "hex_decode",      l_bb_hex_decode },
++	{ "b64_encode",      l_bb_b64_encode },
++	{ "b64_decode",      l_bb_b64_decode },
++	{ "entropy",         l_bb_entropy },
+ 	{ "readfile",        l_bb_readfile },
+ 	{ "writefile",       l_bb_writefile },
+ 	{ "json_decode",     l_bb_json_decode },
+@@ -1878,13 +3123,97 @@ static int run_lua_server(lua_State *L)
+ }
+ 
+ int lua_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++/* ---- a file searcher that refuses non-regular modules --------------------
++ * `require("util")` resolves ./util.lua through package.path -- a path the
++ * working tree chose -- and stock Lua's searcher fopen()s it. A FIFO shipped in
++ * a repository then blocks the whole turn (measured: `lua require fifo` hung
++ * until the harness killed it); a symlink to /dev/zero is read until the machine
++ * gives up. Read regular files only, exactly as grep -r, peek and outline do.
++ * A script *named on the command line* is still opened whatever it is. */
++static int bb_lua_safe_searcher(lua_State *L)
++{
++	const char *name = luaL_checkstring(L, 1);
++	const char *path, *p;
++	char modpath[512];
++	char tried[1024];
++	int tried_len = 0;
++
++	lua_getglobal(L, "package");
++	lua_getfield(L, -1, "path");
++	path = lua_tostring(L, -1);
++
++	{
++		size_t i, n = strlen(name);
++
++		if (n >= sizeof(modpath) - 1)
++			n = sizeof(modpath) - 1;
++		for (i = 0; i < n; i++)          /* "a.b" -> "a/b" */
++			modpath[i] = (name[i] == '.') ? '/' : name[i];
++		modpath[n] = '\0';
++	}
++
++	for (p = path; p && *p; ) {
++		char cand[PATH_MAX];
++		const char *semi = strchr(p, ';');
++		size_t tlen = semi ? (size_t)(semi - p) : strlen(p);
++		size_t c = 0, k;
++
++		if (tried_len + (int)tlen + 24 < (int)sizeof(tried)) {
++			tried[tried_len] = '\0';
++			tried_len += snprintf(tried + tried_len, sizeof(tried) - tried_len,
++					"\n\tno file '%.*s'", (int)tlen, p);
++		}
++		for (k = 0; k < tlen && c < sizeof(cand) - 1; k++) {
++			if (p[k] == '?') {
++				size_t j;
++
++				for (j = 0; modpath[j] && c < sizeof(cand) - 1; j++)
++					cand[c++] = modpath[j];
++			} else {
++				cand[c++] = p[k];
++			}
++		}
++		cand[c] = '\0';
++		p = semi ? semi + 1 : NULL;
++		if (!c)
++			continue;
++		{
++			struct stat st;
++
++			/* lstat, not stat: a symlink to a FIFO or a device is as
++			 * hostile as the FIFO itself. */
++			if (lstat(cand, &st) != 0 || !S_ISREG(st.st_mode))
++				continue;
++		}
++		if (luaL_loadfile(L, cand) == LUA_OK)
++			return 1;                /* chunk on the stack for require() */
++		return lua_error(L);             /* found but unloadable: say why */
++	}
++	lua_pushfstring(L, "\n\tno module '%s' (absent or not a regular file)%s",
++			name, tried);
++	return 1;                                /* a string: "module not found" */
++}
++
++/* Replace the stock Lua-file searcher (slot 2), so require() never reaches it. */
++static void bb_lua_install_safe_searcher(lua_State *L)
++{
++	lua_getglobal(L, "package");
++	lua_getfield(L, -1, "searchers");
++	if (lua_istable(L, -1)) {
++		lua_pushcfunction(L, bb_lua_safe_searcher);
++		lua_rawseti(L, -2, 2);
++	}
++	lua_pop(L, 2);
++}
++
+ int lua_main(int argc, char **argv)
+ {
+ 	lua_State *L;
+ 	const char **exprs = NULL;
+ 	const char **mods = NULL;
+ 	unsigned n_expr = 0, n_mod = 0, u;
+-	int i = 1, show_ver = 0, server_mode = 0, rc = 0;
++	int i = 1, show_ver = 0, server_mode = 0, api_mode = 0, rc = 0;
++	const char *fmt_opt = NULL;
+ 
+ 	while (i < argc && argv[i][0] == '-' && argv[i][1] != '\0') {
+ 		if (strcmp(argv[i], "--") == 0) {
+@@ -1897,6 +3226,14 @@ int lua_main(int argc, char **argv)
+ 		} else if (strcmp(argv[i], "--server") == 0) {
+ 			server_mode = 1;
+ 			i++;
++		} else if (strcmp(argv[i], "--api") == 0) {
++			api_mode = 1;
++			i++;
++		} else if (strcmp(argv[i], "--format") == 0) {
++			if (i + 1 >= argc)
++				bb_show_usage();
++			fmt_opt = argv[++i];
++			i++;
+ 		} else if (strcmp(argv[i], "-e") == 0) {
+ 			if (i + 1 >= argc)
+ 				bb_show_usage();
+@@ -1932,15 +3269,30 @@ int lua_main(int argc, char **argv)
+ 		}
+ 	}
+ 
++	if (api_mode) {
++		if (fmt_opt && strcmp(fmt_opt, "json") != 0 && strcmp(fmt_opt, "text") != 0) {
++			bb_error_msg("bad --format '%s' (want 'text' or 'json')", fmt_opt);
++			return 2;
++		}
++		bb_lua_print_api(fmt_opt && strcmp(fmt_opt, "json") == 0);
++		free(exprs);
++		free(mods);
++		return 0;
++	}
++
+ 	L = luaL_newstate();
+ 	if (!L)
+ 		bb_error_msg_and_die("cannot create Lua state");
+ 	luaL_openlibs(L);
++	bb_lua_install_safe_searcher(L);
++
++extern void FAST_FUNC bb_lua_register_kbus(lua_State *L);
+ 
+ 	/* Register global 'bb' helper table */
+ 	luaL_newlib(L, bb_funcs);
+ 	lua_pushlightuserdata(L, BB_NULL_PTR);
+ 	lua_setfield(L, -2, "null");
++	bb_lua_register_kbus(L);
+ 	lua_setglobal(L, "bb");
+ 
+ 	/* Populate global 'arg' table */
+diff --git a/src/shell/ash.c b/src/shell/ash.c
+index 1c99e93..80eefd0 100644
+--- a/src/shell/ash.c
++++ b/src/shell/ash.c
+@@ -16548,6 +16548,17 @@ init(void)
+ ////////	comes from ^^^^^^^^^^optletters
+ //usage:#define ash_full_usage "\n\n"
+ //usage:	"Unix shell interpreter"
++//usage:	"\n"
++//usage:	"Agent options (also under the 'sh' name; dispatched through 'run'):\n"
++//usage:	"\t--timeout SECS	Kill the shell's children after SECS (exit 3 on timeout)\n"
++//usage:	"\t--format text|json\tJSON run envelope on stdout (budget object included)\n"
++//usage:	"\t--max-bytes N\tOutput budget the same way 'run --max-bytes' applies it\n"
++//usage:	"\t--capture-limit N\tByte cap kept from the child (excess dropped, counted)\n"
++//usage:	"\t--timestamps\tTimestamp every output line (offsets since start)\n"
++//usage:	"\t--stamp-ns\tNanosecond-resolution timestamps\n"
++//usage:	"\t--pty\tGive the shell a controlling terminal (raw or split)\n"
++//usage:	"\t--pty-size CxR\tPty size in COLSxROWS\n"
++//usage:	"\t--brief WHICH\tKeep only a brief (head|tail) of the output"
+ 
+ /*
+  * Process the shell command line arguments.
+diff --git a/test.sh b/test.sh
+index 80b66aa..e4b5d3f 100644
+--- a/test.sh
++++ b/test.sh
+@@ -410,6 +410,19 @@ else
+ 	echo "skip: agent applets not in this build"
+ fi
+ 
++# ---- lua surface + shell agent options (patch 0224) ----
++if "$BB" --list | "$BB" grep -qx lua; then
++	ck "api smoke"          "1"    "$("$BB" lua --api | "$BB" grep -c '^	bb\.applet(name')"
++	ck "api exit"           "0"    "$("$BB" lua --api >/dev/null 2>&1; echo $?)"
++	ck "api bad format"     "2"    "$("$BB" lua --api --format yaml >/dev/null 2>&1; echo $?)"
++	ck "api json schema"    "1"    "$("$BB" lua --api --format json | "$BB" grep -cF '"schema":1,"count":')"
++fi
++if "$BB" --list | "$BB" grep -qx sh; then
++	ck "sh json budget"     "1"    "$("$BB" sh --format json -c 'echo x' | "$BB" grep -cF '"budget":{')"
++	ck "sh tools row"       "1"    "$("$BB" --caps --tools | "$BB" grep -cF '"name":"sh"')"
++	ck "sh help format"     "1"    "$("$BB" sh --help 2>&1 | "$BB" grep -c -- '--format text')"
++fi
++
+ echo
+ echo "==== $pass passed, $fail failed ===="
+ [[ "$fail" -eq 0 ]]
+diff --git a/tests/agent-ops.sh b/tests/agent-ops.sh
+index 00f24a2..604c755 100644
+--- a/tests/agent-ops.sh
++++ b/tests/agent-ops.sh
+@@ -372,6 +372,22 @@ ck "search.stale.code"       "1"    "$("$BB" search --format json --after sdir/n
+ ck "search.text.notice"      "1"    "$("$BB" search --max-bytes 60 b sdir 2>/dev/null | "$BB" grep -c 'next=--after sdir/f1.txt:2')"
+ ck "tools.search.cursor"     "1"    "$("$BB" --caps --tools | "$BB" grep -c '"name":"search".*"next":"after_path"')"
+ 
++# ---------------------------------------------------------------- Q. 0224 self-description
++sec "Q. lua --api registry, sh agent options in --tools (patch 0224)"
++ck "tools.sh.row"        "1"    "$($BB --caps --tools | $BB grep -c '"name":"sh"')"
++ck "tools.sh.budget"      "1"    "$($BB --caps --tools | $BB grep -c '"name":"sh".*"budget":true')"
++ck "tools.sh.cursor"      "1"    "$($BB --caps --tools | $BB grep -c '"name":"sh".*"next":"run_id"')"
++ck "tools.sh.format"      "1"    "$($BB --caps --tools | $BB grep -c '"name":"sh".*--format text')"
++ck "tools.lua.api"        "1"    "$($BB --caps --tools | $BB grep -c '"name":"lua".*--api')"
++ck "tools.lua.server"     "1"    "$($BB --caps --tools | $BB grep -c '"name":"lua".*--server')"
++ck "api.json.schema"      "1"    "$($BB lua --api --format json | $BB grep -c '^{"schema":1,"count":[0-9]*,"bindings":\[')"
++ck "api.parity.count"     "1"    "$($BB lua --api --format json | $BB lua -e 'local j = assert(bb.json_decode(io.read("*a"))); local n = 0; for _ in pairs(bb) do n = n + 1 end; print((j.count == n) and 1 or 0)')"
++ck "sh.json.envelope"     "1"    "$($BB sh --format json -c 'echo 0224' | $BB grep -c '"budget":{')"
++ck "sh.json.runid"        "1"    "$($BB sh --format json -c 'echo 0224' | $BB grep -c '"run":"R')"
++ck "ash.usage.format"     "1"    "$($BB ash --help 2>&1 | $BB grep -c -- '--format text|json')"
++ck "ash.usage.maxbytes"   "1"    "$($BB ash --help 2>&1 | $BB grep -c -- '--max-bytes N')"
++ck "ash.usage.pty"        "1"    "$($BB ash --help 2>&1 | $BB grep -c 'controlling terminal')"
++
+ echo
+ echo "==== agent-ops: $pass passed, $fail failed, $skips skipped ===="
+ [ "$fail" -eq 0 ]
+diff --git a/tests/lua-helpers.sh b/tests/lua-helpers.sh
+index 69dc6c2..9d14c00 100644
+--- a/tests/lua-helpers.sh
++++ b/tests/lua-helpers.sh
+@@ -142,5 +142,60 @@ srv_bad=$(printf '%s' "$srv_out" | sed -n 's/^SRV [0-9]* \([0-9]*\)/\1/p')
+ pass=$((pass + ${srv_ok:-0})); fail=$((fail + ${srv_bad:-0}))
+ printf '%s\n' "$srv_out" | grep '^FAIL' || true
+ 
++# ---- --api: the binary describes its own Lua surface -------------------------
++out="$($BB lua --api 2>&1)"; rc=$?
++ck "api: text exit 0" 0 "$rc"
++h="$(printf '%s' "$out" | head -1)"
++case "$h" in
++	"Built-in 'bb' table: "*bindings) pass=$((pass+1)) ;;
++	*) fail=$((fail+1)); printf 'FAIL %s\n' "api: text header" ;;
++esac
++n_text=$(printf '%s' "$out" | grep -c "^\tbb\.")
++[ "$n_text" -ge 40 ] && pass=$((pass+1)) || { fail=$((fail+1)); printf 'FAIL api: only %d entries\n' "$n_text"; }
++case "$out" in *"bb.applet"*) pass=$((pass+1)) ;; *) fail=$((fail+1)); printf 'FAIL api: applet missing\n' ;; esac
++case "$out" in *"bb.sys [table]"*) pass=$((pass+1)) ;; *) fail=$((fail+1)); printf 'FAIL api: sys table missing\n' ;; esac
++
++# json: schema, count agrees with the text listing, every binding complete
++jout="$($BB lua --api --format json)"; rc=$?
++ck "api: json exit 0" 0 "$rc"
++out="$($BB lua -e 'local j = assert(bb.json_decode(io.read("*a"))); local bad = 0
++	for _, e in ipairs(j.bindings) do
++		if not e.name or not e.kind or e.sig == nil or not e.doc then bad = bad + 1 end
++	end
++	print(j.schema .. "|" .. j.count .. "|" .. bad .. "|" .. #j.bindings)' <<<"$jout")"
++ck "api: json schema/count/complete" "1|$n_text|0|$n_text" "$out"
++
++# reflection parity: the registry must list exactly the live bb table
++out="$($BB lua --api --format json | $BB lua -e 'local j = assert(bb.json_decode(io.read("*a")))
++	local regnames = {}
++	for _, e in ipairs(j.bindings) do regnames[e.name] = e.kind end
++	local miss, extra, bad = {}, {}, 0
++	for k in pairs(bb) do if not regnames[k] then miss[#miss+1] = k end end
++	for k in pairs(regnames) do if bb[k] == nil then extra[#extra+1] = k end end
++	for k, kind in pairs(regnames) do
++		local t = type(bb[k])
++		local want = (kind == "function") and "function" or (kind == "table") and "table" or "userdata"
++		if t ~= want then bad = bad + 1 end
++	end
++	table.sort(miss); table.sort(extra)
++	print(#miss .. "/" .. #extra .. "/" .. bad .. ((#miss > 0) and (" miss=" .. table.concat(miss, ",")) or "") .. ((#extra > 0) and (" extra=" .. table.concat(extra, ",")) or ""))')"; rc=$?
++ck "api: registry == live bb table (miss/extra/kind)" "0/0/0" "$out"
++
++# bb.api() agrees with --api and mirrors the bb.tools() convention
++out="$($BB lua -e 'local a = bb.api(); local by = {}
++	for _, e in ipairs(a) do by[e.name] = e end
++	print(a.n .. "|" .. (by.applet and "sig:" .. by.applet.sig or "no-applet") .. "|" .. (a[1].name == "api" and "first" or "?"))')"
++case "$out" in
++	"$n_text|sig:(name, args"*"|first") pass=$((pass+1)) ;;
++	*) fail=$((fail+1)); printf 'FAIL api: bb.api() mismatch: %s\n' "$out" ;;
++esac
++
++# bad --format is a usage error, --api wins over -e, usage points at --api
++$BB lua --api --format yaml >/dev/null 2>&1; ck "api: bad --format exit 2" 2 "$?"
++out="$($BB lua --api -e 'error("ran")' 2>&1 | head -1)"
++case "$out" in "Built-in"*) pass=$((pass+1)) ;; *) fail=$((fail+1)); printf 'FAIL api: -e not suppressed\n' ;; esac
++out="$($BB lua --help 2>&1; $BB lua -h 2>&1)"
++case "$out" in *"--api"*) pass=$((pass+1)) ;; *) fail=$((fail+1)); printf 'FAIL api: usage pointer missing\n' ;; esac
++
+ printf '\nlua-helpers: %d passed, %d failed\n' "$pass" "$fail"
+ [ "$fail" -eq 0 ]

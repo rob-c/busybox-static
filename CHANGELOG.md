@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.12.0 (2026-12-26) — the binary describes its own extension surfaces: one-binary Lua engine + agent output contract + incident networking kit + bd/prek drop-ins (patches 0179–0225)
+
+### `lua --api`: the machine-readable registry of every `bb.*` binding (patch 0225)
+
+- A compiled-in registry (69 entries: 42 functions, 26 kernel/bus tables, 1 value, #ifdef-gated like `bb_funcs[]`) read three ways: `lua --api` (text), `lua --api --format json` (one `{"schema":1,"count":69,"bindings":[...]}` object), and the `bb.api()` Lua binding (`{n=, {name=, kind=, sig=, doc=}}`, mirroring `bb.tools()`).
+- A reflection test (`tests/lua-helpers.sh`) walks `pairs(bb)` against the registry and fails on any drift — verified 0/0/0 on darwin-arm64 **and** linux-arm64.
+- `--caps --tools` gains a truthful `sh` row: the agent options ash has taken since 0138 (`--format json`, `--max-bytes`, `--timeout`, `--timestamps`, `--pty*`, `--brief`), with `"budget":true`/`"next":"run_id"` because they dispatch through `run`; `ash --help` documents all ten.
+
+### Agent output contract: shared ceiling, budget objects, cursors (patch 0223)
+
+- `BUSYBOX_MAX_OUTPUT_BYTES` is one shared env ceiling over every budget flag: it can lower any budget, never raise one, and junk is ignored. Every budgeted applet (`peek`, `replace`, `run`, `log`, `job`, `search`, `files`, `brief`, `http`, `sqlite`, `ast`, `check`) reports `{"budget":{"bytes":N,"source":"env|flag|default}}` in JSON and `budget=N src=` in text.
+- Truncation is data: continuation cursors (`next:{"from_byte":N}`, `{"after":"name"}`, `{"path":...,"line":N}`) feed back verbatim (`--from-byte`, `--after`, `--after PATH:LINE`); `check` preflight-validates whole case tables and `search` resumes past stale-file cursors with `STALE_INPUT` exit 1.
+- `--caps --tools` is now the truth table: per tool, exit codes, real budget capability and cursor kind.
+
+### The one-binary Lua engine (patches 0220–0224)
+
+- `bb.*` data helpers: `csv_parse`/`csv_encode` (RFC4180-lite), `http` (mbedTLS, transport errors never raise), JSON/CSV/SQLite/jq/PCRE2/tree-sitter/libgit2/zstd bindings.
+- `bb.run` with timeout/cwd/stdin opts; `--server` NDJSON coprocess hardened with timeouts (~18–35 µs/request measured); `bb.applet` runs any of the 400+ applets from Lua — NOFORK applets in-process at ~58 µs (`bb.nofork` says which); `bb.tools()`/`bb.version()`.
+- `bb.sys`/`bb.gpio`/`bb.i2c`/`bb.usb`/`bb.net`/`bb.raw`/... kernel and bus sub-tables, `bb.caps()` capability probe.
+
+### Incident networking & hardware kit (patches 0179–0194)
+
+- WiFi: ap debugging from the files the kernel already keeps, survey/diagnose/live-scan, link selftest + roam watch, monitor-mode capability ladder (Darwin probes Apple80211 by dlopen, never links).
+- Cross-layer diagnostics: `netdiag` (tcp/arp/pcap/netfix-apply/bgp/udp/mcast rules, TLS), `netaddr`, cross-platform full `arp`, DHCP partial-failure diagnostics, multicast debug/craft/service.
+- Packet paths: `tunfix` intercept/rewrite engine with fanout, `pktfix` (conditionals, presets, tcprelay, dual-stack NAT, stats, SNAT, pcap-tee, SIGHUP).
+- Bluetooth: controller/device/HCI traffic via btsnoop reading from any OS.
+- New suites: `arp`, `wifi`, `bt`, `bt-harness`, `dhcp-diagnostics`, `mcast`, `netdebug-suite`, `netdiag-suite`, `tunfix-rewrite`, `kbus`.
+
+### `bd` & `prek` drop-ins + managed tool parity (patches 0195–0219)
+
+- `bd` (beads event log) in-binary: leases, batch, ready-json, beads JSONL export interop, merge slot, git sync, gates, reporting — covering a measured subset of the standalone tool.
+- `prek` hooks without a venv: Python/Node/Lua direct, declared deps, dep-keyed envs + node_modules, venv builds, Go envs, exec util, try-repo, gc, slot guard, owned find-prog.
+- Managed drop-in parity: `rg`/`fd`/`jq`/`yq`/`bat`/`git`/`curl`/`duckdb`/`sd`/`difft`/`gron`/`ast-grep`/`fzf`/`just`/`mlr`/`ninja` behavior-matched (`tests/managed-dropins.sh`), shellcheck five rules + dialect fixes (sc2035/sc2046), `gh repo --json` columns, `git diff --raw -z --filter`, `git rev-parse` parity, `syntax` (exact engines with grammar fallback).
+- Parity harness: `parity-bd`, `parity-prek`, `parity-gh`, `parity-shellcheck`, `subset-coverage`.
+
+### Also
+
+- 53 new `docs/` notes (architecture/discoveries/gotchas/instructions) + regenerated applet reference; prune lists updated for the new applets; `tests/lua-helpers.sh` new (48 checks).
+- Upstream pinned at `1.39.0.git aac079e` (unchanged from 0.11.0); upstream master has moved (`a0ac84f`) — the bump is deliberately not part of this release.
+
 ## 0.11.0 (2026-12-19) — Four-platform parity, all-OS grammar sidecars, global 24-bit RGB, container/security/profiler suite (patches 0086–0178)
 
 ### On-demand tree-sitter grammar sidecars on Linux & Windows (patch 0178)

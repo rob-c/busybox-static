@@ -1,7 +1,7 @@
 ---
 title: "Applets — every name, one line each"
 kind: "instruction"
-summary: "Index of the 566 applet names this tree declares, each pointing at the family page and section that documents it."
+summary: "Index of the 592 applet names this tree declares, each pointing at the family page and section that documents it."
 tags: [applets, index, reference]
 ---
 
@@ -223,13 +223,16 @@ One section per applet, grouped into 22 family pages under [`../families/`](../f
 | [`bat`](../families/miscutils.md#bat) | Prints files with syntax highlighting, line numbers, a gutter and a pager-free bounded view. | miscutils | yes |
 | [`bbconfig`](../families/miscutils.md#bbconfig) | Print the config file used by busybox build | miscutils | stock |
 | [`bc`](../families/miscutils.md#bc) | Arbitrary precision calculator | miscutils | yes |
+| [`bd`](../families/miscutils.md#bd) | init \| create TITLE [OPTS] \| list [OPTS] \| show ID \| update ID [OPTS] | miscutils | stock |
 | [`beep`](../families/miscutils.md#beep) | No usage text in the source: this applet takes no options, or takes them positionally, and its contr | miscutils | stock |
 | [`bench`](../families/miscutils.md#bench) | Times a command N times with warmup discarded, and reports the distribution (min, median, p95, max)  | miscutils | yes |
 | [`bininfo`](../families/miscutils.md#bininfo) | Dump the structure of an ELF, PE or Mach-O file (format auto-detected) | miscutils | stock |
 | [`blueteam`](../families/miscutils.md#blueteam) | The defensive mirror: `audit` evaluates hardening controls, `baseline`/`verify` record and compare f | miscutils | yes |
 | [`box`](../families/miscutils.md#box) | `box` with `jail`/`ns` aliases: runs a command inside a constrained environment — namespace and moun | miscutils | yes |
 | [`brief`](../families/miscutils.md#brief) | Reduces line-oriented output to a bounded view that keeps every byte it shows: repeated-record foldi | miscutils | yes |
+| [`bt`](../families/miscutils.md#bt) | scan [-t SEC] [--le\|--classic] \| traffic\|sniff -r PCAP\|-i HCI\|-\|-w OUT [-D] | miscutils | stock |
 | [`buildinfo`](../families/miscutils.md#buildinfo) | Report the toolchain and module provenance of an executable | miscutils | stock |
+| [`bus`](../families/miscutils.md#bus) | {caps\|list\|send\|recv\|xfer\|ctl\|tap\|replay} [OPTS] [URI] [ARGS...] | miscutils | stock |
 | [`cert`](../families/miscutils.md#cert) | Inspects a certificate or chain: subject, issuer, validity, SANs, key type and size, and the days re | miscutils | yes |
 | [`chat`](../families/miscutils.md#chat) | EXPECT [SEND [EXPECT [SEND]]...] | miscutils | stock |
 | [`check`](../families/miscutils.md#check) | Runs a table of test cases from a file or stdin: `-f FILE`, `-v` to show the output of failing cases | miscutils | yes |
@@ -276,10 +279,12 @@ One section per applet, grouped into 22 family pages under [`../families/`](../f
 | [`i2ctransfer`](../families/miscutils.md#i2ctransfer) | Read/write I2C data in one transfer | miscutils | stock |
 | [`index`](../families/miscutils.md#index) | Builds and queries a persistent index of a tree: definitions, imports and references, so later queri | miscutils | yes |
 | [`inotifyd`](../families/miscutils.md#inotifyd) | PROG FILE1[:MASK]... | miscutils | stock |
+| [`ipc`](../families/miscutils.md#ipc) | {send\|recv\|listen\|shm-get\|shm-set\|dbus-call\|xpc-call} [OPTS] TARGET [ARGS] | miscutils | stock |
 | [`jail`](../families/miscutils.md#jail) | Uniform cross-OS namespace, sandbox, and jail manager (aliases: jail, ns) | miscutils | yes |
 | [`job`](../families/miscutils.md#job) | Starts a command that must outlive one call and keeps the handle: `start` (with `--interactive` to k | miscutils | yes |
 | [`jq`](../families/miscutils.md#jq) | Command-line JSON processor (libjq 1.7.1 + PCRE2) | miscutils | yes |
 | [`just`](../families/miscutils.md#just) | A `just`-compatible task runner: lists and runs recipes from a `justfile`, including dependencies an | miscutils | yes |
+| [`kevent`](../families/miscutils.md#kevent) | Stream unified kernel hotplug, network route/link, and filesystem events | miscutils | stock |
 | [`less`](../families/miscutils.md#less) | N" IF_FEATURE_LESS_TRUNCATE("S") IF_FEATURE_LESS_RAW("R") "h~] [FILE]... | miscutils | stock |
 | [`lsscsi`](../families/miscutils.md#lsscsi) | No usage text in the source: this applet takes no options, or takes them positionally, and its contr | miscutils | stock |
 | [`lua`](../families/miscutils.md#lua) | Runs a Lua 5.4 script or expression with the toolbelt exposed as a `bb` table — JSON, PCRE2, SQLite, | miscutils | yes |
@@ -293,6 +298,7 @@ One section per applet, grouped into 22 family pages under [`../families/`](../f
 | [`mim`](../families/miscutils.md#mim) | Run a script from a Makefile-like specification file | miscutils | stock |
 | [`mlr`](../families/miscutils.md#mlr) | Miller-style record operations: `cut`, `head`, `sort`, `stats1`, `put` with a small DSL, over CSV/JS | miscutils | yes |
 | [`mt`](../families/miscutils.md#mt) | Control magnetic tape drive operation | miscutils | stock |
+| [`mtr`](../families/miscutils.md#mtr) | Multi-round network path tracer with per-hop RTT, loss %, and ECMP tree | miscutils | yes |
 | [`nanddump`](../families/miscutils.md#nanddump) | Dump MTD_DEVICE | miscutils | stock |
 | [`nandwrite`](../families/miscutils.md#nandwrite) | Write to MTD_DEVICE | miscutils | stock |
 | [`ninja`](../families/miscutils.md#ninja) | A `ninja`-compatible build runner over `build.ninja`: targets, `-j`, and the `-t` tool mode. | miscutils | yes |
@@ -306,6 +312,7 @@ One section per applet, grouped into 22 family pages under [`../families/`](../f
 | [`pbpaste`](../families/miscutils.md#pbpaste) | The macOS spelling of `clip paste`: writes the clipboard to stdout. | miscutils | yes |
 | [`pe`](../families/miscutils.md#pe) | Dump the structure of an ELF, PE or Mach-O file (format auto-detected) | miscutils | stock |
 | [`plan`](../families/miscutils.md#plan) | Turns a described multi-step task into a checklist an agent can execute and update, keeping the plan | miscutils | yes |
+| [`prek`](../families/miscutils.md#prek) | install [-t TYPE] \| uninstall [-t TYPE] \| run [HOOK\|--all-files\|--files F...] | miscutils | stock |
 | [`prof`](../families/miscutils.md#prof) | `prof` (alias `profile`): pokes, profiles and examines running and guest-launched programs. `top` fo | miscutils | yes |
 | [`profile`](../families/miscutils.md#profile) | Cross-platform profiler, flame graph, memory & benchmark toolkit | miscutils | yes |
 | [`proto`](../families/miscutils.md#proto) | Decode a protobuf message without its schema | miscutils | yes |
@@ -322,20 +329,24 @@ One section per applet, grouped into 22 family pages under [`../families/`](../f
 | [`secscan`](../families/miscutils.md#secscan) | Audit files, directories, or /proc/*/environ for leaked secrets (redacted) | miscutils | yes |
 | [`seedrng`](../families/miscutils.md#seedrng) | Seed the kernel RNG from seed files | miscutils | stock |
 | [`semver`](../families/miscutils.md#semver) | Parses, compares and bumps semantic versions, including ranges and prerelease ordering. | miscutils | yes |
+| [`serial`](../families/miscutils.md#serial) | {list\|send\|recv\|xfer\|pins\|break} [PORT] [OPTS] | miscutils | stock |
 | [`setfattr`](../families/miscutils.md#setfattr) | Set extended attributes | miscutils | stock |
 | [`setserial`](../families/miscutils.md#setserial) | Print or set serial port parameters | miscutils | stock |
 | [`sg`](../families/miscutils.md#sg) | Structural AST code search, YAML rule scan, and rewrite (53 languages) | miscutils | yes |
+| [`shellcheck`](../families/miscutils.md#shellcheck) | Static analysis linter for shell scripts (`shellcheck`) | miscutils | stock |
 | [`snappy`](../families/miscutils.md#snappy) | Decompress Snappy data (raw block or framed) to stdout | miscutils | stock |
 | [`snapshot`](../families/miscutils.md#snapshot) | Hashes a tree into a snapshot (`-d DIR`, `-o FILE`, `.gitignore` honoured, `--format json`) or diffs | miscutils | yes |
 | [`sqlite`](../families/miscutils.md#sqlite) | Runs SQL against a database file or `:memory:`, with output as a table, CSV or JSON. | miscutils | yes |
 | [`sqlite3`](../families/miscutils.md#sqlite3) | Run SQL queries or inspect an embedded SQLite 3 database | miscutils | yes |
 | [`strace`](../families/miscutils.md#strace) | (-p PID[,PID...] \| -r FILE \| PROG [ARGS]) | miscutils | yes |
 | [`strings`](../families/miscutils.md#strings) | Display printable strings in a binary file | miscutils | stock |
+| [`syntax`](../families/miscutils.md#syntax) | Verify that scripts parse before they are run | miscutils | stock |
 | [`term`](../families/miscutils.md#term) | Reports the session this process is attached to: class (`none`, `dumb`, `xterm`, `screen`, `tmux`, ` | miscutils | yes |
 | [`time`](../families/miscutils.md#time) | Measures one command: wall clock, user and system CPU, peak RSS, and the exit status, in a form a sc | miscutils | yes |
 | [`tree`](../families/miscutils.md#tree) | Prints a directory tree with depth, pattern and size limits, in text or JSON. | miscutils | yes |
 | [`ts`](../families/miscutils.md#ts) | Prefixes each line of stdin with an elapsed-time or wall-clock stamp. | miscutils | yes |
 | [`ttysize`](../families/miscutils.md#ttysize) | Print dimensions of stdin tty, or 80x24 | miscutils | stock |
+| [`tun`](../families/miscutils.md#tun) | {info\|tap\|send\|recv} [IFNAME] [OPTS] | miscutils | stock |
 | [`ubiattach`](../families/miscutils.md#ubiattach) | Attach MTD device to UBI | miscutils | stock |
 | [`ubidetach`](../families/miscutils.md#ubidetach) | Detach MTD device from UBI | miscutils | stock |
 | [`ubimkvol`](../families/miscutils.md#ubimkvol) | Create UBI volume | miscutils | stock |
@@ -349,6 +360,7 @@ One section per applet, grouped into 22 family pages under [`../families/`](../f
 | [`waitfor`](../families/miscutils.md#waitfor) | Blocks until a condition holds — a file exists, a line appears in a log, a port answers — or a timeo | miscutils | yes |
 | [`watchdog`](../families/miscutils.md#watchdog) | Periodically write to watchdog device DEV | miscutils | stock |
 | [`why`](../families/miscutils.md#why) | Explains one error id or code: what it means, where it comes from, what to do. | miscutils | yes |
+| [`wifi`](../families/miscutils.md#wifi) | Debug a Wi-Fi association from both sides, on the host and on the air. `ap` enumerates BSSIDs from a | miscutils | stock |
 | [`xml`](../families/miscutils.md#xml) | Query, convert and edit XML, with namespaces and attributes addressable. | miscutils | yes |
 | [`yq`](../families/miscutils.md#yq) | A yq-compatible path query and edit tool for YAML and JSON. | miscutils | yes |
 | [`zdiff`](../families/miscutils.md#zdiff) | Compare possibly compressed files | miscutils | yes |
@@ -360,18 +372,22 @@ One section per applet, grouped into 22 family pages under [`../families/`](../f
 | [`modinfo`](../families/modutils.md#modinfo) | No usage text in the source: this applet takes no options, or takes them positionally, and its contr | modutils | stock |
 | [`modprobe`](../families/modutils.md#modprobe) | No usage text in the source: this applet takes no options, or takes them positionally, and its contr | modutils | stock |
 | [`rmmod`](../families/modutils.md#rmmod) | MODULE... | modutils | stock |
-| [`arp`](../families/networking.md#arp) | Manipulate ARP cache | networking | stock |
-| [`arping`](../families/networking.md#arping) | Send ARP requests/replies | networking | stock |
+| [`addr`](../families/networking.md#addr) | <IPv4\|IPv6\|CIDR\|MAC\|ASn\|COMM\|HEX\|BIN>   Auto-detect & color-inspect | networking | yes |
+| [`arp`](../families/networking.md#arp) | query\|get TARGET [--active] [OPTS]      Query IP/CIDR/MAC/host | networking | yes |
+| [`arping`](../families/networking.md#arping) | Send ARP requests/replies | networking | yes |
 | [`brctl`](../families/networking.md#brctl) | COMMAND [BRIDGE [ARGS]] | networking | stock |
 | [`catch`](../families/networking.md#catch) | Receives a callback: listens on a port, prints the request, and can answer with a fixed response or  | networking | yes |
+| [`cidr`](../families/networking.md#cidr) | <IPv4\|IPv6\|CIDR\|MAC\|ASn\|COMM\|HEX\|BIN>   Auto-detect & color-inspect | networking | yes |
 | [`conntrack`](../families/networking.md#conntrack) | Inspect kernel connection tracking table (with NAT reply tuples) | networking | yes |
 | [`curl`](../families/networking.md#curl) | HTTP(S) client: GET/POST/PUT/DELETE, headers, `--data`, `-o`, `--json`, redirects, and a bounded bod | networking | yes |
+| [`dhcpdiag`](../families/networking.md#dhcpdiag) | DHCPv4/DHCPv6 prober, partial-failure diagnostician, PCAP analyzer & fixer | networking | yes |
+| [`dhcpprobe`](../families/networking.md#dhcpprobe) | DHCPv4/DHCPv6 prober, partial-failure diagnostician, PCAP analyzer & fixer | networking | yes |
 | [`dial`](../families/networking.md#dial) | Opens a connection and reports what happened: connect time, TLS, banner, and the first bytes either  | networking | yes |
 | [`dig`](../families/networking.md#dig) | IF_FEATURE_NSLOOKUP_BIG("[-type=QUERY_TYPE] [-debug] ") "HOST [DNS_SERVER] | networking | yes |
 | [`dnsd`](../families/networking.md#dnsd) | Small static DNS server daemon | networking | stock |
 | [`dnsdomainname`](../families/networking.md#dnsdomainname) | No usage text in the source: this applet takes no options, or takes them positionally, and its contr | networking | stock |
 | [`dnsq`](../families/networking.md#dnsq) | Look up DNS records and log the answers | networking | yes |
-| [`ether-wake`](../families/networking.md#ether-wake) | Send a magic packet to wake up sleeping machines. | networking | stock |
+| [`ether-wake`](../families/networking.md#ether-wake) | Send a magic packet to wake up sleeping machines. | networking | yes |
 | [`ethtool`](../families/networking.md#ethtool) | Inspect network interface link, driver, offloads, and statistics | networking | yes |
 | [`fakeidentd`](../families/networking.md#fakeidentd) | Provide fake ident (auth) service | networking | yes |
 | [`fetch`](../families/networking.md#fetch) | A fuller HTTP/FTP/SSH-SFTP client: upload and download, resume, authentication, proxies, and `--form | networking | yes |
@@ -379,6 +395,7 @@ One section per applet, grouped into 22 family pages under [`../families/`](../f
 | [`ftpget`](../families/networking.md#ftpget) | Download a file via FTP | networking | yes |
 | [`ftpput`](../families/networking.md#ftpput) | Upload a file to a FTP server | networking | yes |
 | [`fwstat`](../families/networking.md#fwstat) | Read-only firewall, IPVS, and eBPF/XDP dataplane inspector | networking | yes |
+| [`gh`](../families/networking.md#gh) | auth\|api\|pr\|issue\|release\|run\|repo\|search [SUBCMD] [OPTS] | networking | stock |
 | [`grpc`](../families/networking.md#grpc) | Schema-less HTTP/2 gRPC & protobuf wire client | networking | yes |
 | [`host`](../families/networking.md#host) | IF_FEATURE_NSLOOKUP_BIG("[-type=QUERY_TYPE] [-debug] ") "HOST [DNS_SERVER] | networking | yes |
 | [`hostname`](../families/networking.md#hostname) | Show or set hostname or DNS domain name | networking | stock |
@@ -401,12 +418,17 @@ One section per applet, grouped into 22 family pages under [`../families/`](../f
 | [`iprule`](../families/networking.md#iprule) | SELECTOR := [from PREFIX] [to PREFIX] [tos TOS] [fwmark FWMARK[/MASK]] | networking | yes |
 | [`iptunnel`](../families/networking.md#iptunnel) | add\|change\|del\|show [NAME] | networking | yes |
 | [`k8sprobe`](../families/networking.md#k8sprobe) | Audit Kubernetes ServiceAccount token, RBAC rules & kubelet posture | networking | yes |
+| [`mcast`](../families/networking.md#mcast) | listen\|send\|craft\|service\|groups\|diagnose\|decode [OPTS] | networking | yes |
 | [`mdns`](../families/networking.md#mdns) | Ask an mDNS question, print the answers | networking | yes |
 | [`nameif`](../families/networking.md#nameif) | IF_NOT_FEATURE_NAMEIF_EXTENDED( | networking | stock |
 | [`nbd-client`](../families/networking.md#nbd-client) | { [-b BLKSIZE] [-N NAME] [-t SEC] [-p] HOST [PORT] \| -d } BLOCKDEV | networking | stock |
 | [`nc`](../families/networking.md#nc) | `nc`/`netcat`: TCP and UNIX-socket connect and listen, with `-l`, `-p`, `-U`, `-w`, and stdin/stdout | networking | yes |
-| [`ndp`](../families/networking.md#ndp) | Resolve an IPv6 neighbor's MAC address | networking | yes |
+| [`ndp`](../families/networking.md#ndp) | ra -I IFACE [-w SEC] [-J]                     Solicit & decode Router Advertisements | networking | yes |
+| [`netaddr`](../families/networking.md#netaddr) | <IPv4\|IPv6\|CIDR\|MAC\|ASn\|COMM\|HEX\|BIN>   Auto-detect & color-inspect | networking | yes |
 | [`netcat`](../families/networking.md#netcat) | IF_NC_EXTRA("[-iN] [-wN] ")IF_NC_SERVER("[-l] [-p PORT] ") | networking | yes |
+| [`netcheck`](../families/networking.md#netcheck) | pmtu [-J46] [--min BYTES] [--max BYTES] [-t MS] HOST | networking | yes |
+| [`netdiag`](../families/networking.md#netdiag) | dhcp\|dns\|bgp\|mcast\|udp\|tcp\|arp\|routing\|dualstack\|nat\|tls\|pcap\|all [OPTS] [TARGET] | networking | yes |
+| [`netfix`](../families/networking.md#netfix) | dhcp\|dns\|bgp\|mcast\|udp\|tcp\|arp\|routing\|dualstack\|nat\|tls\|pcap\|all [OPTS] [TARGET] | networking | yes |
 | [`netmap`](../families/networking.md#netmap) | Map network interfaces, peers, bridges, overlays, and container namespaces | networking | yes |
 | [`netstat`](../families/networking.md#netstat) | Lists sockets and their owning processes, with TCP/UDP/UNIX tables and numeric output. | networking | yes |
 | [`nslookup`](../families/networking.md#nslookup) | `nslookup`/`dig`/`host`: DNS queries for any record type, against a chosen server, with the full ans | networking | yes |
@@ -414,6 +436,8 @@ One section per applet, grouped into 22 family pages under [`../families/`](../f
 | [`ntpd`](../families/networking.md#ntpd) | IF_NOT_FEATURE_NTP_AUTH(" [-p PEER]...") | networking | stock |
 | [`ping`](../families/networking.md#ping) | Sends ICMP echo requests with a count, interval and payload, and reports loss and the latency distri | networking | yes |
 | [`ping6`](../families/networking.md#ping6) | No usage text in the source: this applet takes no options, or takes them positionally, and its contr | networking | yes |
+| [`pktfix`](../families/networking.md#pktfix) | relay\|tcprelay\|tunnel\|pcap\|hex\|rules [OPTS] | networking | yes |
+| [`pmtu`](../families/networking.md#pmtu) | pmtu [-J46] [--min BYTES] [--max BYTES] [-t MS] HOST | networking | yes |
 | [`proxy`](../families/networking.md#proxy) | A forward proxy that speaks HTTP CONNECT and plain HTTP, with an allow list and optional authenticat | networking | yes |
 | [`pscan`](../families/networking.md#pscan) | A TCP port scanner with CIDR and range targets, a port list, a connect timeout and a rate limit. | networking | yes |
 | [`route`](../families/networking.md#route) | Shows and changes the routing table. | networking | yes |
@@ -425,6 +449,7 @@ One section per applet, grouped into 22 family pages under [`../families/`](../f
 | [`sshd`](../families/networking.md#sshd) | Minimal SSH-2 server: the ssh client's transport with the roles | networking | yes |
 | [`ssl_client`](../families/networking.md#ssl-client) | TLS 1.2/1.3 client tunnel backed by embedded Mbed TLS 3.6 | networking | yes |
 | [`ssl_server`](../families/networking.md#ssl-server) | Inetd-style TLS 1.2/1.3 server backed by embedded Mbed TLS 3.6 | networking | yes |
+| [`stun`](../families/networking.md#stun) | RFC 5389/5780 STUN client and NAT / CGNAT behavior classifier | networking | yes |
 | [`tc`](../families/networking.md#tc) | OBJECT: qdisc\|class\|filter | networking | stock |
 | [`tcpsvd`](../families/networking.md#tcpsvd) | Create TCP socket, bind to IP:PORT and listen for incoming connections. | networking | yes |
 | [`telnet`](../families/networking.md#telnet) | IF_FEATURE_TELNET_AUTOLOGIN("[-a] [-l USER] ")"HOST [PORT] | networking | stock |
@@ -434,6 +459,7 @@ One section per applet, grouped into 22 family pages under [`../families/`](../f
 | [`traceroute`](../families/networking.md#traceroute) | Traces the path to a host with per-hop latency, ICMP or UDP probes, and a hop limit. | networking | yes |
 | [`traceroute6`](../families/networking.md#traceroute6) | Trace the route to HOST | networking | yes |
 | [`tunctl`](../families/networking.md#tunctl) | Create or delete TUN/TAP interfaces | networking | stock |
+| [`tunfix`](../families/networking.md#tunfix) | relay\|tcprelay\|tunnel\|pcap\|hex\|rules [OPTS] | networking | yes |
 | [`udpsvd`](../families/networking.md#udpsvd) | Create UDP socket, bind to IP:PORT and wait for incoming packets. | networking | yes |
 | [`vconfig`](../families/networking.md#vconfig) | COMMAND [OPTIONS] | networking | stock |
 | [`wg`](../families/networking.md#wg) | genkey\|pubkey\|genpsk\|show\|handshake\|ping\|up\|listen\|proxy\|exec [OPTIONS] | networking | yes |

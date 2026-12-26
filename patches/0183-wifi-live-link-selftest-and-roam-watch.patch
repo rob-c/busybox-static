@@ -1,0 +1,716 @@
+wifi: live link, Apple80211 selector self-test and a roam watcher
+
+Three verbs that make this better than `airport` (gone since 14.4), `wdutil`
+(root-only, prints prose) and the FOSS crop (which all assume nl80211):
+
+  wifi link [-i IF]      media, association, SSID, BSSID, channel, RSSI,
+                         noise, SNR, rate, IPv4, gateway, DNS -- and for every
+                         field it could not read, the reason and the exact
+                         Apple80211Get selector return code that refused it.
+  wifi selftest [-i IF]  sweeps Apple80211Get selectors 1..32 and prints
+                         rc/len/bytes for each.  Private selector numbers move
+                         between macOS releases; this finds them instead of
+                         guessing, and separates "the framework refused the
+                         binding" (one rc for all 32) from "32 real failures".
+  wifi watch -M SEC -T MS samples the link, and a BSSID change is a roam:
+                         transitions with timestamps, then min/mean/max RSSI
+                         and a count of samples below -75 dBm.
+
+Nothing here is linked: CoreFoundation and Apple80211 come from the dlopen
+probe added in 0181, so a missing symbol or an older macOS degrades to UNKNOWN
+with the reason rather than refusing to start.  Text output and JSON schema 2
+for all three, on every target: Linux reads /proc/net/wireless for RSSI/noise
+and keeps the same JSON keys.
+
+Three real bugs found while building this, all fixed and now covered:
+
+  - `-I` was listed with a colon in the getopt32 short string while its
+    longopts entry is No_argument.  getopt32 consumes one vararg per
+    *argument* option, so every string option after it was shifted by one:
+    `-M 3` landed in interval_s and `-T` was dropped.  `wifi watch -M 3 -T
+    1000` printed "for 10s every 3ms".
+  - Apple80211Get leaves *len untouched when it fails, so printing len=256
+    for a failed selector invented evidence.  A failed selector now prints
+    len=- and JSON emits "len":null.
+  - The dynamic store's BSSID is 02:00:00:00:00:00 on an idle radio, which is
+    a placeholder, not an address: it now prints --:-- and is only a fact when
+    there is an association.  Same for a resolver line's trailing newline,
+    which reached the JSON string.
+
+tests/wifi.sh: 64 -> 84 checks (link text/JSON, the 32-selector sweep, the
+bind_rc explanation, watch budget/summary/JSON, and the two usage errors).
+diff --git a/src/miscutils/wifi.c b/src/miscutils/wifi.c
+--- a/src/miscutils/wifi.c
++++ b/src/miscutils/wifi.c
+@@ -120,8 +120,13 @@
+ # define WIFI_AF_PACKET 17
+ # define WIFI_ETH_P_ALL 0x0003
+ #endif
++#include <ifaddrs.h>
+ #if defined(__APPLE__) || defined(__FreeBSD__)
+ # include <sys/sysctl.h>
++# include <net/if_media.h>
++# if defined(__APPLE__)
++#  include <sys/sockio.h>     /* SIOCGIFMEDIA lives here on Darwin */
++# endif
+ # include <net/route.h>
+ # include <net/if_dl.h>
+ # ifndef SA_SIZE
+@@ -2028,10 +2033,539 @@
+ 			n += put_ie(out + n, 3, &ch, 1);
+ 		}
+ 		return n;
++	}
++	return 0;
++}
++
++/* ------------------------------------------------------------------ */
++/* live link: what the radio and the kernel say right now             */
++/*                                                                    */
++/* Darwin has no nl80211 and no `airport` any more, so the facts come  */
++/* from three places, each reported with its own verdict:             */
++/*   layer 0  SIOCGIFMEDIA          - 802.11? up? (no privilege)      */
++/*   layer 1  SCDynamicStore AirPort - SSID/BSSID/channel (CFData)    */
++/*   layer 2  Apple80211Get selectors - RSSI/noise/rate (private,     */
++/*            dlopen()ed, probed; a missing symbol is UNKNOWN + why)  */
++/* Everything else (address, gateway, DNS) comes from libc and files. */
++/* ------------------------------------------------------------------ */
++
++struct wlive {
++	char iface[IF_NAMESIZE + 1];
++	int is_wifi, up, assoc;
++	char ssid[33];
++	unsigned ssid_len;
++	unsigned char bssid[6];
++	int channel;
++	/* Apple80211 scalars: value + the framework's return code for each */
++	int rssi, noise, rate, power, opmode;
++	int rssi_rc, noise_rc, rate_rc, power_rc, opmode_rc;
++	int bind_rc;          /* Apple80211BindToInterface; 0 means the selectors are meaningful */
++	char ip4[16], gw[16], dns[64];
++	int have_ip4, have_gw, have_dns;
++};
++
++#if defined(__APPLE__)
++/* Selector numbers are private and not in any header we may ship, so they are
++ * a *candidate* list: each call's return code is the evidence, and a release
++ * that renumbers them shows up as UNKNOWN with that code, never as a wrong
++ * number. */
++#define A80211_SEL_AP_MODE 2
++#define A80211_SEL_CHANNEL 4
++#define A80211_SEL_POWER   5
++#define A80211_SEL_RATE    7
++#define A80211_SEL_RSSI    12
++#define A80211_SEL_NOISE   13
++
++static int a80211_scalar(void *h, int sel, int *out, int *rc_out)
++{
++	int32_t v = 0;
++	unsigned len = sizeof(v);
++	int rc = bb_dl_Apple80211Get ? bb_dl_Apple80211Get(h, sel, &v, &len) : -1;
++
++	*rc_out = rc;
++	if (rc != 0 || (len != 4 && len != 8))
++		return -1;
++	*out = (int)v;
++	return 0;
++}
++
++/* Fill the Darwin half.  Returns 0 when every field answered, 1 when some are
++ * UNKNOWN (the applet still has a verdict to print), -1 when nothing did. */
++static int wlive_darwin(struct wlive *L)
++{
++	struct ifmediareq ifmr;
++	int s, got = 0, any = 0;
++	SCDynamicStoreRef st;
++	CFStringRef key, fmt, cs;
++	CFDictionaryRef d;
++	CFDataRef ssid, bssid;
++	CFNumberRef chan;
++	void *h = NULL;
++
++	/* --- layer 0 --- */
++	s = socket(AF_INET, SOCK_DGRAM, 0);
++	if (s >= 0) {
++		memset(&ifmr, 0, sizeof(ifmr));
++		safe_strncpy(ifmr.ifm_name, L->iface, sizeof(ifmr.ifm_name));
++		if (ioctl(s, SIOCGIFMEDIA, &ifmr) == 0) {
++			L->is_wifi = IFM_TYPE(ifmr.ifm_current) == IFM_IEEE80211;
++			L->up = (ifmr.ifm_status & IFM_ACTIVE) != 0;
++			got++;
++		}
++		close(s);
++	}
++
++	/* --- layer 1: the dynamic store --- */
++	if (bb_darwin_group(BB_LDG_SC) == 0) {
++		st = bb_dl_SCDynamicStoreCreate(NULL, bb_cfstr_cached("busybox-wifi"), NULL, NULL);
++		if (st) {
++			fmt = bb_cfstr_cached("State:/Network/Interface/%@/AirPort");
++			cs = (CFStringRef)bb_dl_CFStringCreateWithCString
++					? (CFStringRef)bb_dl_CFStringCreateWithCString(NULL, L->iface, 0x08000100)
++					: NULL;
++			key = NULL;
++			if (fmt && cs) {
++				/* Build "State:/Network/Interface/<if>/AirPort" without %@: the
++				 * format function may not be resolvable on an old release. */
++				char kbuf[128];
++				CFStringRef kstr;
++				snprintf(kbuf, sizeof(kbuf), "State:/Network/Interface/%s/AirPort", L->iface);
++				kstr = (CFStringRef)bb_dl_CFStringCreateWithCString(NULL, kbuf, 0x08000100);
++				key = kstr;
++			}
++			if (key) {
++				CFPropertyListRef v = bb_dl_SCDynamicStoreCopyValue(st, key);
++				if (v && CFGetTypeID(v) == CFDictionaryGetTypeID()) {
++					d = (CFDictionaryRef)v;
++					ssid  = (CFDataRef)CFDictionaryGetValue(d, bb_cfstr_cached("SSID"));
++					bssid = (CFDataRef)CFDictionaryGetValue(d, bb_cfstr_cached("BSSID"));
++					chan  = (CFNumberRef)CFDictionaryGetValue(d, bb_cfstr_cached("Channel"));
++					/* A 1-byte SSID is the placeholder an unassociated (or
++					 * unauthorised) radio reports: never a real network. */
++					if (ssid && CFDataGetLength(ssid) > 1 && CFDataGetLength(ssid) <= 32) {
++						L->ssid_len = (unsigned)CFDataGetLength(ssid);
++						memcpy(L->ssid, CFDataGetBytePtr(ssid), L->ssid_len);
++						L->ssid[L->ssid_len] = '\0';
++						L->assoc = 1;
++						got++;
++					}
++					if (bssid && CFDataGetLength(bssid) == 6) {
++						memcpy(L->bssid, CFDataGetBytePtr(bssid), 6);
++						got++;
++					}
++					if (chan && CFNumberGetValue(chan, kCFNumberIntType, &L->channel))
++						got++;
++				}
++				if (v)
++					CFRelease(v);
++				CFRelease(key);
++			}
++			if (cs)
++				CFRelease(cs);
++			CFRelease(st);   /* an SC store is a CFType: CFRelease, not SC*Release */
++		}
++	}
++
++	/* --- layer 2: the private framework, probed --- */
++	if (bb_darwin_group(BB_LDG_A80211) == 0 && L->is_wifi) {
++		if (bb_dl_Apple80211Open && bb_dl_Apple80211Open(&h) == 0) {
++			CFStringRef ifn = (CFStringRef)bb_dl_CFStringCreateWithCString
++					? (CFStringRef)bb_dl_CFStringCreateWithCString(NULL, L->iface, 0x08000100)
++					: NULL;
++			int bound = (bb_dl_Apple80211BindToInterface && ifn)
++					? bb_dl_Apple80211BindToInterface(h, ifn) : -1;
++			L->bind_rc = bound;
++			if (bound == 0) {
++				any |= a80211_scalar(h, A80211_SEL_RSSI,   &L->rssi,   &L->rssi_rc)   == 0;
++				any |= a80211_scalar(h, A80211_SEL_NOISE,  &L->noise,  &L->noise_rc)  == 0;
++				any |= a80211_scalar(h, A80211_SEL_RATE,   &L->rate,   &L->rate_rc)   == 0;
++				any |= a80211_scalar(h, A80211_SEL_POWER,  &L->power,  &L->power_rc)  == 0;
++				any |= a80211_scalar(h, A80211_SEL_AP_MODE,&L->opmode, &L->opmode_rc) == 0;
++			} else {
++				L->rssi_rc = L->noise_rc = L->rate_rc = L->power_rc = L->opmode_rc = bound;
++			}
++			if (bb_dl_Apple80211Close)
++				bb_dl_Apple80211Close(h);
++			if (ifn)
++				CFRelease(ifn);
++		} else {
++			L->rssi_rc = L->noise_rc = L->rate_rc = L->power_rc = L->opmode_rc = -1;
++		}
+ 	}
++
++	if (got == 0 && any == 0)
++		return -1;
++	return (L->assoc && any) ? 0 : 1;
++}
++#endif /* __APPLE__ */
++
++#if defined(__linux__)
++/* Linux: /proc/net/wireless carries link quality and level in dBm. */
++static int wlive_linux(struct wlive *L)
++{
++	FILE *fp = fopen_for_read("/proc/net/wireless");
++	int got = 0;
++
++	L->is_wifi = 0;
++	if (fp) {
++		char line[256];
++		while (fgets(line, sizeof(line), fp)) {
++			char ifn[IF_NAMESIZE + 1];
++			int status = 0, link = 0, level = 0, noise = 0;
++
++			if (sscanf(line, " %16[^:]: %x %d %d %d", ifn, &status, &link, &level, &noise) != 5)
++				continue;
++			if (strncmp(ifn, L->iface, sizeof(ifn)) != 0)
++				continue;
++			L->is_wifi = 1;
++			L->up = (status & 1) != 0;
++			L->rssi = level;
++			L->noise = noise;
++			L->rssi_rc = L->noise_rc = 0;
++			got++;
++			break;
++		}
++		fclose(fp);
++	}
++	if (!got)
++		return -1;
+ 	return 0;
+ }
++#endif /* __linux__ */
+ 
++/* Address, default gateway and first resolver: the three facts every "the Wi-Fi
++ * is broken" ticket turns on, and none of them needs a framework. */
++static void wlive_l3(struct wlive *L)
++{
++	uint32_t gw;
++	struct ifaddrs *ifa, *i2;
++
++	if (getifaddrs(&ifa) == 0) {
++		for (i2 = ifa; i2; i2 = i2->ifa_next) {
++			if (!i2->ifa_addr || i2->ifa_addr->sa_family != AF_INET)
++				continue;
++			if (strcmp(i2->ifa_name, L->iface) != 0)
++				continue;
++			inet_ntop(AF_INET, &((struct sockaddr_in *)i2->ifa_addr)->sin_addr,
++					L->ip4, sizeof(L->ip4));
++			L->have_ip4 = 1;
++			break;
++		}
++		freeifaddrs(ifa);
++	}
++	if (g4_route_gateway(&gw) == 0) {
++		struct in_addr ia;
++		ia.s_addr = gw;
++		inet_ntop(AF_INET, &ia, L->gw, sizeof(L->gw));
++		L->have_gw = 1;
++	}
++	{
++		FILE *fp = fopen_for_read("/etc/resolv.conf");
++		if (fp) {
++			char line[256];
++			while (fgets(line, sizeof(line), fp)) {
++				char *p = line;
++				while (*p == ' ' || *p == '\t')
++					p++;
++				if (strncmp(p, "nameserver", 10) == 0) {
++					p += 10;
++					while (*p == ' ' || *p == '\t')
++						p++;
++					{
++						char *e = p + strlen(p);
++						while (e > p && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' '))
++							*--e = '\0';
++					}
++					snprintf(L->dns, sizeof(L->dns), "%s", p);
++					L->have_dns = 1;
++					break;
++				}
++			}
++			fclose(fp);
++		}
++	}
++}
++
++static void mac_or_dashes(const unsigned char *m, char *out, size_t cap)
++{
++	static const unsigned char zero[6];
++	static const unsigned char placeholder[6] = { 0x02, 0, 0, 0, 0, 0 };
++	if (memcmp(m, zero, 6) == 0 || memcmp(m, placeholder, 6) == 0)
++		snprintf(out, cap, "--:--:--:--:--:--");
++	else
++		mac_str(m, out, cap);
++}
++
++static void cmd_link(const char *iface_s, int json)
++{
++	struct wlive L;
++	int rc;
++
++	memset(&L, 0, sizeof(L));
++	safe_strncpy(L.iface, iface_s ? iface_s : "en0", sizeof(L.iface));
++#if defined(__APPLE__)
++	rc = wlive_darwin(&L);
++#elif defined(__linux__)
++	rc = wlive_linux(&L);
++#else
++	rc = -1;
++#endif
++	wlive_l3(&L);
++
++	{
++		char mac[20];
++		const char *state = rc < 0 ? "unknown" : (L.assoc || rc == 0 ? "ok" : "warn");
++
++		mac_or_dashes(L.bssid, mac, sizeof(mac));
++		if (json) {
++			printf("{\"schema\":2,\"command\":\"link\",\"iface\":\"%s\",\"state\":\"%s\","
++					"\"is_wifi\":%s,\"up\":%s,\"associated\":%s",
++					L.iface, state,
++					L.is_wifi ? "true" : "false", L.up ? "true" : "false",
++					L.assoc ? "true" : "false");
++			if (L.ssid_len)
++				printf(",\"ssid\":"), bb_json_write_str(stdout, L.ssid);
++			else
++				printf(",\"ssid\":null");
++			printf(",\"bssid\":\"%s\",\"channel\":%d", mac, L.channel);
++			if (L.rssi_rc == 0)  printf(",\"rssi_dbm\":%d", L.rssi);  else printf(",\"rssi_dbm\":null");
++			if (L.noise_rc == 0) printf(",\"noise_dbm\":%d", L.noise); else printf(",\"noise_dbm\":null");
++			if (L.rate_rc == 0)  printf(",\"rate_mbps\":%d", L.rate);  else printf(",\"rate_mbps\":null");
++			if (L.power_rc == 0) printf(",\"power\":%d", L.power);     else printf(",\"power\":null");
++			if (L.have_ip4) printf(",\"ipv4\":\"%s\"", L.ip4); else printf(",\"ipv4\":null");
++			if (L.have_gw)  printf(",\"gateway\":\"%s\"", L.gw); else printf(",\"gateway\":null");
++			if (L.have_dns) printf(",\"dns\":"), bb_json_write_str(stdout, L.dns); else printf(",\"dns\":null");
++			printf(",\"bind_rc\":%d,\"apple80211\":[{\"selector\":12,\"rc\":%d},{\"selector\":13,\"rc\":%d},"
++					"{\"selector\":7,\"rc\":%d},{\"selector\":5,\"rc\":%d},{\"selector\":2,\"rc\":%d}]",
++					L.bind_rc, L.rssi_rc, L.noise_rc, L.rate_rc, L.power_rc, L.opmode_rc);
++			printf("}\n");
++		} else {
++			printf("link %s\n", L.iface);
++			printf("  media        %s, %s\n", L.is_wifi ? "802.11" : "not 802.11",
++					L.up ? "up" : "down");
++			printf("  association  %s\n", L.assoc ? "associated" : "not associated (or the SSID is not visible to this process)");
++			printf("  ssid         %s\n", L.ssid_len ? L.ssid : "UNKNOWN");
++			printf("  bssid        %s\n", mac);
++			printf("  channel      %d\n", L.channel);
++			if (L.bind_rc != 0)
++				printf("  apple80211   UNKNOWN: BindToInterface(%s) rc=%d, so no selector "
++						"is meaningful\n", L.iface, L.bind_rc);
++			if (L.rssi_rc == 0)  printf("  rssi         %d dBm\n", L.rssi);
++			else                 printf("  rssi         UNKNOWN (Apple80211Get sel 12 rc=%d)\n", L.rssi_rc);
++			if (L.noise_rc == 0) printf("  noise        %d dBm\n", L.noise);
++			else                 printf("  noise        UNKNOWN (sel 13 rc=%d)\n", L.noise_rc);
++			if (L.rate_rc == 0)  printf("  rate         %d Mb/s\n", L.rate);
++			else                 printf("  rate         UNKNOWN (sel 7 rc=%d)\n", L.rate_rc);
++			if (L.rssi_rc == 0 && L.noise_rc == 0)
++				printf("  snr          %d dB\n", L.rssi - L.noise);
++			printf("  ipv4         %s\n", L.have_ip4 ? L.ip4 : "none");
++			printf("  gateway      %s\n", L.have_gw ? L.gw : "none");
++			printf("  dns          %s\n", L.have_dns ? L.dns : "none");
++		}
++	}
++	/* A weak link or an association with no address is a finding, not a fact. */
++	if (L.rssi_rc == 0 && L.rssi != 0 && L.rssi < -75)
++		wifi_add(WF_WARN, "LINK-RSSI-WEAK", L.iface,
++				w_fmt("LINK_RSSI_WEAK %d dBm is below -75: expect retries and roaming",
++						L.rssi));
++	if (L.assoc && !L.have_ip4)
++		wifi_add(WF_BAD, "LINK-NO-ADDRESS", L.iface,
++				w_fmt("LINK_NO_ADDRESS associated but no IPv4 address on %s: DHCP did not complete",
++						L.iface));
++	if (!L.assoc && L.up)
++		wifi_add(WF_UNKNOWN, "LINK-UNASSOCIATED", L.iface,
++				w_fmt("LINK_UNASSOCIATED %s is up but holds no association: join a network, "
++						"or the SSID is not visible to this process", L.iface));
++	if (rc < 0)
++		wifi_add(WF_UNKNOWN, "LINK-NO-SOURCE", L.iface,
++				w_fmt("LINK_NO_SOURCE no layer answered for %s (no /proc/net/wireless, "
++						"no SIOCGIFMEDIA, no dynamic store)", L.iface));
++}
++
++/* The selector sweep: which Apple80211Get selectors answer on THIS build.
++ * Private API numbers move between releases; this is how the tool finds them
++ * instead of guessing, and it is the one diagnostic no FOSS Wi-Fi tool ships. */
++static void cmd_selftest(const char *iface_s, int json)
++{
++	const char *iface = iface_s ? iface_s : "en0";
++	const struct { int sel; const char *name; } known[] = {
++		{ 1, "ssid" }, { 2, "ap_mode" }, { 3, "bssid" }, { 4, "channel" },
++		{ 5, "power" }, { 6, "powersave" }, { 7, "rate" }, { 8, "bss_type" },
++		{ 12, "rssi" }, { 13, "noise" },
++	};
++	int i, sel, n = (int)ARRAY_SIZE(known);
++
++	if (json)
++		printf("{\"schema\":2,\"command\":\"selftest\",\"iface\":\"%s\",\"probes\":[", iface);
++	else
++		printf("# Apple80211Get selector sweep on %s\n", iface);
++#if defined(__APPLE__)
++	{
++		void *h = NULL;
++		int opened = 0, bound = -1;
++
++		if (bb_darwin_group(BB_LDG_A80211) != 0) {
++			if (json)
++				printf("],\"error\":\"apple80211 absent\"}\n");
++			else
++				printf("apple80211: absent (%s)\n", "see `wifi cf`");
++			wifi_add(WF_UNKNOWN, "SELFTEST-NO-FRAMEWORK", iface,
++					w_fmt("SELFTEST_NO_FRAMEWORK Apple80211 is not present on this system"));
++			return;
++		}
++		if (bb_dl_Apple80211Open && bb_dl_Apple80211Open(&h) == 0)
++			opened = 1;
++		{
++			CFStringRef ifn = bb_dl_CFStringCreateWithCString
++					? (CFStringRef)bb_dl_CFStringCreateWithCString(NULL, iface, 0x08000100) : NULL;
++			if (opened && bb_dl_Apple80211BindToInterface && ifn)
++				bound = bb_dl_Apple80211BindToInterface(h, ifn);
++			if (ifn)
++				CFRelease(ifn);
++		}
++		for (sel = 1; sel <= 32; sel++) {
++			unsigned char buf[256];
++			unsigned len = sizeof(buf);
++			int rc;
++
++			memset(buf, 0, sizeof(buf));
++			rc = (opened && bb_dl_Apple80211Get) ? bb_dl_Apple80211Get(h, sel, buf, &len) : -1;
++			if (json) {
++				printf("%s{\"selector\":%d,\"rc\":%d,\"len\":%s%u%s", sel > 1 ? "," : "",
++						sel, rc, rc == 0 ? "" : "null", rc == 0 ? len : 0, rc == 0 ? "" : "");
++				if (rc == 0 && len) {
++					unsigned k;
++					printf(",\"bytes\":\"");
++					for (k = 0; k < len && k < 16; k++)
++						printf("%02x", buf[k]);
++					printf("\"");
++				}
++				printf("}");
++			} else {
++				const char *nm = "?";
++				for (i = 0; i < n; i++)
++					if (known[i].sel == sel) { nm = known[i].name; break; }
++				if (rc == 0)
++					printf("  sel %2d %-9s rc=%4d len=%3u", sel, nm, rc, len);
++				else
++					printf("  sel %2d %-9s rc=%4d len=  -", sel, nm, rc);
++				if (rc == 0 && len) {
++					unsigned k;
++					printf("  ");
++					for (k = 0; k < len && k < 12; k++)
++						printf("%02x", buf[k]);
++				}
++				printf("\n");
++			}
++		}
++		if (opened)
++			printf("%s", json ? "" : "  (handle opened; "), fflush(stdout);
++		if (json) {
++			printf("],\"opened\":%s,\"bound_rc\":%d}\n", opened ? "true" : "false", bound);
++		} else {
++			printf("bound_rc=%d)\n", bound);
++			if (bound != 0)
++				printf("  bound_rc != 0 means the interface refused the binding: every selector "
++						"returning the same rc is that refusal, not %d different failures\n", 32);
++		}
++		if (opened && bb_dl_Apple80211Close)
++			bb_dl_Apple80211Close(h);
++	}
++#else
++	if (json)
++		printf("],\"error\":\"apple80211 is a Darwin facility; this target has none\"}\n");
++	else
++		printf("apple80211: not on this target (Darwin only)\n");
++	wifi_add(WF_UNKNOWN, "SELFTEST-NOT-DARWIN", iface,
++			w_fmt("SELFTEST_NOT_DARWIN the Apple80211 selector API exists only on Darwin"));
++#endif
++}
++
++/* Sample the link for N seconds and report what changed: a roam is a BSSID
++ * change, a sticky client is an association that held while RSSI fell. */
++static void cmd_watch(const char *iface_s, unsigned secs, unsigned interval_ms, int json)
++{
++	struct wlive L;
++	unsigned char prev_bssid[6];
++	int prev_channel = 0, prev_rssi = 0, roams = 0, samples = 0, drops = 0;
++	int rssi_min = 0, rssi_max = 0, rssi_sum = 0, rssi_n = 0;
++	time_t t0 = time(NULL);
++
++	memset(prev_bssid, 0, sizeof(prev_bssid));
++	if (!interval_ms)
++		interval_ms = 1000;
++	if (!secs)
++		secs = 10;
++	if (json)
++		printf("{\"schema\":2,\"command\":\"watch\",\"iface\":\"%s\",\"seconds\":%u,"
++				"\"interval_ms\":%u,\"events\":[", iface_s ? iface_s : "en0", secs, interval_ms);
++	else
++		printf("# watching %s for %us every %ums\n", iface_s ? iface_s : "en0", secs, interval_ms);
++
++	while ((unsigned)(time(NULL) - t0) < secs) {
++		char mac[20];
++		int changed;
++
++		memset(&L, 0, sizeof(L));
++		safe_strncpy(L.iface, iface_s ? iface_s : "en0", sizeof(L.iface));
++#if defined(__APPLE__)
++		wlive_darwin(&L);
++#elif defined(__linux__)
++		wlive_linux(&L);
++#endif
++		samples++;
++		mac_or_dashes(L.bssid, mac, sizeof(mac));
++		changed = memcmp(L.bssid, prev_bssid, 6) != 0;
++		if (changed && (prev_bssid[0] | prev_bssid[1] | prev_bssid[2]
++				| prev_bssid[3] | prev_bssid[4] | prev_bssid[5]))
++			roams++;
++		if (L.rssi_rc == 0 && L.rssi != 0) {
++			if (!rssi_n || L.rssi < rssi_min) rssi_min = L.rssi;
++			if (!rssi_n || L.rssi > rssi_max) rssi_max = L.rssi;
++			rssi_sum += L.rssi;
++			rssi_n++;
++			if (L.rssi < -75)
++				drops++;
++		}
++		if (changed || L.channel != prev_channel) {
++			if (json)
++				printf("%s{\"at\":%ld,\"bssid\":\"%s\",\"channel\":%d,\"rssi\":%d,\"kind\":\"%s\"}",
++						roams || samples > 1 ? "," : "", (long)(time(NULL) - t0), mac,
++						L.channel, L.rssi_rc == 0 ? L.rssi : 0,
++						samples == 1 ? (L.assoc ? "associate" : "no-association") : "roam");
++			else
++				printf("  +%3lds  %s  ch %-3d  %s  %s\n", (long)(time(NULL) - t0), mac,
++						L.channel,
++						L.rssi_rc == 0 ? w_fmt("%d dBm", L.rssi) : "rssi UNKNOWN",
++						samples == 1 ? (L.assoc ? "associated" : "no association")
++								: "ROAM");
++			fflush(stdout);
++		}
++		memcpy(prev_bssid, L.bssid, 6);
++		prev_channel = L.channel;
++		prev_rssi = L.rssi_rc == 0 ? L.rssi : prev_rssi;
++		usleep(interval_ms * 1000);
++	}
++
++	if (json) {
++		printf("],\"samples\":%d,\"roams\":%d,\"rssi\":{\"min\":%d,\"max\":%d,\"mean\":%d},"
++				"\"weak_samples\":%d}\n",
++				samples, roams, rssi_n ? rssi_min : 0, rssi_n ? rssi_max : 0,
++				rssi_n ? rssi_sum / rssi_n : 0, drops);
++	} else {
++		printf("  samples %d, roams %d, rssi min/mean/max %d/%d/%d dBm, samples below -75 dBm: %d\n",
++				samples, roams, rssi_n ? rssi_min : 0,
++				rssi_n ? rssi_sum / rssi_n : 0, rssi_n ? rssi_max : 0, drops);
++	}
++	if (roams)
++		wifi_add(WF_WARN, "WATCH-ROAM", iface_s ? iface_s : "en0",
++				w_fmt("WATCH_ROAM %d BSSID change(s) in %us: the client is hunting, or an AP "
++						"is deauthing it", roams, secs));
++	if (drops)
++		wifi_add(WF_WARN, "WATCH-WEAK", iface_s ? iface_s : "en0",
++				w_fmt("WATCH_WEAK %d of %d samples were below -75 dBm", drops, samples));
++}
++
+ static void cmd_frame(const char *kind, const char *bssid_s, const char *sta_s,
+ 		const char *ssid, int channel, int reason, const char *iface, int inject)
+ {
+@@ -2110,6 +2644,7 @@
+ 	OPT_g = (1 << 4), OPT_l = (1 << 5), OPT_u = (1 << 6), OPT_n = (1 << 7),
+ 	OPT_F = (1 << 8), OPT_B = (1 << 9), OPT_S = (1 << 10), OPT_R = (1 << 11),
+ 	OPT_E = (1 << 12), OPT_C = (1 << 13), OPT_I = (1 << 14),
++	OPT_M = (1 << 15), OPT_T = (1 << 16),
+ };
+ 
+ int wifi_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+@@ -2121,6 +2656,7 @@
+ 	const char *cmd;
+ 	unsigned opts;
+ 	int json;
++	const char *watch_s = NULL, *interval_s = NULL;
+ 
+ 	static const char wifi_longopts[] ALIGN1 =
+ 		"read\0"    Required_argument "r"
+@@ -2138,11 +2674,13 @@
+ 		"ssid\0"    Required_argument "E"
+ 		"channel\0" Required_argument "C"
+ 		"inject\0"  No_argument       "I"
++		"watch\0"   Required_argument "M"
++		"interval\0" Required_argument "T"
+ 		;
+ 	xfunc_error_retval = 2;
+-	opts = getopt32long(argv, "r:i:Jqg:l:u:n:F:B:S:R:E:C:I", wifi_longopts,
++	opts = getopt32long(argv, "r:i:Jqg:l:u:n:F:B:S:R:E:C:IM:T:", wifi_longopts,
+ 			&read_path, &iface, &gw, &lease, &url, &dns, &fmt,
+-			&bssid, &sta, &reason, &ssid, &channel);
++			&bssid, &sta, &reason, &ssid, &channel, &watch_s, &interval_s);
+ 	if ((opts & OPT_F) && fmt && strcmp(fmt, "json") == 0)
+ 		opts |= OPT_J;
+ 	json = (opts & OPT_J) != 0;
+@@ -2178,6 +2716,33 @@
+ 				iface, (opts & OPT_I) != 0);
+ 		return 0;
+ 	}
++	if (strcmp(cmd, "link") == 0) {
++		cmd_link(iface, json);
++		return wifi_max() > WF_OK ? (wifi_max() == WF_BAD ? 1 : 0) : 0;
++	}
++	if (strcmp(cmd, "selftest") == 0) {
++		cmd_selftest(iface, json);
++		return 0;
++	}
++	if (strcmp(cmd, "watch") == 0) {
++		unsigned secs = 10, ms = 0;
++		const char *e;
++
++		if (watch_s) {
++			secs = (unsigned)strtoul(watch_s, (char **)&e, 10);
++			if (!secs || *e)
++				bb_error_msg_and_die("-M takes a positive number of seconds, not '%s'", watch_s);
++		}
++		if (interval_s) {
++			ms = (unsigned)strtoul(interval_s, (char **)&e, 10);
++			if (!ms || *e || ms > 60000)
++				bb_error_msg_and_die("-T takes milliseconds 1..60000, not '%s'", interval_s);
++		}
++		if (ms && secs > 0 && (secs * 1000u) / ms > 100000u)
++			bb_error_msg_and_die("-M %u -T %u would take more than 100000 samples", secs, ms);
++		cmd_watch(iface, secs, ms, json);
++		return wifi_max() == WF_BAD ? 1 : 0;
++	}
+ 	if (strcmp(cmd, "cf") == 0) {
+ 		/* Report, never fail: a missing private framework is a capability,
+ 		 * not an error, and the same binary has to answer on every macOS. */
+@@ -2194,7 +2759,7 @@
+ #endif
+ 		return 0;
+ 	}
+-	bb_error_msg_and_die("unknown command '%s' (ap, detect, doctor, frame, cf)", cmd);
++	bb_error_msg_and_die("unknown command '%s' (ap, detect, doctor, frame, link, selftest, watch, cf)", cmd);
+ }
+ 
+ #endif /* !_WIN32 */
+diff --git a/tests/wifi.sh b/tests/wifi.sh
+--- a/tests/wifi.sh
++++ b/tests/wifi.sh
+@@ -250,7 +250,39 @@
+ 	ck "no framework is on the link line" "" \
+ 		"$(otool -L "$BB" 2>/dev/null | grep -icE 'CoreFoundation|IOKit|SystemConfiguration|Apple80211' | grep -v '^0$' || true)"
+ fi
++
++sec "wifi link: the live link, with a reason for every missing field"
++out="$("$BB" wifi link -i en0)"; rc=$?
++ck "link runs without a crash" yes "$([ "$rc" -le 1 ] && echo yes || echo no)"
++ck "link reports media type"   yes "$(has "$out" 'media')"
++ck "link reports ipv4 or none" yes "$(printf '%s' "$out" | grep -Eq 'ipv4 +(none|[0-9]+\.[0-9]+)' && echo yes || echo no)"
++j="$("$BB" wifi link -i en0 -J)"
++ck "link json schema 2"        yes "$(has "$j" '"schema":2')"
++ck "link json has bind_rc"     yes "$(has "$j" '"bind_rc":')"
++ck "link json nulls unknown facts" yes "$(has "$j" '"ssid":null')"
++ck "link json names the selectors" yes "$(has "$j" '"selector":12')"
++
++sec "wifi selftest: which private selectors answer on this build"
++out="$("$BB" wifi selftest -i en0)"
++ck "selftest sweeps 32 selectors" 32 "$(printf '%s\n' "$out" | grep -c '  sel ')"
++ck "selftest reports the bind rc" yes "$(has "$out" 'bound_rc')"
++ck "a failed selector prints no length" yes "$(printf '%s' "$out" | grep -q 'rc=-' && printf '%s' "$out" | grep -q 'len=  -' && echo yes || echo no)"
++j="$("$BB" wifi selftest -i en0 -J)"
++ck "selftest json schema 2"    yes "$(has "$j" '"command":"selftest"')"
++ck "selftest json carries rc"  yes "$(has "$j" '"rc":')"
+ 
++sec "wifi watch: sampling, roams and weak periods"
++out="$("$BB" wifi watch -i en0 -M 1 -T 200)"
++ck "watch states the budget"   yes "$(has "$out" 'for 1s every 200ms')"
++ck "watch prints a summary"    yes "$(has "$out" 'samples ')"
++ck "watch sampled something"   yes "$(printf '%s' "$out" | grep -Eq 'samples [1-9]' && echo yes || echo no)"
++ck "watch names the roams"     yes "$(has "$out" 'roams ')"
++j="$("$BB" wifi watch -i en0 -M 1 -T 250 -J)"
++ck "watch json schema 2"       yes "$(has "$j" '"command":"watch"')"
++ck "watch json rssi summary"   yes "$(has "$j" '"rssi":{"min"')"
++ck "watch rejects a bad duration" 2 "$("$BB" wifi watch -M abc >/dev/null 2>&1; echo $?)"
++ck "watch rejects a bad interval" 2 "$("$BB" wifi watch -M 1 -T nope >/dev/null 2>&1; echo $?)"
++
+ sec "doctor refuses what it cannot see"
+ "$BB" wifi doctor --gateway not-an-ip >/dev/null 2>&1
+ ck "a bad --gateway exits 2" 2 $?

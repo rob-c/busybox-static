@@ -1,0 +1,4283 @@
+Full cross-platform ARP command, filter, query, active scanner, watcher,
+stats, and IEEE OUI vendor lookup across Linux, Darwin, FreeBSD, and Windows.
+
+- Linux: rtnetlink RTM_GETNEIGH (with /proc/net/arp fallback), SIOCSARP/
+  SIOCDARP mutations, AF_PACKET raw L2 ARP scan + unprivileged UDP+cache
+  fallback.
+- Darwin & FreeBSD: sysctl(CTL_NET, PF_ROUTE, NET_RT_FLAGS, RTF_LLINFO/
+  RTF_LLDATA), PF_ROUTE RTM_ADD/RTM_DELETE mutations, /dev/bpf raw L2 ARP
+  scan + unprivileged fallback.
+- Windows: iphlpapi GetIpNetTable / CreateIpNetEntry / DeleteIpNetEntry /
+  SendARP + GetAdaptersAddresses.
+- Subcommands: show/list/filter, query/get (--active), scan, watch (spoof
+  and MAC-change monitor), set/add, del/delete, flush, stats, oui.
+- Formats: table, bsd (-a), linux (-e), json (-J), ndjson, csv, tsv, short;
+  24-bit RGB & rainbow MACs via bb_color (clean ASCII on machine formats).
+
+diff --git a/networking/arp.c b/networking/arp.c
+index 16783ab..d93f7bc 100644
+--- a/networking/arp.c
++++ b/networking/arp.c
+@@ -1,540 +1,3797 @@
+ /* vi: set sw=4 ts=4: */
+ /*
+- * arp.c - Manipulate the system ARP cache
++ * arp.c - Cross-platform ARP table inspector, filter, query, active scanner,
++ *         spoof/change watcher, OUI vendor lookup, and cache manager.
+  *
+- * This program is free software; you can redistribute it and/or
+- * modify it under the terms of the GNU General Public License
+- * as published by the Free Software Foundation; either version
+- * 2 of the License, or (at your option) any later version.
++ * Platforms:
++ *   - Linux:   rtnetlink RTM_GETNEIGH (with /proc/net/arp fallback),
++ *              SIOCSARP/SIOCDARP mutations, AF_PACKET raw L2 ARP scan
++ *              (with automatic unprivileged UDP-trigger + cache fallback).
++ *   - Darwin:  sysctl(CTL_NET, PF_ROUTE, NET_RT_FLAGS, RTF_LLINFO),
++ *              PF_ROUTE RTM_ADD/RTM_DELETE mutations, /dev/bpf raw L2 ARP
++ *              scan (with automatic unprivileged UDP-trigger + cache fallback).
++ *   - FreeBSD: sysctl(CTL_NET, PF_ROUTE, NET_RT_FLAGS, RTF_LLDATA/RTF_LLINFO),
++ *              PF_ROUTE RTM_ADD/RTM_DELETE mutations, /dev/bpf raw L2 ARP
++ *              scan (with automatic unprivileged UDP-trigger + cache fallback).
++ *   - Windows: iphlpapi GetIpNetTable / CreateIpNetEntry / DeleteIpNetEntry /
++ *              FlushIpNetTable / SendARP + GetAdaptersAddresses.
+  *
+- * Author: Fred N. van Kempen, <waltje at uwalt.nl.mugnet.org>
+- * Busybox port: Paul van Gool <pvangool at mimotech.com>
+- *
+- * modified for getopt32 by Arne Bernin <arne [at] alamut.de>
++ * Licensed under GPLv2 or later, see file LICENSE in this source tree.
+  */
+ //config:config ARP
+-//config:	bool "arp (10 kb)"
++//config:	bool "arp (full cross-platform ARP cache, filter, query, scan, watch)"
+ //config:	default y
+ //config:	help
+-//config:	Manipulate the system ARP cache.
++//config:	  Inspect, filter, query, scan, watch, and manipulate the ARP cache
++//config:	  across Linux, macOS, FreeBSD, and Windows. Supports BSD/Linux classic
++//config:	  flags (-a, -e, -n, -d, -s, -Ds, -f, -i, -v), rich filtering (--ip,
++//config:	  --mac, --vendor, --state, --dups, --laa, --incomplete, --complete,
++//config:	  --permanent, --dynamic, --no-multicast, --sort, --limit, --count),
++//config:	  active LAN scanning (raw L2 ARP + unprivileged fallback), live
++//config:	  ARP spoof/change watching, OUI vendor lookup, and JSON/NDJSON/CSV/
++//config:	  TSV/BSD/Linux/table/short output formats.
+ 
+ //applet:IF_ARP(APPLET(arp, BB_DIR_SBIN, BB_SUID_DROP))
+ 
+-//kbuild:lib-$(CONFIG_ARP) += arp.o interface.o
++//kbuild:lib-$(CONFIG_ARP) += arp.o
+ 
+ //usage:#define arp_trivial_usage
+-//usage:     "\n[-vn]	[-H HWTYPE] [-i IF] -a [HOSTNAME]"
+-//usage:     "\n[-v]		    [-i IF] -d HOSTNAME [pub]"
+-//usage:     "\n[-v]	[-H HWTYPE] [-i IF] -s HOSTNAME HWADDR [temp]"
+-//usage:     "\n[-v]	[-H HWTYPE] [-i IF] -s HOSTNAME HWADDR [netmask MASK] pub"
+-//usage:     "\n[-v]	[-H HWTYPE] [-i IF] -Ds HOSTNAME IFACE [netmask MASK] pub"
++//usage:     "\n[SUBCMD] [OPTS] [TARGET...]"
++//usage:     "\n[-vn] [-i IF] [-a|-e] [HOST]            Show/filter ARP cache"
++//usage:     "\n[-v] [-i IF] -d HOST [pub] | -d -a      Delete entry or flush cache"
++//usage:     "\n[-v] [-i IF] -s HOST MAC [temp|perm] [pub]"
++//usage:     "\n[-v] [-i IF] -Ds HOST SRC_IF [pub]      Set entry using SRC_IF MAC"
++//usage:     "\n[-v] [-i IF] -f [FILE]                  Load entries from /etc/ethers"
++//usage:     "\nquery|get TARGET [--active] [OPTS]      Query IP/CIDR/MAC/host"
++//usage:     "\nscan [CIDR|RANGE|IP...] [OPTS]          Active LAN ARP scan"
++//usage:     "\nwatch [-T SEC] [--interval MS] [OPTS]   Monitor ARP changes & spoofing"
++//usage:     "\nstats [OPTS]                            ARP cache statistics & anomalies"
++//usage:     "\noui MAC|VENDOR                          Offline IEEE OUI vendor lookup"
+ //usage:#define arp_full_usage "\n\n"
+-//usage:       "Manipulate ARP cache\n"
+-//usage:       "\n	-a		Display (all) hosts"
+-//usage:       "\n	-d		Delete ARP entry"
+-//usage:       "\n	-s		Set new entry"
+-//usage:       "\n	-v		Verbose"
+-//usage:       "\n	-n		Don't resolve names"
+-//usage:       "\n	-i IF		Network interface"
+-//usage:       "\n	-D		Read HWADDR from IFACE"
+-//usage:       "\n	-A,-p AF	Protocol family"
+-//usage:       "\n	-H HWTYPE	Hardware address type"
++//usage:       "Cross-platform ARP cache manager, filter, query, scanner, and watcher\n"
++//usage:     "\nSubcommands:"
++//usage:     "\n	show|list|filter	Display & filter ARP entries (default)"
++//usage:     "\n	query|get TARGET	Lookup by IP/CIDR/range/MAC/host (exit 1 if none)"
++//usage:     "\n	scan [TARGET...]	Scan local subnets or targets (raw L2 or unpriv)"
++//usage:     "\n	watch			Watch ARP table for new/changed/spoofed MACs"
++//usage:     "\n	set|add HOST MAC	Add/update static ARP entry"
++//usage:     "\n	del|delete HOST		Delete ARP entry"
++//usage:     "\n	flush			Delete all ARP entries (or on -i IFACE)"
++//usage:     "\n	stats			Summary counts, vendors, and duplicate/spoof alerts"
++//usage:     "\n	oui MAC|SUBSTR		Lookup vendor by MAC/OUI or search vendor names"
++//usage:     "\nClassic options:"
++//usage:     "\n	-a			Display in BSD format (or flush all with -d)"
++//usage:     "\n	-e			Display in Linux tabular format"
++//usage:     "\n	-n			Numeric output (skip reverse DNS)"
++//usage:     "\n	-i, --iface IF		Filter or operate on interface (supports globs/csv)"
++//usage:     "\n	-d			Delete entry (-d -a flushes)"
++//usage:     "\n	-s			Set static entry (HOST MAC [temp|perm] [pub])"
++//usage:     "\n	-D			With -s, read MAC from interface instead of literal"
++//usage:     "\n	-f [FILE]		Load static entries from FILE (default /etc/ethers)"
++//usage:     "\n	-H HWTYPE / -A AF	Hardware/protocol family (ether / inet)"
++//usage:     "\n	-v			Verbose summary"
++//usage:     "\nFilter & query options:"
++//usage:     "\n	--ip SPEC		Filter by IP, CIDR, range (a-b), or wildcard"
++//usage:     "\n	--mac PAT		Filter by MAC, OUI prefix, substring, or glob"
++//usage:     "\n	--vendor SUBSTR		Filter by OUI vendor name (case-insensitive)"
++//usage:     "\n	--state LIST		Filter by state (reachable,stale,permanent,incomplete,...)"
++//usage:     "\n	--complete|--incomplete	Only resolved or unresolved entries"
++//usage:     "\n	--permanent|--dynamic	Only static/permanent or dynamic entries"
++//usage:     "\n	--laa			Only locally-administered / randomized MACs"
++//usage:     "\n	--dups			Only duplicate MACs (multi-IP) or IP conflicts"
++//usage:     "\n	--no-multicast		Exclude multicast (224.0.0.0/4) and broadcast"
++//usage:     "\n	--sort KEY		Sort by ip|mac|iface|state|vendor|rtt (default ip)"
++//usage:     "\n	--limit N		Limit displayed entries"
++//usage:     "\n	--count			Print count of matching entries only"
++//usage:     "\n	-q, --quiet		Suppress output; exit 0 if match found, 1 otherwise"
++//usage:     "\n	--active, -Q		Actively probe target if missing from cache (query)"
++//usage:     "\n	--from-file FILE	Read ARP dump (/proc/net/arp or arp -an) offline"
++//usage:     "\nScan & watch options:"
++//usage:     "\n	-l, --local		Auto-discover local IPv4 subnets (default for scan)"
++//usage:     "\n	-W, --timeout MS	Scan reply wait timeout in ms (default 1000)"
++//usage:     "\n	-r, --retries N		Scan retries for non-responders (default 1)"
++//usage:     "\n	--rate PPS		Scan send rate in packets/sec (default 500)"
++//usage:     "\n	--max-hosts N		Cap expanded host count per CIDR (default 1024)"
++//usage:     "\n	--raw-only		Require raw L2 ARP (do not fall back to unpriv)"
++//usage:     "\n	--unpriv		Force unprivileged UDP-trigger + cache scan"
++//usage:     "\n	--diff			Tag scan results as NEW / CHANGED / KNOWN vs cache"
++//usage:     "\n	--resolve		Reverse-DNS lookup for discovered hosts"
++//usage:     "\n	-T, --duration SEC	Stop watch after SEC seconds (0 = forever)"
++//usage:     "\n	--interval MS		Watch poll interval in ms (default 1000)"
++//usage:     "\n	--cycles N		Stop watch after N poll cycles"
++//usage:     "\nOutput formats:"
++//usage:     "\n	-J, --json		Emit structured JSON (schema 1)"
++//usage:     "\n	-F, --format FMT	table|bsd|linux|json|ndjson|csv|tsv|short"
+ 
+ #include "libbb.h"
+-#include "common_bufsiz.h"
+-#include "inet_common.h"
+-
+-#include <arpa/inet.h>
+-#include <net/if.h>
+-#include <net/if_arp.h>
+-#include <netinet/ether.h>
+-#include <netpacket/packet.h>
+-
+-#define DEBUG 0
+-
+-#define DFLT_AF "inet"
+-#define DFLT_HW "ether"
+-
+-enum {
+-	ARP_OPT_A = (1 << 0),
+-	ARP_OPT_p = (1 << 1),
+-	ARP_OPT_H = (1 << 2),
+-	ARP_OPT_t = (1 << 3),
+-	ARP_OPT_i = (1 << 4),
+-	ARP_OPT_a = (1 << 5),
+-	ARP_OPT_d = (1 << 6),
+-	ARP_OPT_n = (1 << 7), /* do not resolve addresses */
+-	ARP_OPT_D = (1 << 8), /* HW-address is devicename */
+-	ARP_OPT_s = (1 << 9),
+-	ARP_OPT_v = (1 << 10) * DEBUG, /* debugging output flag */
++#include "json_write.h"
++
++#include <ctype.h>
++#include <errno.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++
++#if defined(_WIN32)
++# include <win32_net_prelude.h>
++# ifndef VOID
++#  define VOID void
++# endif
++# ifndef FAR
++#  define FAR
++# endif
++# include <windows.h>
++# include <iphlpapi.h>
++# include <process.h>
++# undef VOID
++# undef FAR
++# ifndef NO_ERROR
++#  define NO_ERROR 0L
++# endif
++# ifndef IFNAMSIZ
++#  define IFNAMSIZ 64
++# endif
++#else
++# include <arpa/inet.h>
++# include <fcntl.h>
++# include <fnmatch.h>
++# include <ifaddrs.h>
++# include <net/if.h>
++# include <netdb.h>
++# include <netinet/in.h>
++# include <poll.h>
++# include <sys/ioctl.h>
++# include <sys/socket.h>
++# include <sys/time.h>
++# include <unistd.h>
++# if defined(__linux__)
++#  include <linux/if_arp.h>
++#  include <linux/if_ether.h>
++#  include <linux/if_packet.h>
++#  include <linux/netlink.h>
++#  include <linux/rtnetlink.h>
++# elif defined(__APPLE__) || defined(__FreeBSD__)
++#  include <net/bpf.h>
++#  include <net/ethernet.h>
++#  include <net/if_dl.h>
++#  include <net/if_types.h>
++#  include <net/route.h>
++#  include <netinet/if_ether.h>
++#  include <sys/sysctl.h>
++# endif
++#endif
++
++/* ---------------- Platform name ---------------- */
++
++static const char *arp_platform_name(void)
++{
++#if defined(__linux__)
++	return "linux";
++#elif defined(__APPLE__)
++	return "darwin";
++#elif defined(__FreeBSD__)
++	return "freebsd";
++#elif defined(_WIN32)
++	return "windows";
++#else
++	return "unix";
++#endif
++}
++
++/* ---------------- Built-in IEEE OUI vendor table ---------------- */
++
++struct oui_entry {
++	uint32_t prefix; /* 24-bit OUI: (b0 << 16) | (b1 << 8) | b2 */
++	const char *vendor;
+ };
+ 
+-enum {
+-	sockfd = 3, /* active socket descriptor */
++static const struct oui_entry G_oui_table[] = {
++	/* Virtualization, containers & cloud */
++	{ 0x000569, "VMware" },
++	{ 0x000C29, "VMware" },
++	{ 0x001C14, "VMware" },
++	{ 0x005056, "VMware" },
++	{ 0x00155D, "Microsoft Hyper-V" },
++	{ 0x00163E, "Xen" },
++	{ 0x001C42, "Parallels" },
++	{ 0x0242AC, "Docker Container" },
++	{ 0x080027, "Oracle VirtualBox" },
++	{ 0x0A0027, "Oracle VirtualBox" },
++	{ 0x525400, "QEMU/KVM" },
++	{ 0x545200, "QEMU/KVM" },
++	{ 0x000F4B, "Oracle VM" },
++	{ 0x42010A, "Google Cloud" },
++	{ 0x060000, "AWS EC2" },
++	{ 0x0E0000, "AWS Nitro" },
++	{ 0xFEFF00, "Linux veth/bridge" },
++
++	/* Apple */
++	{ 0x000393, "Apple" },
++	{ 0x000A95, "Apple" },
++	{ 0x0017F2, "Apple" },
++	{ 0x001B63, "Apple" },
++	{ 0x001EC2, "Apple" },
++	{ 0x002500, "Apple" },
++	{ 0x0026BB, "Apple" },
++	{ 0x10DDB1, "Apple" },
++	{ 0x14109F, "Apple" },
++	{ 0x1C36BB, "Apple" },
++	{ 0x28CFE9, "Apple" },
++	{ 0x3C0754, "Apple" },
++	{ 0x3C22FB, "Apple" },
++	{ 0x40A6D9, "Apple" },
++	{ 0x5855CA, "Apple" },
++	{ 0x60F81D, "Apple" },
++	{ 0x685B35, "Apple" },
++	{ 0x705681, "Apple" },
++	{ 0x7831C1, "Apple" },
++	{ 0x80E650, "Apple" },
++	{ 0x88665A, "Apple" },
++	{ 0x8C8590, "Apple" },
++	{ 0x9801A7, "Apple" },
++	{ 0xA45E60, "Apple" },
++	{ 0xA483E7, "Apple" },
++	{ 0xACBC32, "Apple" },
++	{ 0xB8E856, "Apple" },
++	{ 0xC82A14, "Apple" },
++	{ 0xD0034B, "Apple" },
++	{ 0xDC2B2A, "Apple" },
++	{ 0xE0B9BA, "Apple" },
++	{ 0xF01898, "Apple" },
++	{ 0xF45C89, "Apple" },
++
++	/* Networking gear: Cisco, Juniper, Arista, Ubiquiti, MikroTik, Netgear, TP-Link, Asus */
++	{ 0x00000C, "Cisco" },
++	{ 0x000142, "Cisco" },
++	{ 0x001B0D, "Cisco" },
++	{ 0x001BD5, "Cisco" },
++	{ 0x002699, "Cisco" },
++	{ 0x004096, "Cisco" },
++	{ 0x34A84E, "Cisco" },
++	{ 0x58AC78, "Cisco" },
++	{ 0xF4CF42, "Cisco Meraki" },
++	{ 0x00180A, "Cisco Meraki" },
++	{ 0x000585, "Juniper" },
++	{ 0x0019E2, "Juniper" },
++	{ 0x2C6BF5, "Juniper" },
++	{ 0x001C73, "Arista" },
++	{ 0x28993A, "Arista" },
++	{ 0x444CA8, "Arista" },
++	{ 0x00156D, "Ubiquiti" },
++	{ 0x0418D6, "Ubiquiti" },
++	{ 0x18E829, "Ubiquiti" },
++	{ 0x245A4C, "Ubiquiti" },
++	{ 0x44D9E7, "Ubiquiti" },
++	{ 0x687251, "Ubiquiti" },
++	{ 0x7483C2, "Ubiquiti" },
++	{ 0x788A20, "Ubiquiti" },
++	{ 0x802AA8, "Ubiquiti" },
++	{ 0xB4FBE4, "Ubiquiti" },
++	{ 0xDC9FDB, "Ubiquiti" },
++	{ 0xE063DA, "Ubiquiti" },
++	{ 0xF09FC2, "Ubiquiti" },
++	{ 0xFC8FC4, "Ubiquiti" },
++	{ 0x000C42, "MikroTik" },
++	{ 0x2CC81B, "MikroTik" },
++	{ 0x488F5A, "MikroTik" },
++	{ 0x4C5E0C, "MikroTik" },
++	{ 0x64D154, "MikroTik" },
++	{ 0x744D28, "MikroTik" },
++	{ 0xB869F4, "MikroTik" },
++	{ 0xCC2DE0, "MikroTik" },
++	{ 0xD4CA6D, "MikroTik" },
++	{ 0xE48D8C, "MikroTik" },
++	{ 0x00095B, "Netgear" },
++	{ 0x00146C, "Netgear" },
++	{ 0x204E7F, "Netgear" },
++	{ 0x28C68E, "Netgear" },
++	{ 0x4494FC, "Netgear" },
++	{ 0xA021B7, "Netgear" },
++	{ 0xC03F0E, "Netgear" },
++	{ 0x14CC20, "TP-Link" },
++	{ 0x1C3BF3, "TP-Link" },
++	{ 0x50C7BF, "TP-Link" },
++	{ 0x60E327, "TP-Link" },
++	{ 0x98DAC4, "TP-Link" },
++	{ 0xB0BE76, "TP-Link" },
++	{ 0xC025E9, "TP-Link" },
++	{ 0xD80D17, "TP-Link" },
++	{ 0xEC086B, "TP-Link" },
++	{ 0xF4F26D, "TP-Link" },
++	{ 0x001FC6, "ASUS" },
++	{ 0x04D4C4, "ASUS" },
++	{ 0x10BF48, "ASUS" },
++	{ 0x2CFDA1, "ASUS" },
++	{ 0x38D547, "ASUS" },
++	{ 0xAC9E17, "ASUS" },
++	{ 0x000E2E, "Edimax" },
++	{ 0x001788, "Philips Hue" },
++	{ 0xECB5FA, "Philips Hue" },
++	{ 0x000E58, "Sonos" },
++	{ 0x5CAAFD, "Sonos" },
++	{ 0x949F3E, "Sonos" },
++	{ 0xB8E937, "Sonos" },
++
++	/* SBCs, IoT & Embedded */
++	{ 0x28CDC1, "Raspberry Pi" },
++	{ 0xB827EB, "Raspberry Pi" },
++	{ 0xD83ADD, "Raspberry Pi" },
++	{ 0xDCA632, "Raspberry Pi" },
++	{ 0xE45F01, "Raspberry Pi" },
++	{ 0x240AC4, "Espressif" },
++	{ 0x30AEA4, "Espressif" },
++	{ 0x84CCA8, "Espressif" },
++	{ 0xA4CF12, "Espressif" },
++	{ 0xB4E62D, "Espressif" },
++	{ 0xCC50E3, "Espressif" },
++	{ 0x001132, "Synology" },
++	{ 0x9009D0, "Synology" },
++	{ 0x00089B, "QNAP" },
++	{ 0x245EBE, "QNAP" },
++
++	/* NICs & Servers: Intel, Realtek, Broadcom, Mellanox, Dell, HP, Lenovo, Supermicro */
++	{ 0x0002B3, "Intel" },
++	{ 0x000E0C, "Intel" },
++	{ 0x001517, "Intel" },
++	{ 0x001B21, "Intel" },
++	{ 0x001E67, "Intel" },
++	{ 0x002590, "Supermicro" },
++	{ 0x0CC47A, "Supermicro" },
++	{ 0xAC1F6B, "Supermicro" },
++	{ 0x3C970E, "Lenovo" },
++	{ 0x54EE75, "Lenovo" },
++	{ 0x98FA9B, "Lenovo" },
++	{ 0x3CFD9E, "Intel" },
++	{ 0x6805CA, "Intel" },
++	{ 0x90E2BA, "Intel" },
++	{ 0xA0369F, "Intel" },
++	{ 0xB49691, "Intel" },
++	{ 0xF8F21E, "Intel" },
++	{ 0x00E04C, "Realtek" },
++	{ 0x52544C, "Realtek" },
++	{ 0x001018, "Broadcom" },
++	{ 0x000AF7, "Broadcom" },
++	{ 0x0002C9, "Mellanox/NVIDIA" },
++	{ 0x248A07, "Mellanox/NVIDIA" },
++	{ 0xB8CEF6, "Mellanox/NVIDIA" },
++	{ 0x001422, "Dell" },
++	{ 0x141877, "Dell" },
++	{ 0x180373, "Dell" },
++	{ 0x246E96, "Dell" },
++	{ 0xB083FE, "Dell" },
++	{ 0xD067E5, "Dell" },
++	{ 0xF8BC12, "Dell" },
++	{ 0x0017A4, "HPE" },
++	{ 0x00215A, "HPE" },
++	{ 0x3C4A92, "HPE" },
++	{ 0x9457A5, "HPE" },
++	{ 0xEC9A74, "HPE" },
++
++	/* Mobile, Consumer & Cloud */
++	{ 0x001A11, "Google" },
++	{ 0x3C5AB4, "Google" },
++	{ 0x546009, "Google" },
++	{ 0xF4F5D8, "Google" },
++	{ 0x001599, "Samsung" },
++	{ 0x183A2D, "Samsung" },
++	{ 0x3423BA, "Samsung" },
++	{ 0x5C0A5B, "Samsung" },
++	{ 0x8425DB, "Samsung" },
++	{ 0xCC07AB, "Samsung" },
++	{ 0x00FC8B, "Amazon" },
++	{ 0x44650D, "Amazon" },
++	{ 0x6854FD, "Amazon" },
++	{ 0x74C246, "Amazon" },
++	{ 0xF0F0A4, "Amazon" },
++	{ 0x00044B, "NVIDIA" },
++	{ 0x48B02D, "NVIDIA" },
++	{ 0x0050F2, "Microsoft" },
++	{ 0x281878, "Microsoft" },
++	{ 0x7C1E52, "Microsoft" },
++	{ 0x001D7E, "Cisco-Linksys" },
++	{ 0x0024B2, "Netgear" },
++	{ 0xB04E26, "TP-Link" },
++	{ 0x00904C, "Epigram/Broadcom" },
++	{ 0x001372, "Dell" },
+ };
+ 
+-struct globals {
+-	const struct aftype *ap; /* current address family */
+-	const struct hwtype *hw; /* current hardware type */
+-	const char *device;      /* current device */
+-	smallint hw_set;         /* flag if hw-type was set (-H) */
+-} FIX_ALIASING;
+-#define G (*(struct globals*)bb_common_bufsiz1)
+-#define ap         (G.ap        )
+-#define hw         (G.hw        )
+-#define device     (G.device    )
+-#define hw_set     (G.hw_set    )
+-#define INIT_G() do { \
+-	setup_common_bufsiz(); \
+-	device = ""; \
+-} while (0)
+-
+-
+-static const char options[] ALIGN1 =
+-	"pub\0"
+-	"priv\0"
+-	"temp\0"
+-	"trail\0"
+-	"dontpub\0"
+-	"auto\0"
+-	"dev\0"
+-	"netmask\0";
+-
+-/* Delete an entry from the ARP cache. */
+-/* Called only from main, once */
+-static int arp_del(char **args)
+-{
+-	char *host;
+-	struct arpreq req;
+-	struct sockaddr sa;
+-	int flags = 0;
+-	int err;
++static int mac_is_zero(const uint8_t m[6])
++{
++	return (m[0] | m[1] | m[2] | m[3] | m[4] | m[5]) == 0;
++}
+ 
+-	memset(&req, 0, sizeof(req));
++static int mac_is_bcast(const uint8_t m[6])
++{
++	return (m[0] & m[1] & m[2] & m[3] & m[4] & m[5]) == 0xff;
++}
+ 
+-	/* Resolve the host name. */
+-	host = *args;
+-	if (ap->input(host, &sa) < 0) {
+-		bb_simple_herror_msg_and_die(host);
+-	}
++static int mac_is_multicast(const uint8_t m[6])
++{
++	return (m[0] & 0x01) != 0;
++}
+ 
+-	/* If a host has more than one address, use the correct one! */
+-	memcpy(&req.arp_pa, &sa, sizeof(struct sockaddr));
++static int mac_is_laa(const uint8_t m[6])
++{
++	return !mac_is_zero(m) && !mac_is_bcast(m) && ((m[0] & 0x02) != 0);
++}
+ 
+-	if (hw_set)
+-		req.arp_ha.sa_family = hw->type;
++static const char *oui_lookup_bytes(const uint8_t m[6])
++{
++	uint32_t pfx;
++	size_t i;
+ 
+-	req.arp_flags = ATF_PERM;
+-	args++;
+-	while (*args != NULL) {
+-		switch (index_in_strings(options, *args)) {
+-		case 0: /* "pub" */
+-			flags |= 1;
+-			args++;
+-			break;
+-		case 1: /* "priv" */
+-			flags |= 2;
+-			args++;
+-			break;
+-		case 2: /* "temp" */
+-			req.arp_flags &= ~ATF_PERM;
+-			args++;
+-			break;
+-		case 3: /* "trail" */
+-			req.arp_flags |= ATF_USETRAILERS;
+-			args++;
+-			break;
+-		case 4: /* "dontpub" */
+-#ifdef HAVE_ATF_DONTPUB
+-			req.arp_flags |= ATF_DONTPUB;
+-#else
+-			bb_simple_error_msg("feature ATF_DONTPUB is not supported");
+-#endif
+-			args++;
+-			break;
+-		case 5: /* "auto" */
+-#ifdef HAVE_ATF_MAGIC
+-			req.arp_flags |= ATF_MAGIC;
+-#else
+-			bb_simple_error_msg("feature ATF_MAGIC is not supported");
+-#endif
+-			args++;
+-			break;
+-		case 6: /* "dev" */
+-			if (*++args == NULL)
+-				bb_show_usage();
+-			device = *args;
+-			args++;
+-			break;
+-		case 7: /* "netmask" */
+-			if (*++args == NULL)
+-				bb_show_usage();
+-			if (strcmp(*args, "255.255.255.255") != 0) {
+-				host = *args;
+-				if (ap->input(host, &sa) < 0) {
+-					bb_simple_herror_msg_and_die(host);
+-				}
+-				memcpy(&req.arp_netmask, &sa, sizeof(struct sockaddr));
+-				req.arp_flags |= ATF_NETMASK;
+-			}
+-			args++;
+-			break;
+-		default:
+-			bb_show_usage();
+-			break;
+-		}
++	if (mac_is_zero(m))
++		return "";
++	if (mac_is_bcast(m))
++		return "Broadcast";
++	if (m[0] == 0x01 && m[1] == 0x00 && m[2] == 0x5e)
++		return "IPv4 Multicast";
++	if (m[0] == 0x33 && m[1] == 0x33)
++		return "IPv6 Multicast";
++	if (mac_is_multicast(m))
++		return "Multicast";
++
++	pfx = ((uint32_t)m[0] << 16) | ((uint32_t)m[1] << 8) | (uint32_t)m[2];
++	for (i = 0; i < ARRAY_SIZE(G_oui_table); i++) {
++		if (G_oui_table[i].prefix == pfx)
++			return G_oui_table[i].vendor;
+ 	}
+-	if (flags == 0)
+-		flags = 3;
++	if (mac_is_laa(m))
++		return "Locally Administered";
++	return "Unknown";
++}
+ 
+-	strncpy_IFNAMSIZ(req.arp_dev, device);
++/* Parse a MAC address in aa:bb:cc:dd:ee:ff, aa-bb-cc-dd-ee-ff, aabb.ccdd.eeff,
++ * or aabbccddeeff form (also supports BSD short hex octets like 0:1:a:2:3:4). */
++static int parse_mac(const char *s, uint8_t out[6])
++{
++	unsigned vals[6];
++	int n = 0;
++	const char *p = s;
+ 
+-	err = -1;
++	if (!s || !s[0])
++		return -1;
++	if (strcasecmp(s, "(incomplete)") == 0 || strcmp(s, "<incomplete>") == 0) {
++		memset(out, 0, 6);
++		return 0;
++	}
+ 
+-	/* Call the kernel. */
+-	if (flags & 2) {
+-		if (option_mask32 & ARP_OPT_v)
+-			bb_simple_error_msg("SIOCDARP(nopub)");
+-		err = ioctl(sockfd, SIOCDARP, &req);
+-		if (err < 0) {
+-			if (errno == ENXIO) {
+-				if (flags & 1)
+-					goto nopub;
+-				printf("No ARP entry for %s\n", host);
+-				return -1;
++	/* Pure 12-hex-digit form or Cisco dot form (aabb.ccdd.eeff) */
++	{
++		char hex[13];
++		int h = 0;
++		const char *q;
++		int has_colon_dash = 0;
++		for (q = s; *q; q++) {
++			if (*q == ':' || *q == '-') {
++				has_colon_dash = 1;
++				break;
++			}
++			if (*q == '.') continue;
++			if (!isxdigit((unsigned char)*q) || h >= 12) {
++				h = -1;
++				break;
++			}
++			hex[h++] = *q;
++		}
++		if (!has_colon_dash && h == 12) {
++			int i;
++			hex[12] = '\0';
++			for (i = 0; i < 6; i++) {
++				char b[3] = { hex[i * 2], hex[i * 2 + 1], '\0' };
++				out[i] = (uint8_t)strtoul(b, NULL, 16);
+ 			}
+-			bb_simple_perror_msg_and_die("SIOCDARP(priv)");
++			return 0;
+ 		}
+ 	}
+-	if ((flags & 1) && err) {
+- nopub:
+-		req.arp_flags |= ATF_PUBL;
+-		if (option_mask32 & ARP_OPT_v)
+-			bb_simple_error_msg("SIOCDARP(pub)");
+-		if (ioctl(sockfd, SIOCDARP, &req) < 0) {
+-			if (errno == ENXIO) {
+-				printf("No ARP entry for %s\n", host);
++
++	while (*p && n < 6) {
++		char *end = NULL;
++		unsigned long v;
++		if (!isxdigit((unsigned char)*p))
++			return -1;
++		v = strtoul(p, &end, 16);
++		if (end == p || v > 0xff)
++			return -1;
++		vals[n++] = (unsigned)v;
++		p = end;
++		if (n < 6) {
++			if (*p != ':' && *p != '-')
+ 				return -1;
+-			}
+-			bb_simple_perror_msg_and_die("SIOCDARP(pub)");
++			p++;
+ 		}
+ 	}
++	if (n != 6 || *p != '\0')
++		return -1;
++	for (n = 0; n < 6; n++)
++		out[n] = (uint8_t)vals[n];
+ 	return 0;
+ }
+ 
+-/* Get the hardware address to a specified interface name */
+-static void arp_getdevhw(char *ifname, struct sockaddr *sa)
++static void format_mac(const uint8_t m[6], int complete, char buf[24])
+ {
+-	struct ifreq ifr;
+-	const struct hwtype *xhw;
++	if (!complete || mac_is_zero(m)) {
++		strcpy(buf, "(incomplete)");
++		return;
++	}
++	snprintf(buf, 24, "%02x:%02x:%02x:%02x:%02x:%02x",
++		m[0], m[1], m[2], m[3], m[4], m[5]);
++}
++
++/* ---------------- Data model ---------------- */
+ 
+-	strncpy_IFNAMSIZ(ifr.ifr_name, ifname);
+-	ioctl_or_perror_and_die(sockfd, SIOCGIFHWADDR, &ifr,
+-					"can't get HW-Address for '%s'", ifname);
+-	if (hw_set && (ifr.ifr_hwaddr.sa_family != hw->type)) {
+-		bb_simple_error_msg_and_die("protocol type mismatch");
++enum arp_state {
++	AST_UNKNOWN = 0,
++	AST_COMPLETE,
++	AST_REACHABLE,
++	AST_STALE,
++	AST_DELAY,
++	AST_PROBE,
++	AST_PERMANENT,
++	AST_DYNAMIC,
++	AST_INCOMPLETE,
++	AST_FAILED,
++	AST_NOARP,
++};
++
++static const char *arp_state_name(enum arp_state st)
++{
++	switch (st) {
++	case AST_COMPLETE:   return "complete";
++	case AST_REACHABLE:  return "reachable";
++	case AST_STALE:      return "stale";
++	case AST_DELAY:      return "delay";
++	case AST_PROBE:      return "probe";
++	case AST_PERMANENT:  return "permanent";
++	case AST_DYNAMIC:    return "dynamic";
++	case AST_INCOMPLETE: return "incomplete";
++	case AST_FAILED:     return "failed";
++	case AST_NOARP:      return "noarp";
++	default:             return "unknown";
+ 	}
+-	memcpy(sa, &(ifr.ifr_hwaddr), sizeof(struct sockaddr));
++}
+ 
+-	if (option_mask32 & ARP_OPT_v) {
+-		xhw = get_hwntype(ifr.ifr_hwaddr.sa_family);
+-		if (!xhw || !xhw->print) {
+-			xhw = get_hwntype(-1);
+-		}
+-		bb_error_msg("device '%s' has HW address %s '%s'",
+-				ifname, xhw->name,
+-				xhw->print((unsigned char *) &ifr.ifr_hwaddr.sa_data));
++struct arp_entry {
++	uint32_t ip_hbo;        /* IPv4 in host byte order */
++	char ip_str[INET_ADDRSTRLEN];
++	char hostname[128];
++	uint8_t mac[6];
++	char mac_str[24];
++	char iface[IFNAMSIZ];
++	const char *vendor;
++	enum arp_state state;
++	unsigned hwtype;        /* 1 = ether */
++	unsigned raw_flags;     /* OS flags */
++	int complete;
++	int permanent;
++	int published;
++	int multicast;
++	int laa;
++	int dup_mac;            /* MAC shared by >1 IP */
++	int dup_ip;             /* IP seen with >1 MAC (spoof/conflict) */
++	double rtt_ms;          /* >= 0 when measured during scan/query */
++	const char *diff_tag;   /* NULL, "NEW", "CHANGED", "KNOWN" */
++};
++
++struct arp_list {
++	struct arp_entry *items;
++	size_t count;
++	size_t cap;
++};
++
++static void arp_list_init(struct arp_list *l)
++{
++	l->items = NULL;
++	l->count = 0;
++	l->cap = 0;
++}
++
++static void arp_list_free(struct arp_list *l)
++{
++	free(l->items);
++	l->items = NULL;
++	l->count = 0;
++	l->cap = 0;
++}
++
++static struct arp_entry *arp_list_push(struct arp_list *l)
++{
++	if (l->count >= l->cap) {
++		l->cap = l->cap ? l->cap * 2 : 32;
++		l->items = xrealloc(l->items, l->cap * sizeof(l->items[0]));
++	}
++	{
++		struct arp_entry *e = &l->items[l->count++];
++		memset(e, 0, sizeof(*e));
++		e->hwtype = 1;
++		e->rtt_ms = -1.0;
++		e->vendor = "";
++		return e;
+ 	}
+ }
+ 
+-/* Set an entry in the ARP cache. */
+-/* Called only from main, once */
+-static int arp_set(char **args)
++static void arp_entry_finalize(struct arp_entry *e)
+ {
+-	char *host;
+-	struct arpreq req;
+-	struct sockaddr sa;
+-	int flags;
++	struct in_addr ina;
++	ina.s_addr = htonl(e->ip_hbo);
++	inet_ntop(AF_INET, &ina, e->ip_str, sizeof(e->ip_str));
+ 
+-	memset(&req, 0, sizeof(req));
++	if (mac_is_zero(e->mac))
++		e->complete = 0;
++	format_mac(e->mac, e->complete, e->mac_str);
++
++	e->multicast = ((e->ip_hbo & 0xF0000000U) == 0xE0000000U)
++		|| (e->ip_hbo == 0xFFFFFFFFU)
++		|| ((e->ip_hbo & 0xFFU) == 0xFFU && mac_is_bcast(e->mac))
++		|| (e->complete && mac_is_multicast(e->mac));
++	e->laa = e->complete ? mac_is_laa(e->mac) : 0;
++	e->vendor = e->complete ? oui_lookup_bytes(e->mac) : "";
+ 
+-	host = *args++;
+-	if (ap->input(host, &sa) < 0) {
+-		bb_simple_herror_msg_and_die(host);
++	if (e->state == AST_UNKNOWN) {
++		if (!e->complete)
++			e->state = AST_INCOMPLETE;
++		else if (e->permanent)
++			e->state = AST_PERMANENT;
++		else
++			e->state = AST_COMPLETE;
+ 	}
+-	/* If a host has more than one address, use the correct one! */
+-	memcpy(&req.arp_pa, &sa, sizeof(struct sockaddr));
++}
++
++static void arp_mark_anomalies(struct arp_list *l)
++{
++	size_t i, j;
+ 
+-	/* Fetch the hardware address. */
+-	if (*args == NULL) {
+-		bb_simple_error_msg_and_die("need hardware address");
++	for (i = 0; i < l->count; i++) {
++		l->items[i].dup_mac = 0;
++		l->items[i].dup_ip = 0;
+ 	}
+-	if (option_mask32 & ARP_OPT_D) {
+-		arp_getdevhw(*args++, &req.arp_ha);
+-	} else {
+-		if (hw->input(*args++, &req.arp_ha) < 0) {
+-			bb_simple_error_msg_and_die("invalid hardware address");
++	for (i = 0; i < l->count; i++) {
++		struct arp_entry *a = &l->items[i];
++		for (j = i + 1; j < l->count; j++) {
++			struct arp_entry *b = &l->items[j];
++			/* Same IP, different resolved MAC -> ARP spoof / IP conflict */
++			if (a->ip_hbo == b->ip_hbo && a->complete && b->complete
++			 && memcmp(a->mac, b->mac, 6) != 0) {
++				a->dup_ip = 1;
++				b->dup_ip = 1;
++			}
++			/* Same non-multicast MAC, different IP -> multi-homed / proxy ARP / spoof */
++			if (a->ip_hbo != b->ip_hbo && a->complete && b->complete
++			 && !a->multicast && !b->multicast
++			 && memcmp(a->mac, b->mac, 6) == 0) {
++				a->dup_mac = 1;
++				b->dup_mac = 1;
++			}
+ 		}
+ 	}
++}
+ 
+-	/* Check out any modifiers. */
+-	flags = ATF_PERM | ATF_COM;
+-	while (*args != NULL) {
+-		switch (index_in_strings(options, *args)) {
+-		case 0: /* "pub" */
+-			flags |= ATF_PUBL;
+-			args++;
+-			break;
+-		case 1: /* "priv" */
+-			flags &= ~ATF_PUBL;
+-			args++;
+-			break;
+-		case 2: /* "temp" */
+-			flags &= ~ATF_PERM;
+-			args++;
+-			break;
+-		case 3: /* "trail" */
+-			flags |= ATF_USETRAILERS;
+-			args++;
+-			break;
+-		case 4: /* "dontpub" */
+-#ifdef HAVE_ATF_DONTPUB
+-			flags |= ATF_DONTPUB;
+-#else
+-			bb_simple_error_msg("feature ATF_DONTPUB is not supported");
+-#endif
+-			args++;
+-			break;
+-		case 5: /* "auto" */
+-#ifdef HAVE_ATF_MAGIC
+-			flags |= ATF_MAGIC;
+-#else
+-			bb_simple_error_msg("feature ATF_MAGIC is not supported");
+-#endif
+-			args++;
+-			break;
+-		case 6: /* "dev" */
+-			if (*++args == NULL)
+-				bb_show_usage();
+-			device = *args;
+-			args++;
+-			break;
+-		case 7: /* "netmask" */
+-			if (*++args == NULL)
+-				bb_show_usage();
+-			if (strcmp(*args, "255.255.255.255") != 0) {
+-				host = *args;
+-				if (ap->input(host, &sa) < 0) {
+-					bb_simple_herror_msg_and_die(host);
+-				}
+-				memcpy(&req.arp_netmask, &sa, sizeof(struct sockaddr));
+-				flags |= ATF_NETMASK;
+-			}
+-			args++;
+-			break;
+-		default:
+-			bb_show_usage();
+-			break;
++/* ---------------- String / wildcard helpers ---------------- */
++
++static int str_contains_ci(const char *hay, const char *needle)
++{
++	size_t nlen;
++	const char *p;
++
++	if (!needle || !needle[0])
++		return 1;
++	if (!hay || !hay[0])
++		return 0;
++	nlen = strlen(needle);
++	for (p = hay; *p; p++) {
++		size_t k = 0;
++		while (k < nlen && p[k]
++		    && tolower((unsigned char)p[k]) == tolower((unsigned char)needle[k]))
++			k++;
++		if (k == nlen)
++			return 1;
++	}
++	return 0;
++}
++
++/* Portable glob matcher (* and ?) - works on Windows too */
++static int glob_match_ci(const char *pat, const char *str)
++{
++	const char *star = NULL;
++	const char *ss = str;
++
++	while (*str) {
++		if (*pat == '?') {
++			pat++;
++			str++;
++		} else if (*pat == '*') {
++			star = pat++;
++			ss = str;
++		} else if (tolower((unsigned char)*pat) == tolower((unsigned char)*str)) {
++			pat++;
++			str++;
++		} else if (star) {
++			pat = star + 1;
++			str = ++ss;
++		} else {
++			return 0;
+ 		}
+ 	}
++	while (*pat == '*')
++		pat++;
++	return *pat == '\0';
++}
+ 
+-	/* Fill in the remainder of the request. */
+-	req.arp_flags = flags;
++/* Normalize MAC pattern by replacing '-' with ':' and lowercasing */
++static void normalize_mac_pat(const char *in, char *out, size_t sz)
++{
++	size_t i = 0;
++	for (; *in && i + 1 < sz; in++) {
++		char c = *in;
++		if (c == '-') c = ':';
++		out[i++] = (char)tolower((unsigned char)c);
++	}
++	out[i] = '\0';
++}
+ 
+-	strncpy_IFNAMSIZ(req.arp_dev, device);
++/* Parse IPv4 range / CIDR / single IP / wildcard (e.g. 192.168.1.* or 10.0.0.1-50) */
++struct ip_range {
++	uint32_t start; /* host byte order */
++	uint32_t end;   /* inclusive */
++};
+ 
+-	/* Call the kernel. */
+-	if (option_mask32 & ARP_OPT_v)
+-		bb_simple_error_msg("SIOCSARP()");
+-	xioctl(sockfd, SIOCSARP, &req);
++static int parse_ipv4_hbo(const char *s, uint32_t *out)
++{
++	struct in_addr ina;
++	if (inet_pton(AF_INET, s, &ina) != 1)
++		return -1;
++	*out = ntohl(ina.s_addr);
+ 	return 0;
+ }
+ 
+-
+-/* Print the contents of an ARP request block. */
+-static void
+-arp_disp(const char *name, char *ip, int type, int arp_flags,
+-		char *hwa, char *mask, char *dev)
++static int resolve_host_v4(const char *host, uint32_t *out)
+ {
+-	static const int arp_masks[] = {
+-		ATF_PERM, ATF_PUBL,
+-#ifdef HAVE_ATF_MAGIC
+-		ATF_MAGIC,
+-#endif
+-#ifdef HAVE_ATF_DONTPUB
+-		ATF_DONTPUB,
+-#endif
+-		ATF_USETRAILERS,
+-	};
+-	static const char arp_labels[] ALIGN1 = "PERM\0""PUP\0"
+-#ifdef HAVE_ATF_MAGIC
+-		"AUTO\0"
+-#endif
+-#ifdef HAVE_ATF_DONTPUB
+-		"DONTPUB\0"
+-#endif
+-		"TRAIL\0"
+-	;
++	struct addrinfo hints, *res = NULL;
++	if (parse_ipv4_hbo(host, out) == 0)
++		return 0;
++	memset(&hints, 0, sizeof(hints));
++	hints.ai_family = AF_INET;
++	if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res)
++		return -1;
++	*out = ntohl(((struct sockaddr_in *)res->ai_addr)->sin_addr.s_addr);
++	freeaddrinfo(res);
++	return 0;
++}
+ 
+-	const struct hwtype *xhw;
++static int parse_ip_spec(const char *spec, struct ip_range *out, int allow_dns)
++{
++	const char *slash, *dash;
++	char buf[128];
+ 
+-	xhw = get_hwntype(type);
+-	if (xhw == NULL)
+-		xhw = get_hwtype(DFLT_HW);
++	if (!spec || !spec[0])
++		return -1;
+ 
+-	printf("%s (%s) at ", name, ip);
++	/* CIDR: a.b.c.d/prefix */
++	slash = strchr(spec, '/');
++	if (slash) {
++		size_t n = (size_t)(slash - spec);
++		uint32_t ip, mask;
++		long pfx;
++		char *end = NULL;
++		if (n == 0 || n >= sizeof(buf))
++			return -1;
++		memcpy(buf, spec, n);
++		buf[n] = '\0';
++		if (parse_ipv4_hbo(buf, &ip) != 0)
++			return -1;
++		pfx = strtol(slash + 1, &end, 10);
++		if (!end || *end != '\0' || pfx < 0 || pfx > 32)
++			return -1;
++		mask = (pfx == 0) ? 0U : (~0U << (32 - pfx));
++		out->start = ip & mask;
++		out->end = out->start | ~mask;
++		return 0;
++	}
+ 
+-	if (!(arp_flags & ATF_COM)) {
+-		if (arp_flags & ATF_PUBL)
+-			printf("* ");
+-		else
+-			printf("<incomplete> ");
+-	} else {
+-		printf("%s [%s] ", hwa, xhw->name);
++	/* Range: a.b.c.d-e.f.g.h OR a.b.c.d-N */
++	dash = strchr(spec, '-');
++	if (dash) {
++		size_t n = (size_t)(dash - spec);
++		uint32_t a, b;
++		if (n == 0 || n >= sizeof(buf))
++			return -1;
++		memcpy(buf, spec, n);
++		buf[n] = '\0';
++		if (parse_ipv4_hbo(buf, &a) == 0) {
++			const char *rhs = dash + 1;
++			if (strchr(rhs, '.')) {
++				if (parse_ipv4_hbo(rhs, &b) != 0)
++					return -1;
++			} else {
++				char *end = NULL;
++				long last_oct = strtol(rhs, &end, 10);
++				if (!end || *end != '\0' || last_oct < 0 || last_oct > 255)
++					return -1;
++				b = (a & 0xFFFFFF00U) | (uint32_t)last_oct;
++			}
++			if (b < a)
++				return -1;
++			out->start = a;
++			out->end = b;
++			return 0;
++		}
+ 	}
+ 
+-	if (arp_flags & ATF_NETMASK)
+-		printf("netmask %s ", mask);
++	/* Wildcard octet like 192.168.1.* or 10.0.*.* */
++	if (strchr(spec, '*')) {
++		uint32_t lo = 0, hi = 0;
++		const char *p = spec;
++		int oct;
++		for (oct = 0; oct < 4; oct++) {
++			lo <<= 8;
++			hi <<= 8;
++			if (*p == '*') {
++				lo |= 0;
++				hi |= 255;
++				p++;
++			} else {
++				char *end = NULL;
++				long v = strtol(p, &end, 10);
++				if (end == p || v < 0 || v > 255)
++					return -1;
++				lo |= (uint32_t)v;
++				hi |= (uint32_t)v;
++				p = end;
++			}
++			if (oct < 3) {
++				if (*p != '.')
++					return -1;
++				p++;
++			}
++		}
++		if (*p != '\0')
++			return -1;
++		out->start = lo;
++		out->end = hi;
++		return 0;
++	}
+ 
+-	print_flags_separated(arp_masks, arp_labels, arp_flags, " ");
+-	printf(" on %s\n", dev);
++	/* Single IP or hostname */
++	{
++		uint32_t ip;
++		if (parse_ipv4_hbo(spec, &ip) == 0) {
++			out->start = ip;
++			out->end = ip;
++			return 0;
++		}
++		if (allow_dns && resolve_host_v4(spec, &ip) == 0) {
++			out->start = ip;
++			out->end = ip;
++			return 0;
++		}
++	}
++	return -1;
+ }
+ 
+-/* Display the contents of the ARP cache in the kernel. */
+-/* Called only from main, once */
+-static int arp_show(char *name)
++static void resolve_rdns(struct arp_entry *e)
+ {
+-	const char *host;
+-	const char *hostname;
+-	FILE *fp;
+-	struct sockaddr sa;
+-	int type, flags;
+-	int num;
+-	unsigned entries = 0, shown = 0;
+-	char ip[128];
+-	char hwa[128];
+-	char mask[128];
+-	char line[128];
+-	char dev[128];
++	struct sockaddr_in sin;
++	char host[128];
+ 
+-	host = NULL;
+-	if (name != NULL) {
+-		/* Resolve the host name. */
+-		if (ap->input(name, &sa) < 0) {
+-			bb_simple_herror_msg_and_die(name);
+-		}
+-		host = xstrdup(ap->sprint(&sa, 1));
++	if (e->hostname[0])
++		return;
++	memset(&sin, 0, sizeof(sin));
++	sin.sin_family = AF_INET;
++	sin.sin_addr.s_addr = htonl(e->ip_hbo);
++	if (getnameinfo((struct sockaddr *)&sin, sizeof(sin),
++			host, sizeof(host), NULL, 0, NI_NAMEREQD) == 0 && host[0]) {
++		safe_strncpy(e->hostname, host, sizeof(e->hostname));
+ 	}
+-	fp = xfopen_for_read("/proc/net/arp");
+-	/* Bypass header -- read one line */
+-	fgets(line, sizeof(line), fp);
++}
+ 
+-	/* Read the ARP cache entries. */
+-	while (fgets(line, sizeof(line), fp)) {
++/* ---------------- Offline file / stream parser (--from-file & macOS fallback) ---------------- */
+ 
+-		mask[0] = '-'; mask[1] = '\0';
+-		dev[0] = '-'; dev[1] = '\0';
+-		/* All these strings can't overflow
+-		 * because fgets above reads limited amount of data */
+-		num = sscanf(line, "%s 0x%x 0x%x %s %s %s\n",
+-					ip, &type, &flags, hwa, mask, dev);
+-		if (num < 4)
+-			break;
++static int read_arp_from_fp(FILE *fp, struct arp_list *out)
++{
++	char line[512];
+ 
+-		entries++;
+-		/* if the user specified hw-type differs, skip it */
+-		if (hw_set && (type != hw->type))
+-			continue;
++	if (!fp)
++		return -1;
+ 
+-		/* if the user specified address differs, skip it */
+-		if (host && strcmp(ip, host) != 0)
++	while (fgets(line, sizeof(line), fp)) {
++		char *p = line;
++		while (*p && isspace((unsigned char)*p))
++			p++;
++		if (!*p || *p == '#')
+ 			continue;
++		/* Skip /proc/net/arp header */
++		if (strncmp(p, "IP address", 10) == 0 || strncmp(p, "Address", 7) == 0)
++			continue;
++
++		/* Try BSD `arp -an` format: host (1.2.3.4) at aa:bb:cc:dd:ee:ff on en0 [flags] */
++		if (strchr(p, '(') && strstr(p, ") at ")) {
++			char *lp = strchr(p, '(');
++			char *rp = strstr(lp, ") at ");
++			char ipbuf[64], macbuf[64], ifbuf[IFNAMSIZ];
++			size_t ip_len;
++			uint32_t ip_hbo;
++			uint8_t mac[6];
++			struct arp_entry *e;
++			const char *q;
++
++			if (!lp || !rp)
++				continue;
++			ip_len = (size_t)(rp - (lp + 1));
++			if (ip_len == 0 || ip_len >= sizeof(ipbuf))
++				continue;
++			memcpy(ipbuf, lp + 1, ip_len);
++			ipbuf[ip_len] = '\0';
++			if (parse_ipv4_hbo(ipbuf, &ip_hbo) != 0)
++				continue;
++
++			q = rp + 5;
++			while (*q && isspace((unsigned char)*q)) q++;
++			{
++				size_t mlen = 0;
++				while (q[mlen] && !isspace((unsigned char)q[mlen]) && mlen + 1 < sizeof(macbuf))
++					mlen++;
++				memcpy(macbuf, q, mlen);
++				macbuf[mlen] = '\0';
++			}
++			memset(mac, 0, sizeof(mac));
++			if (parse_mac(macbuf, mac) != 0)
++				continue;
++
++			ifbuf[0] = '\0';
++			{
++				const char *on = strstr(q, " on ");
++				if (on) {
++					size_t k = 0;
++					on += 4;
++					while (on[k] && !isspace((unsigned char)on[k]) && k + 1 < sizeof(ifbuf))
++						k++;
++					memcpy(ifbuf, on, k);
++					ifbuf[k] = '\0';
++				}
++			}
+ 
+-		/* if the user specified device differs, skip it */
+-		if (device[0] && strcmp(dev, device) != 0)
++			e = arp_list_push(out);
++			e->ip_hbo = ip_hbo;
++			memcpy(e->mac, mac, 6);
++			e->complete = !mac_is_zero(mac);
++			safe_strncpy(e->iface, ifbuf[0] ? ifbuf : "-", sizeof(e->iface));
++			if (lp > p) {
++				size_t hlen = (size_t)(lp - p);
++				while (hlen > 0 && isspace((unsigned char)p[hlen - 1]))
++					hlen--;
++				if (hlen > 0 && !(hlen == 1 && p[0] == '?')) {
++					if (hlen >= sizeof(e->hostname))
++						hlen = sizeof(e->hostname) - 1;
++					memcpy(e->hostname, p, hlen);
++					e->hostname[hlen] = '\0';
++				}
++			}
++			if (strstr(q, "permanent")) {
++				e->permanent = 1;
++				e->state = AST_PERMANENT;
++			}
++			if (strstr(q, "published") || strstr(q, " pub"))
++				e->published = 1;
++			arp_entry_finalize(e);
+ 			continue;
++		}
+ 
+-		shown++;
+-		/* This IS ugly but it works -be */
+-		hostname = "?";
+-		if (!(option_mask32 & ARP_OPT_n)) {
+-			if (ap->input(ip, &sa) < 0)
+-				hostname = ip;
+-			else
+-				hostname = ap->sprint(&sa, (option_mask32 & ARP_OPT_n) | 0x8000);
+-			if (strcmp(hostname, ip) == 0)
+-				hostname = "?";
++		/* Try Linux /proc/net/arp format: IP 0xHW 0xFLAGS MAC MASK DEV */
++		{
++			char ipbuf[64], macbuf[64], maskbuf[64], devbuf[64];
++			unsigned hw = 1, fl = 0;
++			int n = sscanf(p, "%63s 0x%x 0x%x %63s %63s %63s",
++					ipbuf, &hw, &fl, macbuf, maskbuf, devbuf);
++			if (n >= 4) {
++				uint32_t ip_hbo;
++				uint8_t mac[6];
++				if (parse_ipv4_hbo(ipbuf, &ip_hbo) == 0 && parse_mac(macbuf, mac) == 0) {
++					struct arp_entry *e = arp_list_push(out);
++					e->ip_hbo = ip_hbo;
++					e->hwtype = hw;
++					e->raw_flags = fl;
++					memcpy(e->mac, mac, 6);
++					e->complete = ((fl & 0x02) != 0) && !mac_is_zero(mac);
++					e->permanent = (fl & 0x04) != 0;
++					e->published = (fl & 0x08) != 0;
++					if (e->permanent)
++						e->state = AST_PERMANENT;
++					else if (!e->complete)
++						e->state = AST_INCOMPLETE;
++					else
++						e->state = AST_COMPLETE;
++					safe_strncpy(e->iface, (n >= 6) ? devbuf : "-", sizeof(e->iface));
++					arp_entry_finalize(e);
++					continue;
++				}
++			}
+ 		}
+ 
+-		arp_disp(hostname, ip, type, flags, hwa, mask, dev);
++		/* Try simple two-column format: IP MAC [IFACE] */
++		{
++			char a[64], b[64], c[64];
++			int n = sscanf(p, "%63s %63s %63s", a, b, c);
++			if (n >= 2) {
++				uint32_t ip_hbo;
++				uint8_t mac[6];
++				if (parse_ipv4_hbo(a, &ip_hbo) == 0 && parse_mac(b, mac) == 0) {
++					struct arp_entry *e = arp_list_push(out);
++					e->ip_hbo = ip_hbo;
++					memcpy(e->mac, mac, 6);
++					e->complete = !mac_is_zero(mac);
++					safe_strncpy(e->iface, (n >= 3) ? c : "-", sizeof(e->iface));
++					arp_entry_finalize(e);
++				}
++			}
++		}
+ 	}
+-	if (option_mask32 & ARP_OPT_v)
+-		printf("Entries: %u\tSkipped: %u\tFound: %u\n",
+-				entries, entries - shown, shown);
+ 
+-	if (!shown) {
+-		if (hw_set || host || device[0])
+-			printf("No match found in %u entries\n", entries);
+-	}
+-	if (ENABLE_FEATURE_CLEAN_UP) {
+-		free((char*)host);
++	return 0;
++}
++
++static int read_arp_from_file(const char *path, struct arp_list *out)
++{
++	FILE *fp = (strcmp(path, "-") == 0) ? stdin : fopen(path, "r");
++	int rc;
++	if (!fp)
++		return -1;
++	rc = read_arp_from_fp(fp, out);
++	if (fp != stdin)
+ 		fclose(fp);
++	return rc;
++}
++
++/* ---------------- OS-native ARP table readers ---------------- */
++
++#if defined(__linux__)
++static int read_arp_linux_netlink(struct arp_list *out)
++{
++	int fd;
++	struct {
++		struct nlmsghdr nlh;
++		struct ndmsg ndm;
++	} req;
++	char buf[16384];
++	ssize_t n;
++	int got_any = 0;
++
++	fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
++	if (fd < 0)
++		return -1;
++
++	memset(&req, 0, sizeof(req));
++	req.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(struct ndmsg));
++	req.nlh.nlmsg_type = RTM_GETNEIGH;
++	req.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
++	req.nlh.nlmsg_seq = 1;
++	req.ndm.ndm_family = AF_INET;
++
++	if (send(fd, &req, req.nlh.nlmsg_len, 0) < 0) {
++		close(fd);
++		return -1;
++	}
++
++	for (;;) {
++		struct nlmsghdr *h;
++		n = recv(fd, buf, sizeof(buf), 0);
++		if (n <= 0)
++			break;
++		for (h = (struct nlmsghdr *)buf; NLMSG_OK(h, (size_t)n); h = NLMSG_NEXT(h, n)) {
++			if (h->nlmsg_type == NLMSG_DONE) {
++				close(fd);
++				return 0;
++			}
++			if (h->nlmsg_type == NLMSG_ERROR) {
++				close(fd);
++				return got_any ? 0 : -1;
++			}
++			if (h->nlmsg_type != RTM_NEWNEIGH)
++				continue;
++			{
++				struct ndmsg *ndm = (struct ndmsg *)NLMSG_DATA(h);
++				int attrlen = (int)h->nlmsg_len - (int)NLMSG_LENGTH(sizeof(*ndm));
++				struct rtattr *rta;
++				uint32_t ip_hbo = 0;
++				int has_ip = 0, has_mac = 0;
++				uint8_t mac[6];
++				char ifname[IFNAMSIZ];
++				struct arp_entry *e;
++
++				if (ndm->ndm_family != AF_INET)
++					continue;
++				memset(mac, 0, sizeof(mac));
++				for (rta = (struct rtattr *)((char *)ndm + NLMSG_ALIGN(sizeof(*ndm)));
++				     RTA_OK(rta, attrlen);
++				     rta = RTA_NEXT(rta, attrlen)) {
++					if (rta->rta_type == NDA_DST && RTA_PAYLOAD(rta) >= 4) {
++						uint32_t net_ip;
++						memcpy(&net_ip, RTA_DATA(rta), 4);
++						ip_hbo = ntohl(net_ip);
++						has_ip = 1;
++					} else if (rta->rta_type == NDA_LLADDR && RTA_PAYLOAD(rta) >= 6) {
++						memcpy(mac, RTA_DATA(rta), 6);
++						has_mac = 1;
++					}
++				}
++				if (!has_ip)
++					continue;
++
++				e = arp_list_push(out);
++				e->ip_hbo = ip_hbo;
++				if (has_mac) {
++					memcpy(e->mac, mac, 6);
++					e->complete = !mac_is_zero(mac);
++				}
++				ifname[0] = '\0';
++				if (ndm->ndm_ifindex)
++					if_indextoname((unsigned)ndm->ndm_ifindex, ifname);
++				safe_strncpy(e->iface, ifname[0] ? ifname : "-", sizeof(e->iface));
++				e->raw_flags = ndm->ndm_state;
++				e->permanent = (ndm->ndm_state & NUD_PERMANENT) != 0;
++				e->published = (ndm->ndm_flags & NTF_PROXY) != 0;
++
++				if (ndm->ndm_state & NUD_PERMANENT)       e->state = AST_PERMANENT;
++				else if (ndm->ndm_state & NUD_REACHABLE)  e->state = AST_REACHABLE;
++				else if (ndm->ndm_state & NUD_STALE)      e->state = AST_STALE;
++				else if (ndm->ndm_state & NUD_DELAY)      e->state = AST_DELAY;
++				else if (ndm->ndm_state & NUD_PROBE)      e->state = AST_PROBE;
++				else if (ndm->ndm_state & NUD_FAILED)     e->state = AST_FAILED;
++				else if (ndm->ndm_state & NUD_INCOMPLETE) e->state = AST_INCOMPLETE;
++				else if (ndm->ndm_state & NUD_NOARP)      e->state = AST_NOARP;
++				else e->state = e->complete ? AST_COMPLETE : AST_INCOMPLETE;
++
++				arp_entry_finalize(e);
++				got_any = 1;
++			}
++		}
+ 	}
++	close(fd);
+ 	return 0;
+ }
++#endif
+ 
+-int arp_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+-int arp_main(int argc UNUSED_PARAM, char **argv)
++#if defined(__APPLE__) || defined(__FreeBSD__)
++# ifdef __APPLE__
++#  define ARP_RT_ROUNDUP(a) ((a) > 0 ? (1 + (((a) - 1) | (sizeof(uint32_t) - 1))) : sizeof(uint32_t))
++# else
++#  define ARP_RT_ROUNDUP(a) ((a) > 0 ? (1 + (((a) - 1) | (sizeof(long) - 1))) : sizeof(long))
++# endif
++
++static int read_arp_bsd(struct arp_list *out)
++{
++# ifdef RTF_LLINFO
++	int mib[6] = { CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_FLAGS, RTF_LLINFO };
++# elif defined(RTF_LLDATA)
++	int mib[6] = { CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_FLAGS, RTF_LLDATA };
++# else
++	int mib[6] = { CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_DUMP, 0 };
++# endif
++	size_t needed = 0;
++	char *buf, *next, *lim;
++
++	if (sysctl(mib, 6, NULL, &needed, NULL, 0) != 0)
++		return -1;
++	if (needed == 0)
++		return 0;
++	needed += 4096;
++	buf = xmalloc(needed);
++	if (sysctl(mib, 6, buf, &needed, NULL, 0) != 0) {
++		free(buf);
++		return -1;
++	}
++
++	lim = buf + needed;
++	for (next = buf; next + sizeof(struct rt_msghdr) <= lim; ) {
++		const struct rt_msghdr *rtm = (const struct rt_msghdr *)next;
++		const char *p, *end;
++		const struct sockaddr_in *sin = NULL;
++		const struct sockaddr_dl *sdl = NULL;
++		int bit;
++
++		if (rtm->rtm_msglen == 0 || next + rtm->rtm_msglen > lim)
++			break;
++		p = next + sizeof(*rtm);
++		end = next + rtm->rtm_msglen;
++
++		for (bit = 0; bit < RTAX_MAX && p + sizeof(struct sockaddr) <= end; bit++) {
++			const struct sockaddr *sa;
++			size_t step;
++			if (!(rtm->rtm_addrs & (1 << bit)))
++				continue;
++			sa = (const struct sockaddr *)p;
++			if (bit == RTAX_DST && sa->sa_family == AF_INET)
++				sin = (const struct sockaddr_in *)sa;
++			else if (bit == RTAX_GATEWAY && sa->sa_family == AF_LINK)
++				sdl = (const struct sockaddr_dl *)sa;
++			step = ARP_RT_ROUNDUP(sa->sa_len);
++			if (step == 0 || p + step > end)
++				break;
++			p += step;
++		}
++
++		if (sin && sdl) {
++			struct arp_entry *e = arp_list_push(out);
++			char ifn[IFNAMSIZ];
++			unsigned ifidx = sdl->sdl_index ? (unsigned)sdl->sdl_index : (unsigned)rtm->rtm_index;
++
++			e->ip_hbo = ntohl(sin->sin_addr.s_addr);
++			e->raw_flags = (unsigned)rtm->rtm_flags;
++			if (sdl->sdl_alen == 6) {
++				memcpy(e->mac, LLADDR(sdl), 6);
++				e->complete = !mac_is_zero(e->mac);
++			}
++			ifn[0] = '\0';
++			if (ifidx)
++				if_indextoname(ifidx, ifn);
++			safe_strncpy(e->iface, ifn[0] ? ifn : "-", sizeof(e->iface));
++			e->permanent = (rtm->rtm_rmx.rmx_expire == 0)
++# ifdef RTF_STATIC
++				|| ((rtm->rtm_flags & RTF_STATIC) != 0)
++# endif
++				;
++# ifdef RTF_ANNOUNCE
++			e->published = (rtm->rtm_flags & RTF_ANNOUNCE) != 0;
++# endif
++			if (!e->complete)
++				e->state = AST_INCOMPLETE;
++			else if (e->permanent)
++				e->state = AST_PERMANENT;
++			else
++				e->state = AST_DYNAMIC;
++			arp_entry_finalize(e);
++		}
++		next += rtm->rtm_msglen;
++	}
++	free(buf);
++	return 0;
++}
++#endif
++
++#if defined(_WIN32)
++struct win_ifmap {
++	DWORD idx;
++	char name[IFNAMSIZ];
++};
++
++static size_t win_build_ifmap(struct win_ifmap *map, size_t max_entries)
+ {
+-	const char *hw_type;
+-	const char *protocol;
+-	unsigned opts;
++	ULONG sz = 16384;
++	PIP_ADAPTER_ADDRESSES addrs = NULL;
++	PIP_ADAPTER_ADDRESSES cur;
++	size_t n = 0;
+ 
+-	INIT_G();
++	addrs = xmalloc(sz);
++	if (GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_PREFIX, NULL, addrs, &sz) == ERROR_BUFFER_OVERFLOW) {
++		free(addrs);
++		addrs = xmalloc(sz);
++	}
++	if (GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_PREFIX, NULL, addrs, &sz) != NO_ERROR) {
++		free(addrs);
++		return 0;
++	}
++	for (cur = addrs; cur && n < max_entries; cur = cur->Next) {
++		map[n].idx = cur->IfIndex;
++		if (cur->FriendlyName && cur->FriendlyName[0]) {
++			WideCharToMultiByte(CP_UTF8, 0, cur->FriendlyName, -1,
++					map[n].name, (int)sizeof(map[n].name), NULL, NULL);
++			map[n].name[sizeof(map[n].name) - 1] = '\0';
++		} else {
++			snprintf(map[n].name, sizeof(map[n].name), "if%lu", (unsigned long)cur->IfIndex);
++		}
++		n++;
++	}
++	free(addrs);
++	return n;
++}
+ 
+-	xmove_fd(xsocket(AF_INET, SOCK_DGRAM, 0), sockfd);
++static const char *win_lookup_ifname(const struct win_ifmap *map, size_t n, DWORD idx, char tmp[IFNAMSIZ])
++{
++	size_t i;
++	for (i = 0; i < n; i++) {
++		if (map[i].idx == idx)
++			return map[i].name;
++	}
++	snprintf(tmp, IFNAMSIZ, "if%lu", (unsigned long)idx);
++	return tmp;
++}
+ 
+-	ap = get_aftype(DFLT_AF);
+-	/* Defaults are always supported */
+-	//if (!ap)
+-	//	bb_error_msg_and_die("%s: %s not supported", DFLT_AF, "address family");
+-	hw = get_hwtype(DFLT_HW);
+-	//if (!hw)
+-	//	bb_error_msg_and_die("%s: %s not supported", DFLT_HW, "hardware type");
++static int read_arp_windows(struct arp_list *out)
++{
++	ULONG sz = 0;
++	PMIB_IPNETTABLE tbl = NULL;
++	struct win_ifmap ifmap[64];
++	size_t nif;
++	DWORD i, rc;
+ 
+-	opts = getopt32(argv, "A:p:H:t:i:adnDsv", &protocol, &protocol,
+-				 &hw_type, &hw_type, &device);
+-	argv += optind;
+-	if (opts & (ARP_OPT_A | ARP_OPT_p)) {
+-		ap = get_aftype(protocol);
+-		if (!ap)
+-			bb_error_msg_and_die("%s: unknown %s", protocol, "address family");
++	rc = GetIpNetTable(NULL, &sz, FALSE);
++	if (rc == ERROR_NO_DATA)
++		return 0;
++	if (rc != ERROR_INSUFFICIENT_BUFFER && rc != NO_ERROR)
++		return -1;
++	sz += 4096;
++	tbl = xmalloc(sz);
++	if (GetIpNetTable(tbl, &sz, TRUE) != NO_ERROR) {
++		free(tbl);
++		return -1;
+ 	}
+-	if (opts & (ARP_OPT_H | ARP_OPT_t)) {
+-		hw = get_hwtype(hw_type);
+-		if (!hw)
+-			bb_error_msg_and_die("%s: unknown %s", hw_type, "hardware type");
+-		hw_set = 1;
++	nif = win_build_ifmap(ifmap, ARRAY_SIZE(ifmap));
++	for (i = 0; i < tbl->dwNumEntries; i++) {
++		const MIB_IPNETROW *r = &tbl->table[i];
++		struct arp_entry *e;
++		char tmp[IFNAMSIZ];
++
++		if (r->dwType == MIB_IPNET_TYPE_INVALID)
++			continue;
++		e = arp_list_push(out);
++		e->ip_hbo = ntohl(r->dwAddr);
++		if (r->dwPhysAddrLen == 6) {
++			memcpy(e->mac, r->bPhysAddr, 6);
++			e->complete = !mac_is_zero(e->mac);
++		}
++		safe_strncpy(e->iface, win_lookup_ifname(ifmap, nif, r->dwIndex, tmp), sizeof(e->iface));
++		e->raw_flags = (unsigned)r->dwType;
++		e->permanent = (r->dwType == MIB_IPNET_TYPE_STATIC);
++		if (!e->complete)
++			e->state = AST_INCOMPLETE;
++		else if (e->permanent)
++			e->state = AST_PERMANENT;
++		else if (r->dwType == MIB_IPNET_TYPE_DYNAMIC)
++			e->state = AST_DYNAMIC;
++		else
++			e->state = AST_COMPLETE;
++		arp_entry_finalize(e);
+ 	}
+-	//if (opts & ARP_OPT_i)... -i
++	free(tbl);
++	return 0;
++}
++#endif
++
++static int read_arp_table(struct arp_list *out, const char *from_file)
++{
++	if (from_file)
++		return read_arp_from_file(from_file, out);
++#if defined(__linux__)
++	if (read_arp_linux_netlink(out) == 0)
++		return 0;
++	return read_arp_from_file("/proc/net/arp", out);
++#elif defined(__APPLE__) || defined(__FreeBSD__)
++	return read_arp_bsd(out);
++#elif defined(_WIN32)
++	return read_arp_windows(out);
++#else
++	return -1;
++#endif
++}
++
++/* ---------------- Interface info helpers ---------------- */
++
++struct local_iface {
++	char name[IFNAMSIZ];
++	unsigned ifindex;
++	uint32_t ip_hbo;
++	uint32_t mask_hbo;
++	uint8_t mac[6];
++	int has_mac;
++	int is_up;
++	int is_loopback;
++};
+ 
+-	if (ap->af != AF_INET) {
+-		bb_error_msg_and_die("%s: kernel only supports 'inet'", ap->name);
++static size_t get_local_ifaces(struct local_iface *out, size_t max_n)
++{
++	size_t n = 0;
++#if defined(_WIN32)
++	ULONG sz = 16384;
++	PIP_ADAPTER_ADDRESSES addrs = xmalloc(sz);
++	PIP_ADAPTER_ADDRESSES cur;
++	if (GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_PREFIX, NULL, addrs, &sz) == ERROR_BUFFER_OVERFLOW) {
++		free(addrs);
++		addrs = xmalloc(sz);
++	}
++	if (GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_PREFIX, NULL, addrs, &sz) != NO_ERROR) {
++		free(addrs);
++		return 0;
++	}
++	for (cur = addrs; cur && n < max_n; cur = cur->Next) {
++		PIP_ADAPTER_UNICAST_ADDRESS ua;
++		for (ua = cur->FirstUnicastAddress; ua && n < max_n; ua = ua->Next) {
++			struct sockaddr_in *sin;
++			struct local_iface *li;
++			if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET)
++				continue;
++			sin = (struct sockaddr_in *)ua->Address.lpSockaddr;
++			li = &out[n++];
++			memset(li, 0, sizeof(*li));
++			li->ifindex = (unsigned)cur->IfIndex;
++			if (cur->FriendlyName && cur->FriendlyName[0]) {
++				WideCharToMultiByte(CP_UTF8, 0, cur->FriendlyName, -1,
++						li->name, (int)sizeof(li->name), NULL, NULL);
++				li->name[sizeof(li->name) - 1] = '\0';
++			} else {
++				snprintf(li->name, sizeof(li->name), "if%lu", (unsigned long)cur->IfIndex);
++			}
++			li->ip_hbo = ntohl(sin->sin_addr.s_addr);
++			li->mask_hbo = (ua->OnLinkPrefixLength == 0) ? 0U
++				: (ua->OnLinkPrefixLength >= 32 ? 0xFFFFFFFFU : (~0U << (32 - ua->OnLinkPrefixLength)));
++			if (cur->PhysicalAddressLength == 6) {
++				memcpy(li->mac, cur->PhysicalAddress, 6);
++				li->has_mac = 1;
++			}
++			li->is_up = (cur->OperStatus == IfOperStatusUp);
++			li->is_loopback = (cur->IfType == IF_TYPE_SOFTWARE_LOOPBACK)
++				|| ((li->ip_hbo >> 24) == 127);
++		}
+ 	}
+-	if (hw->alen <= 0) {
+-		bb_error_msg_and_die("%s: %s without ARP support",
+-				hw->name, "hardware type");
++	free(addrs);
++#else
++	struct ifaddrs *ifap = NULL, *ifa;
++	if (getifaddrs(&ifap) != 0)
++		return 0;
++
++	/* First pass: collect IPv4 interfaces */
++	for (ifa = ifap; ifa && n < max_n; ifa = ifa->ifa_next) {
++		struct local_iface *li;
++		if (!ifa->ifa_name || !ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET)
++			continue;
++		li = &out[n++];
++		memset(li, 0, sizeof(*li));
++		safe_strncpy(li->name, ifa->ifa_name, sizeof(li->name));
++		li->ifindex = if_nametoindex(ifa->ifa_name);
++		li->ip_hbo = ntohl(((struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr);
++		if (ifa->ifa_netmask && ifa->ifa_netmask->sa_family == AF_INET)
++			li->mask_hbo = ntohl(((struct sockaddr_in *)ifa->ifa_netmask)->sin_addr.s_addr);
++		else
++			li->mask_hbo = 0xFFFFFF00U;
++		li->is_up = (ifa->ifa_flags & IFF_UP) != 0;
++		li->is_loopback = ((ifa->ifa_flags & IFF_LOOPBACK) != 0)
++			|| ((li->ip_hbo >> 24) == 127);
+ 	}
+ 
+-	/* Now see what we have to do here... */
+-	if (opts & (ARP_OPT_d | ARP_OPT_s)) {
+-		if (argv[0] == NULL)
+-			bb_simple_error_msg_and_die("need host name");
+-		if (opts & ARP_OPT_s)
+-			return arp_set(argv);
+-		return arp_del(argv);
++	/* Second pass: attach MAC addresses */
++	for (ifa = ifap; ifa; ifa = ifa->ifa_next) {
++		size_t i;
++		if (!ifa->ifa_name || !ifa->ifa_addr)
++			continue;
++# if defined(__linux__)
++		if (ifa->ifa_addr->sa_family == AF_PACKET) {
++			const struct sockaddr_ll *sll = (const struct sockaddr_ll *)ifa->ifa_addr;
++			if (sll->sll_halen == 6) {
++				for (i = 0; i < n; i++) {
++					if (strcmp(out[i].name, ifa->ifa_name) == 0) {
++						memcpy(out[i].mac, sll->sll_addr, 6);
++						out[i].has_mac = 1;
++					}
++				}
++			}
++		}
++# elif defined(__APPLE__) || defined(__FreeBSD__)
++		if (ifa->ifa_addr->sa_family == AF_LINK) {
++			const struct sockaddr_dl *sdl = (const struct sockaddr_dl *)ifa->ifa_addr;
++			if (sdl->sdl_alen == 6) {
++				for (i = 0; i < n; i++) {
++					if (strcmp(out[i].name, ifa->ifa_name) == 0) {
++						memcpy(out[i].mac, LLADDR(sdl), 6);
++						out[i].has_mac = 1;
++					}
++				}
++			}
++		}
++# endif
+ 	}
++	freeifaddrs(ifap);
++#endif
++	return n;
++}
+ 
+-	//if (opts & ARP_OPT_a) - default
+-	return arp_show(argv[0]);
++static int get_iface_mac(const char *ifname, uint8_t mac[6])
++{
++	struct local_iface ifs[64];
++	size_t n = get_local_ifaces(ifs, ARRAY_SIZE(ifs));
++	size_t i;
++
++	for (i = 0; i < n; i++) {
++		if (strcmp(ifs[i].name, ifname) == 0 && ifs[i].has_mac) {
++			memcpy(mac, ifs[i].mac, 6);
++			return 0;
++		}
++	}
++#if defined(__linux__)
++	{
++		int fd = socket(AF_INET, SOCK_DGRAM, 0);
++		if (fd >= 0) {
++			struct ifreq ifr;
++			memset(&ifr, 0, sizeof(ifr));
++			safe_strncpy(ifr.ifr_name, ifname, IFNAMSIZ);
++			if (ioctl(fd, SIOCGIFHWADDR, &ifr) == 0) {
++				memcpy(mac, ifr.ifr_hwaddr.sa_data, 6);
++				close(fd);
++				return 0;
++			}
++			close(fd);
++		}
++	}
++#endif
++	return -1;
++}
++
++/* ---------------- OS-native ARP mutations (set / del / flush) ---------------- */
++
++static int arp_os_set(uint32_t ip_hbo, const uint8_t mac[6], const char *iface,
++		int perm, int pub, uint32_t netmask_hbo, int has_netmask)
++{
++#if defined(__linux__)
++	struct arpreq req;
++	int fd, rc;
++	struct sockaddr_in *sin;
++
++	memset(&req, 0, sizeof(req));
++	sin = (struct sockaddr_in *)&req.arp_pa;
++	sin->sin_family = AF_INET;
++	sin->sin_addr.s_addr = htonl(ip_hbo);
++	req.arp_ha.sa_family = ARPHRD_ETHER;
++	memcpy(req.arp_ha.sa_data, mac, 6);
++	req.arp_flags = ATF_COM;
++	if (perm)
++		req.arp_flags |= ATF_PERM;
++	if (pub)
++		req.arp_flags |= ATF_PUBL;
++	if (has_netmask) {
++		struct sockaddr_in *msin = (struct sockaddr_in *)&req.arp_netmask;
++		msin->sin_family = AF_INET;
++		msin->sin_addr.s_addr = htonl(netmask_hbo);
++		req.arp_flags |= ATF_NETMASK;
++	}
++	if (iface && iface[0])
++		safe_strncpy(req.arp_dev, iface, sizeof(req.arp_dev));
++
++	fd = socket(AF_INET, SOCK_DGRAM, 0);
++	if (fd < 0)
++		return -1;
++	rc = ioctl(fd, SIOCSARP, &req);
++	close(fd);
++	return rc;
++
++#elif defined(__APPLE__) || defined(__FreeBSD__)
++	struct {
++		struct rt_msghdr rtm;
++		char addrs[256];
++	} msg;
++	struct sockaddr_inarp sin;
++	struct sockaddr_dl sdl;
++	int s;
++	char *p;
++	size_t step;
++
++	(void)netmask_hbo;
++	(void)has_netmask;
++
++	s = socket(PF_ROUTE, SOCK_RAW, 0);
++	if (s < 0)
++		return -1;
++
++	memset(&msg, 0, sizeof(msg));
++	memset(&sin, 0, sizeof(sin));
++	sin.sin_len = sizeof(sin);
++	sin.sin_family = AF_INET;
++	sin.sin_addr.s_addr = htonl(ip_hbo);
++# ifdef SIN_PROXY
++	if (pub)
++		sin.sin_other = SIN_PROXY;
++# endif
++
++	memset(&sdl, 0, sizeof(sdl));
++	sdl.sdl_len = sizeof(sdl);
++	sdl.sdl_family = AF_LINK;
++	sdl.sdl_type = IFT_ETHER;
++	sdl.sdl_alen = 6;
++	if (iface && iface[0])
++		sdl.sdl_index = (uint16_t)if_nametoindex(iface);
++	memcpy(LLADDR(&sdl), mac, 6);
++
++	msg.rtm.rtm_version = RTM_VERSION;
++	msg.rtm.rtm_type = RTM_ADD;
++	msg.rtm.rtm_addrs = RTA_DST | RTA_GATEWAY;
++	msg.rtm.rtm_flags = RTF_HOST | RTF_UP
++# ifdef RTF_STATIC
++		| (perm ? RTF_STATIC : 0)
++# endif
++# ifdef RTF_ANNOUNCE
++		| (pub ? RTF_ANNOUNCE : 0)
++# endif
++# ifdef RTF_LLINFO
++		| RTF_LLINFO
++# elif defined(RTF_LLDATA)
++		| RTF_LLDATA
++# endif
++		;
++	msg.rtm.rtm_inits = RTV_EXPIRE;
++	msg.rtm.rtm_rmx.rmx_expire = perm ? 0 : (uint32_t)(time(NULL) + 1200);
++	msg.rtm.rtm_seq = 1;
++
++	p = msg.addrs;
++	memcpy(p, &sin, sizeof(sin));
++	step = ARP_RT_ROUNDUP(sizeof(sin));
++	p += step;
++	memcpy(p, &sdl, sizeof(sdl));
++	step = ARP_RT_ROUNDUP(sizeof(sdl));
++	p += step;
++	msg.rtm.rtm_msglen = (u_short)(p - (char *)&msg);
++
++	{
++		ssize_t wr = write(s, &msg, msg.rtm.rtm_msglen);
++		int saved = errno;
++		close(s);
++		if (wr < 0) {
++			errno = saved;
++			return -1;
++		}
++	}
++	return 0;
++
++#elif defined(_WIN32)
++	MIB_IPNETROW row;
++	struct local_iface ifs[64];
++	size_t nif, i;
++	DWORD ifidx = 0;
++
++	(void)pub;
++	(void)netmask_hbo;
++	(void)has_netmask;
++
++	nif = get_local_ifaces(ifs, ARRAY_SIZE(ifs));
++	for (i = 0; i < nif; i++) {
++		if (iface && iface[0]) {
++			if (strcasecmp(ifs[i].name, iface) == 0) {
++				ifidx = ifs[i].ifindex;
++				break;
++			}
++		} else if (!ifs[i].is_loopback && ifs[i].is_up
++		        && (ip_hbo & ifs[i].mask_hbo) == (ifs[i].ip_hbo & ifs[i].mask_hbo)) {
++			ifidx = ifs[i].ifindex;
++			break;
++		}
++	}
++	if (!ifidx && nif > 0)
++		ifidx = ifs[0].ifindex;
++
++	memset(&row, 0, sizeof(row));
++	row.dwIndex = ifidx;
++	row.dwPhysAddrLen = 6;
++	memcpy(row.bPhysAddr, mac, 6);
++	row.dwAddr = htonl(ip_hbo);
++	row.dwType = perm ? MIB_IPNET_TYPE_STATIC : MIB_IPNET_TYPE_DYNAMIC;
++	return (CreateIpNetEntry(&row) == NO_ERROR) ? 0 : -1;
++#else
++	(void)ip_hbo; (void)mac; (void)iface; (void)perm; (void)pub; (void)netmask_hbo; (void)has_netmask;
++	errno = ENOSYS;
++	return -1;
++#endif
++}
++
++static int arp_os_del(uint32_t ip_hbo, const char *iface, int pub)
++{
++#if defined(__linux__)
++	struct arpreq req;
++	struct sockaddr_in *sin;
++	int fd, rc;
++
++	memset(&req, 0, sizeof(req));
++	sin = (struct sockaddr_in *)&req.arp_pa;
++	sin->sin_family = AF_INET;
++	sin->sin_addr.s_addr = htonl(ip_hbo);
++	if (pub)
++		req.arp_flags |= ATF_PUBL;
++	if (iface && iface[0])
++		safe_strncpy(req.arp_dev, iface, sizeof(req.arp_dev));
++
++	fd = socket(AF_INET, SOCK_DGRAM, 0);
++	if (fd < 0)
++		return -1;
++	rc = ioctl(fd, SIOCDARP, &req);
++	if (rc < 0 && errno == ENXIO && !pub) {
++		req.arp_flags |= ATF_PUBL;
++		rc = ioctl(fd, SIOCDARP, &req);
++	}
++	close(fd);
++	return rc;
++
++#elif defined(__APPLE__) || defined(__FreeBSD__)
++	struct {
++		struct rt_msghdr rtm;
++		char addrs[256];
++	} msg;
++	struct sockaddr_inarp sin;
++	int s;
++	char *p;
++
++	s = socket(PF_ROUTE, SOCK_RAW, 0);
++	if (s < 0)
++		return -1;
++
++	memset(&msg, 0, sizeof(msg));
++	memset(&sin, 0, sizeof(sin));
++	sin.sin_len = sizeof(sin);
++	sin.sin_family = AF_INET;
++	sin.sin_addr.s_addr = htonl(ip_hbo);
++# ifdef SIN_PROXY
++	if (pub)
++		sin.sin_other = SIN_PROXY;
++# endif
++
++	msg.rtm.rtm_version = RTM_VERSION;
++	msg.rtm.rtm_type = RTM_DELETE;
++	msg.rtm.rtm_addrs = RTA_DST;
++	msg.rtm.rtm_flags = RTF_HOST
++# ifdef RTF_LLINFO
++		| RTF_LLINFO
++# elif defined(RTF_LLDATA)
++		| RTF_LLDATA
++# endif
++		;
++	if (iface && iface[0])
++		msg.rtm.rtm_index = (u_short)if_nametoindex(iface);
++	msg.rtm.rtm_seq = 1;
++
++	p = msg.addrs;
++	memcpy(p, &sin, sizeof(sin));
++	p += ARP_RT_ROUNDUP(sizeof(sin));
++	msg.rtm.rtm_msglen = (u_short)(p - (char *)&msg);
++
++	{
++		ssize_t wr = write(s, &msg, msg.rtm.rtm_msglen);
++		int saved = errno;
++		close(s);
++		if (wr < 0) {
++			errno = saved;
++			return -1;
++		}
++	}
++	return 0;
++
++#elif defined(_WIN32)
++	MIB_IPNETROW row;
++	struct arp_list cur;
++	size_t i;
++	int found = 0;
++
++	(void)pub;
++	arp_list_init(&cur);
++	read_arp_windows(&cur);
++	for (i = 0; i < cur.count; i++) {
++		if (cur.items[i].ip_hbo == ip_hbo
++		 && (!iface || !iface[0] || strcasecmp(cur.items[i].iface, iface) == 0)) {
++			struct local_iface ifs[64];
++			size_t nif = get_local_ifaces(ifs, ARRAY_SIZE(ifs));
++			size_t k;
++			DWORD ifidx = 0;
++			for (k = 0; k < nif; k++) {
++				if (strcasecmp(ifs[k].name, cur.items[i].iface) == 0) {
++					ifidx = ifs[k].ifindex;
++					break;
++				}
++			}
++			memset(&row, 0, sizeof(row));
++			row.dwIndex = ifidx;
++			row.dwAddr = htonl(ip_hbo);
++			if (DeleteIpNetEntry(&row) == NO_ERROR)
++				found = 1;
++		}
++	}
++	arp_list_free(&cur);
++	return found ? 0 : -1;
++#else
++	(void)ip_hbo; (void)iface; (void)pub;
++	errno = ENOSYS;
++	return -1;
++#endif
++}
++
++/* ---------------- Filtering & sorting ---------------- */
++
++enum arp_fmt {
++	FMT_DEFAULT = 0,
++	FMT_TABLE,
++	FMT_BSD,
++	FMT_LINUX,
++	FMT_JSON,
++	FMT_NDJSON,
++	FMT_CSV,
++	FMT_TSV,
++	FMT_SHORT,
++};
++
++enum arp_sort {
++	SORT_IP = 0,
++	SORT_MAC,
++	SORT_IFACE,
++	SORT_STATE,
++	SORT_VENDOR,
++	SORT_RTT,
++};
++
++struct arp_filter {
++	const char *iface;      /* csv or glob */
++	const char *ip_spec;    /* IP / CIDR / range / wildcard / host */
++	struct ip_range ip_rng;
++	int has_ip_rng;
++	const char *mac_pat;    /* exact / prefix / substring / glob */
++	const char *vendor;     /* case-insensitive substring */
++	const char *states;     /* csv of state names */
++	int only_complete;
++	int only_incomplete;
++	int only_permanent;
++	int only_dynamic;
++	int only_laa;
++	int only_dups;
++	int no_multicast;
++	enum arp_sort sort_by;
++	unsigned limit;
++};
++
++static char *next_csv_tok(char **cursor)
++{
++	char *start = *cursor;
++	char *comma;
++	if (!start)
++		return NULL;
++	comma = strchr(start, ',');
++	if (comma) {
++		*comma = '\0';
++		*cursor = comma + 1;
++	} else {
++		*cursor = NULL;
++	}
++	return start;
++}
++
++static int match_csv_glob(const char *csv_pat, const char *val)
++{
++	char tmp[256];
++	char *p, *tok;
++
++	if (!csv_pat || !csv_pat[0])
++		return 1;
++	safe_strncpy(tmp, csv_pat, sizeof(tmp));
++	p = tmp;
++	while ((tok = next_csv_tok(&p)) != NULL) {
++		if (!tok[0]) continue;
++		if (strchr(tok, '*') || strchr(tok, '?')) {
++			if (glob_match_ci(tok, val))
++				return 1;
++		} else {
++			if (strcasecmp(tok, val) == 0)
++				return 1;
++		}
++	}
++	return 0;
++}
++
++static int entry_matches_state(const struct arp_entry *e, const char *states)
++{
++	char tmp[256];
++	char *p, *tok;
++	const char *sname = arp_state_name(e->state);
++
++	if (!states || !states[0])
++		return 1;
++	safe_strncpy(tmp, states, sizeof(tmp));
++	p = tmp;
++	while ((tok = next_csv_tok(&p)) != NULL) {
++		if (!tok[0]) continue;
++		if (strcasecmp(tok, sname) == 0) return 1;
++		if (strcasecmp(tok, "static") == 0 && e->permanent) return 1;
++		if (strcasecmp(tok, "perm") == 0 && e->permanent) return 1;
++		if (strcasecmp(tok, "complete") == 0 && e->complete) return 1;
++		if (strcasecmp(tok, "incomplete") == 0 && !e->complete) return 1;
++		if (strcasecmp(tok, "dynamic") == 0 && e->complete && !e->permanent) return 1;
++		if ((strcasecmp(tok, "pub") == 0 || strcasecmp(tok, "published") == 0) && e->published) return 1;
++		if (strcasecmp(tok, "multicast") == 0 && e->multicast) return 1;
++		if (strcasecmp(tok, "laa") == 0 && e->laa) return 1;
++	}
++	return 0;
++}
++
++static int entry_matches_mac(const struct arp_entry *e, const char *pat)
++{
++	char norm_pat[64];
++
++	if (!pat || !pat[0])
++		return 1;
++	normalize_mac_pat(pat, norm_pat, sizeof(norm_pat));
++
++	/* Also match bare hex (no colons) if pattern has no colons/wildcards */
++	if (strchr(norm_pat, '*') || strchr(norm_pat, '?'))
++		return glob_match_ci(norm_pat, e->mac_str);
++
++	if (str_contains_ci(e->mac_str, norm_pat))
++		return 1;
++
++	/* Try colon-stripped comparison (e.g. aabbcc matches aa:bb:cc:dd:ee:ff) */
++	{
++		char flat_mac[16], flat_pat[64];
++		size_t i, k = 0;
++		for (i = 0; e->mac_str[i] && k + 1 < sizeof(flat_mac); i++) {
++			if (isxdigit((unsigned char)e->mac_str[i]))
++				flat_mac[k++] = (char)tolower((unsigned char)e->mac_str[i]);
++		}
++		flat_mac[k] = '\0';
++		k = 0;
++		for (i = 0; norm_pat[i] && k + 1 < sizeof(flat_pat); i++) {
++			if (isxdigit((unsigned char)norm_pat[i]))
++				flat_pat[k++] = norm_pat[i];
++		}
++		flat_pat[k] = '\0';
++		if (flat_pat[0] && strstr(flat_mac, flat_pat) != NULL)
++			return 1;
++	}
++	return 0;
++}
++
++static int entry_matches_filter(const struct arp_entry *e, const struct arp_filter *f)
++{
++	if (f->iface && f->iface[0] && !match_csv_glob(f->iface, e->iface))
++		return 0;
++	if (f->has_ip_rng) {
++		if (e->ip_hbo < f->ip_rng.start || e->ip_hbo > f->ip_rng.end)
++			return 0;
++	}
++	if (f->mac_pat && f->mac_pat[0] && !entry_matches_mac(e, f->mac_pat))
++		return 0;
++	if (f->vendor && f->vendor[0] && !str_contains_ci(e->vendor, f->vendor))
++		return 0;
++	if (f->states && f->states[0] && !entry_matches_state(e, f->states))
++		return 0;
++	if (f->only_complete && !e->complete)
++		return 0;
++	if (f->only_incomplete && e->complete)
++		return 0;
++	if (f->only_permanent && !e->permanent)
++		return 0;
++	if (f->only_dynamic && (e->permanent || !e->complete))
++		return 0;
++	if (f->only_laa && !e->laa)
++		return 0;
++	if (f->only_dups && !e->dup_mac && !e->dup_ip)
++		return 0;
++	if (f->no_multicast && e->multicast)
++		return 0;
++	return 1;
++}
++
++static enum arp_sort G_sort_key = SORT_IP;
++
++static int cmp_arp_entry(const void *pa, const void *pb)
++{
++	const struct arp_entry *a = (const struct arp_entry *)pa;
++	const struct arp_entry *b = (const struct arp_entry *)pb;
++	int r = 0;
++
++	switch (G_sort_key) {
++	case SORT_MAC:
++		r = strcmp(a->mac_str, b->mac_str);
++		break;
++	case SORT_IFACE:
++		r = strcmp(a->iface, b->iface);
++		break;
++	case SORT_STATE:
++		r = strcmp(arp_state_name(a->state), arp_state_name(b->state));
++		break;
++	case SORT_VENDOR:
++		r = strcasecmp(a->vendor, b->vendor);
++		break;
++	case SORT_RTT:
++		if (a->rtt_ms < 0 && b->rtt_ms >= 0) r = 1;
++		else if (a->rtt_ms >= 0 && b->rtt_ms < 0) r = -1;
++		else if (a->rtt_ms < b->rtt_ms) r = -1;
++		else if (a->rtt_ms > b->rtt_ms) r = 1;
++		break;
++	case SORT_IP:
++	default:
++		break;
++	}
++	if (r != 0)
++		return r;
++	if (a->ip_hbo < b->ip_hbo) return -1;
++	if (a->ip_hbo > b->ip_hbo) return 1;
++	return strcmp(a->iface, b->iface);
++}
++
++static void apply_filter_and_sort(const struct arp_list *src, const struct arp_filter *f,
++		struct arp_list *dst)
++{
++	size_t i;
++	for (i = 0; i < src->count; i++) {
++		if (entry_matches_filter(&src->items[i], f)) {
++			struct arp_entry *e = arp_list_push(dst);
++			*e = src->items[i];
++		}
++	}
++	if (dst->count > 1) {
++		G_sort_key = f->sort_by;
++		qsort(dst->items, dst->count, sizeof(dst->items[0]), cmp_arp_entry);
++	}
++	if (f->limit > 0 && dst->count > f->limit)
++		dst->count = f->limit;
++}
++
++/* ---------------- Output renderers ---------------- */
++
++static void emit_entry_json_obj(FILE *fp, const struct arp_entry *e)
++{
++	fputs("{\"ip\":", fp);
++	bb_json_write_str(fp, e->ip_str);
++	fputs(",\"hostname\":", fp);
++	bb_json_write_str_or_null(fp, e->hostname[0] ? e->hostname : NULL);
++	fputs(",\"mac\":", fp);
++	bb_json_write_str_or_null(fp, e->complete ? e->mac_str : NULL);
++	fputs(",\"vendor\":", fp);
++	bb_json_write_str(fp, e->vendor);
++	fputs(",\"iface\":", fp);
++	bb_json_write_str(fp, e->iface);
++	fputs(",\"state\":", fp);
++	bb_json_write_str(fp, arp_state_name(e->state));
++	fprintf(fp, ",\"complete\":%s,\"permanent\":%s,\"published\":%s,\"laa\":%s,\"multicast\":%s,\"dup_mac\":%s,\"dup_ip\":%s",
++		e->complete ? "true" : "false",
++		e->permanent ? "true" : "false",
++		e->published ? "true" : "false",
++		e->laa ? "true" : "false",
++		e->multicast ? "true" : "false",
++		e->dup_mac ? "true" : "false",
++		e->dup_ip ? "true" : "false");
++	if (e->rtt_ms >= 0.0)
++		fprintf(fp, ",\"rtt_ms\":%.2f", e->rtt_ms);
++	if (e->diff_tag) {
++		fputs(",\"diff\":", fp);
++		bb_json_write_str(fp, e->diff_tag);
++	}
++	fputc('}', fp);
++}
++
++static void render_entries(const struct arp_list *list, enum arp_fmt fmt,
++		int numeric, int verbose, size_t total_unfiltered, const char *mode_note)
++{
++	size_t i;
++
++	if (!numeric) {
++		for (i = 0; i < list->count; i++)
++			resolve_rdns((struct arp_entry *)&list->items[i]);
++	}
++
++	if (fmt == FMT_JSON) {
++		size_t n_complete = 0, n_incomplete = 0, n_perm = 0, n_dup = 0;
++		for (i = 0; i < list->count; i++) {
++			if (list->items[i].complete) n_complete++; else n_incomplete++;
++			if (list->items[i].permanent) n_perm++;
++			if (list->items[i].dup_mac || list->items[i].dup_ip) n_dup++;
++		}
++		fputs("{\"schema\":1,\"applet\":\"arp\",\"platform\":", stdout);
++		bb_json_write_str(stdout, arp_platform_name());
++		if (mode_note) {
++			fputs(",\"mode\":", stdout);
++			bb_json_write_str(stdout, mode_note);
++		}
++		fprintf(stdout, ",\"count\":%zu,\"total\":%zu,\"summary\":{\"complete\":%zu,\"incomplete\":%zu,\"permanent\":%zu,\"anomalies\":%zu},\"entries\":[",
++			list->count, total_unfiltered, n_complete, n_incomplete, n_perm, n_dup);
++		for (i = 0; i < list->count; i++) {
++			if (i) fputc(',', stdout);
++			emit_entry_json_obj(stdout, &list->items[i]);
++		}
++		fputs("]}\n", stdout);
++		return;
++	}
++
++	if (fmt == FMT_NDJSON) {
++		for (i = 0; i < list->count; i++) {
++			emit_entry_json_obj(stdout, &list->items[i]);
++			fputc('\n', stdout);
++		}
++		return;
++	}
++
++	if (fmt == FMT_CSV || fmt == FMT_TSV) {
++		char sep = (fmt == FMT_CSV) ? ',' : '\t';
++		printf("ip%chostname%cmac%cvendor%ciface%cstate%cpermanent%cpublished%claa%cmulticast%crtt_ms\n",
++			sep, sep, sep, sep, sep, sep, sep, sep, sep, sep);
++		for (i = 0; i < list->count; i++) {
++			const struct arp_entry *e = &list->items[i];
++			bb_csv_write_field(stdout, e->ip_str, sep); fputc(sep, stdout);
++			bb_csv_write_field(stdout, e->hostname, sep); fputc(sep, stdout);
++			bb_csv_write_field(stdout, e->mac_str, sep); fputc(sep, stdout);
++			bb_csv_write_field(stdout, e->vendor, sep); fputc(sep, stdout);
++			bb_csv_write_field(stdout, e->iface, sep); fputc(sep, stdout);
++			bb_csv_write_field(stdout, arp_state_name(e->state), sep); fputc(sep, stdout);
++			fputs(e->permanent ? "true" : "false", stdout); fputc(sep, stdout);
++			fputs(e->published ? "true" : "false", stdout); fputc(sep, stdout);
++			fputs(e->laa ? "true" : "false", stdout); fputc(sep, stdout);
++			fputs(e->multicast ? "true" : "false", stdout); fputc(sep, stdout);
++			if (e->rtt_ms >= 0.0)
++				printf("%.2f", e->rtt_ms);
++			fputc('\n', stdout);
++		}
++		return;
++	}
++
++	if (fmt == FMT_SHORT) {
++		for (i = 0; i < list->count; i++) {
++			const struct arp_entry *e = &list->items[i];
++			printf("%s %s\n", e->ip_str, e->mac_str);
++		}
++		return;
++	}
++
++	if (fmt == FMT_BSD) {
++		for (i = 0; i < list->count; i++) {
++			const struct arp_entry *e = &list->items[i];
++			printf("%s (%s) at %s on %s",
++				e->hostname[0] ? e->hostname : "?",
++				e->ip_str, e->mac_str, e->iface);
++			if (e->permanent) fputs(" permanent", stdout);
++			if (e->published) fputs(" published", stdout);
++			if (e->vendor[0]) printf(" [%s]", e->vendor);
++			if (e->rtt_ms >= 0.0) printf(" %.1fms", e->rtt_ms);
++			if (e->dup_ip) fputs(" [IP-CONFLICT!]", stdout);
++			else if (e->dup_mac) fputs(" [DUP-MAC]", stdout);
++			if (e->diff_tag) printf(" [%s]", e->diff_tag);
++			fputc('\n', stdout);
++		}
++		if (verbose)
++			printf("Entries: %zu\tSkipped: %zu\tFound: %zu\n",
++				total_unfiltered,
++				total_unfiltered >= list->count ? total_unfiltered - list->count : 0,
++				list->count);
++		return;
++	}
++
++	if (fmt == FMT_LINUX) {
++		printf("%-16s %-8s %-18s %-6s %-10s %s\n",
++			"Address", "HWtype", "HWaddress", "Flags", "Iface", "Vendor");
++		for (i = 0; i < list->count; i++) {
++			const struct arp_entry *e = &list->items[i];
++			char fl[8];
++			int k = 0;
++			if (e->complete)  fl[k++] = 'C';
++			if (e->permanent) fl[k++] = 'M';
++			if (e->published) fl[k++] = 'P';
++			if (k == 0)       fl[k++] = '-';
++			fl[k] = '\0';
++			printf("%-16s %-8s %-18s %-6s %-10s %s\n",
++				e->hostname[0] ? e->hostname : e->ip_str,
++				"ether", e->mac_str, fl, e->iface, e->vendor);
++		}
++		return;
++	}
++
++	/* FMT_DEFAULT / FMT_TABLE */
++	{
++		int show_rtt = 0, show_host = 0, show_diff = 0;
++		for (i = 0; i < list->count; i++) {
++			if (list->items[i].rtt_ms >= 0.0) show_rtt = 1;
++			if (list->items[i].hostname[0]) show_host = 1;
++			if (list->items[i].diff_tag) show_diff = 1;
++		}
++
++		printf("%-15s  %-17s  %-10s  %-10s", "IP", "MAC", "IFACE", "STATE");
++		if (show_rtt)  printf("  %7s", "RTT");
++		if (show_diff) printf("  %-7s", "DIFF");
++		if (show_host) printf("  %-24s", "HOSTNAME");
++		printf("  %s\n", "VENDOR / NOTES");
++
++		for (i = 0; i < list->count; i++) {
++			const struct arp_entry *e = &list->items[i];
++			printf("%-15s  %-17s  %-10s  %-10s",
++				e->ip_str, e->mac_str, e->iface, arp_state_name(e->state));
++			if (show_rtt) {
++				if (e->rtt_ms >= 0.0) printf("  %5.1fms", e->rtt_ms);
++				else printf("  %7s", "-");
++			}
++			if (show_diff)
++				printf("  %-7s", e->diff_tag ? e->diff_tag : "-");
++			if (show_host)
++				printf("  %-24s", e->hostname[0] ? e->hostname : "-");
++			printf("  %s", e->vendor[0] ? e->vendor : "-");
++			if (e->published) fputs(" [PUB]", stdout);
++			if (e->laa && strcmp(e->vendor, "Locally Administered") != 0)
++				fputs(" [LAA]", stdout);
++			if (e->dup_ip) fputs(" [SPOOF/IP-CONFLICT]", stdout);
++			else if (e->dup_mac) fputs(" [DUP-MAC]", stdout);
++			fputc('\n', stdout);
++		}
++		if (verbose)
++			printf("Entries: %zu  Shown: %zu%s%s\n",
++				total_unfiltered, list->count,
++				mode_note ? "  Mode: " : "",
++				mode_note ? mode_note : "");
++	}
++}
++
++/* ---------------- Active ARP scanner (raw L2 + unprivileged fallback) ---------------- */
++
++struct scan_opts {
++	const char *iface;
++	unsigned timeout_ms;
++	unsigned retries;
++	unsigned rate_pps;
++	unsigned max_hosts;
++	int raw_only;
++	int force_unpriv;
++	int diff_mode;
++	int resolve;
++	int numeric;
++	int verbose;
++	enum arp_fmt fmt;
++};
++
++static uint64_t now_us(void)
++{
++#if defined(_WIN32)
++	LARGE_INTEGER freq, cnt;
++	QueryPerformanceFrequency(&freq);
++	QueryPerformanceCounter(&cnt);
++	return (uint64_t)((cnt.QuadPart * 1000000ULL) / (uint64_t)freq.QuadPart);
++#else
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
++#endif
++}
++
++static void sleep_us(unsigned us)
++{
++	if (us == 0)
++		return;
++#if defined(_WIN32)
++	Sleep((DWORD)((us + 999) / 1000));
++#else
++	usleep(us);
++#endif
++}
++
++/* Build 42-byte Ethernet + IPv4 ARP request frame */
++#if !defined(_WIN32)
++static void build_arp_request(uint8_t frame[42], const uint8_t src_mac[6],
++		uint32_t src_ip_hbo, uint32_t dst_ip_hbo)
++{
++	uint32_t sip = htonl(src_ip_hbo);
++	uint32_t dip = htonl(dst_ip_hbo);
++
++	/* Ethernet header (14 bytes) */
++	memset(frame + 0, 0xff, 6);        /* dst: broadcast */
++	memcpy(frame + 6, src_mac, 6);     /* src */
++	frame[12] = 0x08; frame[13] = 0x06;/* EtherType: ARP */
++
++	/* ARP payload (28 bytes) */
++	frame[14] = 0x00; frame[15] = 0x01;/* HTYPE: Ethernet */
++	frame[16] = 0x08; frame[17] = 0x00;/* PTYPE: IPv4 */
++	frame[18] = 6;                     /* HLEN */
++	frame[19] = 4;                     /* PLEN */
++	frame[20] = 0x00; frame[21] = 0x01;/* OPER: Request */
++	memcpy(frame + 22, src_mac, 6);    /* SHA */
++	memcpy(frame + 28, &sip, 4);       /* SPA */
++	memset(frame + 32, 0x00, 6);       /* THA */
++	memcpy(frame + 38, &dip, 4);       /* TPA */
++}
++#endif
++
++struct scan_target {
++	uint32_t ip_hbo;
++	uint64_t sent_us;
++	int answered;
++};
++
++static int find_target_idx(const struct scan_target *tgts, size_t n, uint32_t ip_hbo)
++{
++	size_t lo = 0, hi = n;
++	while (lo < hi) {
++		size_t mid = lo + (hi - lo) / 2;
++		if (tgts[mid].ip_hbo == ip_hbo)
++			return (int)mid;
++		if (tgts[mid].ip_hbo < ip_hbo)
++			lo = mid + 1;
++		else
++			hi = mid;
++	}
++	return -1;
++}
++
++static int cmp_u32(const void *a, const void *b)
++{
++	uint32_t x = *(const uint32_t *)a;
++	uint32_t y = *(const uint32_t *)b;
++	return (x < y) ? -1 : (x > y) ? 1 : 0;
++}
++
++static void record_scan_hit(struct arp_list *res, uint32_t ip_hbo, const uint8_t mac[6],
++		const char *iface, double rtt_ms)
++{
++	size_t i;
++	for (i = 0; i < res->count; i++) {
++		if (res->items[i].ip_hbo == ip_hbo && memcmp(res->items[i].mac, mac, 6) == 0) {
++			if (rtt_ms >= 0.0 && (res->items[i].rtt_ms < 0.0 || rtt_ms < res->items[i].rtt_ms))
++				res->items[i].rtt_ms = rtt_ms;
++			return;
++		}
++	}
++	{
++		struct arp_entry *e = arp_list_push(res);
++		e->ip_hbo = ip_hbo;
++		memcpy(e->mac, mac, 6);
++		e->complete = !mac_is_zero(mac);
++		e->state = e->complete ? AST_REACHABLE : AST_INCOMPLETE;
++		e->rtt_ms = rtt_ms;
++		safe_strncpy(e->iface, (iface && iface[0]) ? iface : "-", sizeof(e->iface));
++		arp_entry_finalize(e);
++	}
++}
++
++#if defined(__linux__)
++static int scan_raw_linux(const struct local_iface *li, struct scan_target *tgts,
++		size_t ntgts, const struct scan_opts *opt, struct arp_list *res)
++{
++	int fd;
++	struct sockaddr_ll sll;
++	unsigned attempt;
++	unsigned delay_us = opt->rate_pps ? (1000000U / opt->rate_pps) : 2000U;
++
++	fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ARP));
++	if (fd < 0)
++		return -1;
++
++	memset(&sll, 0, sizeof(sll));
++	sll.sll_family = AF_PACKET;
++	sll.sll_protocol = htons(ETH_P_ARP);
++	sll.sll_ifindex = (int)li->ifindex;
++	if (bind(fd, (struct sockaddr *)&sll, sizeof(sll)) != 0) {
++		close(fd);
++		return -1;
++	}
++	fcntl(fd, F_SETFL, O_NONBLOCK);
++
++	for (attempt = 0; attempt <= opt->retries; attempt++) {
++		size_t i;
++		uint64_t deadline;
++
++		for (i = 0; i < ntgts; i++) {
++			uint8_t frame[42];
++			if (tgts[i].answered)
++				continue;
++			build_arp_request(frame, li->mac, li->ip_hbo, tgts[i].ip_hbo);
++			tgts[i].sent_us = now_us();
++			(void)send(fd, frame, sizeof(frame), 0);
++			if (delay_us)
++				sleep_us(delay_us);
++
++			/* Drain any immediate replies so kernel RX buffer never overflows */
++			if ((i & 15) == 15) {
++				uint8_t rbuf[128];
++				ssize_t rn;
++				while ((rn = recv(fd, rbuf, sizeof(rbuf), 0)) >= 42) {
++					if (rbuf[12] == 0x08 && rbuf[13] == 0x06 && rbuf[20] == 0x00 && rbuf[21] == 0x02) {
++						uint32_t sip;
++						int idx;
++						memcpy(&sip, rbuf + 28, 4);
++						sip = ntohl(sip);
++						idx = find_target_idx(tgts, ntgts, sip);
++						if (idx >= 0) {
++							uint64_t t = now_us();
++							double rtt = (t >= tgts[idx].sent_us) ? (double)(t - tgts[idx].sent_us) / 1000.0 : 0.0;
++							tgts[idx].answered = 1;
++							record_scan_hit(res, sip, rbuf + 22, li->name, rtt);
++						}
++					}
++				}
++			}
++		}
++
++		deadline = now_us() + (uint64_t)opt->timeout_ms * 1000ULL;
++		while (now_us() < deadline) {
++			struct pollfd pfd;
++			uint64_t rem = deadline - now_us();
++			int pr;
++			pfd.fd = fd;
++			pfd.events = POLLIN;
++			pfd.revents = 0;
++			pr = poll(&pfd, 1, (int)((rem / 1000ULL) + 1));
++			if (pr <= 0)
++				break;
++			for (;;) {
++				uint8_t rbuf[128];
++				ssize_t rn = recv(fd, rbuf, sizeof(rbuf), 0);
++				if (rn < 42)
++					break;
++				if (rbuf[12] == 0x08 && rbuf[13] == 0x06 && rbuf[20] == 0x00 && rbuf[21] == 0x02) {
++					uint32_t sip;
++					int idx;
++					memcpy(&sip, rbuf + 28, 4);
++					sip = ntohl(sip);
++					idx = find_target_idx(tgts, ntgts, sip);
++					if (idx >= 0) {
++						uint64_t t = now_us();
++						double rtt = (t >= tgts[idx].sent_us) ? (double)(t - tgts[idx].sent_us) / 1000.0 : 0.0;
++						tgts[idx].answered = 1;
++						record_scan_hit(res, sip, rbuf + 22, li->name, rtt);
++					}
++				}
++			}
++		}
++	}
++
++	close(fd);
++	return 0;
++}
++#endif
++
++#if defined(__APPLE__) || defined(__FreeBSD__)
++static int open_bpf_for_arp(const char *ifname, unsigned *buflen_out)
++{
++	int fd = -1, i;
++	struct ifreq ifr;
++	unsigned int one = 1, blen = 32768;
++	struct bpf_insn insns[] = {
++		/* EtherType == 0x0806 (ARP) */
++		BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 12),
++		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x0806, 0, 1),
++		BPF_STMT(BPF_RET | BPF_K, 128),
++		BPF_STMT(BPF_RET | BPF_K, 0),
++	};
++	struct bpf_program prog;
++
++	for (i = 0; i < 64; i++) {
++		char dev[32];
++		snprintf(dev, sizeof(dev), "/dev/bpf%d", i);
++		fd = open(dev, O_RDWR);
++		if (fd >= 0)
++			break;
++		if (errno == EACCES || errno == EPERM)
++			return -1;
++	}
++	if (fd < 0)
++		return -1;
++
++	(void)ioctl(fd, BIOCSBLEN, &blen);
++	memset(&ifr, 0, sizeof(ifr));
++	safe_strncpy(ifr.ifr_name, ifname, sizeof(ifr.ifr_name));
++	if (ioctl(fd, BIOCSETIF, &ifr) != 0) {
++		close(fd);
++		return -1;
++	}
++	(void)ioctl(fd, BIOCIMMEDIATE, &one);
++	(void)ioctl(fd, BIOCGBLEN, &blen);
++	prog.bf_len = ARRAY_SIZE(insns);
++	prog.bf_insns = insns;
++	(void)ioctl(fd, BIOCSETF, &prog);
++	fcntl(fd, F_SETFL, O_NONBLOCK);
++	*buflen_out = blen;
++	return fd;
++}
++
++static void drain_bpf_arp(int fd, uint8_t *rbuf, unsigned blen,
++		struct scan_target *tgts, size_t ntgts, const char *ifname, struct arp_list *res)
++{
++	for (;;) {
++		ssize_t n = read(fd, rbuf, blen);
++		ssize_t off = 0;
++		if (n <= 0)
++			break;
++		while (off + (ssize_t)sizeof(struct bpf_hdr) <= n) {
++			const struct bpf_hdr *bh = (const struct bpf_hdr *)(rbuf + off);
++			const uint8_t *pkt = rbuf + off + bh->bh_hdrlen;
++			if (off + (ssize_t)bh->bh_hdrlen + (ssize_t)bh->bh_caplen > n)
++				break;
++			if (bh->bh_caplen >= 42
++			 && pkt[12] == 0x08 && pkt[13] == 0x06
++			 && pkt[20] == 0x00 && pkt[21] == 0x02) {
++				uint32_t sip;
++				int idx;
++				memcpy(&sip, pkt + 28, 4);
++				sip = ntohl(sip);
++				idx = find_target_idx(tgts, ntgts, sip);
++				if (idx >= 0) {
++					uint64_t t = now_us();
++					double rtt = (t >= tgts[idx].sent_us)
++						? (double)(t - tgts[idx].sent_us) / 1000.0 : 0.0;
++					tgts[idx].answered = 1;
++					record_scan_hit(res, sip, pkt + 22, ifname, rtt);
++				}
++			}
++			off += BPF_WORDALIGN(bh->bh_hdrlen + bh->bh_caplen);
++		}
++	}
++}
++
++static int scan_raw_bsd(const struct local_iface *li, struct scan_target *tgts,
++		size_t ntgts, const struct scan_opts *opt, struct arp_list *res)
++{
++	unsigned blen = 32768;
++	int fd = open_bpf_for_arp(li->name, &blen);
++	uint8_t *rbuf;
++	unsigned attempt;
++	unsigned delay_us = opt->rate_pps ? (1000000U / opt->rate_pps) : 2000U;
++
++	if (fd < 0)
++		return -1;
++	rbuf = xmalloc(blen);
++
++	for (attempt = 0; attempt <= opt->retries; attempt++) {
++		size_t i;
++		uint64_t deadline;
++
++		for (i = 0; i < ntgts; i++) {
++			uint8_t frame[42];
++			if (tgts[i].answered)
++				continue;
++			build_arp_request(frame, li->mac, li->ip_hbo, tgts[i].ip_hbo);
++			tgts[i].sent_us = now_us();
++			(void)write(fd, frame, sizeof(frame));
++			if (delay_us)
++				sleep_us(delay_us);
++			if ((i & 15) == 15)
++				drain_bpf_arp(fd, rbuf, blen, tgts, ntgts, li->name, res);
++		}
++
++		deadline = now_us() + (uint64_t)opt->timeout_ms * 1000ULL;
++		while (now_us() < deadline) {
++			struct pollfd pfd;
++			uint64_t rem = deadline - now_us();
++			pfd.fd = fd;
++			pfd.events = POLLIN;
++			pfd.revents = 0;
++			if (poll(&pfd, 1, (int)((rem / 1000ULL) + 1)) <= 0)
++				break;
++			drain_bpf_arp(fd, rbuf, blen, tgts, ntgts, li->name, res);
++		}
++	}
++
++	free(rbuf);
++	close(fd);
++	return 0;
++}
++#endif
++
++#if defined(_WIN32)
++struct win_scan_job {
++	struct scan_target *tgts;
++	size_t start;
++	size_t end;
++	uint32_t src_ip_hbo;
++	uint8_t (*macs)[6];
++	double *rtts;
++	int *ok;
++};
++
++static unsigned __stdcall win_sendarp_worker(void *arg)
++{
++	struct win_scan_job *j = (struct win_scan_job *)arg;
++	size_t i;
++	for (i = j->start; i < j->end; i++) {
++		ULONG mac_buf[2] = { 0, 0 };
++		ULONG mac_len = 6;
++		uint64_t t0 = now_us();
++		DWORD rc = SendARP(htonl(j->tgts[i].ip_hbo), htonl(j->src_ip_hbo), mac_buf, &mac_len);
++		if (rc == NO_ERROR && mac_len == 6) {
++			uint64_t t1 = now_us();
++			memcpy(j->macs[i], mac_buf, 6);
++			j->rtts[i] = (double)(t1 - t0) / 1000.0;
++			j->ok[i] = 1;
++		}
++	}
++	return 0;
++}
++
++static int scan_windows_sendarp(const struct local_iface *li, struct scan_target *tgts,
++		size_t ntgts, struct arp_list *res)
++{
++	size_t nthreads = ntgts < 32 ? ntgts : 32;
++	HANDLE handles[32];
++	struct win_scan_job jobs[32];
++	uint8_t (*macs)[6];
++	double *rtts;
++	int *ok;
++	size_t t, i;
++
++	if (ntgts == 0)
++		return 0;
++	macs = xzalloc(ntgts * sizeof(*macs));
++	rtts = xzalloc(ntgts * sizeof(*rtts));
++	ok = xzalloc(ntgts * sizeof(*ok));
++
++	for (t = 0; t < nthreads; t++) {
++		jobs[t].tgts = tgts;
++		jobs[t].start = (ntgts * t) / nthreads;
++		jobs[t].end = (ntgts * (t + 1)) / nthreads;
++		jobs[t].src_ip_hbo = li ? li->ip_hbo : 0;
++		jobs[t].macs = macs;
++		jobs[t].rtts = rtts;
++		jobs[t].ok = ok;
++		handles[t] = (HANDLE)_beginthreadex(NULL, 0, win_sendarp_worker, &jobs[t], 0, NULL);
++	}
++	WaitForMultipleObjects((DWORD)nthreads, handles, TRUE, INFINITE);
++	for (t = 0; t < nthreads; t++)
++		CloseHandle(handles[t]);
++
++	for (i = 0; i < ntgts; i++) {
++		if (ok[i]) {
++			tgts[i].answered = 1;
++			record_scan_hit(res, tgts[i].ip_hbo, macs[i], li ? li->name : "-", rtts[i]);
++		}
++	}
++	free(macs);
++	free(rtts);
++	free(ok);
++	return 0;
++}
++#endif
++
++/* Unprivileged UDP-trigger + kernel ARP table harvest (works on macOS/Linux/FreeBSD without root!) */
++#if !defined(_WIN32)
++static int scan_unpriv_udp_cache(struct scan_target *tgts, size_t ntgts,
++		const struct scan_opts *opt, struct arp_list *res)
++{
++	int fd;
++	unsigned attempt;
++	unsigned delay_us = opt->rate_pps ? (1000000U / opt->rate_pps) : 1000U;
++	struct arp_list after;
++	size_t i;
++
++	if (delay_us > 5000U)
++		delay_us = 5000U;
++
++	fd = socket(AF_INET, SOCK_DGRAM, 0);
++	if (fd < 0)
++		return -1;
++	fcntl(fd, F_SETFL, O_NONBLOCK);
++
++	for (attempt = 0; attempt <= opt->retries; attempt++) {
++		uint8_t byte = 0;
++		for (i = 0; i < ntgts; i++) {
++			struct sockaddr_in sin;
++			memset(&sin, 0, sizeof(sin));
++			sin.sin_family = AF_INET;
++			sin.sin_port = htons(9); /* discard */
++			sin.sin_addr.s_addr = htonl(tgts[i].ip_hbo);
++			tgts[i].sent_us = now_us();
++			(void)sendto(fd, (const char *)&byte, 1, 0,
++				(struct sockaddr *)&sin, sizeof(sin));
++			if (delay_us && (i & 7) == 7)
++				sleep_us(delay_us);
++		}
++		sleep_us(opt->timeout_ms * 1000U);
++	}
++	close(fd);
++
++	arp_list_init(&after);
++	read_arp_table(&after, NULL);
++	for (i = 0; i < after.count; i++) {
++		const struct arp_entry *e = &after.items[i];
++		int idx;
++		if (!e->complete)
++			continue;
++		if (opt->iface && opt->iface[0] && !match_csv_glob(opt->iface, e->iface))
++			continue;
++		idx = find_target_idx(tgts, ntgts, e->ip_hbo);
++		if (idx >= 0) {
++			tgts[idx].answered = 1;
++			record_scan_hit(res, e->ip_hbo, e->mac, e->iface, -1.0);
++		}
++	}
++	arp_list_free(&after);
++	return 0;
++}
++#endif
++
++static const struct local_iface *pick_iface_for_ip(const struct local_iface *ifs, size_t n,
++		const char *want_iface, uint32_t sample_ip)
++{
++	size_t i;
++	if (want_iface && want_iface[0]) {
++		for (i = 0; i < n; i++) {
++			if (strcmp(ifs[i].name, want_iface) == 0)
++				return &ifs[i];
++		}
++	}
++	for (i = 0; i < n; i++) {
++		if (!ifs[i].is_up || ifs[i].is_loopback)
++			continue;
++		if ((sample_ip & ifs[i].mask_hbo) == (ifs[i].ip_hbo & ifs[i].mask_hbo))
++			return &ifs[i];
++	}
++	for (i = 0; i < n; i++) {
++		if (ifs[i].is_up && !ifs[i].is_loopback && ifs[i].has_mac)
++			return &ifs[i];
++	}
++	return n > 0 ? &ifs[0] : NULL;
++}
++
++static int run_scan_targets(uint32_t *ips, size_t nips, const struct scan_opts *opt,
++		const struct arp_filter *flt, struct arp_list *out_res, const char **mode_used)
++{
++	struct local_iface ifs[64];
++	size_t nif = get_local_ifaces(ifs, ARRAY_SIZE(ifs));
++	struct scan_target *tgts;
++	struct arp_list pre_cache, raw_res;
++	const struct local_iface *li = NULL;
++	size_t i, unique_n = 0;
++	int raw_ok = -1;
++
++	if (nips == 0) {
++		*mode_used = "empty";
++		return 0;
++	}
++
++	/* Deduplicate & sort target IPs */
++	qsort(ips, nips, sizeof(uint32_t), cmp_u32);
++	for (i = 0; i < nips; i++) {
++		if (i == 0 || ips[i] != ips[i - 1])
++			ips[unique_n++] = ips[i];
++	}
++
++	tgts = xzalloc(unique_n * sizeof(*tgts));
++	for (i = 0; i < unique_n; i++)
++		tgts[i].ip_hbo = ips[i];
++
++	arp_list_init(&pre_cache);
++	if (opt->diff_mode)
++		read_arp_table(&pre_cache, NULL);
++
++	arp_list_init(&raw_res);
++	li = pick_iface_for_ip(ifs, nif, opt->iface, ips[0]);
++
++#if defined(_WIN32)
++	(void)raw_ok;
++	scan_windows_sendarp(li, tgts, unique_n, &raw_res);
++	*mode_used = "win32-sendarp";
++#else
++	if (!opt->force_unpriv && li && li->has_mac) {
++# if defined(__linux__)
++		raw_ok = scan_raw_linux(li, tgts, unique_n, opt, &raw_res);
++		if (raw_ok == 0)
++			*mode_used = "raw-af_packet";
++# elif defined(__APPLE__) || defined(__FreeBSD__)
++		raw_ok = scan_raw_bsd(li, tgts, unique_n, opt, &raw_res);
++		if (raw_ok == 0)
++			*mode_used = "raw-bpf";
++# endif
++	}
++	if (raw_ok != 0) {
++		if (opt->raw_only) {
++			free(tgts);
++			arp_list_free(&pre_cache);
++			arp_list_free(&raw_res);
++			bb_perror_msg_and_die("raw L2 ARP scan requires elevated privileges (drop --raw-only for unprivileged fallback)");
++		}
++		scan_unpriv_udp_cache(tgts, unique_n, opt, &raw_res);
++		*mode_used = "unpriv-udp+cache";
++	}
++#endif
++
++	/* Also include our own local interface IP if it was inside the scan range */
++	for (i = 0; i < nif; i++) {
++		if (ifs[i].has_mac && find_target_idx(tgts, unique_n, ifs[i].ip_hbo) >= 0)
++			record_scan_hit(&raw_res, ifs[i].ip_hbo, ifs[i].mac, ifs[i].name, 0.0);
++	}
++
++	arp_mark_anomalies(&raw_res);
++
++	/* Tag NEW / CHANGED / KNOWN when --diff is set */
++	if (opt->diff_mode) {
++		for (i = 0; i < raw_res.count; i++) {
++			size_t j;
++			int seen = 0, changed = 0;
++			for (j = 0; j < pre_cache.count; j++) {
++				if (pre_cache.items[j].ip_hbo == raw_res.items[i].ip_hbo && pre_cache.items[j].complete) {
++					seen = 1;
++					if (memcmp(pre_cache.items[j].mac, raw_res.items[i].mac, 6) != 0)
++						changed = 1;
++					break;
++				}
++			}
++			raw_res.items[i].diff_tag = !seen ? "NEW" : changed ? "CHANGED" : "KNOWN";
++		}
++	}
++
++	if (flt)
++		apply_filter_and_sort(&raw_res, flt, out_res);
++	else {
++		for (i = 0; i < raw_res.count; i++) {
++			struct arp_entry *e = arp_list_push(out_res);
++			*e = raw_res.items[i];
++		}
++		G_sort_key = SORT_IP;
++		qsort(out_res->items, out_res->count, sizeof(out_res->items[0]), cmp_arp_entry);
++	}
++
++	free(tgts);
++	arp_list_free(&pre_cache);
++	arp_list_free(&raw_res);
++	return 0;
++}
++
++static void expand_range_into(uint32_t **ips, size_t *count, size_t *cap,
++		uint32_t start, uint32_t end, unsigned max_hosts)
++{
++	uint64_t span = (uint64_t)end - (uint64_t)start + 1ULL;
++	uint32_t lo = start, hi = end;
++
++	/* Skip network & broadcast addresses for subnets >= /30 */
++	if (span >= 4) {
++		lo++;
++		hi--;
++		span -= 2;
++	}
++	if (span > max_hosts) {
++		hi = lo + max_hosts - 1;
++		span = max_hosts;
++	}
++	if (*count + (size_t)span > *cap) {
++		size_t need = *count + (size_t)span;
++		*cap = (*cap * 2 > need) ? (*cap * 2) : need;
++		*ips = xrealloc(*ips, (*cap) * sizeof(uint32_t));
++	}
++	for (;;) {
++		(*ips)[(*count)++] = lo;
++		if (lo == hi)
++			break;
++		lo++;
++	}
++}
++
++/* ---------------- Subcommand: watch (live monitor + spoof detector) ---------------- */
++
++static int cmd_watch(const struct arp_filter *flt, const char *from_file,
++		enum arp_fmt fmt, unsigned duration_s, unsigned interval_ms, unsigned max_cycles)
++{
++	struct arp_list prev, curr, filtered;
++	uint64_t t0 = now_us();
++	unsigned cycle = 0;
++
++	arp_list_init(&prev);
++	read_arp_table(&prev, from_file);
++	arp_mark_anomalies(&prev);
++
++	if (fmt != FMT_JSON && fmt != FMT_NDJSON)
++		printf("arp watch: tracking %zu initial entries (interval=%ums%s)\n",
++			prev.count, interval_ms, duration_s ? "" : ", Ctrl-C to stop");
++
++	for (;;) {
++		size_t i, j;
++		time_t now_t;
++		struct tm tm_buf;
++		char ts[32];
++
++		if (max_cycles > 0 && cycle >= max_cycles)
++			break;
++		if (duration_s > 0 && (now_us() - t0) >= (uint64_t)duration_s * 1000000ULL)
++			break;
++
++		sleep_us(interval_ms * 1000U);
++		cycle++;
++
++		arp_list_init(&curr);
++		read_arp_table(&curr, from_file);
++		arp_mark_anomalies(&curr);
++		arp_list_init(&filtered);
++		apply_filter_and_sort(&curr, flt, &filtered);
++
++		now_t = time(NULL);
++#if defined(_WIN32)
++		localtime_s(&tm_buf, &now_t);
++#else
++		localtime_r(&now_t, &tm_buf);
++#endif
++		strftime(ts, sizeof(ts), "%H:%M:%S", &tm_buf);
++
++		/* Detect NEW and CHANGED (possible ARP spoof!) */
++		for (i = 0; i < filtered.count; i++) {
++			const struct arp_entry *c = &filtered.items[i];
++			const struct arp_entry *old = NULL;
++			for (j = 0; j < prev.count; j++) {
++				if (prev.items[j].ip_hbo == c->ip_hbo && strcmp(prev.items[j].iface, c->iface) == 0) {
++					old = &prev.items[j];
++					break;
++				}
++			}
++			if (!old) {
++				if (fmt == FMT_JSON || fmt == FMT_NDJSON) {
++					fputs("{\"event\":\"new\",\"time\":", stdout);
++					bb_json_write_str(stdout, ts);
++					fputs(",\"entry\":", stdout);
++					emit_entry_json_obj(stdout, c);
++					fputs("}\n", stdout);
++				} else {
++					printf("[%s] NEW     %-15s  %-17s  %-8s  %s\n",
++						ts, c->ip_str, c->mac_str, c->iface, c->vendor);
++				}
++			} else if (old->complete && c->complete && memcmp(old->mac, c->mac, 6) != 0) {
++				if (fmt == FMT_JSON || fmt == FMT_NDJSON) {
++					fputs("{\"event\":\"mac_changed\",\"alert\":\"POSSIBLE_ARP_SPOOF\",\"time\":", stdout);
++					bb_json_write_str(stdout, ts);
++					fputs(",\"old_mac\":", stdout);
++					bb_json_write_str(stdout, old->mac_str);
++					fputs(",\"entry\":", stdout);
++					emit_entry_json_obj(stdout, c);
++					fputs("}\n", stdout);
++				} else {
++					printf("[%s] SPOOF!  %-15s  %s -> %s  %-8s  (%s -> %s)\n",
++						ts, c->ip_str, old->mac_str, c->mac_str,
++						c->iface, old->vendor, c->vendor);
++				}
++			} else if (old->state != c->state) {
++				if (fmt == FMT_JSON || fmt == FMT_NDJSON) {
++					fputs("{\"event\":\"state_changed\",\"time\":", stdout);
++					bb_json_write_str(stdout, ts);
++					fputs(",\"old_state\":", stdout);
++					bb_json_write_str(stdout, arp_state_name(old->state));
++					fputs(",\"entry\":", stdout);
++					emit_entry_json_obj(stdout, c);
++					fputs("}\n", stdout);
++				} else {
++					printf("[%s] STATE   %-15s  %-17s  %s -> %s  (%s)\n",
++						ts, c->ip_str, c->mac_str,
++						arp_state_name(old->state), arp_state_name(c->state), c->iface);
++				}
++			}
++		}
++
++		/* Detect REMOVED */
++		for (i = 0; i < prev.count; i++) {
++			const struct arp_entry *old = &prev.items[i];
++			int still = 0;
++			if (!entry_matches_filter(old, flt))
++				continue;
++			for (j = 0; j < curr.count; j++) {
++				if (curr.items[j].ip_hbo == old->ip_hbo && strcmp(curr.items[j].iface, old->iface) == 0) {
++					still = 1;
++					break;
++				}
++			}
++			if (!still) {
++				if (fmt == FMT_JSON || fmt == FMT_NDJSON) {
++					fputs("{\"event\":\"removed\",\"time\":", stdout);
++					bb_json_write_str(stdout, ts);
++					fputs(",\"entry\":", stdout);
++					emit_entry_json_obj(stdout, old);
++					fputs("}\n", stdout);
++				} else {
++					printf("[%s] REMOVED %-15s  %-17s  %-8s\n",
++						ts, old->ip_str, old->mac_str, old->iface);
++				}
++			}
++		}
++
++		fflush(stdout);
++		arp_list_free(&prev);
++		prev = curr;
++		arp_list_free(&filtered);
++	}
++
++	arp_list_free(&prev);
++	return 0;
++}
++
++/* ---------------- Subcommand: stats ---------------- */
++
++struct kv_count {
++	char key[64];
++	size_t n;
++};
++
++static void kv_inc(struct kv_count *arr, size_t *len, size_t max_n, const char *key)
++{
++	size_t i;
++	if (!key || !key[0])
++		key = "-";
++	for (i = 0; i < *len; i++) {
++		if (strcmp(arr[i].key, key) == 0) {
++			arr[i].n++;
++			return;
++		}
++	}
++	if (*len < max_n) {
++		safe_strncpy(arr[*len].key, key, sizeof(arr[*len].key));
++		arr[*len].n = 1;
++		(*len)++;
++	}
++}
++
++static int cmp_kv_desc(const void *a, const void *b)
++{
++	const struct kv_count *x = (const struct kv_count *)a;
++	const struct kv_count *y = (const struct kv_count *)b;
++	if (y->n != x->n) return (y->n > x->n) ? 1 : -1;
++	return strcmp(x->key, y->key);
++}
++
++static int cmd_stats(const struct arp_list *list, enum arp_fmt fmt)
++{
++	size_t i, j;
++	size_t n_complete = 0, n_incomplete = 0, n_perm = 0, n_dyn = 0, n_pub = 0;
++	size_t n_mcast = 0, n_laa = 0, n_dup_mac = 0, n_dup_ip = 0, n_unique_mac = 0;
++	struct kv_count ifaces[64], vendors[64], states[16];
++	size_t nif = 0, nv = 0, nst = 0;
++
++	for (i = 0; i < list->count; i++) {
++		const struct arp_entry *e = &list->items[i];
++		if (e->complete) n_complete++; else n_incomplete++;
++		if (e->permanent) n_perm++;
++		else if (e->complete) n_dyn++;
++		if (e->published) n_pub++;
++		if (e->multicast) n_mcast++;
++		if (e->laa) n_laa++;
++		if (e->dup_mac) n_dup_mac++;
++		if (e->dup_ip) n_dup_ip++;
++		kv_inc(ifaces, &nif, ARRAY_SIZE(ifaces), e->iface);
++		if (e->complete)
++			kv_inc(vendors, &nv, ARRAY_SIZE(vendors), e->vendor[0] ? e->vendor : "Unknown");
++		kv_inc(states, &nst, ARRAY_SIZE(states), arp_state_name(e->state));
++
++		if (e->complete) {
++			int first = 1;
++			for (j = 0; j < i; j++) {
++				if (list->items[j].complete && memcmp(list->items[j].mac, e->mac, 6) == 0) {
++					first = 0;
++					break;
++				}
++			}
++			if (first) n_unique_mac++;
++		}
++	}
++	qsort(ifaces, nif, sizeof(ifaces[0]), cmp_kv_desc);
++	qsort(vendors, nv, sizeof(vendors[0]), cmp_kv_desc);
++	qsort(states, nst, sizeof(states[0]), cmp_kv_desc);
++
++	if (fmt == FMT_JSON || fmt == FMT_NDJSON) {
++		fputs("{\"schema\":1,\"applet\":\"arp\",\"subcmd\":\"stats\",\"platform\":", stdout);
++		bb_json_write_str(stdout, arp_platform_name());
++		fprintf(stdout, ",\"total\":%zu,\"complete\":%zu,\"incomplete\":%zu,\"permanent\":%zu,\"dynamic\":%zu,\"published\":%zu,\"multicast\":%zu,\"laa\":%zu,\"unique_macs\":%zu,\"dup_mac_entries\":%zu,\"ip_conflict_entries\":%zu,\"interfaces\":{",
++			list->count, n_complete, n_incomplete, n_perm, n_dyn,
++			n_pub, n_mcast, n_laa, n_unique_mac, n_dup_mac, n_dup_ip);
++		for (i = 0; i < nif; i++) {
++			if (i) fputc(',', stdout);
++			bb_json_write_str(stdout, ifaces[i].key);
++			fprintf(stdout, ":%zu", ifaces[i].n);
++		}
++		fputs("},\"states\":{", stdout);
++		for (i = 0; i < nst; i++) {
++			if (i) fputc(',', stdout);
++			bb_json_write_str(stdout, states[i].key);
++			fprintf(stdout, ":%zu", states[i].n);
++		}
++		fputs("},\"vendors\":{", stdout);
++		for (i = 0; i < nv; i++) {
++			if (i) fputc(',', stdout);
++			bb_json_write_str(stdout, vendors[i].key);
++			fprintf(stdout, ":%zu", vendors[i].n);
++		}
++		fputs("}}\n", stdout);
++		return 0;
++	}
++
++	printf("ARP Cache Summary (%s):\n", arp_platform_name());
++	printf("  Total entries:  %zu  (complete: %zu, incomplete: %zu)\n", list->count, n_complete, n_incomplete);
++	printf("  Types:          permanent=%zu  dynamic=%zu  published=%zu  multicast=%zu  laa=%zu\n",
++		n_perm, n_dyn, n_pub, n_mcast, n_laa);
++	printf("  Unique MACs:    %zu\n", n_unique_mac);
++	if (n_dup_ip > 0 || n_dup_mac > 0)
++		printf("  Anomalies:      ip_conflicts=%zu  dup_mac_entries=%zu\n", n_dup_ip, n_dup_mac);
++	if (nif > 0) {
++		fputs("  Interfaces:    ", stdout);
++		for (i = 0; i < nif; i++)
++			printf(" %s=%zu", ifaces[i].key, ifaces[i].n);
++		fputc('\n', stdout);
++	}
++	if (nst > 0) {
++		fputs("  States:        ", stdout);
++		for (i = 0; i < nst; i++)
++			printf(" %s=%zu", states[i].key, states[i].n);
++		fputc('\n', stdout);
++	}
++	if (nv > 0) {
++		printf("  Top vendors:\n");
++		for (i = 0; i < nv && i < 12; i++)
++			printf("    %-22s %zu\n", vendors[i].key, vendors[i].n);
++	}
++	return 0;
++}
++
++/* ---------------- Subcommand: oui ---------------- */
++
++static int cmd_oui(const char *arg, enum arp_fmt fmt)
++{
++	uint8_t mac[6];
++	char norm[64];
++
++	if (!arg || !arg[0])
++		bb_simple_error_msg_and_die("arp oui requires a MAC address, OUI prefix, or vendor name");
++
++	/* Full MAC lookup */
++	if (parse_mac(arg, mac) == 0) {
++		char mstr[24];
++		const char *v = oui_lookup_bytes(mac);
++		format_mac(mac, !mac_is_zero(mac), mstr);
++		if (fmt == FMT_JSON || fmt == FMT_NDJSON) {
++			fputs("{\"schema\":1,\"mac\":", stdout);
++			bb_json_write_str(stdout, mstr);
++			fprintf(stdout, ",\"oui\":\"%02x:%02x:%02x\",\"vendor\":", mac[0], mac[1], mac[2]);
++			bb_json_write_str(stdout, v);
++			fprintf(stdout, ",\"laa\":%s,\"multicast\":%s}\n",
++				mac_is_laa(mac) ? "true" : "false",
++				mac_is_multicast(mac) ? "true" : "false");
++		} else {
++			printf("%s  oui=%02x:%02x:%02x  vendor=%s%s%s\n",
++				mstr, mac[0], mac[1], mac[2], v,
++				mac_is_laa(mac) ? " [LAA]" : "",
++				mac_is_multicast(mac) ? " [MULTICAST]" : "");
++		}
++		return 0;
++	}
++
++	/* 6-hex-digit OUI prefix lookup (e.g. 00:50:56 or 005056 or 00-50-56) */
++	{
++		char hex[7];
++		int h = 0;
++		const char *q;
++		for (q = arg; *q; q++) {
++			if (*q == ':' || *q == '-' || *q == '.') continue;
++			if (!isxdigit((unsigned char)*q) || h >= 6) {
++				h = -1;
++				break;
++			}
++			hex[h++] = *q;
++		}
++		if (h == 6) {
++			hex[6] = '\0';
++			mac[0] = (uint8_t)strtoul((char[]){hex[0], hex[1], 0}, NULL, 16);
++			mac[1] = (uint8_t)strtoul((char[]){hex[2], hex[3], 0}, NULL, 16);
++			mac[2] = (uint8_t)strtoul((char[]){hex[4], hex[5], 0}, NULL, 16);
++			mac[3] = mac[4] = mac[5] = 0;
++			{
++				const char *v = oui_lookup_bytes(mac);
++				if (fmt == FMT_JSON || fmt == FMT_NDJSON) {
++					fprintf(stdout, "{\"schema\":1,\"oui\":\"%02x:%02x:%02x\",\"vendor\":",
++						mac[0], mac[1], mac[2]);
++					bb_json_write_str(stdout, v);
++					fprintf(stdout, ",\"laa\":%s,\"multicast\":%s}\n",
++						mac_is_laa(mac) ? "true" : "false",
++						mac_is_multicast(mac) ? "true" : "false");
++				} else {
++					printf("%02x:%02x:%02x  %s\n", mac[0], mac[1], mac[2], v);
++				}
++				return 0;
++			}
++		}
++	}
++
++	/* Vendor substring search */
++	normalize_mac_pat(arg, norm, sizeof(norm));
++	{
++		size_t i, found = 0;
++		if (fmt == FMT_JSON) {
++			fputs("{\"schema\":1,\"query\":", stdout);
++			bb_json_write_str(stdout, arg);
++			fputs(",\"matches\":[", stdout);
++		}
++		for (i = 0; i < ARRAY_SIZE(G_oui_table); i++) {
++			if (str_contains_ci(G_oui_table[i].vendor, arg)) {
++				uint32_t p = G_oui_table[i].prefix;
++				if (fmt == FMT_JSON) {
++					if (found) fputc(',', stdout);
++					fprintf(stdout, "{\"oui\":\"%02x:%02x:%02x\",\"vendor\":",
++						(p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff);
++					bb_json_write_str(stdout, G_oui_table[i].vendor);
++					fputc('}', stdout);
++				} else if (fmt == FMT_NDJSON) {
++					fprintf(stdout, "{\"oui\":\"%02x:%02x:%02x\",\"vendor\":",
++						(p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff);
++					bb_json_write_str(stdout, G_oui_table[i].vendor);
++					fputs("}\n", stdout);
++				} else {
++					printf("%02x:%02x:%02x  %s\n",
++						(p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff,
++						G_oui_table[i].vendor);
++				}
++				found++;
++			}
++		}
++		if (fmt == FMT_JSON)
++			fprintf(stdout, "],\"count\":%zu}\n", found);
++		return found > 0 ? 0 : 1;
++	}
++}
++
++/* ---------------- Parse format / sort helpers ---------------- */
++
++static enum arp_fmt parse_arp_fmt(const char *s)
++{
++	if (strcmp(s, "table") == 0 || strcmp(s, "text") == 0) return FMT_TABLE;
++	if (strcmp(s, "bsd") == 0)    return FMT_BSD;
++	if (strcmp(s, "linux") == 0)  return FMT_LINUX;
++	if (strcmp(s, "json") == 0)   return FMT_JSON;
++	if (strcmp(s, "ndjson") == 0) return FMT_NDJSON;
++	if (strcmp(s, "csv") == 0)    return FMT_CSV;
++	if (strcmp(s, "tsv") == 0)    return FMT_TSV;
++	if (strcmp(s, "short") == 0)  return FMT_SHORT;
++	bb_error_msg_and_die("unknown format '%s' (expected table|bsd|linux|json|ndjson|csv|tsv|short)", s);
++}
++
++static enum arp_sort parse_arp_sort(const char *s)
++{
++	if (strcmp(s, "ip") == 0)     return SORT_IP;
++	if (strcmp(s, "mac") == 0)    return SORT_MAC;
++	if (strcmp(s, "iface") == 0 || strcmp(s, "dev") == 0) return SORT_IFACE;
++	if (strcmp(s, "state") == 0)  return SORT_STATE;
++	if (strcmp(s, "vendor") == 0) return SORT_VENDOR;
++	if (strcmp(s, "rtt") == 0)    return SORT_RTT;
++	bb_error_msg_and_die("unknown sort key '%s' (expected ip|mac|iface|state|vendor|rtt)", s);
++}
++
++/* ---------------- Batch file loader (-f /etc/ethers) ---------------- */
++
++static int cmd_load_ethers(const char *path, const char *iface, int verbose)
++{
++	FILE *fp = xfopen_for_read(path);
++	char line[256];
++	int errors = 0, loaded = 0;
++
++	while (fgets(line, sizeof(line), fp)) {
++		char a[128], b[128];
++		char *p = line;
++		uint8_t mac[6];
++		uint32_t ip_hbo;
++
++		while (*p && isspace((unsigned char)*p)) p++;
++		if (!*p || *p == '#') continue;
++		if (sscanf(p, "%127s %127s", a, b) != 2)
++			continue;
++
++		/* Accept either "MAC HOST" (/etc/ethers) or "HOST MAC" */
++		if (parse_mac(a, mac) == 0 && resolve_host_v4(b, &ip_hbo) == 0) {
++			/* ok */
++		} else if (resolve_host_v4(a, &ip_hbo) == 0 && parse_mac(b, mac) == 0) {
++			/* ok */
++		} else {
++			bb_error_msg("bad ethers line: %s", p);
++			errors++;
++			continue;
++		}
++		if (arp_os_set(ip_hbo, mac, iface, 1, 0, 0, 0) != 0) {
++			bb_perror_msg("cannot set ARP entry %s %s", a, b);
++			errors++;
++		} else {
++			loaded++;
++		}
++	}
++	fclose(fp);
++	if (verbose)
++		printf("Loaded %d entries (%d errors) from %s\n", loaded, errors, path);
++	return errors ? 1 : 0;
++}
++
++/* ---------------- Main entry point ---------------- */
++
++enum arp_mode {
++	MODE_SHOW = 0,
++	MODE_QUERY,
++	MODE_SCAN,
++	MODE_WATCH,
++	MODE_SET,
++	MODE_DEL,
++	MODE_FLUSH,
++	MODE_STATS,
++	MODE_OUI,
++	MODE_ETHERS,
++};
++
++int arp_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int arp_main(int argc, char **argv)
++{
++	enum arp_mode mode = MODE_SHOW;
++	enum arp_fmt fmt = FMT_DEFAULT;
++	struct arp_filter flt;
++	struct scan_opts sopt;
++	const char *from_file = NULL;
++	const char *ethers_file = NULL;
++	const char *hw_type = NULL;
++	const char *proto = NULL;
++	int flag_a = 0, flag_e = 0, flag_n = 0, flag_v = 0, flag_D = 0;
++	int flag_count = 0, flag_quiet = 0, flag_active = 0;
++	unsigned watch_dur = 0, watch_iv = 1000, watch_cycles = 0;
++	const char *pos[256];
++	size_t npos = 0;
++	int i = 1;
++
++	memset(&flt, 0, sizeof(flt));
++	memset(&sopt, 0, sizeof(sopt));
++	sopt.timeout_ms = 1000;
++	sopt.retries = 1;
++	sopt.rate_pps = 500;
++	sopt.max_hosts = 1024;
++
++	/* Check optional leading subcommand */
++	if (argc > 1 && argv[1][0] != '-') {
++		if (strcmp(argv[1], "show") == 0 || strcmp(argv[1], "list") == 0 || strcmp(argv[1], "filter") == 0) {
++			mode = MODE_SHOW; i = 2;
++		} else if (strcmp(argv[1], "query") == 0 || strcmp(argv[1], "get") == 0) {
++			mode = MODE_QUERY; i = 2;
++		} else if (strcmp(argv[1], "scan") == 0) {
++			mode = MODE_SCAN; i = 2;
++		} else if (strcmp(argv[1], "watch") == 0) {
++			mode = MODE_WATCH; i = 2;
++		} else if (strcmp(argv[1], "set") == 0 || strcmp(argv[1], "add") == 0) {
++			mode = MODE_SET; i = 2;
++		} else if (strcmp(argv[1], "del") == 0 || strcmp(argv[1], "delete") == 0) {
++			mode = MODE_DEL; i = 2;
++		} else if (strcmp(argv[1], "flush") == 0) {
++			mode = MODE_FLUSH; i = 2;
++		} else if (strcmp(argv[1], "stats") == 0) {
++			mode = MODE_STATS; i = 2;
++		} else if (strcmp(argv[1], "oui") == 0) {
++			mode = MODE_OUI; i = 2;
++		} else if (strcmp(argv[1], "help") == 0) {
++			bb_show_usage();
++		}
++	}
++
++	/* Parse long & short options */
++	for (; i < argc; i++) {
++		const char *a = argv[i];
++		if (strcmp(a, "--") == 0) {
++			for (i++; i < argc && npos < ARRAY_SIZE(pos); i++)
++				pos[npos++] = argv[i];
++			break;
++		}
++		if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
++			bb_show_usage();
++		} else if (strcmp(a, "--json") == 0 || strcmp(a, "-J") == 0) {
++			fmt = FMT_JSON;
++		} else if (strcmp(a, "--ndjson") == 0) {
++			fmt = FMT_NDJSON;
++		} else if (strcmp(a, "--csv") == 0) {
++			fmt = FMT_CSV;
++		} else if (strcmp(a, "--tsv") == 0) {
++			fmt = FMT_TSV;
++		} else if (strcmp(a, "--format") == 0 || strcmp(a, "-F") == 0) {
++			if (i + 1 >= argc) bb_error_msg_and_die("%s requires an argument", a);
++			fmt = parse_arp_fmt(argv[++i]);
++		} else if (strncmp(a, "--format=", 9) == 0) {
++			fmt = parse_arp_fmt(a + 9);
++		} else if (strcmp(a, "--iface") == 0 || strcmp(a, "--dev") == 0) {
++			if (i + 1 >= argc) bb_error_msg_and_die("%s requires an argument", a);
++			flt.iface = argv[++i];
++		} else if (strncmp(a, "--iface=", 8) == 0) {
++			flt.iface = a + 8;
++		} else if (strcmp(a, "--ip") == 0) {
++			if (i + 1 >= argc) bb_error_msg_and_die("--ip requires an argument");
++			flt.ip_spec = argv[++i];
++		} else if (strncmp(a, "--ip=", 5) == 0) {
++			flt.ip_spec = a + 5;
++		} else if (strcmp(a, "--mac") == 0) {
++			if (i + 1 >= argc) bb_error_msg_and_die("--mac requires an argument");
++			flt.mac_pat = argv[++i];
++		} else if (strncmp(a, "--mac=", 6) == 0) {
++			flt.mac_pat = a + 6;
++		} else if (strcmp(a, "--vendor") == 0) {
++			if (i + 1 >= argc) bb_error_msg_and_die("--vendor requires an argument");
++			flt.vendor = argv[++i];
++		} else if (strncmp(a, "--vendor=", 9) == 0) {
++			flt.vendor = a + 9;
++		} else if (strcmp(a, "--state") == 0) {
++			if (i + 1 >= argc) bb_error_msg_and_die("--state requires an argument");
++			flt.states = argv[++i];
++		} else if (strncmp(a, "--state=", 8) == 0) {
++			flt.states = a + 8;
++		} else if (strcmp(a, "--complete") == 0) {
++			flt.only_complete = 1;
++		} else if (strcmp(a, "--incomplete") == 0) {
++			flt.only_incomplete = 1;
++		} else if (strcmp(a, "--permanent") == 0 || strcmp(a, "--static") == 0) {
++			flt.only_permanent = 1;
++		} else if (strcmp(a, "--dynamic") == 0) {
++			flt.only_dynamic = 1;
++		} else if (strcmp(a, "--laa") == 0) {
++			flt.only_laa = 1;
++		} else if (strcmp(a, "--dups") == 0 || strcmp(a, "--anomalies") == 0) {
++			flt.only_dups = 1;
++		} else if (strcmp(a, "--no-multicast") == 0 || strcmp(a, "--exclude-multicast") == 0) {
++			flt.no_multicast = 1;
++		} else if (strcmp(a, "--sort") == 0) {
++			if (i + 1 >= argc) bb_error_msg_and_die("--sort requires an argument");
++			flt.sort_by = parse_arp_sort(argv[++i]);
++		} else if (strncmp(a, "--sort=", 7) == 0) {
++			flt.sort_by = parse_arp_sort(a + 7);
++		} else if (strcmp(a, "--limit") == 0) {
++			if (i + 1 >= argc) bb_error_msg_and_die("--limit requires an argument");
++			flt.limit = xatou(argv[++i]);
++		} else if (strncmp(a, "--limit=", 8) == 0) {
++			flt.limit = xatou(a + 8);
++		} else if (strcmp(a, "--count") == 0) {
++			flag_count = 1;
++		} else if (strcmp(a, "--quiet") == 0) {
++			flag_quiet = 1;
++		} else if (strcmp(a, "--active") == 0) {
++			flag_active = 1;
++		} else if (strcmp(a, "--from-file") == 0) {
++			if (i + 1 >= argc) bb_error_msg_and_die("--from-file requires a path");
++			from_file = argv[++i];
++		} else if (strncmp(a, "--from-file=", 12) == 0) {
++			from_file = a + 12;
++		} else if (strcmp(a, "--local") == 0) {
++			/* default for scan */
++		} else if (strcmp(a, "--timeout") == 0) {
++			if (i + 1 >= argc) bb_error_msg_and_die("--timeout requires milliseconds");
++			sopt.timeout_ms = xatou_range(argv[++i], 50, 60000);
++		} else if (strncmp(a, "--timeout=", 10) == 0) {
++			sopt.timeout_ms = xatou_range(a + 10, 50, 60000);
++		} else if (strcmp(a, "--retries") == 0) {
++			if (i + 1 >= argc) bb_error_msg_and_die("--retries requires a number");
++			sopt.retries = xatou_range(argv[++i], 0, 10);
++		} else if (strncmp(a, "--retries=", 10) == 0) {
++			sopt.retries = xatou_range(a + 10, 0, 10);
++		} else if (strcmp(a, "--rate") == 0) {
++			if (i + 1 >= argc) bb_error_msg_and_die("--rate requires pps");
++			sopt.rate_pps = xatou_range(argv[++i], 1, 100000);
++		} else if (strncmp(a, "--rate=", 7) == 0) {
++			sopt.rate_pps = xatou_range(a + 7, 1, 100000);
++		} else if (strcmp(a, "--max-hosts") == 0) {
++			if (i + 1 >= argc) bb_error_msg_and_die("--max-hosts requires a number");
++			sopt.max_hosts = xatou_range(argv[++i], 1, 65536);
++		} else if (strncmp(a, "--max-hosts=", 12) == 0) {
++			sopt.max_hosts = xatou_range(a + 12, 1, 65536);
++		} else if (strcmp(a, "--raw-only") == 0) {
++			sopt.raw_only = 1;
++		} else if (strcmp(a, "--unpriv") == 0) {
++			sopt.force_unpriv = 1;
++		} else if (strcmp(a, "--diff") == 0) {
++			sopt.diff_mode = 1;
++		} else if (strcmp(a, "--resolve") == 0) {
++			sopt.resolve = 1;
++		} else if (strcmp(a, "--duration") == 0) {
++			if (i + 1 >= argc) bb_error_msg_and_die("--duration requires seconds");
++			watch_dur = xatou(argv[++i]);
++		} else if (strncmp(a, "--duration=", 11) == 0) {
++			watch_dur = xatou(a + 11);
++		} else if (strcmp(a, "--interval") == 0) {
++			if (i + 1 >= argc) bb_error_msg_and_die("--interval requires ms");
++			watch_iv = xatou_range(argv[++i], 50, 3600000);
++		} else if (strncmp(a, "--interval=", 11) == 0) {
++			watch_iv = xatou_range(a + 11, 50, 3600000);
++		} else if (strcmp(a, "--cycles") == 0) {
++			if (i + 1 >= argc) bb_error_msg_and_die("--cycles requires a number");
++			watch_cycles = xatou(argv[++i]);
++		} else if (strncmp(a, "--cycles=", 9) == 0) {
++			watch_cycles = xatou(a + 9);
++		} else if (strcmp(a, "--no-color") == 0 || strncmp(a, "--color=", 8) == 0) {
++			/* Handled globally by appletlib / bb_color */
++		} else if (a[0] == '-' && a[1] != '\0' && a[1] != '-') {
++			/* Classic clustered short options: -an, -vn, -Ds, -i en0, -W 500, ... */
++			const char *p = a + 1;
++			while (*p) {
++				char c = *p++;
++				switch (c) {
++				case 'a': flag_a = 1; break;
++				case 'e': flag_e = 1; break;
++				case 'n': flag_n = 1; break;
++				case 'v': flag_v = 1; break;
++				case 'D': flag_D = 1; break;
++				case 'q': flag_quiet = 1; break;
++				case 'Q': flag_active = 1; break;
++				case 'J': fmt = FMT_JSON; break;
++				case 'l': break; /* --local */
++				case 's': mode = MODE_SET; break;
++				case 'd': mode = MODE_DEL; break;
++				case 'i': {
++					const char *val = *p ? p : (++i < argc ? argv[i] : NULL);
++					if (!val) bb_error_msg_and_die("-i requires an interface");
++					flt.iface = val;
++					p = "";
++					break;
++				}
++				case 'H':
++				case 't': {
++					const char *val = *p ? p : (++i < argc ? argv[i] : NULL);
++					if (!val) bb_error_msg_and_die("-%c requires a hardware type", c);
++					hw_type = val;
++					p = "";
++					break;
++				}
++				case 'A':
++				case 'p': {
++					const char *val = *p ? p : (++i < argc ? argv[i] : NULL);
++					if (!val) bb_error_msg_and_die("-%c requires an address family", c);
++					proto = val;
++					p = "";
++					break;
++				}
++				case 'f': {
++					mode = MODE_ETHERS;
++					if (*p) {
++						ethers_file = p;
++						p = "";
++					} else if (i + 1 < argc && argv[i + 1][0] != '-') {
++						ethers_file = argv[++i];
++					} else {
++						ethers_file = "/etc/ethers";
++					}
++					break;
++				}
++				case 'W': {
++					const char *val = *p ? p : (++i < argc ? argv[i] : NULL);
++					if (!val) bb_error_msg_and_die("-W requires timeout ms");
++					sopt.timeout_ms = xatou_range(val, 50, 60000);
++					p = "";
++					break;
++				}
++				case 'r': {
++					const char *val = *p ? p : (++i < argc ? argv[i] : NULL);
++					if (!val) bb_error_msg_and_die("-r requires retry count");
++					sopt.retries = xatou_range(val, 0, 10);
++					p = "";
++					break;
++				}
++				case 'T': {
++					const char *val = *p ? p : (++i < argc ? argv[i] : NULL);
++					if (!val) bb_error_msg_and_die("-T requires duration seconds");
++					watch_dur = xatou(val);
++					p = "";
++					break;
++				}
++				case 'F': {
++					const char *val = *p ? p : (++i < argc ? argv[i] : NULL);
++					if (!val) bb_error_msg_and_die("-F requires a format");
++					fmt = parse_arp_fmt(val);
++					p = "";
++					break;
++				}
++				default:
++					bb_error_msg_and_die("unrecognized option -%c", c);
++				}
++			}
++		} else {
++			if (npos < ARRAY_SIZE(pos))
++				pos[npos++] = a;
++		}
++	}
++
++	if (proto && strcasecmp(proto, "inet") != 0)
++		bb_error_msg_and_die("%s: only 'inet' protocol family is supported", proto);
++	if (hw_type && strcasecmp(hw_type, "ether") != 0 && strcasecmp(hw_type, "ethernet") != 0)
++		bb_error_msg_and_die("%s: only 'ether' hardware type is supported", hw_type);
++
++	/* Classic `arp -d -a` => flush */
++	if (mode == MODE_DEL && flag_a && npos == 0)
++		mode = MODE_FLUSH;
++
++	/* Parse --ip filter if supplied */
++	if (flt.ip_spec) {
++		if (parse_ip_spec(flt.ip_spec, &flt.ip_rng, 1) != 0)
++			bb_error_msg_and_die("invalid --ip filter: %s", flt.ip_spec);
++		flt.has_ip_rng = 1;
++	}
++
++	/* Default output format when classic -a / -e were given */
++	if (fmt == FMT_DEFAULT) {
++		if (flag_e) fmt = FMT_LINUX;
++		else if (flag_a) fmt = FMT_BSD;
++		else fmt = FMT_TABLE;
++	}
++
++	/* ---- Dispatch subcommands ---- */
++
++	if (mode == MODE_OUI) {
++		if (npos < 1)
++			bb_simple_error_msg_and_die("arp oui requires MAC, OUI prefix, or vendor name");
++		return cmd_oui(pos[0], fmt);
++	}
++
++	if (mode == MODE_ETHERS) {
++		return cmd_load_ethers(ethers_file ? ethers_file : "/etc/ethers", flt.iface, flag_v);
++	}
++
++	if (mode == MODE_SET) {
++		uint32_t ip_hbo;
++		uint8_t mac[6];
++		int perm = 1, pub = 0, has_mask = 0;
++		uint32_t mask_hbo = 0;
++		size_t k;
++
++		if (npos < 2)
++			bb_simple_error_msg_and_die("arp -s / set requires HOST and HWADDR (or IFACE with -D)");
++		if (resolve_host_v4(pos[0], &ip_hbo) != 0)
++			bb_error_msg_and_die("cannot resolve host: %s", pos[0]);
++		if (flag_D) {
++			if (get_iface_mac(pos[1], mac) != 0)
++				bb_error_msg_and_die("cannot read MAC address from interface %s", pos[1]);
++		} else {
++			if (parse_mac(pos[1], mac) != 0)
++				bb_error_msg_and_die("invalid MAC address: %s", pos[1]);
++		}
++		for (k = 2; k < npos; k++) {
++			if (strcmp(pos[k], "temp") == 0) perm = 0;
++			else if (strcmp(pos[k], "perm") == 0 || strcmp(pos[k], "permanent") == 0) perm = 1;
++			else if (strcmp(pos[k], "pub") == 0 || strcmp(pos[k], "published") == 0) pub = 1;
++			else if (strcmp(pos[k], "dev") == 0 && k + 1 < npos) flt.iface = pos[++k];
++			else if (strcmp(pos[k], "netmask") == 0 && k + 1 < npos) {
++				if (parse_ipv4_hbo(pos[++k], &mask_hbo) != 0)
++					bb_error_msg_and_die("invalid netmask: %s", pos[k]);
++				has_mask = 1;
++			}
++		}
++		if (arp_os_set(ip_hbo, mac, flt.iface, perm, pub, mask_hbo, has_mask) != 0)
++			bb_perror_msg_and_die("arp set %s failed", pos[0]);
++		if (flag_v) {
++			char mstr[24];
++			format_mac(mac, 1, mstr);
++			printf("Set ARP entry %s -> %s%s%s\n", pos[0], mstr,
++				perm ? " permanent" : " temp", pub ? " pub" : "");
++		}
++		return 0;
++	}
++
++	if (mode == MODE_DEL) {
++		uint32_t ip_hbo;
++		int pub = 0;
++		size_t k;
++
++		if (npos < 1)
++			bb_simple_error_msg_and_die("arp -d / del requires HOST");
++		if (resolve_host_v4(pos[0], &ip_hbo) != 0)
++			bb_error_msg_and_die("cannot resolve host: %s", pos[0]);
++		for (k = 1; k < npos; k++) {
++			if (strcmp(pos[k], "pub") == 0) pub = 1;
++			else if (strcmp(pos[k], "dev") == 0 && k + 1 < npos) flt.iface = pos[++k];
++		}
++		if (arp_os_del(ip_hbo, flt.iface, pub) != 0)
++			bb_perror_msg_and_die("arp delete %s failed", pos[0]);
++		if (flag_v)
++			printf("Deleted ARP entry %s\n", pos[0]);
++		return 0;
++	}
++
++	if (mode == MODE_FLUSH) {
++		struct arp_list cur;
++		size_t k, deleted = 0, failed = 0;
++		arp_list_init(&cur);
++		read_arp_table(&cur, NULL);
++		for (k = 0; k < cur.count; k++) {
++			const struct arp_entry *e = &cur.items[k];
++			if (flt.iface && flt.iface[0] && !match_csv_glob(flt.iface, e->iface))
++				continue;
++			if (arp_os_del(e->ip_hbo, e->iface, e->published) == 0)
++				deleted++;
++			else
++				failed++;
++		}
++		arp_list_free(&cur);
++		if (flag_v || fmt != FMT_JSON)
++			printf("Flushed %zu ARP entries (%zu failed)\n", deleted, failed);
++		else
++			printf("{\"schema\":1,\"applet\":\"arp\",\"subcmd\":\"flush\",\"deleted\":%zu,\"failed\":%zu}\n",
++				deleted, failed);
++		return (deleted == 0 && failed > 0) ? 1 : 0;
++	}
++
++	if (mode == MODE_WATCH) {
++		return cmd_watch(&flt, from_file, fmt, watch_dur, watch_iv, watch_cycles);
++	}
++
++	if (mode == MODE_SCAN) {
++		uint32_t *ips = NULL;
++		size_t nips = 0, cap = 0, k;
++		struct arp_list res;
++		const char *mode_used = NULL;
++
++		sopt.iface = flt.iface;
++		sopt.numeric = !sopt.resolve;
++		sopt.verbose = flag_v;
++		sopt.fmt = fmt;
++
++		if (npos == 0) {
++			/* Auto-discover local active non-loopback subnets */
++			struct local_iface ifs[64];
++			size_t nif = get_local_ifaces(ifs, ARRAY_SIZE(ifs));
++			for (k = 0; k < nif; k++) {
++				uint32_t net, bcast;
++				if (!ifs[k].is_up || ifs[k].is_loopback)
++					continue;
++				if (flt.iface && flt.iface[0] && !match_csv_glob(flt.iface, ifs[k].name))
++					continue;
++				net = ifs[k].ip_hbo & ifs[k].mask_hbo;
++				bcast = net | ~ifs[k].mask_hbo;
++				expand_range_into(&ips, &nips, &cap, net, bcast, sopt.max_hosts);
++			}
++			if (nips == 0)
++				bb_simple_error_msg_and_die("no active local IPv4 subnets found to scan (pass a CIDR or IP target)");
++		} else {
++			for (k = 0; k < npos; k++) {
++				struct ip_range rng;
++				if (parse_ip_spec(pos[k], &rng, 1) != 0)
++					bb_error_msg_and_die("invalid scan target: %s", pos[k]);
++				expand_range_into(&ips, &nips, &cap, rng.start, rng.end, sopt.max_hosts);
++			}
++		}
++
++		arp_list_init(&res);
++		run_scan_targets(ips, nips, &sopt, &flt, &res, &mode_used);
++		free(ips);
++
++		if (flag_count) {
++			printf("%zu\n", res.count);
++		} else if (!flag_quiet) {
++			render_entries(&res, fmt, !sopt.resolve, flag_v, nips, mode_used);
++		}
++		{
++			int rc = res.count > 0 ? 0 : 1;
++			arp_list_free(&res);
++			return rc;
++		}
++	}
++
++	/* ---- MODE_SHOW / MODE_QUERY / MODE_STATS ---- */
++	{
++		struct arp_list all, matched;
++		int query_has_target = 0;
++
++		/* Positional target for `arp [HOST]` or `arp query <TARGET>` */
++		if (npos > 0 && !flt.has_ip_rng && !flt.mac_pat) {
++			uint8_t dummy_mac[6];
++			struct ip_range rng;
++			if (parse_mac(pos[0], dummy_mac) == 0) {
++				flt.mac_pat = pos[0];
++				query_has_target = 1;
++			} else if (parse_ip_spec(pos[0], &rng, 1) == 0) {
++				flt.ip_rng = rng;
++				flt.has_ip_rng = 1;
++				query_has_target = 1;
++			} else {
++				/* Could be a partial MAC prefix like aa:bb:cc or vendor/hostname */
++				if (strchr(pos[0], ':')) {
++					flt.mac_pat = pos[0];
++				} else {
++					bb_error_msg_and_die("cannot resolve or parse target: %s", pos[0]);
++				}
++				query_has_target = 1;
++			}
++		}
++
++		arp_list_init(&all);
++		if (read_arp_table(&all, from_file) != 0)
++			bb_perror_msg_and_die("failed to read ARP table");
++		arp_mark_anomalies(&all);
++
++		arp_list_init(&matched);
++		apply_filter_and_sort(&all, &flt, &matched);
++
++		/* Active query fallback: if `arp query <IP> --active` missed cache, probe live */
++		if (mode == MODE_QUERY && flag_active && matched.count == 0 && flt.has_ip_rng && !from_file) {
++			uint32_t *ips = NULL;
++			size_t nips = 0, cap = 0;
++			const char *mode_used = NULL;
++			sopt.iface = flt.iface;
++			expand_range_into(&ips, &nips, &cap, flt.ip_rng.start, flt.ip_rng.end, sopt.max_hosts);
++			run_scan_targets(ips, nips, &sopt, &flt, &matched, &mode_used);
++			free(ips);
++		}
++
++		if (mode == MODE_STATS) {
++			int rc = cmd_stats(&matched, fmt);
++			arp_list_free(&all);
++			arp_list_free(&matched);
++			return rc;
++		}
++
++		if (flag_count) {
++			printf("%zu\n", matched.count);
++		} else if (!flag_quiet) {
++			int numeric = flag_n || (fmt == FMT_TABLE && !sopt.resolve) || (fmt == FMT_SHORT);
++			render_entries(&matched, fmt, numeric, flag_v, all.count, NULL);
++		}
++
++		{
++			int rc = 0;
++			if ((mode == MODE_QUERY || flag_quiet || query_has_target) && matched.count == 0)
++				rc = 1;
++			arp_list_free(&all);
++			arp_list_free(&matched);
++			return rc;
++		}
++	}
+ }
+diff --git a/libbb/bb_color.c b/libbb/bb_color.c
+--- a/libbb/bb_color.c
++++ b/libbb/bb_color.c
+@@ -1285,18 +1285,22 @@
+ 		if (strcmp(a, "--") == 0)
+ 			break;
+ 		if (strcmp(a, "-J") == 0 || strcmp(a, "--json") == 0
+-		 || strcmp(a, "--ndjson") == 0 || strcmp(a, "--raw") == 0
++		 || strcmp(a, "--ndjson") == 0 || strcmp(a, "--csv") == 0
++		 || strcmp(a, "--tsv") == 0 || strcmp(a, "--raw") == 0
+ 		 || strcmp(a, "-0") == 0 || strcmp(a, "--print0") == 0
+ 		 || strcmp(a, "--porcelain") == 0 || strcmp(a, "--no-color") == 0
+ 		 || strcmp(a, "--color=never") == 0 || strcmp(a, "--color=off") == 0
+ 		 || strcmp(a, "--monochrome") == 0)
+ 			return 0;
+-		if (strncmp(a, "--format=", 9) == 0 && strcmp(a + 9, "text") != 0)
++		if (strncmp(a, "--format=", 9) == 0 && strcmp(a + 9, "text") != 0
++		 && strcmp(a + 9, "table") != 0 && strcmp(a + 9, "bsd") != 0
++		 && strcmp(a + 9, "linux") != 0)
+ 			return 0;
+ 		if ((strcmp(a, "-F") == 0 || strcmp(a, "--format") == 0 || strcmp(a, "-f") == 0)
+ 		 && i + 1 < argc) {
+ 			const char *fmt = argv[i + 1];
+ 			if (strcmp(fmt, "json") == 0 || strcmp(fmt, "ndjson") == 0
+ 			 || strcmp(fmt, "sarif") == 0 || strcmp(fmt, "junit") == 0
+-			 || strcmp(fmt, "csv") == 0 || strcmp(fmt, "svg") == 0
++			 || strcmp(fmt, "csv") == 0 || strcmp(fmt, "tsv") == 0
++			 || strcmp(fmt, "short") == 0 || strcmp(fmt, "svg") == 0
+ 			 || strcmp(fmt, "html") == 0 || strcmp(fmt, "pprof") == 0)
+ 				return 0;
+ 		}

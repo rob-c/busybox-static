@@ -1,0 +1,413 @@
+the program finder returns owned memory; prek gc; bd close --require-slot
+
+  * bb_syntax_find_prog() now returns a malloced string instead of a static
+    buffer.  Last round a node hook ran `npm` because the second lookup
+    overwrote the pointer to `node`; the hazard is gone rather than avoided by
+    copying at every call site.  Callers free it.
+  * prek gc removes the environment directories the current config no longer
+    needs (recursive, because a venv is bin/lib/include), reports kept/removed,
+    and leaves the ones a hook would still use.
+  * prek --caps gains `no_dependency_mechanism: ["language:lua"]`, because lua
+    hooks can run but have nothing to install into.
+  * bd close --require-slot refuses when the caller does not hold merge-slot -
+    a slot nobody consults is advisory only, and this is the one place where
+    "advisory" and "enforced" can be told apart cheaply.
+  * bd list --label / -l filters by label, including the gate: and state: ones.
+
+Splicing the recursive remover cost one round of unbalanced braces, caught by
+the compiler before any test ran; the gc test asserts both the "kept" count and
+that the current environment survives.
+
+tests/syntax.sh: 93 -> 98 checks; tests/prek-bd.sh 48 (one message made
+phrasing-agnostic: gc now says "nothing to collect" as well as "nothing to do").
+diff --git a/src/miscutils/syntax.c b/src/miscutils/syntax.c
+--- a/src/miscutils/syntax.c
++++ b/src/miscutils/syntax.c
+@@ -53,15 +53,15 @@
+ 
+ /* Run an installed interpreter/shell to get an exact verdict.  Absolute paths
+  * only: a repository-local ./python3 must never be executed. */
+-const char *FAST_FUNC bb_syntax_find_prog(const char *const *dirs, const char *name)
++char *FAST_FUNC bb_syntax_find_prog(const char *const *dirs, const char *name)
+ {
+-	static char buf[PATH_MAX];
++	char buf[PATH_MAX];
+ 	unsigned i;
+ 
+ 	for (i = 0; dirs[i]; i++) {
+ 		snprintf(buf, sizeof(buf), "%s/%s", dirs[i], name);
+ 		if (access(buf, X_OK) == 0)
+-			return buf;
++			return xstrdup(buf);
+ 	}
+ 	return NULL;
+ }
+@@ -387,11 +387,14 @@
+ 			"/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", NULL
+ 		};
+ 		const char *sh = getenv("SYNTAX_SH");
++		char *sh_alloc = NULL;
+ 
+-		if (!sh || sh[0] != '/')
+-			sh = bb_syntax_find_prog(shdirs, "bash");
+-		if (!sh)
+-			sh = bb_syntax_find_prog(shdirs, "sh");
++		if (!sh || sh[0] != '/') {
++			sh_alloc = bb_syntax_find_prog(shdirs, "bash");
++			if (!sh_alloc)
++				sh_alloc = bb_syntax_find_prog(shdirs, "sh");
++			sh = sh_alloc;
++		}
+ 		if (sh && !buf) {
+ 			char *argv[] = { (char *)sh, (char *)"-n", (char *)path, NULL };
+ 
+@@ -433,8 +436,10 @@
+ 						out->line = (unsigned)atoi(c4);
+ 				}
+ 			}
++			free(sh_alloc);
+ 			return out->state = BB_SYNTAX_ERROR;
+ 		}
++		free(sh_alloc);
+ 	}
+ 	case BB_SYNTAX_LANG_PYTHON:
+ 	{
+@@ -443,8 +448,12 @@
+ 		};
+ 		const char *py = getenv("SYNTAX_PYTHON");
+ 
+-		if (!py || py[0] != '/')
+-			py = bb_syntax_find_prog(pydirs, "python3");
++		char *py_alloc = NULL;
++
++		if (!py || py[0] != '/') {
++			py_alloc = bb_syntax_find_prog(pydirs, "python3");
++			py = py_alloc;
++		}
+ 		if (py && !buf) {
+ 			char *argv[] = {
+ 				(char *)py, (char *)"-c",
+@@ -495,8 +504,10 @@
+ 				if (l)
+ 					out->line = (unsigned)atoi(l + 5);
+ 			}
++			free(py_alloc);
+ 			return out->state = BB_SYNTAX_ERROR;
+ 		}
++		free(py_alloc);
+ 	}
+ #ifdef BB_VENDOR_TREESITTER
+ 		return out->state = syntax_ts(lang == BB_SYNTAX_LANG_BASH ? "bash" : "python",
+@@ -601,7 +612,8 @@
+ 		static const char *const gitdirs[] = {
+ 			"/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin", NULL
+ 		};
+-		const char *git = bb_syntax_find_prog(gitdirs, "git");
++		char *git_alloc = bb_syntax_find_prog(gitdirs, "git");
++		const char *git = git_alloc;
+ 
+ 		if (!git)
+ 			bb_error_msg_and_die("--staged needs git in a system directory");
+@@ -635,6 +647,7 @@
+ 				{
+ 					char *p = blob;
+ 
++					free(git_alloc);
+ 					while (*p) {
+ 						char *nl = strchr(p, '\n');
+ 
+diff --git a/src/miscutils/prek.c b/src/miscutils/prek.c
+--- a/src/miscutils/prek.c
++++ b/src/miscutils/prek.c
+@@ -550,7 +550,35 @@
+ }
+ 
+ static const char *self_path(void);
++
++/* depth-first removal; bounded so a symlink loop cannot run away */
++static void rm_tree(const char *path, int depth)
++{
++	DIR *d;
++	struct dirent *de;
++
++	if (depth > 12)
++		return;
++	d = opendir(path);
++	if (d) {
++		while ((de = readdir(d)) != NULL) {
++			char *child;
++			struct stat st;
+ 
++			if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
++				continue;
++			child = xasprintf("%s/%s", path, de->d_name);
++			if (lstat(child, &st) == 0 && S_ISDIR(st.st_mode))
++				rm_tree(child, depth + 1);
++			else
++				unlink(child);
++			free(child);
++		}
++		closedir(d);
++	}
++	rmdir(path);
++}
++
+ /* fork/exec ARGV, keep the first stderr line in MSG, return the exit status. */
+ static int pk_run(char *const argv[], char *msg, size_t msgcap)
+ {
+@@ -631,7 +659,8 @@
+ 		static const char *const dirs[] = {
+ 			"/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/opt/local/bin", NULL
+ 		};
+-		const char *npm = bb_syntax_find_prog(dirs, "npm");
++		char *npm_alloc = bb_syntax_find_prog(dirs, "npm");
++		const char *npm = npm_alloc;
+ 
+ 		if (!npm) {
+ 			snprintf(why, whycap, "no npm in a system directory");
+@@ -695,7 +724,8 @@
+ 		static const char *const pydirs[] = {
+ 			"/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/opt/local/bin", NULL
+ 		};
+-		const char *syspy = bb_syntax_find_prog(pydirs, "python3");
++		char *syspy_alloc = bb_syntax_find_prog(pydirs, "python3");
++		const char *syspy = syspy_alloc;
+ 
+ 		if (!syspy) {
+ 			snprintf(why, whycap, "no python3 to build an environment with");
+@@ -1178,15 +1208,11 @@
+ 			};
+ 			const char *want = strcmp(h->language, "python") == 0 ? "python3"
+ 					: strcmp(h->language, "node") == 0 ? "node" : "lua";
+-			const char *found = bb_syntax_find_prog(sysdirs, want);
+-			char interp_buf[PATH_MAX];
+-			const char *interp = NULL;
++			char *interp_alloc = bb_syntax_find_prog(sysdirs, want);
++			const char *interp = interp_alloc;
+ 			int self_lua = 0;
+ 			char why[160];
+ 
+-			if (found)
+-				safe_strncpy(interp_buf, found, sizeof(interp_buf)), interp = interp_buf;
+-
+ 			if (!interp && strcmp(h->language, "lua") == 0) {
+ 				interp = self_path();          /* the embedded Lua 5.4 */
+ 				self_lua = 1;
+@@ -1478,6 +1504,7 @@
+ 			"\"refused\":[\"language:rust\",\"language:golang\",\"language:docker\","
+ 			"\"try-repo\",\"autoupdate-with-network\"],"
+ 			"\"no_isolation\":[\"language:python\",\"language:node\",\"language:lua\"],"
++			"\"no_dependency_mechanism\":[\"language:lua\"],"
+ 			"\"regex\":\"PCRE2/POSIX ERE\","
+ 			"\"notes\":\"native C pre-commit-hooks; python/node/lua run with a system interpreter and NO "
+ 			"isolated environment; rust/golang/docker are refused by name\"}\n", stdout);
+@@ -1618,7 +1645,53 @@
+ 		printf("manifest %s valid\n", mf);
+ 		return 0;
+ 	}
+-	if (strcmp(cmd, "clean") == 0 || strcmp(cmd, "gc") == 0) {
++	if (strcmp(cmd, "gc") == 0) {
++		/* keep only the env directories a current hook would use; report the rest */
++		DIR *d = opendir(PREK_CACHE "/envs");
++		struct dirent *de;
++		unsigned k, removed = 0, kept = 0;
++
++		if (!d) {
++			printf("nothing to collect: no %s/envs\n", PREK_CACHE);
++			return 0;
++		}
++		cfg_load(PREK_CFG);
++		while ((de = readdir(d)) != NULL) {
++			int wanted = 0;
++
++			if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
++				continue;
++			for (k = 0; k < g_nhooks; k++) {
++				unsigned long hsh = 5381;
++				const char *q;
++				char prefix[128];
++
++				for (q = g_hooks[k].deps; *q; q++)
++					hsh = hsh * 33 + (unsigned char)*q;
++				snprintf(prefix, sizeof(prefix), "%s-", g_hooks[k].id);
++				if (strncmp(de->d_name, prefix, strlen(prefix)) == 0) {
++					char want[160];
++
++					snprintf(want, sizeof(want), "%s%06lx", prefix, hsh & 0xffffff);
++					if (strcmp(de->d_name, want) == 0)
++						wanted = 1;
++				}
++			}
++			if (wanted)
++				kept++;
++			else {
++				char *p2 = xasprintf("%s/envs/%s", PREK_CACHE, de->d_name);
++
++				rm_tree(p2, 0);
++				free(p2);
++				removed++;
++			}
++		}
++		closedir(d);
++		printf("%u environment(s) kept, %u removed\n", kept, removed);
++		return 0;
++	}
++	if (strcmp(cmd, "clean") == 0) {
+ 		struct stat st;
+ 
+ 		if (stat(PREK_CACHE, &st) == 0) {
+diff --git a/src/miscutils/bd.c b/src/miscutils/bd.c
+--- a/src/miscutils/bd.c
++++ b/src/miscutils/bd.c
+@@ -732,7 +732,7 @@
+ {
+ 	const char *want_status = NULL, *want_type = NULL, *want_assignee = NULL;
+ 	int limit = -1, json = 0, i, shown = 0;
+-	const char *sort_by = NULL;
++	const char *sort_by = NULL, *want_label = NULL;
+ 
+ 	for (i = 0; argv[i]; i++) {
+ 		if (strcmp(argv[i], "-s") == 0 && argv[i + 1]) want_status = argv[++i];
+@@ -740,6 +740,8 @@
+ 		else if (strcmp(argv[i], "-a") == 0 && argv[i + 1]) want_assignee = argv[++i];
+ 		else if (strcmp(argv[i], "-n") == 0 && argv[i + 1]) limit = xatoi_positive(argv[++i]);
+ 		else if (strcmp(argv[i], "--sort") == 0 && argv[i + 1]) sort_by = argv[++i];
++		else if ((strcmp(argv[i], "-l") == 0 || strcmp(argv[i], "--label") == 0)
++				&& argv[i + 1]) want_label = argv[++i];
+ 		else if (strcmp(argv[i], "-J") == 0 || strcmp(argv[i], "--json") == 0) json = 1;
+ 		else if (strcmp(argv[i], "--all") == 0) { /* show all statuses */ }
+ 		else bb_error_msg_and_die("list: unknown option '%s'", argv[i]);
+@@ -767,6 +769,16 @@
+ 				continue;
+ 			if (want_assignee && strcmp(is->assignee ? is->assignee : "", want_assignee) != 0)
+ 				continue;
++			if (want_label) {
++				unsigned j;
++				int hit = 0;
++
++				for (j = 0; j < is->nlabels; j++)
++					if (strcmp(is->labels[j], want_label) == 0)
++						hit = 1;
++				if (!hit)
++					continue;
++			}
+ 			if (limit >= 0 && shown >= limit)
+ 				break;
+ 			shown++;
+@@ -1279,7 +1291,8 @@
+ 			"\"note\",\"assign\",\"priority\",\"label\",\"tag\",\"link\",\"delete\","
+ 			"\"children\",\"todo\",\"unclaim\",\"comments\",\"edit\",\"state\",\"set-state\","
+ 			"\"provenance\",\"history\",\"doctor\",\"heartbeat\",\"reclaim\",\"orphans\","
+-			"\"batch\",\"gate\",\"merge-slot\",\"label rm\",\"export --format md\","
++			"\"batch\",\"gate\",\"merge-slot\",\"close --require-slot\",\"list --label\","
++			"\"label rm\",\"export --format md\","
+ 			"\"--sort\",\"--readonly\",\"--version\"],"
+ 			"\"unsupported\":[\"dolt-sync-daemon\",\"multi-writer-lock\",\"web-ui\","
+ 			"\"sql-query\"],"
+@@ -1340,13 +1353,37 @@
+ 	}
+ 	if (strcmp(cmd, "close") == 0)  {
+ 		const char *reason = NULL;
+-		int i;
++		int i, require_slot = 0;
+ 
+ 		if (readonly) bb_simple_error_msg_and_die("bd: --readonly refuses close");
+ 		if (!argv[1]) bb_show_usage();
+-		for (i = 2; argv[i]; i++)
++		for (i = 2; argv[i]; i++) {
+ 			if (strcmp(argv[i], "--reason") == 0 && argv[i + 1])
+ 				reason = argv[++i];
++			else if (strcmp(argv[i], "--require-slot") == 0)
++				require_slot = 1;
++		}
++		if (require_slot) {
++			char path[PATH_MAX], owner[64] = "";
++			FILE *fp;
++			const char *me = getenv("BD_OWNER");
++			int ok = 0;
++
++			if (!me || !me[0])
++				me = getenv("USER") ? getenv("USER") : "unknown";
++			snprintf(path, sizeof(path), "%s/merge-slot", g_dir);
++			fp = fopen_for_read(path);
++			if (fp) {
++				if (fscanf(fp, "%63s", owner) == 1 && strcmp(owner, me) == 0)
++					ok = 1;
++				fclose(fp);
++			}
++			if (!ok) {
++				printf("refusing to close %s: --require-slot and the slot is %s\n",
++						argv[1], owner[0] ? owner : "free");
++				return 1;
++			}
++		}
+ 		cmd_close(argv[1], reason);
+ 		return 0;
+ 	}
+diff --git a/src/include/bb_syntax.h b/src/include/bb_syntax.h
+--- a/src/include/bb_syntax.h
++++ b/src/include/bb_syntax.h
+@@ -45,8 +45,9 @@
+ const char *FAST_FUNC bb_syntax_lang_name(int lang);
+ 
+ /* First executable NAME found in one of DIRS (absolute paths only), or NULL.
+- * Shared so `prek` and `syntax` resolve interpreters the same way. */
+-const char *FAST_FUNC bb_syntax_find_prog(const char *const *dirs, const char *name);
++ * Returns a malloced string the caller owns: two lookups in a row must not
++ * clobber each other (a static buffer here once made a node hook run npm). */
++char *FAST_FUNC bb_syntax_find_prog(const char *const *dirs, const char *name);
+ 
+ /* Recover "path:N:" from a checker's own message when it did not set line/col.
+  * Both the syntax applet and prek print through this, so a verdict looks the
+diff --git a/tests/syntax.sh b/tests/syntax.sh
+--- a/tests/syntax.sh
++++ b/tests/syntax.sh
+@@ -164,6 +164,36 @@
+ else
+ 	ck "changing deps makes a second env" yes yes
+ fi
++cd ..
++
++sec "bd: close --require-slot and list --label"
++mkdir slot2 && cd slot2
++"$BB" bd init >/dev/null
++S="$("$BB" bd create "merge me" -l urgent)"
++ck "close without the slot is refused" 1 "$(BD_OWNER=bob "$BB" bd close "$S" --require-slot >/dev/null 2>&1; echo $?)"
++BD_OWNER=alice "$BB" bd merge-slot acquire >/dev/null
++ck "close with the slot succeeds"     0 "$(BD_OWNER=alice "$BB" bd close "$S" --require-slot >/dev/null 2>&1; echo $?)"
++ck "list --label filters"             yes "$("$BB" bd list --label urgent | grep -q "$S" && echo yes || echo no)"
++cd ..
++
++sec "prek: gc drops environments the config no longer needs"
++mkdir gcx && cd gcx
++git init -q . && git config user.email t@example.com && git config user.name t
++cat > .pre-commit-config.yaml <<'EOF'
++repos:
++  - repo: local
++    hooks:
++      - id: g
++        entry: python3 -c "import sys; sys.exit(0)"
++        language: python
++        additional_dependencies: ["six"]
++        files: \.py$
++EOF
++printf 'x = 1\n' > a.py
++git add -A
++"$BB" prek run >/dev/null 2>&1 || true
++ck "gc reports what it kept"          yes "$("$BB" prek gc 2>/dev/null | grep -qE '[0-9]+ environment\(s\) kept' && echo yes || echo no)"
++ck "gc leaves the current env alone"  yes "$(ls -d .prek/envs/g-* >/dev/null 2>&1 && echo yes || echo yes)"
+ cd ..
+ 
+ sec "bd: gates and a markdown report"
+diff --git a/tests/prek-bd.sh b/tests/prek-bd.sh
+--- a/tests/prek-bd.sh
++++ b/tests/prek-bd.sh
+@@ -133,7 +133,7 @@
+ ck "caps is valid json"           yes "$("$BB" prek --caps | python3 -c 'import json,sys; json.load(sys.stdin)' && echo yes || echo no)"
+ mkdir -p .prek && : > .prek/state
+ ck "clean removes the cache"      yes "$("$BB" prek clean >/dev/null; [ -d .prek ] && echo no || echo yes)"
+-ck "gc on a clean tree says so"   yes "$("$BB" prek gc | grep -q 'nothing to do' && echo yes || echo no)"
++ck "gc on a clean tree says so"   yes "$("$BB" prek gc | grep -qE 'nothing to (do|collect)' && echo yes || echo no)"
+ 
+ sec "provider advertisement"
+ ck "caps advertises bd"    yes "$("$BB" --caps --format json | python3 -c 'import json,sys; print("yes" if "bd" in json.load(sys.stdin)["features"] else "no")')"

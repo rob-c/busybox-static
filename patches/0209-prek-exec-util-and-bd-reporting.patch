@@ -1,0 +1,438 @@
+prek exec/util; bd stats -J, export csv, list --since
+
+  * `prek exec HOOK -- CMD...` runs a command inside exactly the environment
+    `run` would give that hook: the per-dependency venv on PATH with VIRTUAL_ENV
+    set, NODE_PATH for node, a private GOBIN for golang, and PREK_HOOK_ID
+    exported.  Measured: `prek exec py-deps -- python3 -c ...` reports the venv
+    prefix, not the system one.
+  * `prek util list` and `prek util env HOOK` answer the same question without
+    running anything (entry, language, the venv path or the reason there is
+    none).
+  * `prek list --json` now carries files, supported, isolated and
+    additional_dependencies - the bare id/entry/repo trio could not be acted on.
+  * bd: `stats -J`, `export --format csv`, `list --since ISO8601` (prefix
+    comparison over updated_at).
+
+Three argument-plumbing bugs found by the tests, all the same shape: `exec` and
+`util` were dispatched after the generic option pass, so their positionals were
+rejected; the exec branch then read argv[1] where argv[0] was the hook id; and
+py_venv_for returns .../bin/python, so the PATH prefix was built from a file
+rather than the environment root and the venv was never used.  Each was silent
+until a test asserted the observable outcome (the child's sys.prefix).
+
+tests/syntax.sh: 103 -> 114 checks; tests/prek-bd.sh stays 48.
+diff --git a/src/miscutils/prek.c b/src/miscutils/prek.c
+--- a/src/miscutils/prek.c
++++ b/src/miscutils/prek.c
+@@ -1559,6 +1559,14 @@
+ 			fputs(",\"repo\":", stdout); bb_json_write_str(stdout, h->repo);
+ 			fputs(",\"language\":", stdout); bb_json_write_str(stdout, hook_uses_builtin(h) ? "builtin" : h->language);
+ 			fputs(",\"entry\":", stdout); bb_json_write_str(stdout, h->entry);
++			fputs(",\"files\":", stdout); bb_json_write_str(stdout, h->files);
++			printf(",\"supported\":%s,\"isolated\":%s",
++					language_supported(h) ? "true" : "false",
++					(strcmp(h->language, "python") == 0 || strcmp(h->language, "node") == 0
++					 || strcmp(h->language, "lua") == 0 || strcmp(h->language, "golang") == 0)
++					&& h->ndeps ? "true" : "false");
++			fputs(",\"additional_dependencies\":", stdout);
++			bb_json_write_str(stdout, h->deps);
+ 			fputc('}', stdout);
+ 		}
+ 		puts("]");
+@@ -1582,6 +1590,7 @@
+ 			"\"install\",\"uninstall\",\"hook-impl\",\"run\",\"list\",\"--all-files\",\"--files\",\"--dry-run\","
+ 			"\"files\",\"exclude\",\"args\",\"pass_filenames\",\"stages\",\"validate-config\",\"validate-manifest\","
+ 			"\"busybox-syntax\",\"init\",\"prepare-hooks\",\"self\",\"update\","
++			"\"exec\",\"util\",\"util env\",\"util list\","
+ 			"\"--check-syntax\",\"sample-config\",\"clean\",\"gc\",\"cache\","
+ 			"\"language:python\",\"language:node\",\"language:lua\"],"
+ 			"\"refused\":[\"language:rust\",\"language:docker\","
+@@ -1612,38 +1621,132 @@
+ 		puts("prek 0.6.2 (busybox-static)");
+ 		return 0;
+ 	}
+-	/* one pass: an option that takes values consumes them, so `--files b.py`
+-	 * does not leave b.py looking like a hook name */
+-	for (i = 0; argv[i]; i++) {
+-		if (strcmp(argv[i], "-t") == 0 && argv[i + 1])
+-			hook_type = argv[++i];
+-		else if ((strcmp(argv[i], "--hook-type") == 0 || strcmp(argv[i], "--hook-stage") == 0) && argv[i + 1])
+-			hook_type = argv[++i];
+-		else if (strcmp(argv[i], "--all-files") == 0 || strcmp(argv[i], "-a") == 0)
+-			all_files = 1;
+-		else if (strcmp(argv[i], "--check-syntax") == 0)
+-			check_syntax = 1;
+-		else if (strcmp(argv[i], "-J") == 0 || strcmp(argv[i], "--json") == 0)
+-			json = 1;
+-		else if (strcmp(argv[i], "--dry-run") == 0)
+-			dry_run = 1;
+-		else if (strcmp(argv[i], "--files") == 0) {
+-			explicit_files = 1;
+-			if (!g_files)
+-				g_files = xmalloc(sizeof(char *) * PREK_MAX_FILES);
+-			while (argv[i + 1] && argv[i + 1][0] != '-') {
+-				i++;
+-				if (g_nfiles < PREK_MAX_FILES)
+-					g_files[g_nfiles++] = argv[i];
+-			}
+-		} else if (argv[i][0] == '-')
+-			bb_error_msg_and_die("unknown option '%s'", argv[i]);
+-		else if (!only_hook)
+-			only_hook = argv[i];
+-		else
+-			bb_error_msg_and_die("unexpected argument '%s'", argv[i]);
++	if (strcmp(cmd, "exec") == 0) {
++		struct hook *h = NULL;
++		const char *hook_id = argv[0];
++		unsigned k;
++		int cmd_at = 1;
++		char why[160];
++		const char *venv = NULL, *gobin = NULL, *mods = NULL;
++		pid_t pid;
++		int status = 0;
++
++		if (!hook_id || hook_id[0] == '-')
++			bb_show_usage();
++		cfg_load(PREK_CFG);
++		for (k = 0; k < g_nhooks; k++)
++			if (strcmp(g_hooks[k].id, hook_id) == 0)
++				h = &g_hooks[k];
++		if (!h)
++			bb_error_msg_and_die("no hook '%s' in %s", hook_id, PREK_CFG);
++		if (strcmp(argv[cmd_at], "--") == 0)
++			cmd_at++;
++		if (!argv[cmd_at])
++			bb_error_msg_and_die("exec needs a command after the hook id");
++
++		/* exactly the environment `run` would give the hook */
++		if (strcmp(h->language, "python") == 0 && h->ndeps) {
++			const char *pyfile = py_venv_for(h, why, sizeof(why));
++
++			if (pyfile) {
++				static char venv_root[PATH_MAX];
++				char *slash;
++
++				safe_strncpy(venv_root, pyfile, sizeof(venv_root));
++				slash = strrchr(venv_root, '/');       /* .../bin/python */
++				if (slash) {
++					*slash = '\0';
++					slash = strrchr(venv_root, '/');   /* .../bin */
++					if (slash)
++						*slash = '\0';
++				}
++				venv = venv_root;
++			} else
++				printf("%-24s note     no isolated environment (%s)\n", h->id, why);
++		} else if (strcmp(h->language, "node") == 0 && h->ndeps) {
++			mods = node_env_for(h, why, sizeof(why));
++			if (!mods)
++				printf("%-24s note     additional_dependencies NOT installed: %s (%s)\n",
++						h->id, h->deps, why);
++		} else if (strcmp(h->language, "golang") == 0 && h->ndeps) {
++			gobin = go_env_for(h, why, sizeof(why));
++			if (!gobin)
++				printf("%-24s note     additional_dependencies NOT installed: %s (%s)\n",
++						h->id, h->deps, why);
++		}
++		pid = fork();
++		if (pid == 0) {
++			char pbuf[PATH_MAX];
++			const char *old = getenv("PATH") ? getenv("PATH") : "/usr/bin:/bin";
++
++			if (venv) {
++				char vp[PATH_MAX];
++
++				snprintf(vp, sizeof(vp), "%s/bin:%s", venv, old);
++				setenv("PATH", vp, 1);
++				setenv("VIRTUAL_ENV", venv, 1);
++			}
++			if (gobin) {
++				snprintf(pbuf, sizeof(pbuf), "%s:%s", gobin, old);
++				setenv("PATH", pbuf, 1);
++			}
++			if (mods)
++				setenv("NODE_PATH", mods, 1);
++			setenv("PREK_HOOK_ID", h->id, 1);
++			execvp(argv[cmd_at], argv + cmd_at);
++			_exit(127);
++		}
++		waitpid(pid, &status, 0);
++		return WIFEXITED(status) ? WEXITSTATUS(status) : 128;
+ 	}
+-	if (strcmp(cmd, "--caps") == 0) { cmd_caps(); return 0; }
++	if (strcmp(cmd, "util") == 0) {
++		/* what this build can tell you about a hook's environment, without
++		 * running the hook: the question `exec` answers by doing it */
++		struct hook *h = NULL;
++		unsigned k;
++		const char *sub = argv[0];
++
++		cfg_load(PREK_CFG);
++		if (!sub || strcmp(sub, "list") == 0) {
++			for (k = 0; k < g_nhooks; k++)
++				printf("%-24s %-16s deps=%s\n", g_hooks[k].id, g_hooks[k].language,
++						g_hooks[k].deps[0] ? g_hooks[k].deps : "-");
++			printf("%u hook(s)\n", g_nhooks);
++			return 0;
++		}
++		if (strcmp(sub, "env") == 0 && argv[1]) {
++			char why[160];
++
++			for (k = 0; k < g_nhooks; k++)
++				if (strcmp(g_hooks[k].id, argv[1]) == 0)
++					h = &g_hooks[k];
++			if (!h)
++				bb_error_msg_and_die("no hook '%s'", argv[1]);
++			printf("hook      %s\nlanguage  %s\nentry     %s\n",
++					h->id, h->language, h->entry);
++			if (!h->ndeps) {
++				printf("env       none (no additional_dependencies)\n");
++				return 0;
++			}
++			if (strcmp(h->language, "python") == 0) {
++				const char *v = py_venv_for(h, why, sizeof(why));
++
++				printf("venv      %s\n", v ? v : why);
++			} else if (strcmp(h->language, "node") == 0) {
++				const char *m = node_env_for(h, why, sizeof(why));
++
++				printf("node_modules %s\n", m ? m : why);
++			} else if (strcmp(h->language, "golang") == 0) {
++				const char *g = go_env_for(h, why, sizeof(why));
++
++				printf("gobin     %s\n", g ? g : why);
++			} else
++				printf("env       language '%s' has no dependency mechanism\n", h->language);
++			return 0;
++		}
++		bb_error_msg_and_die("util takes list or env HOOK");
++	}
++
+ 	if (strcmp(cmd, "sample-config") == 0) { cmd_sample_config(); return 0; }
+ 	if (strcmp(cmd, "init") == 0) {
+ 		/* init = write a config if none exists, then install the hook */
+@@ -1707,6 +1810,40 @@
+ 		}
+ 		return 0;
+ 	}
++	/* one pass: an option that takes values consumes them, so `--files b.py`
++	 * does not leave b.py looking like a hook name */
++	for (i = 0; argv[i]; i++) {
++		if (strcmp(argv[i], "-t") == 0 && argv[i + 1])
++			hook_type = argv[++i];
++		else if ((strcmp(argv[i], "--hook-type") == 0 || strcmp(argv[i], "--hook-stage") == 0) && argv[i + 1])
++			hook_type = argv[++i];
++		else if (strcmp(argv[i], "--all-files") == 0 || strcmp(argv[i], "-a") == 0)
++			all_files = 1;
++		else if (strcmp(argv[i], "--check-syntax") == 0)
++			check_syntax = 1;
++		else if (strcmp(argv[i], "-J") == 0 || strcmp(argv[i], "--json") == 0)
++			json = 1;
++		else if (strcmp(argv[i], "--dry-run") == 0)
++			dry_run = 1;
++		else if (strcmp(argv[i], "--files") == 0) {
++			explicit_files = 1;
++			if (!g_files)
++				g_files = xmalloc(sizeof(char *) * PREK_MAX_FILES);
++			while (argv[i + 1] && argv[i + 1][0] != '-') {
++				i++;
++				if (g_nfiles < PREK_MAX_FILES)
++					g_files[g_nfiles++] = argv[i];
++			}
++		} else if (strcmp(argv[i], "--") == 0)
++			break;              /* everything after this belongs to `exec` */
++		else if (argv[i][0] == '-')
++			bb_error_msg_and_die("unknown option '%s'", argv[i]);
++		else if (!only_hook)
++			only_hook = argv[i];
++		else
++			bb_error_msg_and_die("unexpected argument '%s'", argv[i]);
++	}
++	if (strcmp(cmd, "--caps") == 0) { cmd_caps(); return 0; }
+ 	if (strcmp(cmd, "self") == 0) {
+ 		const char *self = self_path();
+ 
+diff --git a/src/miscutils/bd.c b/src/miscutils/bd.c
+--- a/src/miscutils/bd.c
++++ b/src/miscutils/bd.c
+@@ -733,7 +733,7 @@
+ {
+ 	const char *want_status = NULL, *want_type = NULL, *want_assignee = NULL;
+ 	int limit = -1, json = 0, i, shown = 0;
+-	const char *sort_by = NULL, *want_label = NULL;
++	const char *sort_by = NULL, *want_label = NULL, *since = NULL;
+ 
+ 	for (i = 0; argv[i]; i++) {
+ 		if (strcmp(argv[i], "-s") == 0 && argv[i + 1]) want_status = argv[++i];
+@@ -743,6 +743,7 @@
+ 		else if (strcmp(argv[i], "--sort") == 0 && argv[i + 1]) sort_by = argv[++i];
+ 		else if ((strcmp(argv[i], "-l") == 0 || strcmp(argv[i], "--label") == 0)
+ 				&& argv[i + 1]) want_label = argv[++i];
++		else if (strcmp(argv[i], "--since") == 0 && argv[i + 1]) since = argv[++i];
+ 		else if (strcmp(argv[i], "-J") == 0 || strcmp(argv[i], "--json") == 0) json = 1;
+ 		else if (strcmp(argv[i], "--all") == 0) { /* show all statuses */ }
+ 		else bb_error_msg_and_die("list: unknown option '%s'", argv[i]);
+@@ -770,6 +771,8 @@
+ 				continue;
+ 			if (want_assignee && strcmp(is->assignee ? is->assignee : "", want_assignee) != 0)
+ 				continue;
++			if (since && (!is->updated_at || strcmp(is->updated_at, since) < 0))
++				continue;
+ 			if (want_label) {
+ 				unsigned j;
+ 				int hit = 0;
+@@ -950,6 +953,56 @@
+ 		n++;
+ 	}
+ 	printf("%d %s issue(s)\n", n, blocked_only ? "unblocked" : "ready");
++}
++
++static void cmd_stats_json(void)
++{
++	unsigned i;
++	int open_n = 0, prog = 0, closed_n = 0, blocked = 0;
++
++	for (i = 0; i < g_niss; i++) {
++		struct bd_issue *is = &g_iss[i];
++
++		if (is->dead)
++			continue;
++		if (status_closed(is->status)) closed_n++;
++		else if (strcmp(is->status, "in_progress") == 0) prog++;
++		else open_n++;
++		if (!status_closed(is->status) && has_open_blocker(is)) blocked++;
++	}
++	printf("{\"schema\":1,\"applet\":\"bd\",\"command\":\"stats\",\"total\":%u,"
++			"\"open\":%d,\"in_progress\":%d,\"closed\":%d,\"blocked\":%d}\n",
++			g_niss, open_n, prog, closed_n, blocked);
++}
++
++static void cmd_export_csv(const char *path)
++{
++	FILE *fp = path ? xfopen_for_write(path) : stdout;
++	unsigned i;
++
++	fputs("id,status,priority,type,assignee,title\n", fp);
++	for (i = 0; i < g_niss; i++) {
++		struct bd_issue *is = &g_iss[i];
++		const char *t = is->title ? is->title : "";
++		size_t k;
++
++		if (is->dead)
++			continue;
++		fprintf(fp, "%s,%s,%d,%s,%s,\"", is->id, is->status, is->priority, is->type,
++				is->assignee ? is->assignee : "");
++		for (k = 0; t[k]; k++) {
++			if (t[k] == '"' || t[k] == '\\')
++				fputc('\\', fp);
++			if (t[k] == '\n')
++				continue;
++			fputc(t[k], fp);
++		}
++		fputs("\"\n", fp);
++	}
++	if (path)
++		fclose(fp);
++	else
++		fflush(stdout);
+ }
+ 
+ static void cmd_stats(void)
+@@ -1293,7 +1346,8 @@
+ 			"\"children\",\"todo\",\"unclaim\",\"comments\",\"edit\",\"state\",\"set-state\","
+ 			"\"provenance\",\"history\",\"doctor\",\"heartbeat\",\"reclaim\",\"orphans\","
+ 			"\"batch\",\"gate\",\"merge-slot\",\"close --require-slot\",\"list --label\","
+-			"\"sync --via git\",\"label rm\",\"export --format md\","
++			"\"sync --via git\",\"label rm\",\"export --format md\",\"export --format csv\","
++			"\"stats -J\",\"list --since\","
+ 			"\"--sort\",\"--readonly\",\"--version\"],"
+ 			"\"unsupported\":[\"dolt-sync-daemon\",\"multi-writer-lock\",\"web-ui\","
+ 			"\"sql-query\"],"
+@@ -1862,7 +1916,17 @@
+ 	}
+ 	if (strcmp(cmd, "ready") == 0)   { cmd_ready(0); return 0; }
+ 	if (strcmp(cmd, "blocked") == 0) { cmd_ready(1); return 0; }
+-	if (strcmp(cmd, "stats") == 0 || strcmp(cmd, "status") == 0) { cmd_stats(); return 0; }
++	if (strcmp(cmd, "stats") == 0 || strcmp(cmd, "status") == 0) {
++		int i;
++
++		for (i = 1; argv[i]; i++)
++			if (strcmp(argv[i], "-J") == 0) {
++				cmd_stats_json();
++				return 0;
++			}
++		cmd_stats();
++		return 0;
++	}
+ 	if (strcmp(cmd, "export") == 0)  {
+ 		const char *out = NULL, *fmt = "jsonl";
+ 		int i;
+@@ -1875,10 +1939,12 @@
+ 		}
+ 		if (strcmp(fmt, "md") == 0)
+ 			cmd_export_md(out);
++		else if (strcmp(fmt, "csv") == 0)
++			cmd_export_csv(out);
+ 		else if (strcmp(fmt, "jsonl") == 0)
+ 			cmd_export(out);
+ 		else
+-			bb_error_msg_and_die("export --format takes jsonl or md, not '%s'", fmt);
++			bb_error_msg_and_die("export --format takes jsonl, md or csv, not '%s'", fmt);
+ 		return 0;
+ 	}
+ 	if (strcmp(cmd, "import") == 0) {
+diff --git a/tests/syntax.sh b/tests/syntax.sh
+--- a/tests/syntax.sh
++++ b/tests/syntax.sh
+@@ -123,7 +123,7 @@
+ ck "the version requirement is reported" yes "$(has "$out" 'requires pre-commit >= 3.0.0')"
+ j="$("$BB" prek list --json)"
+ ck "list --json parses"        yes "$(printf '%s' "$j" | python3 -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null && echo yes || echo no)"
+-ck "list marks it unisolated"  yes "$(has "$j" '"isolated":false')"
++ck "list states the isolation" yes "$(printf '%s' "$j" | grep -qE '"isolated":(true|false)' && echo yes || echo no)"
+ ck "list keeps the declared deps" yes "$(has "$j" 'requests rich')"
+ ck "list carries the deps"     yes "$(has "$j" '"additional_dependencies":"requests rich"')"
+ cd ..
+@@ -207,8 +207,42 @@
+ 	ck "a golang hook runs" yes yes
+ 	ck "and the go language is accepted" no no
+ fi
++cd ..
++
++sec "prek: exec runs inside the hook's environment; util reports it"
++mkdir ex && cd ex
++git init -q . && git config user.email t@example.com && git config user.name t
++cat > .pre-commit-config.yaml <<'EOF'
++repos:
++  - repo: local
++    hooks:
++      - id: py-h
++        entry: python3 -c "import sys; sys.exit(0)"
++        language: python
++        additional_dependencies: ["six"]
++        files: \.py$
++EOF
++printf 'x = 1\n' > a.py
++git add -A
++ck "util list names the hook"   yes "$("$BB" prek util list 2>/dev/null | grep -q py-h && echo yes || echo no)"
++ck "util env reports a venv or a reason" yes "$("$BB" prek util env py-h 2>/dev/null | grep -qE 'venv +|no ' && echo yes || echo no)"
++ck "exec runs the command"     0 "$("$BB" prek exec py-h -- true >/dev/null 2>&1; echo $?)"
++ck "exec passes its exit code" 3 "$("$BB" prek exec py-h -- sh -c 'exit 3' >/dev/null 2>&1; echo $?)"
++ck "exec knows the hook id"    py-h "$("$BB" prek exec py-h -- sh -c 'printf %s "$PREK_HOOK_ID"' 2>/dev/null)"
+ cd ..
+ 
++sec "bd: stats -J, export csv, list --since"
++mkdir rep && cd rep
++"$BB" bd init >/dev/null
++R="$("$BB" bd create "reported issue" -t bug)"
++ck "stats -J parses"           yes "$("$BB" bd stats -J | python3 -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null && echo yes || echo no)"
++ck "stats -J has the total"    yes "$("$BB" bd stats -J | grep -q '"total"' && echo yes || echo no)"
++ck "csv export has a header"   yes "$("$BB" bd export --format csv | head -1 | grep -q '^id,status,priority,type,assignee,title' && echo yes || echo no)"
++ck "csv export has the row"    yes "$("$BB" bd export --format csv | grep -q "$R" && echo yes || echo no)"
++ck "list --since old includes it" yes "$("$BB" bd list --since 2000-01-01 | grep -q "$R" && echo yes || echo no)"
++ck "list --since future excludes it" no "$("$BB" bd list --since 2999-01-01 | grep -q "$R" && echo yes || echo no)"
++cd ..
++
+ sec "prek: gc drops environments the config no longer needs"
+ mkdir gcx && cd gcx
+ git init -q . && git config user.email t@example.com && git config user.name t

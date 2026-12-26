@@ -322,6 +322,72 @@ while [ "$b" -le 256 ]; do
 	b=$((b + 8))
 done
 
+# ---------------------------------------------------------------- P. 0220 ceiling
+sec "P. output ceiling, budget objects, tools truth (patch 0220)"
+printf 'a\nb\nc\nd\n' > ceil.txt
+budfield() { sed -n "s/.*budget=\\([0-9]*\\).*/\\1/p" | head -1; }
+ck "ceil.caps.flag"       "64"    "$(BUSYBOX_MAX_OUTPUT_BYTES=64 "$BB" peek --max-bytes 9999 ceil.txt | budfield)"
+ck "ceil.never.raises"    "40"    "$(BUSYBOX_MAX_OUTPUT_BYTES=999999 "$BB" peek --max-bytes 40 ceil.txt | budfield)"
+ck "ceil.alone"           "64"    "$(BUSYBOX_MAX_OUTPUT_BYTES=64 "$BB" peek ceil.txt | budfield)"
+ck "ceil.junk.ignored"    "16384" "$(BUSYBOX_MAX_OUTPUT_BYTES=junk "$BB" peek ceil.txt | budfield)"
+ck "ceil.zero.still.caps"  "1"    "$(BUSYBOX_MAX_OUTPUT_BYTES=1 "$BB" peek ceil.txt | "$BB" grep -c 'truncated=true')"
+ck "obj.peek.env"         "1"    "$(BUSYBOX_MAX_OUTPUT_BYTES=64 "$BB" peek --format json --max-bytes 9999 ceil.txt | "$BB" grep -cF '"budget":{"bytes":64,"source":"env"}')"
+ck "obj.search.flag"      "1"    "$("$BB" search --max-bytes 3 --format json a ceil.txt | "$BB" grep -cF '"budget":{"bytes":3,"source":"flag"}')"
+ck "obj.search.env"       "1"    "$(BUSYBOX_MAX_OUTPUT_BYTES=2 "$BB" search --format json a ceil.txt | "$BB" grep -cF '"budget":{"bytes":2,"source":"env"}')"
+ck "obj.run.default"      "1"    "$("$BB" run --format json -- true | "$BB" grep -cF '"budget":{"bytes":12000,"source":"default"}')"
+ck "obj.replace.default"  "1"    "$("$BB" replace ceil.txt --old a --new z --dry-run --format json | "$BB" grep -cF '"budget":{"bytes":4096,"source":"default"}')"
+ck "tools.peek.next"      "1"    "$("$BB" --caps --tools | "$BB" grep -cF '"name":"peek"')"
+ck "tools.peek.cursor"    "1"    "$("$BB" --caps --tools | "$BB" grep -c '"name":"peek".*"next":"from_byte"')"
+ck "tools.check.cursor"   "1"    "$("$BB" --caps --tools | "$BB" grep -c '"name":"check".*"next":"after"')"
+ck "tools.rg.no.budget"   "1"    "$("$BB" --caps --tools | "$BB" grep -c '"name":"rg".*"budget":false')"
+ck "tools.box.no.budget"  "1"    "$("$BB" --caps --tools | "$BB" grep -c '"name":"box".*"budget":false')"
+
+# check table contract
+printf 'c1 | true | 0 |\nc2 | true | 0 |\nc3 | true | 0 |\n' > ok.tbl
+printf 'good | true | 0 |\nno pipe here\n' > bad.tbl
+ck "check.ok"             "0"    "$("$BB" check --file ok.tbl --format json >/dev/null 2>&1; echo $?)"
+ck "check.obj"            "1"    "$("$BB" check --file ok.tbl --format json | "$BB" grep -cF '"budget":{"bytes":65536,"source":"default"}')"
+ck "check.bad.exit"       "1"    "$("$BB" check --file bad.tbl --format json >/dev/null 2>&1; echo $?)"
+ck "check.bad.code"       "1"    "$("$BB" check --file bad.tbl --format json | "$BB" grep -cF 'INVALID_ARGUMENT')"
+ck "check.bad.line"      "1"    "$("$BB" check --file bad.tbl --format json | "$BB" grep -cF '"line":2')"
+ck "check.bad.text"      "1"    "$("$BB" check --file bad.tbl 2>&1 | "$BB" grep -c 'line 2:')"
+ck "check.trunc"          "1"    "$("$BB" check --file ok.tbl --format json --max-output-bytes 200 | "$BB" grep -cF '"truncated":true')"
+ck "check.cursor"         "1"    "$("$BB" check --file ok.tbl --format json --max-output-bytes 200 | "$BB" grep -cF '"next":{"after":"c1"}')"
+ck "check.resume.skip"    "0"    "$("$BB" check --file ok.tbl --format json --after c1 | "$BB" grep -cF '"name":"c1"')"
+ck "check.resume.total"   "1"    "$("$BB" check --file ok.tbl --format json --after c1 | "$BB" grep -cF '"total":2')"
+ck "check.stale.exit"     "1"    "$("$BB" check --file ok.tbl --format json --after nosuch >/dev/null 2>&1; echo $?)"
+ck "check.stale.code"     "1"    "$("$BB" check --file ok.tbl --format json --after nosuch | "$BB" grep -cF 'STALE_INPUT')"
+ck "check.text.trunc"     "1"    "$("$BB" check --file ok.tbl --max-output-bytes 60 | "$BB" grep -c 'truncated=true next=--after c1')"
+ck "check.ceil"           "1"    "$(BUSYBOX_MAX_OUTPUT_BYTES=250 "$BB" check --file ok.tbl --format json | "$BB" grep -cF '"budget":{"bytes":250,"source":"env"}')"
+
+mkdir -p sdir
+printf 'a\nb\nb\nb\nc\n' > sdir/f1.txt
+printf 'b\nz\n' > sdir/f2.txt
+ck "search.cursor.json"      "1"    "$("$BB" search --max-bytes 120 --format json b sdir | "$BB" grep -cF '"next":{"path":"sdir/f1.txt","line":2}')"
+ck "search.resume.skips"     "0"    "$("$BB" search --format json --after sdir/f1.txt:2 b sdir | "$BB" grep -cF '"line":2,')"
+ck "search.resume.next"      "1"    "$("$BB" search --format json --after sdir/f1.txt:2 b sdir | "$BB" grep -cF '"line":3,')"
+ck "search.resume.f2"        "1"    "$("$BB" search --format json --after sdir/f1.txt:2 b sdir | "$BB" grep -cF '"path":"sdir/f2.txt","line":1')"
+ck "search.stale.exit"       "1"    "$("$BB" search --format json --after sdir/nope.txt:1 b sdir >/dev/null 2>&1; echo $?)"
+ck "search.stale.code"       "1"    "$("$BB" search --format json --after sdir/nope.txt:1 b sdir | "$BB" grep -cF 'STALE_INPUT')"
+ck "search.text.notice"      "1"    "$("$BB" search --max-bytes 60 b sdir 2>/dev/null | "$BB" grep -c 'next=--after sdir/f1.txt:2')"
+ck "tools.search.cursor"     "1"    "$("$BB" --caps --tools | "$BB" grep -c '"name":"search".*"next":"after_path"')"
+
+# ---------------------------------------------------------------- Q. 0224 self-description
+sec "Q. lua --api registry, sh agent options in --tools (patch 0224)"
+ck "tools.sh.row"        "1"    "$($BB --caps --tools | $BB grep -c '"name":"sh"')"
+ck "tools.sh.budget"      "1"    "$($BB --caps --tools | $BB grep -c '"name":"sh".*"budget":true')"
+ck "tools.sh.cursor"      "1"    "$($BB --caps --tools | $BB grep -c '"name":"sh".*"next":"run_id"')"
+ck "tools.sh.format"      "1"    "$($BB --caps --tools | $BB grep -c '"name":"sh".*--format text')"
+ck "tools.lua.api"        "1"    "$($BB --caps --tools | $BB grep -c '"name":"lua".*--api')"
+ck "tools.lua.server"     "1"    "$($BB --caps --tools | $BB grep -c '"name":"lua".*--server')"
+ck "api.json.schema"      "1"    "$($BB lua --api --format json | $BB grep -c '^{"schema":1,"count":[0-9]*,"bindings":\[')"
+ck "api.parity.count"     "1"    "$($BB lua --api --format json | $BB lua -e 'local j = assert(bb.json_decode(io.read("*a"))); local n = 0; for _ in pairs(bb) do n = n + 1 end; print((j.count == n) and 1 or 0)')"
+ck "sh.json.envelope"     "1"    "$($BB sh --format json -c 'echo 0224' | $BB grep -c '"budget":{')"
+ck "sh.json.runid"        "1"    "$($BB sh --format json -c 'echo 0224' | $BB grep -c '"run":"R')"
+ck "ash.usage.format"     "1"    "$($BB ash --help 2>&1 | $BB grep -c -- '--format text|json')"
+ck "ash.usage.maxbytes"   "1"    "$($BB ash --help 2>&1 | $BB grep -c -- '--max-bytes N')"
+ck "ash.usage.pty"        "1"    "$($BB ash --help 2>&1 | $BB grep -c 'controlling terminal')"
+
 echo
 echo "==== agent-ops: $pass passed, $fail failed, $skips skipped ===="
 [ "$fail" -eq 0 ]

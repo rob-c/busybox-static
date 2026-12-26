@@ -12,16 +12,20 @@ tags: [networking, applets, reference]
 
 **How they are built.** One TLS stack (Mbed TLS through bb_tls.h) and one HTTP layer (bb_http.h) behind every client and server, deadlines per phase, bounded responses, and the ssh pair sharing the same transport code in both roles.
 
-`82` applet name(s) below, `59` of them changed or added by this fork. Each section is: what it does (the usage contract), how it does it (the mechanism, the APIs, the shared components, the platform split), why that is useful, how it fails, and where it fits.
+`96` applet name(s) below, `75` of them changed or added by this fork. Each section is: what it does (the usage contract), how it does it (the mechanism, the APIs, the shared components, the platform split), why that is useful, how it fails, and where it fits.
 
 ## Contents
 
-- [`arp`](#arp) — Manipulate ARP cache
+- [`addr`](#addr) — <IPv4|IPv6|CIDR|MAC|ASn|COMM|HEX|BIN>   Auto-detect & color-inspect
+- [`arp`](#arp) — query|get TARGET [--active] [OPTS]      Query IP/CIDR/MAC/host
 - [`arping`](#arping) — Send ARP requests/replies
 - [`brctl`](#brctl) — COMMAND [BRIDGE [ARGS]]
 - [`catch`](#catch) — Receives a callback: listens on a port, prints the request, and can answer with a fixed response or a file.
+- [`cidr`](#cidr) — <IPv4|IPv6|CIDR|MAC|ASn|COMM|HEX|BIN>   Auto-detect & color-inspect
 - [`conntrack`](#conntrack) — Inspect kernel connection tracking table (with NAT reply tuples)
 - [`curl`](#curl) — HTTP(S) client: GET/POST/PUT/DELETE, headers, `--data`, `-o`, `--json`, redirects, and a bounded body.
+- [`dhcpdiag`](#dhcpdiag) — DHCPv4/DHCPv6 prober, partial-failure diagnostician, PCAP analyzer & fixer
+- [`dhcpprobe`](#dhcpprobe) — DHCPv4/DHCPv6 prober, partial-failure diagnostician, PCAP analyzer & fixer
 - [`dial`](#dial) — Opens a connection and reports what happened: connect time, TLS, banner, and the first bytes either way.
 - [`dig`](#dig) — IF_FEATURE_NSLOOKUP_BIG("[-type=QUERY_TYPE] [-debug] ") "HOST [DNS_SERVER]
 - [`dnsd`](#dnsd) — Small static DNS server daemon
@@ -35,6 +39,7 @@ tags: [networking, applets, reference]
 - [`ftpget`](#ftpget) — Download a file via FTP
 - [`ftpput`](#ftpput) — Upload a file to a FTP server
 - [`fwstat`](#fwstat) — Read-only firewall, IPVS, and eBPF/XDP dataplane inspector
+- [`gh`](#gh) — auth|api|pr|issue|release|run|repo|search [SUBCMD] [OPTS]
 - [`grpc`](#grpc) — Schema-less HTTP/2 gRPC & protobuf wire client
 - [`host`](#host) — IF_FEATURE_NSLOOKUP_BIG("[-type=QUERY_TYPE] [-debug] ") "HOST [DNS_SERVER]
 - [`hostname`](#hostname) — Show or set hostname or DNS domain name
@@ -57,12 +62,17 @@ tags: [networking, applets, reference]
 - [`iprule`](#iprule) — SELECTOR := [from PREFIX] [to PREFIX] [tos TOS] [fwmark FWMARK[/MASK]]
 - [`iptunnel`](#iptunnel) — add|change|del|show [NAME]
 - [`k8sprobe`](#k8sprobe) — Audit Kubernetes ServiceAccount token, RBAC rules & kubelet posture
+- [`mcast`](#mcast) — listen|send|craft|service|groups|diagnose|decode [OPTS]
 - [`mdns`](#mdns) — Ask an mDNS question, print the answers
 - [`nameif`](#nameif) — IF_NOT_FEATURE_NAMEIF_EXTENDED(
 - [`nbd-client`](#nbd-client) — { [-b BLKSIZE] [-N NAME] [-t SEC] [-p] HOST [PORT] | -d } BLOCKDEV
 - [`nc`](#nc) — `nc`/`netcat`: TCP and UNIX-socket connect and listen, with `-l`, `-p`, `-U`, `-w`, and stdin/stdout plumbing.
-- [`ndp`](#ndp) — Resolve an IPv6 neighbor's MAC address
+- [`ndp`](#ndp) — ra -I IFACE [-w SEC] [-J]                     Solicit & decode Router Advertisements
+- [`netaddr`](#netaddr) — <IPv4|IPv6|CIDR|MAC|ASn|COMM|HEX|BIN>   Auto-detect & color-inspect
 - [`netcat`](#netcat) — IF_NC_EXTRA("[-iN] [-wN] ")IF_NC_SERVER("[-l] [-p PORT] ")
+- [`netcheck`](#netcheck) — pmtu [-J46] [--min BYTES] [--max BYTES] [-t MS] HOST
+- [`netdiag`](#netdiag) — dhcp|dns|bgp|mcast|udp|tcp|arp|routing|dualstack|nat|tls|pcap|all [OPTS] [TARGET]
+- [`netfix`](#netfix) — dhcp|dns|bgp|mcast|udp|tcp|arp|routing|dualstack|nat|tls|pcap|all [OPTS] [TARGET]
 - [`netmap`](#netmap) — Map network interfaces, peers, bridges, overlays, and container namespaces
 - [`netstat`](#netstat) — Lists sockets and their owning processes, with TCP/UDP/UNIX tables and numeric output.
 - [`nslookup`](#nslookup) — `nslookup`/`dig`/`host`: DNS queries for any record type, against a chosen server, with the full answer sectio
@@ -70,6 +80,8 @@ tags: [networking, applets, reference]
 - [`ntpd`](#ntpd) — IF_NOT_FEATURE_NTP_AUTH(" [-p PEER]...")
 - [`ping`](#ping) — Sends ICMP echo requests with a count, interval and payload, and reports loss and the latency distribution.
 - [`ping6`](#ping6) — No usage text in the source: this applet takes no options, or takes them positionally, and its contract is its
+- [`pktfix`](#pktfix) — relay|tcprelay|tunnel|pcap|hex|rules [OPTS]
+- [`pmtu`](#pmtu) — pmtu [-J46] [--min BYTES] [--max BYTES] [-t MS] HOST
 - [`proxy`](#proxy) — A forward proxy that speaks HTTP CONNECT and plain HTTP, with an allow list and optional authentication.
 - [`pscan`](#pscan) — A TCP port scanner with CIDR and range targets, a port list, a connect timeout and a rate limit.
 - [`route`](#route) — Shows and changes the routing table.
@@ -81,6 +93,7 @@ tags: [networking, applets, reference]
 - [`sshd`](#sshd) — Minimal SSH-2 server: the ssh client's transport with the roles
 - [`ssl_client`](#ssl-client) — TLS 1.2/1.3 client tunnel backed by embedded Mbed TLS 3.6
 - [`ssl_server`](#ssl-server) — Inetd-style TLS 1.2/1.3 server backed by embedded Mbed TLS 3.6
+- [`stun`](#stun) — RFC 5389/5780 STUN client and NAT / CGNAT behavior classifier
 - [`tc`](#tc) — OBJECT: qdisc|class|filter
 - [`tcpsvd`](#tcpsvd) — Create TCP socket, bind to IP:PORT and listen for incoming connections.
 - [`telnet`](#telnet) — IF_FEATURE_TELNET_AUTOLOGIN("[-a] [-l USER] ")"HOST [PORT]
@@ -90,6 +103,7 @@ tags: [networking, applets, reference]
 - [`traceroute`](#traceroute) — Traces the path to a host with per-hop latency, ICMP or UDP probes, and a hop limit.
 - [`traceroute6`](#traceroute6) — Trace the route to HOST
 - [`tunctl`](#tunctl) — Create or delete TUN/TAP interfaces
+- [`tunfix`](#tunfix) — relay|tcprelay|tunnel|pcap|hex|rules [OPTS]
 - [`udpsvd`](#udpsvd) — Create UDP socket, bind to IP:PORT and wait for incoming packets.
 - [`vconfig`](#vconfig) — COMMAND [OPTIONS]
 - [`wg`](#wg) — genkey|pubkey|genpsk|show|handshake|ping|up|listen|proxy|exec [OPTIONS]
@@ -99,57 +113,172 @@ tags: [networking, applets, reference]
 - [`ws`](#ws) — RFC 6455 WebSocket client
 - [`zcip`](#zcip) — Manage a ZeroConf IPv4 link-local address
 
+## `addr`
+
+| | |
+|---|---|
+| source | `src/networking/netaddr.c` |
+| ownership | this fork |
+| config | `NETADDR` |
+| install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
+| fork patches | `0182-netaddr-and-networking-debug-suite.patch`, `0185-dhcp-partial-failure-diagnostics-and-fix.patch` |
+| tests | `tests/dhcp-diagnostics.sh`, `tests/netdebug-suite.sh` |
+| in this build | yes |
+
+**What it does.** <IPv4|IPv6|CIDR|MAC|ASn|COMM|HEX|BIN>   Auto-detect & color-inspect
+
+```
+[-J] [SUBCMD] [ARGS...]
+<IPv4|IPv6|CIDR|MAC|ASn|COMM|HEX|BIN>   Auto-detect & color-inspect
+split CIDR </PFX|-n COUNT>              Split CIDR into subnets
+summarize CIDR...                       Aggregate CIDRs & supernet
+contains CIDR TARGET | overlap A B      Membership / overlap check
+diff CIDR_A CIDR_B                      Subtract CIDR_B from CIDR_A
+nat ADDR [--prefix PFX] [--nptv6 S D]   NAT44 / NAT64 / NPTv6 / 6to4
+bgp [ASN|COMM|probe HOST[:179]|spaces]  BGP ASN, community & speaker probe
+dhcp [OPT|NAME|list]                    DHCPv4 options & messages
+dhcpv6 [OPT|NAME|duid HEX|list]         DHCPv6 options, messages & DUIDs
+arp [MAC|IP|info]                       ARP frame layout & quick lookup
+bin VAL [and|or|xor|not|shl|shr VAL2]   Color binary ruler & bit math
+spaces [ipv4|ipv6|bgp|mac|nat|dhcp|dhcpv6|arp|all]
+Color-coded CLI explorer for network addresses, CIDRs, binary & protocol spaces
+
+
+Options:
+-J, --json		Emit structured JSON (schema 1)
+--color=MODE		auto|always|never|rgb|16
+--no-color		Disable ANSI colors
+Examples:
+addr 192.168.1.42/24
+addr 2001:db8:abcd::1/64
+addr 00:50:56:aa:bb:cc
+addr AS64512 | addr 65535:666
+addr split 10.0.0.0/22 /24
+addr summarize 10.0.0.0/24 10.0.1.0/24
+addr diff 10.0.0.0/16 10.0.1.0/24
+addr nat 192.0.2.33 --prefix 64:ff9b::/96
+addr nat --nptv6 fd01:0203:0405::/48 2001:0db8:0001::/48 fd01:0203:0405:1::5
+addr bgp probe 127.0.0.1:179
+addr dhcp 121 | addr dhcpv6 duid 000100012a1b2c3d005056aabbcc
+addr bin 192.168.1.42 and 255.255.255.0
+addr spaces all
+```
+
+**How it does it.** The implementation is `src/networking/netaddr.c` (2248 lines); it reaches the operating system through getaddrinfo(3), inet_pton(3), libbb JSON writer.
+
+Shared components: `json_write.h`. Platform conditionals: `_WIN32` (2). JSON it emits declares schema 1.
+
+**Why that is useful.** Upstream busybox, changed by this fork; the patches above are what matters and the purpose is the one upstream declares.
+
+**How it fails.** Exit codes the source returns: `0`.
+
+**Where it fits.** Notes that use it as a command: [`docs/architecture/bt-one-model-three-backends-and-what-each-layer-refuses-to-claim.md`](../../architecture/bt-one-model-three-backends-and-what-each-layer-refuses-to-claim.md), [`docs/discoveries/ip-on-darwin-one-kconfig-gate-plus-getifaddrs-and-net-rt-dump.md`](../../discoveries/ip-on-darwin-one-kconfig-gate-plus-getifaddrs-and-net-rt-dump.md), [`docs/gotchas/porting-ip-to-darwin-needs-a-kbuild-gate-not-just-an-ifdef.md`](../../gotchas/porting-ip-to-darwin-needs-a-kbuild-gate-not-just-an-ifdef.md), [`docs/instructions/behaviour-audit-is-honest-now-3-capability-rows-and-19-machine.md`](../../instructions/behaviour-audit-is-honest-now-3-capability-rows-and-19-machine.md), [`docs/instructions/platform-parity-pass-three-stderr-differences-down-to-one-applet.md`](../../instructions/platform-parity-pass-three-stderr-differences-down-to-one-applet.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md). Links the same components as `arp`, `catch`, `cidr`.
+
 ## `arp`
 
 | | |
 |---|---|
 | source | `src/networking/arp.c` |
-| ownership | stock busybox |
+| ownership | this fork |
 | config | `ARP` |
 | install dir | `BB_DIR_SBIN`, BB_SUID_DROP |
-| in this build | no |
+| fork patches | `0180-cross-platform-full-arp.patch` |
+| tests | `tests/arp.sh` |
+| in this build | yes |
 
-**What it does.** Manipulate ARP cache
+**What it does.** query|get TARGET [--active] [OPTS]      Query IP/CIDR/MAC/host
 
 ```
-[-vn]	[-H HWTYPE] [-i IF] -a [HOSTNAME]
-[-v]		    [-i IF] -d HOSTNAME [pub]
-[-v]	[-H HWTYPE] [-i IF] -s HOSTNAME HWADDR [temp]
-[-v]	[-H HWTYPE] [-i IF] -s HOSTNAME HWADDR [netmask MASK] pub
-[-v]	[-H HWTYPE] [-i IF] -Ds HOSTNAME IFACE [netmask MASK] pub
-Manipulate ARP cache
+[SUBCMD] [OPTS] [TARGET...]
+[-vn] [-i IF] [-a|-e] [HOST]            Show/filter ARP cache
+[-v] [-i IF] -d HOST [pub] | -d -a      Delete entry or flush cache
+[-v] [-i IF] -s HOST MAC [temp|perm] [pub]
+[-v] [-i IF] -Ds HOST SRC_IF [pub]      Set entry using SRC_IF MAC
+[-v] [-i IF] -f [FILE]                  Load entries from /etc/ethers
+query|get TARGET [--active] [OPTS]      Query IP/CIDR/MAC/host
+scan [CIDR|RANGE|IP...] [OPTS]          Active LAN ARP scan
+watch [-T SEC] [--interval MS] [OPTS]   Monitor ARP changes & spoofing
+stats [OPTS]                            ARP cache statistics & anomalies
+oui MAC|VENDOR                          Offline IEEE OUI vendor lookup
+Cross-platform ARP cache manager, filter, query, scanner, and watcher
 
 
--a		Display (all) hosts
--d		Delete ARP entry
--s		Set new entry
--v		Verbose
--n		Don't resolve names
--i IF		Network interface
--D		Read HWADDR from IFACE
--A,-p AF	Protocol family
--H HWTYPE	Hardware address type
+Subcommands:
+show|list|filter	Display & filter ARP entries (default)
+query|get TARGET	Lookup by IP/CIDR/range/MAC/host (exit 1 if none)
+scan [TARGET...]	Scan local subnets or targets (raw L2 or unpriv)
+watch			Watch ARP table for new/changed/spoofed MACs
+set|add HOST MAC	Add/update static ARP entry
+del|delete HOST		Delete ARP entry
+flush			Delete all ARP entries (or on -i IFACE)
+stats			Summary counts, vendors, and duplicate/spoof alerts
+oui MAC|SUBSTR		Lookup vendor by MAC/OUI or search vendor names
+Classic options:
+-a			Display in BSD format (or flush all with -d)
+-e			Display in Linux tabular format
+-n			Numeric output (skip reverse DNS)
+-i, --iface IF		Filter or operate on interface (supports globs/csv)
+-d			Delete entry (-d -a flushes)
+-s			Set static entry (HOST MAC [temp|perm] [pub])
+-D			With -s, read MAC from interface instead of literal
+-f [FILE]		Load static entries from FILE (default /etc/ethers)
+-H HWTYPE / -A AF	Hardware/protocol family (ether / inet)
+-v			Verbose summary
+Filter & query options:
+--ip SPEC		Filter by IP, CIDR, range (a-b), or wildcard
+--mac PAT		Filter by MAC, OUI prefix, substring, or glob
+--vendor SUBSTR		Filter by OUI vendor name (case-insensitive)
+--state LIST		Filter by state (reachable,stale,permanent,incomplete,...)
+--complete|--incomplete	Only resolved or unresolved entries
+--permanent|--dynamic	Only static/permanent or dynamic entries
+--laa			Only locally-administered / randomized MACs
+--dups			Only duplicate MACs (multi-IP) or IP conflicts
+--no-multicast		Exclude multicast (224.0.0.0/4) and broadcast
+--sort KEY		Sort by ip|mac|iface|state|vendor|rtt (default ip)
+--limit N		Limit displayed entries
+--count			Print count of matching entries only
+-q, --quiet		Suppress output; exit 0 if match found, 1 otherwise
+--active, -Q		Actively probe target if missing from cache (query)
+--from-file FILE	Read ARP dump (/proc/net/arp or arp -an) offline
+Scan & watch options:
+-l, --local		Auto-discover local IPv4 subnets (default for scan)
+-W, --timeout MS	Scan reply wait timeout in ms (default 1000)
+-r, --retries N		Scan retries for non-responders (default 1)
+--rate PPS		Scan send rate in packets/sec (default 500)
+--max-hosts N		Cap expanded host count per CIDR (default 1024)
+--raw-only		Require raw L2 ARP (do not fall back to unpriv)
+--unpriv		Force unprivileged UDP-trigger + cache scan
+--diff			Tag scan results as NEW / CHANGED / KNOWN vs cache
+--resolve		Reverse-DNS lookup for discovered hosts
+-T, --duration SEC	Stop watch after SEC seconds (0 = forever)
+--interval MS		Watch poll interval in ms (default 1000)
+--cycles N		Stop watch after N poll cycles
+Output formats:
+-J, --json		Emit structured JSON (schema 1)
+-F, --format FMT	table|bsd|linux|json|ndjson|csv|tsv|short
 ```
 
-**How it does it.** The implementation is `src/networking/arp.c` (540 lines); it reaches the operating system through ioctl(2), /proc.
+**How it does it.** The implementation is `src/networking/arp.c` (3797 lines); it reaches the operating system through poll(2), ioctl(2), getaddrinfo(3), inet_pton(3), /proc, fcntl(2), clock_gettime(2), libbb JSON writer.
 
-Shared components: only `libbb.h`. No platform conditional: the same code runs on every target.
+Shared components: `json_write.h`. Platform conditionals: `_WIN32` (14), `__linux__` (10), `__APPLE__/darwin` (11), `__FreeBSD__` (9). JSON it emits declares schema 1.
 
-**Why that is useful.** Upstream busybox, unmodified. It is documented here because it is on the same binary and bound by the same contracts (exit codes, the regular-file rule, bounded output).
+**Why that is useful.** Upstream busybox, changed by this fork; the patches above are what matters and the purpose is the one upstream declares.
 
-**How it fails.** Exit codes the source returns: `0`.
+**How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/discoveries/applet-census-467-upstream-names-434-on-linux-286-on-darwin.md`](../../discoveries/applet-census-467-upstream-names-434-on-linux-286-on-darwin.md), [`docs/discoveries/the-missing-network-tools-are-mostly-unbuilt-not-unwritten.md`](../../discoveries/the-missing-network-tools-are-mostly-unbuilt-not-unwritten.md), [`docs/discoveries/what-networking-mutation-darwin-actually-allows-including-routes.md`](../../discoveries/what-networking-mutation-darwin-actually-allows-including-routes.md), [`docs/gotchas/docker-ps-hanging-means-the-daemon-is-wedged-not-your-container.md`](../../gotchas/docker-ps-hanging-means-the-daemon-is-wedged-not-your-container.md), [`docs/instructions/agent-ops-patches-0006-0008-what-shipped-and-what-is-unverified.md`](../../instructions/agent-ops-patches-0006-0008-what-shipped-and-what-is-unverified.md).
+**Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/discoveries/applet-census-467-upstream-names-434-on-linux-286-on-darwin.md`](../../discoveries/applet-census-467-upstream-names-434-on-linux-286-on-darwin.md), [`docs/discoveries/no-nl80211-no-arp-cache-plan-wi-fi-probing-around-captures.md`](../../discoveries/no-nl80211-no-arp-cache-plan-wi-fi-probing-around-captures.md), [`docs/discoveries/the-missing-network-tools-are-mostly-unbuilt-not-unwritten.md`](../../discoveries/the-missing-network-tools-are-mostly-unbuilt-not-unwritten.md), [`docs/discoveries/what-networking-mutation-darwin-actually-allows-including-routes.md`](../../discoveries/what-networking-mutation-darwin-actually-allows-including-routes.md), [`docs/gotchas/docker-ps-hanging-means-the-daemon-is-wedged-not-your-container.md`](../../gotchas/docker-ps-hanging-means-the-daemon-is-wedged-not-your-container.md). Links the same components as `addr`, `catch`, `cidr`.
 
 ## `arping`
 
 | | |
 |---|---|
 | source | `src/networking/arping.c` |
-| ownership | stock busybox |
+| ownership | this fork |
 | config | `ARPING` |
 | install dir | `BB_DIR_USR_SBIN`, BB_SUID_DROP |
-| in this build | no |
+| fork patches | `0182-netaddr-and-networking-debug-suite.patch` |
+| tests | `tests/netdebug-suite.sh` |
+| in this build | yes |
 
 **What it does.** Send ARP requests/replies
 
@@ -168,11 +297,11 @@ Send ARP requests/replies
 -w TIMEOUT	Seconds to wait for ARP reply
 ```
 
-**How it does it.** The implementation is `src/networking/arping.c` (437 lines); it reaches the operating system through ioctl(2).
+**How it does it.** The implementation is `src/networking/arping.c` (620 lines); it reaches the operating system through poll(2), ioctl(2), inet_pton(3), fcntl(2).
 
-Shared components: only `libbb.h`. No platform conditional: the same code runs on every target.
+Shared components: only `libbb.h`. Platform conditionals: `_WIN32` (2), `__linux__` (2).
 
-**Why that is useful.** Upstream busybox, unmodified. It is documented here because it is on the same binary and bound by the same contracts (exit codes, the regular-file rule, bounded output).
+**Why that is useful.** Upstream busybox, changed by this fork; the patches above are what matters and the purpose is the one upstream declares.
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
@@ -307,7 +436,68 @@ Shared components: `json_write.h`, `bb_tls.h`. Platform conditionals: `_WIN32` (
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/architecture/dial-catch-reverse-ssh-host-calls-back-guest-gets-a-real-login.md`](../../architecture/dial-catch-reverse-ssh-host-calls-back-guest-gets-a-real-login.md), [`docs/architecture/proxy-and-sniff-share-one-event-log-format.md`](../../architecture/proxy-and-sniff-share-one-event-log-format.md), [`docs/architecture/the-fetch-file-transfer-protocol-and-its-four-surfaces.md`](../../architecture/the-fetch-file-transfer-protocol-and-its-four-surfaces.md), [`docs/discoveries/there-is-no-ssh-client-in-busybox-and-dial-catch-are-tls-not-ssh.md`](../../discoveries/there-is-no-ssh-client-in-busybox-and-dial-catch-are-tls-not-ssh.md). Links the same components as `conntrack`, `curl`, `dial`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/architecture/dial-catch-reverse-ssh-host-calls-back-guest-gets-a-real-login.md`](../../architecture/dial-catch-reverse-ssh-host-calls-back-guest-gets-a-real-login.md), [`docs/architecture/proxy-and-sniff-share-one-event-log-format.md`](../../architecture/proxy-and-sniff-share-one-event-log-format.md), [`docs/architecture/the-fetch-file-transfer-protocol-and-its-four-surfaces.md`](../../architecture/the-fetch-file-transfer-protocol-and-its-four-surfaces.md). Links the same components as `addr`, `arp`, `cidr`.
+
+## `cidr`
+
+| | |
+|---|---|
+| source | `src/networking/netaddr.c` |
+| ownership | this fork |
+| config | `NETADDR` |
+| install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
+| fork patches | `0182-netaddr-and-networking-debug-suite.patch`, `0185-dhcp-partial-failure-diagnostics-and-fix.patch` |
+| tests | `tests/netdebug-suite.sh` |
+| in this build | yes |
+
+**What it does.** <IPv4|IPv6|CIDR|MAC|ASn|COMM|HEX|BIN>   Auto-detect & color-inspect
+
+```
+[-J] [SUBCMD] [ARGS...]
+<IPv4|IPv6|CIDR|MAC|ASn|COMM|HEX|BIN>   Auto-detect & color-inspect
+split CIDR </PFX|-n COUNT>              Split CIDR into subnets
+summarize CIDR...                       Aggregate CIDRs & supernet
+contains CIDR TARGET | overlap A B      Membership / overlap check
+diff CIDR_A CIDR_B                      Subtract CIDR_B from CIDR_A
+nat ADDR [--prefix PFX] [--nptv6 S D]   NAT44 / NAT64 / NPTv6 / 6to4
+bgp [ASN|COMM|probe HOST[:179]|spaces]  BGP ASN, community & speaker probe
+dhcp [OPT|NAME|list]                    DHCPv4 options & messages
+dhcpv6 [OPT|NAME|duid HEX|list]         DHCPv6 options, messages & DUIDs
+arp [MAC|IP|info]                       ARP frame layout & quick lookup
+bin VAL [and|or|xor|not|shl|shr VAL2]   Color binary ruler & bit math
+spaces [ipv4|ipv6|bgp|mac|nat|dhcp|dhcpv6|arp|all]
+Color-coded CLI explorer for network addresses, CIDRs, binary & protocol spaces
+
+
+Options:
+-J, --json		Emit structured JSON (schema 1)
+--color=MODE		auto|always|never|rgb|16
+--no-color		Disable ANSI colors
+Examples:
+addr 192.168.1.42/24
+addr 2001:db8:abcd::1/64
+addr 00:50:56:aa:bb:cc
+addr AS64512 | addr 65535:666
+addr split 10.0.0.0/22 /24
+addr summarize 10.0.0.0/24 10.0.1.0/24
+addr diff 10.0.0.0/16 10.0.1.0/24
+addr nat 192.0.2.33 --prefix 64:ff9b::/96
+addr nat --nptv6 fd01:0203:0405::/48 2001:0db8:0001::/48 fd01:0203:0405:1::5
+addr bgp probe 127.0.0.1:179
+addr dhcp 121 | addr dhcpv6 duid 000100012a1b2c3d005056aabbcc
+addr bin 192.168.1.42 and 255.255.255.0
+addr spaces all
+```
+
+**How it does it.** The implementation is `src/networking/netaddr.c` (2248 lines); it reaches the operating system through getaddrinfo(3), inet_pton(3), libbb JSON writer.
+
+Shared components: `json_write.h`. Platform conditionals: `_WIN32` (2). JSON it emits declares schema 1.
+
+**Why that is useful.** Upstream busybox, changed by this fork; the patches above are what matters and the purpose is the one upstream declares.
+
+**How it fails.** Exit codes the source returns: `0`.
+
+**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
 
 ## `conntrack`
 
@@ -345,7 +535,7 @@ Shared components: `json_write.h`. Platform conditionals: `__linux__` (4).
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/discoveries/the-missing-network-tools-are-mostly-unbuilt-not-unwritten.md`](../../discoveries/the-missing-network-tools-are-mostly-unbuilt-not-unwritten.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `catch`, `curl`, `ethtool`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/discoveries/the-missing-network-tools-are-mostly-unbuilt-not-unwritten.md`](../../discoveries/the-missing-network-tools-are-mostly-unbuilt-not-unwritten.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
 
 ## `curl`
 
@@ -414,7 +604,119 @@ Shared components: `json_write.h`, `bb_http.h`. Platform conditionals: `_WIN32` 
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/discoveries/gitignored-artifacts-still-upload-as-release-assets-repo-is.md`](../../discoveries/gitignored-artifacts-still-upload-as-release-assets-repo-is.md), [`docs/discoveries/the-missing-network-tools-are-mostly-unbuilt-not-unwritten.md`](../../discoveries/the-missing-network-tools-are-mostly-unbuilt-not-unwritten.md), [`docs/discoveries/two-sshd-session-bugs-made-every-session-12x-slower-than.md`](../../discoveries/two-sshd-session-bugs-made-every-session-12x-slower-than.md). Links the same components as `catch`, `conntrack`, `dnsq`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/architecture/lua-helpers-that-make-it-the-default-analysis-language.md`](../../architecture/lua-helpers-that-make-it-the-default-analysis-language.md), [`docs/discoveries/gitignored-artifacts-still-upload-as-release-assets-repo-is.md`](../../discoveries/gitignored-artifacts-still-upload-as-release-assets-repo-is.md). Links the same components as `addr`, `arp`, `catch`.
+
+## `dhcpdiag`
+
+| | |
+|---|---|
+| source | `src/networking/dhcpprobe.c` |
+| ownership | this fork |
+| config | `DHCPPROBE` |
+| install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
+| fork patches | `0182-netaddr-and-networking-debug-suite.patch`, `0185-dhcp-partial-failure-diagnostics-and-fix.patch` |
+| tests | `tests/dhcp-diagnostics.sh`, `tests/tunfix-rewrite.sh` |
+| in this build | yes |
+
+**What it does.** DHCPv4/DHCPv6 prober, partial-failure diagnostician, PCAP analyzer & fixer
+
+```
+[probe|analyze|diagnose|audit|fix] [OPTS]
+DHCPv4/DHCPv6 prober, partial-failure diagnostician, PCAP analyzer & fixer
+
+
+Subcommands:
+probe (default)		Probe LAN servers (DISCOVER / -6 SOLICIT)
+analyze|diagnose	Deep component check, multi-offer diff, or --pcap
+audit			Audit live host IP/GW/DNS/MTU vs DHCP offer
+fix			Generate/apply targeted repair for broken parts
+Options:
+-6, --v6		DHCPv6 mode (ff02::1:2 UDP/547)
+-i IFACE		Bind/audit/fix target interface
+-w SEC			Wait seconds for replies (default 3)
+-J, --json		Emit structured JSON (schema 1)
+--mac AA:BB:...		Client MAC for probes
+--full			Run full DORA (DISCOVER->OFFER->REQUEST->ACK/NAK)
+--verify		Live-test offered/host DNS (UDP/53) & gateway
+--decode-hex HEX	Decode & diagnose raw hex packet (repeatable to diff)
+--pcap FILE		Forensic DORA/SARR & component analysis of PCAP
+--ra-flags M,O		Cross-check DHCPv6 against RA M/O flags (e.g. 1,0)
+--host-state SPEC	Offline host state 'ip=X/P gw=G dns=D1,D2 mtu=M domain=S'
+--only COMP		Fix only: all|dns|route|mtu|domain|renew
+--dns IP[,IP]		Override DNS servers for fix
+--gw IP			Override gateway IP for fix
+--mtu N			Override MTU for fix
+--domain NAME		Override domain/search for fix
+--resolv-file PATH	Target resolv.conf path (default /etc/resolv.conf)
+--dry-run		Preview fixes without applying (default for fix)
+--apply			Execute surgical fixes (with rollback .bak backup)
+```
+
+**How it does it.** The implementation is `src/networking/dhcpprobe.c` (3098 lines); it reaches the operating system through poll(2), inet_pton(3), /proc, fcntl(2), libbb JSON writer.
+
+Shared components: `json_write.h`. Platform conditionals: `_WIN32` (11), `__linux__` (4), `__APPLE__/darwin` (6), `__FreeBSD__` (6). JSON it emits declares schema 1.
+
+**Why that is useful.** Upstream busybox, changed by this fork; the patches above are what matters and the purpose is the one upstream declares.
+
+**How it fails.** Exit codes the source returns: `0`, `1`.
+
+**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
+
+## `dhcpprobe`
+
+| | |
+|---|---|
+| source | `src/networking/dhcpprobe.c` |
+| ownership | this fork |
+| config | `DHCPPROBE` |
+| install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
+| fork patches | `0182-netaddr-and-networking-debug-suite.patch`, `0185-dhcp-partial-failure-diagnostics-and-fix.patch` |
+| tests | `tests/dhcp-diagnostics.sh`, `tests/netdebug-suite.sh` |
+| in this build | yes |
+
+**What it does.** DHCPv4/DHCPv6 prober, partial-failure diagnostician, PCAP analyzer & fixer
+
+```
+[probe|analyze|diagnose|audit|fix] [OPTS]
+DHCPv4/DHCPv6 prober, partial-failure diagnostician, PCAP analyzer & fixer
+
+
+Subcommands:
+probe (default)		Probe LAN servers (DISCOVER / -6 SOLICIT)
+analyze|diagnose	Deep component check, multi-offer diff, or --pcap
+audit			Audit live host IP/GW/DNS/MTU vs DHCP offer
+fix			Generate/apply targeted repair for broken parts
+Options:
+-6, --v6		DHCPv6 mode (ff02::1:2 UDP/547)
+-i IFACE		Bind/audit/fix target interface
+-w SEC			Wait seconds for replies (default 3)
+-J, --json		Emit structured JSON (schema 1)
+--mac AA:BB:...		Client MAC for probes
+--full			Run full DORA (DISCOVER->OFFER->REQUEST->ACK/NAK)
+--verify		Live-test offered/host DNS (UDP/53) & gateway
+--decode-hex HEX	Decode & diagnose raw hex packet (repeatable to diff)
+--pcap FILE		Forensic DORA/SARR & component analysis of PCAP
+--ra-flags M,O		Cross-check DHCPv6 against RA M/O flags (e.g. 1,0)
+--host-state SPEC	Offline host state 'ip=X/P gw=G dns=D1,D2 mtu=M domain=S'
+--only COMP		Fix only: all|dns|route|mtu|domain|renew
+--dns IP[,IP]		Override DNS servers for fix
+--gw IP			Override gateway IP for fix
+--mtu N			Override MTU for fix
+--domain NAME		Override domain/search for fix
+--resolv-file PATH	Target resolv.conf path (default /etc/resolv.conf)
+--dry-run		Preview fixes without applying (default for fix)
+--apply			Execute surgical fixes (with rollback .bak backup)
+```
+
+**How it does it.** The implementation is `src/networking/dhcpprobe.c` (3098 lines); it reaches the operating system through poll(2), inet_pton(3), /proc, fcntl(2), libbb JSON writer.
+
+Shared components: `json_write.h`. Platform conditionals: `_WIN32` (11), `__linux__` (4), `__APPLE__/darwin` (6), `__FreeBSD__` (6). JSON it emits declares schema 1.
+
+**Why that is useful.** Upstream busybox, changed by this fork; the patches above are what matters and the purpose is the one upstream declares.
+
+**How it fails.** Exit codes the source returns: `0`, `1`.
+
+**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
 
 ## `dial`
 
@@ -591,7 +893,8 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 | ownership | this fork |
 | config | `DNSQ` |
 | install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
-| fork patches | `0171-container-network-and-pentest-debug-suite.patch` |
+| fork patches | `0171-container-network-and-pentest-debug-suite.patch`, `0182-netaddr-and-networking-debug-suite.patch` |
+| tests | `tests/netdebug-suite.sh` |
 | in this build | yes |
 
 **What it does.** Look up DNS records and log the answers
@@ -621,7 +924,7 @@ in /etc/resolv.conf, else 127.0.0.1)
 -S		Log through syslog
 ```
 
-**How it does it.** The implementation is `src/networking/dnsq.c` (1041 lines); it reaches the operating system through poll(2), inet_pton(3).
+**How it does it.** The implementation is `src/networking/dnsq.c` (1096 lines); it reaches the operating system through poll(2), inet_pton(3).
 
 Shared components: `netlog.h`, `bb_tls.h`, `bb_http.h`. No platform conditional: the same code runs on every target.
 
@@ -629,17 +932,19 @@ Shared components: `netlog.h`, `bb_tls.h`, `bb_http.h`. No platform conditional:
 
 **How it fails.** Exit codes the source returns: `0`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/proxy-and-sniff-share-one-event-log-format.md`](../../architecture/proxy-and-sniff-share-one-event-log-format.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `catch`, `curl`, `dial`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/architecture/proxy-and-sniff-share-one-event-log-format.md`](../../architecture/proxy-and-sniff-share-one-event-log-format.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md). Links the same components as `catch`, `curl`, `dial`.
 
 ## `ether-wake`
 
 | | |
 |---|---|
 | source | `src/networking/ether-wake.c` |
-| ownership | stock busybox |
+| ownership | this fork |
 | config | `ETHER_WAKE` |
 | install dir | `BB_DIR_USR_SBIN`, BB_SUID_DROP |
-| in this build | no |
+| fork patches | `0182-netaddr-and-networking-debug-suite.patch` |
+| tests | `tests/netdebug-suite.sh` |
+| in this build | yes |
 
 **What it does.** Send a magic packet to wake up sleeping machines.
 
@@ -657,11 +962,11 @@ a hostname with a known 'ethers' entry.
 -p PASSWORD	Append four or six byte PASSWORD to the packet
 ```
 
-**How it does it.** The implementation is `src/networking/ether-wake.c` (292 lines); it reaches the operating system through ioctl(2).
+**How it does it.** The implementation is `src/networking/ether-wake.c` (361 lines); it reaches the operating system through ioctl(2), inet_pton(3).
 
-Shared components: only `libbb.h`. Platform conditionals: `__linux__` (2).
+Shared components: only `libbb.h`. Platform conditionals: `_WIN32` (1), `__linux__` (4).
 
-**Why that is useful.** Upstream busybox, unmodified. It is documented here because it is on the same binary and bound by the same contracts (exit codes, the regular-file rule, bounded output).
+**Why that is useful.** Upstream busybox, changed by this fork; the patches above are what matters and the purpose is the one upstream declares.
 
 **How it fails.** Exit codes the source returns: `0`.
 
@@ -697,7 +1002,7 @@ Shared components: `json_write.h`. Platform conditionals: `_WIN32` (2), `__linux
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `catch`, `conntrack`, `curl`.
+**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
 
 ## `fakeidentd`
 
@@ -821,7 +1126,7 @@ Shared components: `json_write.h`, `bb_tls.h`. Platform conditionals: `_WIN32` (
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/architecture/the-fetch-file-transfer-protocol-and-its-four-surfaces.md`](../../architecture/the-fetch-file-transfer-protocol-and-its-four-surfaces.md), [`docs/gotchas/ssh-channel-data-is-always-a-string-wb-raw-frames-the-body.md`](../../gotchas/ssh-channel-data-is-always-a-string-wb-raw-frames-the-body.md), [`docs/instructions/running-the-fetch-transfer-suite.md`](../../instructions/running-the-fetch-transfer-suite.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/components/tls.md`](../../reference/components/tls.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `catch`, `conntrack`, `curl`.
+**Where it fits.** Notes that use it as a command: [`docs/architecture/the-fetch-file-transfer-protocol-and-its-four-surfaces.md`](../../architecture/the-fetch-file-transfer-protocol-and-its-four-surfaces.md), [`docs/gotchas/ssh-channel-data-is-always-a-string-wb-raw-frames-the-body.md`](../../gotchas/ssh-channel-data-is-always-a-string-wb-raw-frames-the-body.md), [`docs/instructions/running-the-fetch-transfer-suite.md`](../../instructions/running-the-fetch-transfer-suite.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/components/tls.md`](../../reference/components/tls.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
 
 ## `ftpd`
 
@@ -977,7 +1282,52 @@ Shared components: `json_write.h`. Platform conditionals: `__linux__` (3), `__AP
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `catch`, `conntrack`, `curl`.
+**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
+
+## `gh`
+
+| | |
+|---|---|
+| source | `src/networking/gh.c` |
+| ownership | stock busybox |
+| config | `GH` |
+| install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
+| tests | `tests/parity-gh.sh`, `tests/subset-coverage.sh` |
+| in this build | yes |
+
+**What it does.** auth|api|pr|issue|release|run|repo|search [SUBCMD] [OPTS]
+
+```
+auth|api|pr|issue|release|run|repo|search [SUBCMD] [OPTS]
+Native GitHub CLI (`gh`, Mbed TLS + embedded libjq)
+
+
+Commands:
+auth status|token		Check authentication or print active token
+api ENDPOINT [OPTS]		Call GitHub REST API (-X -H -f -F -q --input)
+pr list|view|diff|create|comment|close|reopen|merge
+issue list|view|create|comment|close|reopen
+release list|view|create|delete|upload
+run list|view|rerun|cancel
+repo view|list
+search code|issues|prs|repos QUERY
+Common options:
+-R, --repo OWNER/REPO		Target repository (auto-detected from git remote)
+--json FIELDS			Emit JSON (optionally projected to comma-separated fields)
+-q, --jq EXPR			Filter JSON response using embedded libjq
+-L, --limit N			Maximum items to fetch (default 30)
+--version			Print version
+```
+
+**How it does it.** The implementation is `src/networking/gh.c` (891 lines); it reaches the operating system through nothing beyond libbb and libc (no platform API of its own).
+
+Shared components: `json_write.h`, `json_read.h`, `bb_http.h`. Platform conditionals: `_WIN32` (1). JSON it emits declares schema 1.
+
+**Why that is useful.** Upstream busybox, unmodified. It is documented here because it is on the same binary and bound by the same contracts (exit codes, the regular-file rule, bounded output).
+
+**How it fails.** Exit codes the source returns: `0`, `1`.
+
+**Where it fits.** Notes that use it as a command: [`docs/README.md`](../../README.md), [`docs/decisions/project-release-is-version-file-tag-not-the-pack-release-default.md`](../../decisions/project-release-is-version-file-tag-not-the-pack-release-default.md), [`docs/discoveries/bd-parity-reached-and-the-skip-reason-that-was-wrong.md`](../../discoveries/bd-parity-reached-and-the-skip-reason-that-was-wrong.md), [`docs/discoveries/broader-parity-fixtures-found-gh-columns-and-empty-reason.md`](../../discoveries/broader-parity-fixtures-found-gh-columns-and-empty-reason.md), [`docs/discoveries/gitignored-artifacts-still-upload-as-release-assets-repo-is.md`](../../discoveries/gitignored-artifacts-still-upload-as-release-assets-repo-is.md), [`docs/discoveries/prek-parity-reached-after-git-diff-fixes.md`](../../discoveries/prek-parity-reached-after-git-diff-fixes.md). Links the same components as `addr`, `arp`, `catch`.
 
 ## `grpc`
 
@@ -1017,7 +1367,7 @@ Shared components: `json_write.h`, `bb_http.h`. No platform conditional: the sam
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `catch`, `conntrack`, `curl`.
+**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
 
 ## `host`
 
@@ -1127,7 +1477,7 @@ Shared components: `json_write.h`, `bb_tls.h`, `bb_http.h`. Platform conditional
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/gotchas/four-ways-out-of-the-tree-patchapply-run-job-artifacts-bat-s.md`](../../gotchas/four-ways-out-of-the-tree-patchapply-run-job-artifacts-bat-s.md), [`docs/gotchas/the-default-ca-store-is-the-tls-failure-mode-and-its-error-code.md`](../../gotchas/the-default-ca-store-is-the-tls-failure-mode-and-its-error-code.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/components/tls.md`](../../reference/components/tls.md). Links the same components as `catch`, `conntrack`, `curl`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/architecture/output-budget-ceiling.md`](../../architecture/output-budget-ceiling.md), [`docs/gotchas/four-ways-out-of-the-tree-patchapply-run-job-artifacts-bat-s.md`](../../gotchas/four-ways-out-of-the-tree-patchapply-run-job-artifacts-bat-s.md), [`docs/gotchas/the-default-ca-store-is-the-tls-failure-mode-and-its-error-code.md`](../../gotchas/the-default-ca-store-is-the-tls-failure-mode-and-its-error-code.md). Links the same components as `addr`, `arp`, `catch`.
 
 ## `httpd`
 
@@ -1434,7 +1784,7 @@ Shared components: `json_write.h`, `bb_http.h`. No platform conditional: the sam
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `catch`, `conntrack`, `curl`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
 
 ## `inetd`
 
@@ -1526,7 +1876,7 @@ Shared components: `json_write.h`. Platform conditionals: `_WIN32` (1), `__APPLE
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/how-this-busybox-differs-on-linux-and-macos.md`](../../architecture/how-this-busybox-differs-on-linux-and-macos.md), [`docs/architecture/what-still-differs-between-the-linux-and-darwin-builds-measured.md`](../../architecture/what-still-differs-between-the-linux-and-darwin-builds-measured.md), [`docs/discoveries/255-410-applets-the-cheap-tier-is-exhausted-here-is-the-order.md`](../../discoveries/255-410-applets-the-cheap-tier-is-exhausted-here-is-the-order.md), [`docs/discoveries/adversarial-suite-for-the-darwin-builds-and-the-traps-that-gut.md`](../../discoveries/adversarial-suite-for-the-darwin-builds-and-the-traps-that-gut.md). Links the same components as `catch`, `conntrack`, `curl`.
+**Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/how-this-busybox-differs-on-linux-and-macos.md`](../../architecture/how-this-busybox-differs-on-linux-and-macos.md), [`docs/architecture/what-still-differs-between-the-linux-and-darwin-builds-measured.md`](../../architecture/what-still-differs-between-the-linux-and-darwin-builds-measured.md), [`docs/discoveries/255-410-applets-the-cheap-tier-is-exhausted-here-is-the-order.md`](../../discoveries/255-410-applets-the-cheap-tier-is-exhausted-here-is-the-order.md), [`docs/discoveries/adversarial-suite-for-the-darwin-builds-and-the-traps-that-gut.md`](../../discoveries/adversarial-suite-for-the-darwin-builds-and-the-traps-that-gut.md). Links the same components as `addr`, `arp`, `catch`.
 
 ## `ipaddr`
 
@@ -1568,7 +1918,7 @@ Shared components: `json_write.h`. Platform conditionals: `_WIN32` (1), `__APPLE
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/gotchas/porting-ip-to-darwin-needs-a-kbuild-gate-not-just-an-ifdef.md`](../../gotchas/porting-ip-to-darwin-needs-a-kbuild-gate-not-just-an-ifdef.md), [`docs/instructions/parity-pass-four-clock-unified-diagnostics-and-usage-texts.md`](../../instructions/parity-pass-four-clock-unified-diagnostics-and-usage-texts.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `catch`, `conntrack`, `curl`.
+**Where it fits.** Notes that use it as a command: [`docs/gotchas/porting-ip-to-darwin-needs-a-kbuild-gate-not-just-an-ifdef.md`](../../gotchas/porting-ip-to-darwin-needs-a-kbuild-gate-not-just-an-ifdef.md), [`docs/instructions/parity-pass-four-clock-unified-diagnostics-and-usage-texts.md`](../../instructions/parity-pass-four-clock-unified-diagnostics-and-usage-texts.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
 
 ## `ipcalc`
 
@@ -1618,7 +1968,8 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 | ownership | this fork |
 | config | `IPERF` |
 | install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
-| fork patches | `0171-container-network-and-pentest-debug-suite.patch` |
+| fork patches | `0171-container-network-and-pentest-debug-suite.patch`, `0182-netaddr-and-networking-debug-suite.patch` |
+| tests | `tests/netdebug-suite.sh` |
 | in this build | yes |
 
 **What it does.** Measure TCP or UDP throughput between two machines
@@ -1636,7 +1987,7 @@ Measure TCP or UDP throughput between two machines
 -b RATE	Bitrate for -u (default 1M, K/M/G suffixes)
 ```
 
-**How it does it.** The implementation is `src/networking/iperf.c` (359 lines); it reaches the operating system through poll(2).
+**How it does it.** The implementation is `src/networking/iperf.c` (377 lines); it reaches the operating system through poll(2).
 
 Shared components: only `libbb.h`. No platform conditional: the same code runs on every target.
 
@@ -1711,7 +2062,7 @@ Shared components: `json_write.h`. Platform conditionals: `_WIN32` (1), `__APPLE
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/gotchas/porting-ip-to-darwin-needs-a-kbuild-gate-not-just-an-ifdef.md`](../../gotchas/porting-ip-to-darwin-needs-a-kbuild-gate-not-just-an-ifdef.md), [`docs/instructions/parity-pass-four-clock-unified-diagnostics-and-usage-texts.md`](../../instructions/parity-pass-four-clock-unified-diagnostics-and-usage-texts.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `catch`, `conntrack`, `curl`.
+**Where it fits.** Notes that use it as a command: [`docs/gotchas/porting-ip-to-darwin-needs-a-kbuild-gate-not-just-an-ifdef.md`](../../gotchas/porting-ip-to-darwin-needs-a-kbuild-gate-not-just-an-ifdef.md), [`docs/instructions/parity-pass-four-clock-unified-diagnostics-and-usage-texts.md`](../../instructions/parity-pass-four-clock-unified-diagnostics-and-usage-texts.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
 
 ## `ipneigh`
 
@@ -1759,7 +2110,7 @@ Shared components: `json_write.h`. Platform conditionals: `_WIN32` (1), `__APPLE
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `catch`, `conntrack`, `curl`.
+**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
 
 ## `iproute`
 
@@ -1807,7 +2158,7 @@ Shared components: `json_write.h`. Platform conditionals: `_WIN32` (1), `__APPLE
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/gotchas/porting-ip-to-darwin-needs-a-kbuild-gate-not-just-an-ifdef.md`](../../gotchas/porting-ip-to-darwin-needs-a-kbuild-gate-not-just-an-ifdef.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `catch`, `conntrack`, `curl`.
+**Where it fits.** Notes that use it as a command: [`docs/gotchas/porting-ip-to-darwin-needs-a-kbuild-gate-not-just-an-ifdef.md`](../../gotchas/porting-ip-to-darwin-needs-a-kbuild-gate-not-just-an-ifdef.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
 
 ## `iprule`
 
@@ -1845,7 +2196,7 @@ Shared components: `json_write.h`. Platform conditionals: `_WIN32` (1), `__APPLE
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `catch`, `conntrack`, `curl`.
+**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
 
 ## `iptunnel`
 
@@ -1881,7 +2232,7 @@ Shared components: `json_write.h`. Platform conditionals: `_WIN32` (1), `__APPLE
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `catch`, `conntrack`, `curl`.
+**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
 
 ## `k8sprobe`
 
@@ -1917,7 +2268,79 @@ Shared components: `json_write.h`, `bb_http.h`. No platform conditional: the sam
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `catch`, `conntrack`, `curl`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
+
+## `mcast`
+
+| | |
+|---|---|
+| source | `src/networking/mcast.c` |
+| ownership | this fork |
+| config | `MCAST` |
+| install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
+| fork patches | `0184-multicast-debug-craft-and-service-suite.patch` |
+| tests | `tests/mcast.sh` |
+| in this build | yes |
+
+**What it does.** listen|send|craft|service|groups|diagnose|decode [OPTS]
+
+```
+listen|send|craft|service|groups|diagnose|decode [OPTS]
+Multicast listener, protocol/bug analyzer, packet crafter & diagnostic service
+
+
+Subcommands:
+listen GROUP:PORT	Join ASM/SSM group(s), dissect, detect bugs, capture
+send|craft GROUP:PORT	Craft & send valid, corrected, or adversarial packets
+service GROUP:PORT	Run beacon, echo/mDNS/SSDP responder, or repair/fuzz relay
+groups			List multicast-capable interfaces & OS group memberships
+diagnose GROUP:PORT	Active loopback/join/loss/jitter/MTU health check
+decode			Offline dissect, anomaly-check & mutate hex/file/pcap
+Common options:
+-i IFACE|IP		Interface name or local IP for join/egress
+-S SRC_IP		Source-Specific Multicast (SSM) source IP
+-g GROUP:PORT		Extra multicast group to join (repeatable)
+-p PROTO		auto|raw|mdns|ssdp|rtp|ptp|vxlan|igmp|mld|vrrp|ospf|pim|seq
+-t SEC			Duration limit in seconds (fractions allowed)
+-c N			Packet count limit (0 = continuous)
+-I MS			Interval in ms between sent packets
+-T TTL			Multicast TTL / IPv6 hop limit (default 1)
+-L 0|1			Multicast loopback (default 1)
+-P PORT			Bind explicit source UDP port
+-w FILE			Write received packets to PCAP file
+-r FILE			Read/analyze packets from PCAP file
+-J, --json		Emit JSON lines / schema-1 JSON summary
+-x / -A / -v / -q	Hex dump / ASCII / verbose / summary-only
+--anomalies-only	Only show packets with detected bugs/anomalies
+--filter TEXT		Filter packets by payload or summary substring
+Craft & mutation options (send/craft/service/decode):
+--text STR | --hex HEX | --file PATH | --size N
+--proto mdns-query|mdns-resp|ssdp-search|ssdp-notify|rtp|ptp|vxlan|igmp-query|igmp-report|igmp-leave
+--name N --qtype T --rrtype T --rdata V --rr-ttl S --srv-port P --srv-target H
+--st T --mx S --nt T --usn U --location URL --max-age S --nts TYPE
+--ssrc HEX --pt N --seq N --ts N --payload-bytes N --domain N --vni N --group IP
+--mutate SPEC		Repeatable: truncate=N, pad=N, mtu-over, bitflip=OFF[:MASK|random],
+set=OFF:HEX, corrupt-checksum, fix-checksum, dns-ptr-loop,
+dns-ptr-oob, dns-bad-count, fix-mdns, ssdp-bad-host,
+ssdp-no-crlf, fix-ssdp, dup=N, reorder, drop-every=N
+--seed N		Deterministic PRNG seed for fuzzing
+--dry-run		Build, mutate, dissect & print without sending
+Service & diagnose options:
+--mode MODE		beacon|echo|mdns-responder|ssdp-responder|relay
+--target GROUP:PORT	Relay target group:port (default: same group with loop-guard)
+--rate-limit PPS	Max outbound packets/sec in service mode (default 100)
+--mtu-test		Run 64/512/1400/1472B MTU probe sweep in diagnose
+```
+
+**How it does it.** The implementation is `src/networking/mcast.c` (3278 lines); it reaches the operating system through popen(3), poll(2), inet_pton(3), Lua 5.4, /proc, CRC-32.
+
+Shared components: only `libbb.h`. Platform conditionals: `_WIN32` (10), `__linux__` (1), `__APPLE__/darwin` (1), `__FreeBSD__` (1). JSON it emits declares schema 1.
+
+**Why that is useful.** Upstream busybox, changed by this fork; the patches above are what matters and the purpose is the one upstream declares.
+
+**How it fails.** Exit codes the source returns: `0`, `1`, `12`, `16`, `2`, `255`, `28`, `33`, `5`.
+
+**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md).
 
 ## `mdns`
 
@@ -2083,7 +2506,7 @@ Shared components: `bb_tls.h`. Platform conditionals: `_WIN32` (1).
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/README.md`](../../README.md), [`docs/discoveries/there-is-no-ssh-client-in-busybox-and-dial-catch-are-tls-not-ssh.md`](../../discoveries/there-is-no-ssh-client-in-busybox-and-dial-catch-are-tls-not-ssh.md), [`docs/gotchas/a-struct-assignment-copies-the-destinations-size.md`](../../gotchas/a-struct-assignment-copies-the-destinations-size.md), [`docs/gotchas/docker-ps-hanging-means-the-daemon-is-wedged-not-your-container.md`](../../gotchas/docker-ps-hanging-means-the-daemon-is-wedged-not-your-container.md), [`docs/gotchas/seatbelt-filter-applies-to-every-op-on-the-line.md`](../../gotchas/seatbelt-filter-applies-to-every-op-on-the-line.md), [`docs/gotchas/ssh-over-a-socketpair-three-ways-the-bridge-bites.md`](../../gotchas/ssh-over-a-socketpair-three-ways-the-bridge-bites.md). Links the same components as `catch`, `dial`, `dnsq`.
+**Where it fits.** Notes that use it as a command: [`docs/README.md`](../../README.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/architecture/lua-helpers-that-make-it-the-default-analysis-language.md`](../../architecture/lua-helpers-that-make-it-the-default-analysis-language.md), [`docs/discoveries/there-is-no-ssh-client-in-busybox-and-dial-catch-are-tls-not-ssh.md`](../../discoveries/there-is-no-ssh-client-in-busybox-and-dial-catch-are-tls-not-ssh.md), [`docs/gotchas/a-struct-assignment-copies-the-destinations-size.md`](../../gotchas/a-struct-assignment-copies-the-destinations-size.md), [`docs/gotchas/docker-ps-hanging-means-the-daemon-is-wedged-not-your-container.md`](../../gotchas/docker-ps-hanging-means-the-daemon-is-wedged-not-your-container.md). Links the same components as `catch`, `dial`, `dnsq`.
 
 ## `ndp`
 
@@ -2093,29 +2516,110 @@ Shared components: `bb_tls.h`. Platform conditionals: `_WIN32` (1).
 | ownership | this fork |
 | config | `NDP` |
 | install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
-| fork patches | `0171-container-network-and-pentest-debug-suite.patch` |
+| fork patches | `0171-container-network-and-pentest-debug-suite.patch`, `0182-netaddr-and-networking-debug-suite.patch` |
+| tests | `tests/netdebug-suite.sh` |
 | in this build | yes |
 
-**What it does.** Resolve an IPv6 neighbor's MAC address
+**What it does.** ra -I IFACE [-w SEC] [-J]                     Solicit & decode Router Advertisements
 
 ```
-[-c COUNT] [-w SEC] [-i MSEC] -I IFACE HOST
-Resolve an IPv6 neighbor's MAC address
--I IFACE	Interface to probe on (required)
--c COUNT	Stop after COUNT replies (default 1; 0 = all that fit)
--w SEC		Overall time bound (default 5)
--i MSEC	Delay between solicitations (default 1000)
+[-anJ] [-i IF] [--ip PFX] [--mac PAT] [--routers] [--dups] [show|query|stats|watch]
+[-c CNT] [-w SEC] [-i MSEC] -I IFACE HOST     Solicit neighbor MAC (ICMPv6 NS)
+ra -I IFACE [-w SEC] [-J]                     Solicit & decode Router Advertisements
+IPv6 Neighbor Discovery cache inspector, watcher, RA decoder & prober
+
+
+Subcommands:
+show|list		Inspect & filter IPv6 neighbor table (default)
+query TARGET		Query by IPv6/CIDR/MAC (exit 0 hit, 1 miss)
+stats			IPv6 neighbor summary & spoof/anomaly counts
+watch			Monitor IPv6 neighbor changes & NDP spoofing
+ra -I IFACE		Send Router Solicitation & decode RAs (M/O/prefix/RDNSS/MTU)
+probe -I IFACE HOST	Send ICMPv6 Neighbor Solicitation (same as -I IFACE HOST)
+Options:
+-a, -n			BSD ndp -an style / numeric output
+-i, --iface IF		Filter by interface (or probe interval ms with -I)
+--ip SPEC		Filter by IPv6 address or CIDR prefix
+--mac PAT		Filter by MAC prefix/substring
+--routers		Only entries flagged as IPv6 routers
+--complete|--incomplete	Only resolved or unresolved entries
+--dups			Only NDP conflicts (same IPv6 with different MACs)
+--from-file FILE	Parse `ip -6 neigh` or `ndp -an` dump offline
+--count / -q		Count matches / quiet exit-code mode
+-J, --json		Emit JSON (schema 1)
+-F FMT			table|json|ndjson|csv|short
 ```
 
-**How it does it.** The implementation is `src/networking/ndp.c` (191 lines); it reaches the operating system through poll(2), inet_pton(3).
+**How it does it.** The implementation is `src/networking/ndp.c` (781 lines); it reaches the operating system through poll(2), inet_pton(3), libbb JSON writer.
 
-Shared components: only `libbb.h`. Platform conditionals: `__FreeBSD__` (1).
+Shared components: `json_write.h`. Platform conditionals: `_WIN32` (5), `__linux__` (2), `__APPLE__/darwin` (3), `__FreeBSD__` (3). JSON it emits declares schema 1.
 
 **Why that is useful.** Upstream busybox, changed by this fork; the patches above are what matters and the purpose is the one upstream declares.
 
-**How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
+**How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/discoveries/the-missing-network-tools-are-mostly-unbuilt-not-unwritten.md`](../../discoveries/the-missing-network-tools-are-mostly-unbuilt-not-unwritten.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md).
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/discoveries/the-missing-network-tools-are-mostly-unbuilt-not-unwritten.md`](../../discoveries/the-missing-network-tools-are-mostly-unbuilt-not-unwritten.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
+
+## `netaddr`
+
+| | |
+|---|---|
+| source | `src/networking/netaddr.c` |
+| ownership | this fork |
+| config | `NETADDR` |
+| install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
+| fork patches | `0182-netaddr-and-networking-debug-suite.patch`, `0185-dhcp-partial-failure-diagnostics-and-fix.patch` |
+| tests | `tests/netdebug-suite.sh` |
+| in this build | yes |
+
+**What it does.** <IPv4|IPv6|CIDR|MAC|ASn|COMM|HEX|BIN>   Auto-detect & color-inspect
+
+```
+[-J] [SUBCMD] [ARGS...]
+<IPv4|IPv6|CIDR|MAC|ASn|COMM|HEX|BIN>   Auto-detect & color-inspect
+split CIDR </PFX|-n COUNT>              Split CIDR into subnets
+summarize CIDR...                       Aggregate CIDRs & supernet
+contains CIDR TARGET | overlap A B      Membership / overlap check
+diff CIDR_A CIDR_B                      Subtract CIDR_B from CIDR_A
+nat ADDR [--prefix PFX] [--nptv6 S D]   NAT44 / NAT64 / NPTv6 / 6to4
+bgp [ASN|COMM|probe HOST[:179]|spaces]  BGP ASN, community & speaker probe
+dhcp [OPT|NAME|list]                    DHCPv4 options & messages
+dhcpv6 [OPT|NAME|duid HEX|list]         DHCPv6 options, messages & DUIDs
+arp [MAC|IP|info]                       ARP frame layout & quick lookup
+bin VAL [and|or|xor|not|shl|shr VAL2]   Color binary ruler & bit math
+spaces [ipv4|ipv6|bgp|mac|nat|dhcp|dhcpv6|arp|all]
+Color-coded CLI explorer for network addresses, CIDRs, binary & protocol spaces
+
+
+Options:
+-J, --json		Emit structured JSON (schema 1)
+--color=MODE		auto|always|never|rgb|16
+--no-color		Disable ANSI colors
+Examples:
+addr 192.168.1.42/24
+addr 2001:db8:abcd::1/64
+addr 00:50:56:aa:bb:cc
+addr AS64512 | addr 65535:666
+addr split 10.0.0.0/22 /24
+addr summarize 10.0.0.0/24 10.0.1.0/24
+addr diff 10.0.0.0/16 10.0.1.0/24
+addr nat 192.0.2.33 --prefix 64:ff9b::/96
+addr nat --nptv6 fd01:0203:0405::/48 2001:0db8:0001::/48 fd01:0203:0405:1::5
+addr bgp probe 127.0.0.1:179
+addr dhcp 121 | addr dhcpv6 duid 000100012a1b2c3d005056aabbcc
+addr bin 192.168.1.42 and 255.255.255.0
+addr spaces all
+```
+
+**How it does it.** The implementation is `src/networking/netaddr.c` (2248 lines); it reaches the operating system through getaddrinfo(3), inet_pton(3), libbb JSON writer.
+
+Shared components: `json_write.h`. Platform conditionals: `_WIN32` (2). JSON it emits declares schema 1.
+
+**Why that is useful.** Upstream busybox, changed by this fork; the patches above are what matters and the purpose is the one upstream declares.
+
+**How it fails.** Exit codes the source returns: `0`.
+
+**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
 
 ## `netcat`
 
@@ -2169,6 +2673,185 @@ Shared components: `bb_tls.h`. Platform conditionals: `_WIN32` (1).
 
 **Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `catch`, `dial`, `dnsq`.
 
+## `netcheck`
+
+| | |
+|---|---|
+| source | `src/networking/netcheck.c` |
+| ownership | this fork |
+| config | `NETCHECK` |
+| install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
+| fork patches | `0182-netaddr-and-networking-debug-suite.patch` |
+| tests | `tests/netdebug-suite.sh` |
+| in this build | yes |
+
+**What it does.** pmtu [-J46] [--min BYTES] [--max BYTES] [-t MS] HOST
+
+```
+[-Jk46] [-t MS] [--pmtu] URL|HOST[:PORT]
+pmtu [-J46] [--min BYTES] [--max BYTES] [-t MS] HOST
+End-to-end connectivity waterfall and Path MTU black-hole prober
+
+
+-t MS		Per-phase timeout in ms (default 3000)
+-4 / -6		Force IPv4 or IPv6
+-k		Skip TLS certificate verification (still inspect cert)
+--pmtu		Include Path MTU binary search in waterfall
+--min BYTES	Minimum MTU bound for pmtu (default 576)
+--max BYTES	Maximum MTU bound for pmtu (default 1500)
+-J, --json	Emit structured JSON (schema 1)
+```
+
+**How it does it.** The implementation is `src/networking/netcheck.c` (653 lines); it reaches the operating system through poll(2), getaddrinfo(3), fcntl(2), clock_gettime(2), libbb JSON writer.
+
+Shared components: `json_write.h`, `bb_tls.h`. Platform conditionals: `_WIN32` (4), `__linux__` (2). JSON it emits declares schema 1.
+
+**Why that is useful.** Upstream busybox, changed by this fork; the patches above are what matters and the purpose is the one upstream declares.
+
+**How it fails.** Exit codes the source returns: `0`, `1`.
+
+**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
+
+## `netdiag`
+
+| | |
+|---|---|
+| source | `src/networking/netdiag.c` |
+| ownership | this fork |
+| config | `NETDIAG` |
+| install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
+| fork patches | `0191-netdiag-cross-layer-diagnostics-and-bgp-udp-mcast-rules.patch` |
+| tests | `tests/netdiag-suite.sh` |
+| in this build | yes |
+
+**What it does.** dhcp|dns|bgp|mcast|udp|tcp|arp|routing|dualstack|nat|tls|pcap|all [OPTS] [TARGET]
+
+```
+dhcp|dns|bgp|mcast|udp|tcp|arp|routing|dualstack|nat|tls|pcap|all [OPTS] [TARGET]
+Cross-layer partial-failure network diagnostician, fixer & `tunfix` rule prescriber
+
+
+Domains:
+dhcp --pcap FILE	DHCPv4 partial-failure PCAP diagnosis & rule export
+(for live probes/host fix, also see `dhcpdiag`)
+dns [HOST]		Audit resolv.conf, split-brain DNS, UDP vs TCP/53,
+EDNS0 frag/drop black-holes, AAAA stalls, or --pcap
+bgp [HOST[:179]]	Live BGP-4 OPEN/NOTIFICATION/capability diagnosis,
+--decode-hex, or --pcap session forensics
+mcast [GROUP[:PORT]]	Multicast scope, 32:1 MAC aliasing, host IGMP/rp_filter,
+or --pcap TTL=1 / link-local / frag forensics
+udp [HOST:PORT]		UDP kernel drops, size-cliff/DF check, or --pcap
+asymmetric/unreachable/frag/checksum forensics
+tcp --pcap FILE		TCP SYN-drop, RST, zero-window & MSS/PMTUD forensics
+arp [--from-file F]	ARP conflict/spoof & incomplete neighbor diagnosis
+routing [--target IP]	Routing table LPM, dual-default conflict, off-subnet GW,
+rp_filter asymmetric drop, or --routes-file
+dualstack [HOST[:PORT]]	Compare IPv4 vs IPv6 reachability & Happy Eyeballs stalls
+nat [-i IFACE]		Detect CGNAT (100.64/10), double-NAT & conntrack exhaustion
+tls HOST[:443]		Live TCP vs TLS ClientHello/ServerHello/Alert & PMTUD stall
+pcap FILE		Auto-diagnose ALL protocols (DHCP/DNS/BGP/Mcast/UDP/TCP)
+all [TARGET]		Unified cross-layer dashboard across all domains
+Options:
+-J, --json		Emit structured JSON (schema 1)
+--pcap FILE		Run offline PCAP forensics for selected domain
+--decode-hex HEX	Decode & diagnose raw BGP message hex
+--resolv FILE		Custom resolv.conf for dns domain / netfix --apply
+--from-file FILE	Offline ARP table file for arp domain
+--servers IP[,IP]	DNS servers to probe/compare (supports IP:PORT)
+--routes-file FILE	Offline routing table ('CIDR via GW dev IF [metric M]')
+--local-net CIDR	Local interface subnet for offline routing GW check
+--target IP		Target IP for routing LPM lookup
+--v4 IP:PORT		Explicit IPv4 endpoint for dualstack probe
+--v6 [IP6]:PORT		Explicit IPv6 endpoint for dualstack probe
+--conntrack-cur N	Override conntrack active count for nat audit
+--conntrack-max M	Override conntrack table limit for nat audit
+--sni NAME		SNI hostname for `netdiag tls` ClientHello
+--verify		Actively probe DNS servers (UDP+TCP+EDNS0) / BGP
+--emit-rules FILE	Write prescribed `tunfix` workaround rules to FILE
+--apply			Surgically apply host fixes (creates .netfix.bak)
+-i IFACE		Target interface for host checks
+```
+
+**How it does it.** The implementation is `src/networking/netdiag.c` (2512 lines); it reaches the operating system through poll(2), getaddrinfo(3), inet_pton(3), /proc, fcntl(2), libbb JSON writer.
+
+Shared components: `json_write.h`. Platform conditionals: `_WIN32` (9), `__linux__` (4), `__APPLE__/darwin` (2), `__FreeBSD__` (2). JSON it emits declares schema 1.
+
+**Why that is useful.** Upstream busybox, changed by this fork; the patches above are what matters and the purpose is the one upstream declares.
+
+**How it fails.** Exit codes the source returns: `0`, `1`.
+
+**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
+
+## `netfix`
+
+| | |
+|---|---|
+| source | `src/networking/netdiag.c` |
+| ownership | this fork |
+| config | `NETDIAG` |
+| install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
+| fork patches | `0191-netdiag-cross-layer-diagnostics-and-bgp-udp-mcast-rules.patch` |
+| tests | `tests/netdiag-suite.sh` |
+| in this build | yes |
+
+**What it does.** dhcp|dns|bgp|mcast|udp|tcp|arp|routing|dualstack|nat|tls|pcap|all [OPTS] [TARGET]
+
+```
+dhcp|dns|bgp|mcast|udp|tcp|arp|routing|dualstack|nat|tls|pcap|all [OPTS] [TARGET]
+Cross-layer partial-failure network diagnostician, fixer & `tunfix` rule prescriber
+
+
+Domains:
+dhcp --pcap FILE	DHCPv4 partial-failure PCAP diagnosis & rule export
+(for live probes/host fix, also see `dhcpdiag`)
+dns [HOST]		Audit resolv.conf, split-brain DNS, UDP vs TCP/53,
+EDNS0 frag/drop black-holes, AAAA stalls, or --pcap
+bgp [HOST[:179]]	Live BGP-4 OPEN/NOTIFICATION/capability diagnosis,
+--decode-hex, or --pcap session forensics
+mcast [GROUP[:PORT]]	Multicast scope, 32:1 MAC aliasing, host IGMP/rp_filter,
+or --pcap TTL=1 / link-local / frag forensics
+udp [HOST:PORT]		UDP kernel drops, size-cliff/DF check, or --pcap
+asymmetric/unreachable/frag/checksum forensics
+tcp --pcap FILE		TCP SYN-drop, RST, zero-window & MSS/PMTUD forensics
+arp [--from-file F]	ARP conflict/spoof & incomplete neighbor diagnosis
+routing [--target IP]	Routing table LPM, dual-default conflict, off-subnet GW,
+rp_filter asymmetric drop, or --routes-file
+dualstack [HOST[:PORT]]	Compare IPv4 vs IPv6 reachability & Happy Eyeballs stalls
+nat [-i IFACE]		Detect CGNAT (100.64/10), double-NAT & conntrack exhaustion
+tls HOST[:443]		Live TCP vs TLS ClientHello/ServerHello/Alert & PMTUD stall
+pcap FILE		Auto-diagnose ALL protocols (DHCP/DNS/BGP/Mcast/UDP/TCP)
+all [TARGET]		Unified cross-layer dashboard across all domains
+Options:
+-J, --json		Emit structured JSON (schema 1)
+--pcap FILE		Run offline PCAP forensics for selected domain
+--decode-hex HEX	Decode & diagnose raw BGP message hex
+--resolv FILE		Custom resolv.conf for dns domain / netfix --apply
+--from-file FILE	Offline ARP table file for arp domain
+--servers IP[,IP]	DNS servers to probe/compare (supports IP:PORT)
+--routes-file FILE	Offline routing table ('CIDR via GW dev IF [metric M]')
+--local-net CIDR	Local interface subnet for offline routing GW check
+--target IP		Target IP for routing LPM lookup
+--v4 IP:PORT		Explicit IPv4 endpoint for dualstack probe
+--v6 [IP6]:PORT		Explicit IPv6 endpoint for dualstack probe
+--conntrack-cur N	Override conntrack active count for nat audit
+--conntrack-max M	Override conntrack table limit for nat audit
+--sni NAME		SNI hostname for `netdiag tls` ClientHello
+--verify		Actively probe DNS servers (UDP+TCP+EDNS0) / BGP
+--emit-rules FILE	Write prescribed `tunfix` workaround rules to FILE
+--apply			Surgically apply host fixes (creates .netfix.bak)
+-i IFACE		Target interface for host checks
+```
+
+**How it does it.** The implementation is `src/networking/netdiag.c` (2512 lines); it reaches the operating system through poll(2), getaddrinfo(3), inet_pton(3), /proc, fcntl(2), libbb JSON writer.
+
+Shared components: `json_write.h`. Platform conditionals: `_WIN32` (9), `__linux__` (4), `__APPLE__/darwin` (2), `__FreeBSD__` (2). JSON it emits declares schema 1.
+
+**Why that is useful.** Upstream busybox, changed by this fork; the patches above are what matters and the purpose is the one upstream declares.
+
+**How it fails.** Exit codes the source returns: `0`, `1`.
+
+**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
+
 ## `netmap`
 
 | | |
@@ -2177,7 +2860,8 @@ Shared components: `bb_tls.h`. Platform conditionals: `_WIN32` (1).
 | ownership | this fork |
 | config | `NETMAP` |
 | install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
-| fork patches | `0171-container-network-and-pentest-debug-suite.patch` |
+| fork patches | `0171-container-network-and-pentest-debug-suite.patch`, `0182-netaddr-and-networking-debug-suite.patch` |
+| tests | `tests/netdebug-suite.sh` |
 | in this build | yes |
 
 **What it does.** Map network interfaces, peers, bridges, overlays, and container namespaces
@@ -2188,15 +2872,15 @@ Map network interfaces, peers, bridges, overlays, and container namespaces
 -J	Emit JSON
 ```
 
-**How it does it.** The implementation is `src/networking/netmap.c` (374 lines); it reaches the operating system through /proc, readdir(3), libbb JSON writer.
+**How it does it.** The implementation is `src/networking/netmap.c` (442 lines); it reaches the operating system through /proc, readdir(3), libbb JSON writer.
 
-Shared components: `json_write.h`. Platform conditionals: `__linux__` (6).
+Shared components: `json_write.h`. Platform conditionals: `_WIN32` (3), `__linux__` (6).
 
 **Why that is useful.** Upstream busybox, changed by this fork; the patches above are what matters and the purpose is the one upstream declares.
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `catch`, `conntrack`, `curl`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
 
 ## `netstat`
 
@@ -2249,7 +2933,7 @@ Shared components: only `libbb.h`. Platform conditionals: `_WIN32` (3).
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/discoveries/ifconfig-and-route-on-darwin-getifaddrs-and-net-rt-dump.md`](../../discoveries/ifconfig-and-route-on-darwin-getifaddrs-and-net-rt-dump.md), [`docs/discoveries/more-flags-do-not-add-coverage-only-new-branches-do.md`](../../discoveries/more-flags-do-not-add-coverage-only-new-branches-do.md), [`docs/discoveries/six-darwin-applets-are-compiled-in-but-can-never-work-they-read.md`](../../discoveries/six-darwin-applets-are-compiled-in-but-can-never-work-they-read.md), [`docs/discoveries/the-missing-network-tools-are-mostly-unbuilt-not-unwritten.md`](../../discoveries/the-missing-network-tools-are-mostly-unbuilt-not-unwritten.md), [`docs/instructions/two-probe-exit-status-sweep-finds-the-rc-lies.md`](../../instructions/two-probe-exit-status-sweep-finds-the-rc-lies.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/discoveries/ifconfig-and-route-on-darwin-getifaddrs-and-net-rt-dump.md`](../../discoveries/ifconfig-and-route-on-darwin-getifaddrs-and-net-rt-dump.md), [`docs/discoveries/more-flags-do-not-add-coverage-only-new-branches-do.md`](../../discoveries/more-flags-do-not-add-coverage-only-new-branches-do.md), [`docs/discoveries/six-darwin-applets-are-compiled-in-but-can-never-work-they-read.md`](../../discoveries/six-darwin-applets-are-compiled-in-but-can-never-work-they-read.md), [`docs/discoveries/the-missing-network-tools-are-mostly-unbuilt-not-unwritten.md`](../../discoveries/the-missing-network-tools-are-mostly-unbuilt-not-unwritten.md), [`docs/instructions/two-probe-exit-status-sweep-finds-the-rc-lies.md`](../../instructions/two-probe-exit-status-sweep-finds-the-rc-lies.md).
 
 ## `nslookup`
 
@@ -2317,7 +3001,7 @@ Shared components: `json_write.h`. Platform conditionals: `__linux__` (1), `__AP
 
 **How it fails.** Exit codes the source returns: `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `catch`, `conntrack`, `curl`.
+**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
 
 ## `ntpd`
 
@@ -2427,6 +3111,103 @@ Shared components: only `libbb.h`. Platform conditionals: `_WIN32` (3), `__linux
 
 **Where it fits.** Notes that use it as a command: [`docs/discoveries/255-410-applets-the-cheap-tier-is-exhausted-here-is-the-order.md`](../../discoveries/255-410-applets-the-cheap-tier-is-exhausted-here-is-the-order.md), [`docs/discoveries/applet-gap-250-410-what-is-portable-what-needs-a-new-backend.md`](../../discoveries/applet-gap-250-410-what-is-portable-what-needs-a-new-backend.md), [`docs/discoveries/lsof-and-ping-now-build-on-darwin-linux-only-often-means-linux.md`](../../discoveries/lsof-and-ping-now-build-on-darwin-linux-only-often-means-linux.md), [`docs/discoveries/the-missing-network-tools-are-mostly-unbuilt-not-unwritten.md`](../../discoveries/the-missing-network-tools-are-mostly-unbuilt-not-unwritten.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md).
 
+## `pktfix`
+
+| | |
+|---|---|
+| source | `src/networking/tunfix.c` |
+| ownership | this fork |
+| config | `TUNFIX` |
+| install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
+| fork patches | `0186-tunfix-packet-intercept-and-rewrite-engine.patch` |
+| tests | `tests/tunfix-rewrite.sh` |
+| in this build | yes |
+
+**What it does.** relay|tcprelay|tunnel|pcap|hex|rules [OPTS]
+
+```
+relay|tcprelay|tunnel|pcap|hex|rules [OPTS]
+Programmable packet-rewriting tunnel, multicast/DNS/DHCP/BGP relay & PCAP rewriter
+
+
+Subcommands:
+relay LISTEN UPSTREAM	Bidirectional UDP/DNS/DHCP/Multicast rewriting relay
+tcprelay LISTEN UP	Bidirectional TCP/BGP/DNS-over-TCP rewriting relay
+tunnel -l L -p P	L3 TUN/utun IP-over-UDP packet-rewriting tunnel
+pcap IN.pcap OUT.pcap	Rewrite packets in PCAP with auto checksum recalc
+hex HEX			Test rules on a single hex packet
+rules			Print color-coded rule syntax reference
+Options:
+-r, --rule SPEC		Add rewrite rule (repeatable; supports `when ... =>`)
+-f, --rules-file FILE	Load rewrite rules from file
+--preset NAME		Load built-in rule bundle (broken-isp-dhcp|vpn-pmtud|
+mcast-bridge|ipv6-broken-dns|bgp-compat)
+--proto KIND		L7 hint: auto|ip|dns|dhcp|dhcp6|bgp|raw
+--mcast-join GROUP	Join IPv4 multicast group on relay listen socket
+--mcast-iface IP	Local interface IPv4 for multicast join/send
+--mcast-ttl N		Set IP_MULTICAST_TTL for outbound multicast (default 64)
+--mcast-loop		Enable IP_MULTICAST_LOOP on outbound relay sockets
+--fanout H:P[,H:P...]	Replicate rewritten packets to additional destinations
+-l, --listen H:P	Listen address for tunnel
+-p, --peer H:P		Remote peer address for tunnel
+-i IFACE		TUN interface name (for tunnel)
+--capture-in FILE	Tee pre-rewrite packets to PCAP (relay/tunnel)
+--capture-out FILE	Tee post-rewrite packets to PCAP (relay/tunnel)
+--stats			Print per-rule hit scorecard on exit
+-t SEC			Auto-stop after SEC seconds (0 = forever)
+-v			Log every rewritten/synthesized/dropped packet
+-J, --json		Emit structured JSON
+```
+
+**How it does it.** The implementation is `src/networking/tunfix.c` (1097 lines); it reaches the operating system through poll(2), ioctl(2), getaddrinfo(3), inet_pton(3), libbb JSON writer.
+
+Shared components: `json_write.h`. Platform conditionals: `_WIN32` (4), `__linux__` (2), `__APPLE__/darwin` (5). JSON it emits declares schema 1.
+
+**Why that is useful.** Upstream busybox, changed by this fork; the patches above are what matters and the purpose is the one upstream declares.
+
+**How it fails.** Exit codes the source returns: `0`.
+
+**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
+
+## `pmtu`
+
+| | |
+|---|---|
+| source | `src/networking/netcheck.c` |
+| ownership | this fork |
+| config | `NETCHECK` |
+| install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
+| fork patches | `0182-netaddr-and-networking-debug-suite.patch` |
+| tests | `tests/netdebug-suite.sh` |
+| in this build | yes |
+
+**What it does.** pmtu [-J46] [--min BYTES] [--max BYTES] [-t MS] HOST
+
+```
+[-Jk46] [-t MS] [--pmtu] URL|HOST[:PORT]
+pmtu [-J46] [--min BYTES] [--max BYTES] [-t MS] HOST
+End-to-end connectivity waterfall and Path MTU black-hole prober
+
+
+-t MS		Per-phase timeout in ms (default 3000)
+-4 / -6		Force IPv4 or IPv6
+-k		Skip TLS certificate verification (still inspect cert)
+--pmtu		Include Path MTU binary search in waterfall
+--min BYTES	Minimum MTU bound for pmtu (default 576)
+--max BYTES	Maximum MTU bound for pmtu (default 1500)
+-J, --json	Emit structured JSON (schema 1)
+```
+
+**How it does it.** The implementation is `src/networking/netcheck.c` (653 lines); it reaches the operating system through poll(2), getaddrinfo(3), fcntl(2), clock_gettime(2), libbb JSON writer.
+
+Shared components: `json_write.h`, `bb_tls.h`. Platform conditionals: `_WIN32` (4), `__linux__` (2). JSON it emits declares schema 1.
+
+**Why that is useful.** Upstream busybox, changed by this fork; the patches above are what matters and the purpose is the one upstream declares.
+
+**How it fails.** Exit codes the source returns: `0`, `1`.
+
+**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
+
 ## `proxy`
 
 | | |
@@ -2435,7 +3216,8 @@ Shared components: only `libbb.h`. Platform conditionals: `_WIN32` (3), `__linux
 | ownership | this fork |
 | config | `PROXY` |
 | install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
-| fork patches | `0134-sniff-and-proxy-applets.patch`, `0144-networking-throughput-and-body-integrity.patch` |
+| fork patches | `0134-sniff-and-proxy-applets.patch`, `0144-networking-throughput-and-body-integrity.patch`, `0182-netaddr-and-networking-debug-suite.patch`, `0186-tunfix-packet-intercept-and-rewrite-engine.patch` |
+| tests | `tests/netdebug-suite.sh`, `tests/tunfix-rewrite.sh` |
 | in this build | yes |
 
 **What it does.** A forward proxy that speaks HTTP CONNECT and plain HTTP, with an allow list and optional authentication.
@@ -2466,6 +3248,8 @@ CONNECT	HOST:PORT or unix:/path/to.sock (omitted for --socks5 / --http-connect)
 --jitter MS		Add 0..MS random jitter to --delay
 --drop-after BYTES	Close connection after relaying BYTES
 --rst-after BYTES	Send TCP RST (SO_LINGER=0) after relaying BYTES
+--rule SPEC		Packet rewrite rule for -U UDP mode (repeatable)
+--rules-file FILE	Load packet rewrite rules for -U UDP mode
 ```
 
 **How it does it.** Accepts, parses the CONNECT target or the absolute-form request, applies the policy, then splices the two sockets together with a poll loop that handles both directions in one thread.
@@ -2476,7 +3260,7 @@ Shared components: `netlog.h`, `bb_tls.h`. Platform conditionals: `_WIN32` (5), 
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/proxy-and-sniff-share-one-event-log-format.md`](../../architecture/proxy-and-sniff-share-one-event-log-format.md), [`docs/gotchas/a-zeroed-session-table-means-stdin-not-closed.md`](../../gotchas/a-zeroed-session-table-means-stdin-not-closed.md), [`docs/instructions/verify-a-root-only-macos-capture-path-with-a-linux-container.md`](../../instructions/verify-a-root-only-macos-capture-path-with-a-linux-container.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md). Links the same components as `catch`, `dial`, `dnsq`.
+**Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/architecture/proxy-and-sniff-share-one-event-log-format.md`](../../architecture/proxy-and-sniff-share-one-event-log-format.md), [`docs/gotchas/a-zeroed-session-table-means-stdin-not-closed.md`](../../gotchas/a-zeroed-session-table-means-stdin-not-closed.md), [`docs/instructions/verify-a-root-only-macos-capture-path-with-a-linux-container.md`](../../instructions/verify-a-root-only-macos-capture-path-with-a-linux-container.md). Links the same components as `catch`, `dial`, `dnsq`.
 
 ## `pscan`
 
@@ -2518,7 +3302,7 @@ Shared components: `json_write.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/discoveries/the-missing-network-tools-are-mostly-unbuilt-not-unwritten.md`](../../discoveries/the-missing-network-tools-are-mostly-unbuilt-not-unwritten.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `catch`, `conntrack`, `curl`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/discoveries/the-missing-network-tools-are-mostly-unbuilt-not-unwritten.md`](../../discoveries/the-missing-network-tools-are-mostly-unbuilt-not-unwritten.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
 
 ## `route`
 
@@ -2598,15 +3382,16 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 | ownership | this fork |
 | config | `SNIFF` |
 | install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
-| fork patches | `0134-sniff-and-proxy-applets.patch`, `0137-win32-sendmsg-script-inetd-telnetd-sniff-disk-lpr-parity.patch`, `0138-four-platform-test-parity.patch`, `0147-retire-re-ldfa-parwalk-and-deep-dedup.patch` |
+| fork patches | `0134-sniff-and-proxy-applets.patch`, `0137-win32-sendmsg-script-inetd-telnetd-sniff-disk-lpr-parity.patch`, `0138-four-platform-test-parity.patch`, `0147-retire-re-ldfa-parwalk-and-deep-dedup.patch`, `0182-netaddr-and-networking-debug-suite.patch`, `0184-multicast-debug-craft-and-service-suite.patch` |
+| tests | `tests/bt.sh`, `tests/mcast.sh`, `tests/netdebug-suite.sh` |
 | in this build | yes |
 
 **What it does.** Captures packets on an interface with a BPF filter and prints a decoded summary or pcap.
 
 ```
 [-i IFACE|any] [-w FILE] [-r FILE] [-c N] [-t SEC] [-s LEN]
-[-H HOST] [-p PORT] [-P tcp|udp|icmp|arp] [-v] [-x] [-A] [-J] [-S] [-L FILE] [-q]
-[-F SPEC] [-T]
+[-H HOST] [-p PORT] [-P PROTO] [-E EXPR] [-v] [-x] [-A] [-J] [-S] [-L FILE] [-q]
+[-F SPEC] [-T] [-Z]
 Capture packets, log them decoded, write or read pcap
 -i IFACE	Interface to capture on, or 'any' on Linux (capture mode)
 -w FILE	Write packets to FILE as pcap
@@ -2634,13 +3419,13 @@ DNS queries/replies (UDP+TCP), HTTP start lines, and TLS ClientHello SNI/ALPN.
 
 **How it does it.** Opens a BPF device (or pcap where available), compiles the filter into the kernel, and decodes the link/network/transport headers itself.
 
-Shared components: `netlog.h`. Platform conditionals: `_WIN32` (4), `__APPLE__/darwin` (1), `__FreeBSD__` (1).
+Shared components: `netlog.h`. Platform conditionals: `_WIN32` (4), `__linux__` (1), `__APPLE__/darwin` (1), `__FreeBSD__` (1).
 
 **Why that is useful.** On a box with no tcpdump, seeing what is actually on the wire is the difference between a theory and a diagnosis.
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/proxy-and-sniff-share-one-event-log-format.md`](../../architecture/proxy-and-sniff-share-one-event-log-format.md), [`docs/discoveries/file-only-looks-at-offset-zero-so-embedded-layers-are-invisible.md`](../../discoveries/file-only-looks-at-offset-zero-so-embedded-layers-are-invisible.md), [`docs/discoveries/re-toolkit-surface-what-exists-and-what-is-missing.md`](../../discoveries/re-toolkit-surface-what-exists-and-what-is-missing.md). Links the same components as `dnsq`, `proxy`, `sntp`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/architecture/bt-one-model-three-backends-and-what-each-layer-refuses-to-claim.md`](../../architecture/bt-one-model-three-backends-and-what-each-layer-refuses-to-claim.md), [`docs/architecture/proxy-and-sniff-share-one-event-log-format.md`](../../architecture/proxy-and-sniff-share-one-event-log-format.md). Links the same components as `dnsq`, `proxy`, `sntp`.
 
 ## `sntp`
 
@@ -2678,7 +3463,7 @@ Shared components: `netlog.h`. Platform conditionals: `_WIN32` (2).
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/proxy-and-sniff-share-one-event-log-format.md`](../../architecture/proxy-and-sniff-share-one-event-log-format.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `dnsq`, `proxy`, `sniff`.
+**Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/architecture/proxy-and-sniff-share-one-event-log-format.md`](../../architecture/proxy-and-sniff-share-one-event-log-format.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `dnsq`, `proxy`, `sniff`.
 
 ## `ss`
 
@@ -2688,7 +3473,8 @@ Shared components: `netlog.h`. Platform conditionals: `_WIN32` (2).
 | ownership | this fork |
 | config | `SS` |
 | install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
-| fork patches | `0176-global-rgb-truecolor-all-tools.patch` |
+| fork patches | `0176-global-rgb-truecolor-all-tools.patch`, `0182-netaddr-and-networking-debug-suite.patch` |
+| tests | `tests/netdebug-suite.sh` |
 | in this build | yes |
 
 **What it does.** Socket statistics and kernel TCP/UDP/Unix diagnostics
@@ -2712,15 +3498,15 @@ Socket statistics and kernel TCP/UDP/Unix diagnostics
 -J	Emit JSON lines
 ```
 
-**How it does it.** The implementation is `src/networking/ss.c` (761 lines); it reaches the operating system through proc_pidinfo(3), /proc, readdir(3), libbb JSON writer.
+**How it does it.** The implementation is `src/networking/ss.c` (847 lines); it reaches the operating system through proc_pidinfo(3), /proc, readdir(3), libbb JSON writer.
 
-Shared components: `json_write.h`. Platform conditionals: `__linux__` (3), `__APPLE__/darwin` (4), `__FreeBSD__` (2).
+Shared components: `json_write.h`. Platform conditionals: `_WIN32` (2), `__linux__` (3), `__APPLE__/darwin` (4), `__FreeBSD__` (2).
 
 **Why that is useful.** Upstream busybox, changed by this fork; the patches above are what matters and the purpose is the one upstream declares.
 
 **How it fails.** Exit codes the source returns: `0`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `catch`, `conntrack`, `curl`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
 
 ## `ssh`
 
@@ -2810,7 +3596,7 @@ Shared components: only `libbb.h`. Platform conditionals: `_WIN32` (11), `__linu
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/architecture/dial-catch-reverse-ssh-host-calls-back-guest-gets-a-real-login.md`](../../architecture/dial-catch-reverse-ssh-host-calls-back-guest-gets-a-real-login.md), [`docs/architecture/the-sshd-is-the-client-transport-reversed.md`](../../architecture/the-sshd-is-the-client-transport-reversed.md), [`docs/decisions/a-minimal-ssh-client-is-a-project-not-a-patch-and-here-is-its.md`](../../decisions/a-minimal-ssh-client-is-a-project-not-a-patch-and-here-is-its.md), [`docs/gotchas/a-test-server-outliving-its-bash-call.md`](../../gotchas/a-test-server-outliving-its-bash-call.md).
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/architecture/dial-catch-reverse-ssh-host-calls-back-guest-gets-a-real-login.md`](../../architecture/dial-catch-reverse-ssh-host-calls-back-guest-gets-a-real-login.md), [`docs/architecture/the-sshd-is-the-client-transport-reversed.md`](../../architecture/the-sshd-is-the-client-transport-reversed.md), [`docs/decisions/a-minimal-ssh-client-is-a-project-not-a-patch-and-here-is-its.md`](../../decisions/a-minimal-ssh-client-is-a-project-not-a-patch-and-here-is-its.md), [`docs/discoveries/stale-sshd-listeners-on-0-0-0-0-with-random-ports-are-pi-s.md`](../../discoveries/stale-sshd-listeners-on-0-0-0-0-with-random-ports-are-pi-s.md).
 
 ## `ssl_client`
 
@@ -2886,6 +3672,43 @@ Shared components: `bb_tls.h`. Platform conditionals: `_WIN32` (4).
 **How it fails.** Exit codes the source returns: `0`.
 
 **Where it fits.** Notes that use it as a command: [`docs/discoveries/the-missing-network-tools-are-mostly-unbuilt-not-unwritten.md`](../../discoveries/the-missing-network-tools-are-mostly-unbuilt-not-unwritten.md), [`docs/instructions/coverage-runs-measured-with-xcrun-and-gated-by-scripts-coverage.md`](../../instructions/coverage-runs-measured-with-xcrun-and-gated-by-scripts-coverage.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/components/tls.md`](../../reference/components/tls.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `catch`, `dial`, `dnsq`.
+
+## `stun`
+
+| | |
+|---|---|
+| source | `src/networking/stun.c` |
+| ownership | this fork |
+| config | `STUN` |
+| install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
+| fork patches | `0182-netaddr-and-networking-debug-suite.patch` |
+| tests | `tests/netdebug-suite.sh` |
+| in this build | yes |
+
+**What it does.** RFC 5389/5780 STUN client and NAT / CGNAT behavior classifier
+
+```
+[-46J] [-t MS] [--server2 HOST:PORT] [--decode-hex HEX] [HOST[:PORT]]
+RFC 5389/5780 STUN client and NAT / CGNAT behavior classifier
+
+
+HOST[:PORT]		STUN server (default stun.cloudflare.com:3478)
+--server2 HOST[:PORT]	Second STUN server to test Symmetric vs Cone NAT
+-4 / -6			Force IPv4 or IPv6
+-t MS			Timeout per query in ms (default 2500)
+--decode-hex HEX	Decode raw RFC 5389 STUN response offline
+-J, --json		Emit structured JSON (schema 1)
+```
+
+**How it does it.** The implementation is `src/networking/stun.c` (331 lines); it reaches the operating system through poll(2), getaddrinfo(3), inet_pton(3), libbb JSON writer.
+
+Shared components: `json_write.h`. Platform conditionals: `_WIN32` (2). JSON it emits declares schema 1.
+
+**Why that is useful.** Upstream busybox, changed by this fork; the patches above are what matters and the purpose is the one upstream declares.
+
+**How it fails.** Exit codes the source returns: `0`.
+
+**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
 
 ## `tc`
 
@@ -3277,6 +4100,64 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md).
 
+## `tunfix`
+
+| | |
+|---|---|
+| source | `src/networking/tunfix.c` |
+| ownership | this fork |
+| config | `TUNFIX` |
+| install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
+| fork patches | `0186-tunfix-packet-intercept-and-rewrite-engine.patch` |
+| tests | `tests/netdiag-suite.sh`, `tests/tunfix-rewrite.sh` |
+| in this build | yes |
+
+**What it does.** relay|tcprelay|tunnel|pcap|hex|rules [OPTS]
+
+```
+relay|tcprelay|tunnel|pcap|hex|rules [OPTS]
+Programmable packet-rewriting tunnel, multicast/DNS/DHCP/BGP relay & PCAP rewriter
+
+
+Subcommands:
+relay LISTEN UPSTREAM	Bidirectional UDP/DNS/DHCP/Multicast rewriting relay
+tcprelay LISTEN UP	Bidirectional TCP/BGP/DNS-over-TCP rewriting relay
+tunnel -l L -p P	L3 TUN/utun IP-over-UDP packet-rewriting tunnel
+pcap IN.pcap OUT.pcap	Rewrite packets in PCAP with auto checksum recalc
+hex HEX			Test rules on a single hex packet
+rules			Print color-coded rule syntax reference
+Options:
+-r, --rule SPEC		Add rewrite rule (repeatable; supports `when ... =>`)
+-f, --rules-file FILE	Load rewrite rules from file
+--preset NAME		Load built-in rule bundle (broken-isp-dhcp|vpn-pmtud|
+mcast-bridge|ipv6-broken-dns|bgp-compat)
+--proto KIND		L7 hint: auto|ip|dns|dhcp|dhcp6|bgp|raw
+--mcast-join GROUP	Join IPv4 multicast group on relay listen socket
+--mcast-iface IP	Local interface IPv4 for multicast join/send
+--mcast-ttl N		Set IP_MULTICAST_TTL for outbound multicast (default 64)
+--mcast-loop		Enable IP_MULTICAST_LOOP on outbound relay sockets
+--fanout H:P[,H:P...]	Replicate rewritten packets to additional destinations
+-l, --listen H:P	Listen address for tunnel
+-p, --peer H:P		Remote peer address for tunnel
+-i IFACE		TUN interface name (for tunnel)
+--capture-in FILE	Tee pre-rewrite packets to PCAP (relay/tunnel)
+--capture-out FILE	Tee post-rewrite packets to PCAP (relay/tunnel)
+--stats			Print per-rule hit scorecard on exit
+-t SEC			Auto-stop after SEC seconds (0 = forever)
+-v			Log every rewritten/synthesized/dropped packet
+-J, --json		Emit structured JSON
+```
+
+**How it does it.** The implementation is `src/networking/tunfix.c` (1097 lines); it reaches the operating system through poll(2), ioctl(2), getaddrinfo(3), inet_pton(3), libbb JSON writer.
+
+Shared components: `json_write.h`. Platform conditionals: `_WIN32` (4), `__linux__` (2), `__APPLE__/darwin` (5). JSON it emits declares schema 1.
+
+**Why that is useful.** Upstream busybox, changed by this fork; the patches above are what matters and the purpose is the one upstream declares.
+
+**How it fails.** Exit codes the source returns: `0`.
+
+**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
+
 ## `udpsvd`
 
 | | |
@@ -3371,8 +4252,8 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 | ownership | this fork |
 | config | `WG` |
 | install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
-| fork patches | `0174-tree-scan-hw-trace-proc-and-wireguard-box.patch` |
-| tests | `tests/wg-box-http.sh`, `tests/wg-client.sh`, `tests/wg-proxy-wrap.sh` |
+| fork patches | `0174-tree-scan-hw-trace-proc-and-wireguard-box.patch`, `0186-tunfix-packet-intercept-and-rewrite-engine.patch` |
+| tests | `tests/tunfix-rewrite.sh`, `tests/wg-box-http.sh`, `tests/wg-client.sh`, `tests/wg-proxy-wrap.sh` |
 | in this build | yes |
 
 **What it does.** genkey|pubkey|genpsk|show|handshake|ping|up|listen|proxy|exec [OPTIONS]
@@ -3411,18 +4292,20 @@ Options:
 -s SECS		Auto-stop duration in seconds (for listen/up/proxy)
 -E, --echo	Reply to encrypted ICMP Echo inside tunnel (listen)
 -X, --proxy	Terminate decrypted TCP streams as exit proxy (listen)
+--rule SPEC	Intercept & rewrite tunnel IP/DNS/DHCP/multicast packets (repeatable)
+--rules-file F	Load packet rewrite rules from file (for up)
 -J		Emit JSON output
 ```
 
-**How it does it.** The implementation is `src/networking/wg.c` (3858 lines); it reaches the operating system through fork(2), poll(2), ioctl(2), getaddrinfo(3), inet_pton(3), Mbed TLS, /proc, waitpid(2), kill(2), clock_gettime(2), libbb JSON writer.
+**How it does it.** The implementation is `src/networking/wg.c` (3943 lines); it reaches the operating system through fork(2), poll(2), ioctl(2), getaddrinfo(3), inet_pton(3), Mbed TLS, /proc, waitpid(2), kill(2), clock_gettime(2), libbb JSON writer.
 
-Shared components: `json_write.h`. Platform conditionals: `__linux__` (3), `__APPLE__/darwin` (5), `__FreeBSD__` (6).
+Shared components: `json_write.h`. Platform conditionals: `__linux__` (3), `__APPLE__/darwin` (6), `__FreeBSD__` (7).
 
 **Why that is useful.** Upstream busybox, changed by this fork; the patches above are what matters and the purpose is the one upstream declares.
 
 **How it fails.** Exit codes the source returns: `0`, `1`, `40000`.
 
-**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `catch`, `conntrack`, `curl`.
+**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
 
 ## `wget`
 
@@ -3533,7 +4416,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 | ownership | this fork |
 | config | `WG` |
 | install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
-| fork patches | `0174-tree-scan-hw-trace-proc-and-wireguard-box.patch` |
+| fork patches | `0174-tree-scan-hw-trace-proc-and-wireguard-box.patch`, `0186-tunfix-packet-intercept-and-rewrite-engine.patch` |
 | tests | `tests/wg-client.sh` |
 | in this build | yes |
 
@@ -3573,18 +4456,20 @@ Options:
 -s SECS		Auto-stop duration in seconds (for listen/up/proxy)
 -E, --echo	Reply to encrypted ICMP Echo inside tunnel (listen)
 -X, --proxy	Terminate decrypted TCP streams as exit proxy (listen)
+--rule SPEC	Intercept & rewrite tunnel IP/DNS/DHCP/multicast packets (repeatable)
+--rules-file F	Load packet rewrite rules from file (for up)
 -J		Emit JSON output
 ```
 
-**How it does it.** The implementation is `src/networking/wg.c` (3858 lines); it reaches the operating system through fork(2), poll(2), ioctl(2), getaddrinfo(3), inet_pton(3), Mbed TLS, /proc, waitpid(2), kill(2), clock_gettime(2), libbb JSON writer.
+**How it does it.** The implementation is `src/networking/wg.c` (3943 lines); it reaches the operating system through fork(2), poll(2), ioctl(2), getaddrinfo(3), inet_pton(3), Mbed TLS, /proc, waitpid(2), kill(2), clock_gettime(2), libbb JSON writer.
 
-Shared components: `json_write.h`. Platform conditionals: `__linux__` (3), `__APPLE__/darwin` (5), `__FreeBSD__` (6).
+Shared components: `json_write.h`. Platform conditionals: `__linux__` (3), `__APPLE__/darwin` (6), `__FreeBSD__` (7).
 
 **Why that is useful.** Upstream busybox, changed by this fork; the patches above are what matters and the purpose is the one upstream declares.
 
 **How it fails.** Exit codes the source returns: `0`, `1`, `40000`.
 
-**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `catch`, `conntrack`, `curl`.
+**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
 
 ## `ws`
 
@@ -3620,7 +4505,7 @@ Shared components: `json_write.h`, `bb_tls.h`. No platform conditional: the same
 
 **How it fails.** Exit codes the source returns: `0`.
 
-**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `catch`, `conntrack`, `curl`.
+**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/networking.md`](../../reference/families/networking.md). Links the same components as `addr`, `arp`, `catch`.
 
 ## `zcip`
 

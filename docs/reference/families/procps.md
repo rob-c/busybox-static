@@ -107,7 +107,7 @@ Shared components: `sysinfo_compat.h`. Platform conditionals: `_WIN32` (4), `__l
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/architecture/how-this-busybox-differs-on-linux-and-macos.md`](../../architecture/how-this-busybox-differs-on-linux-and-macos.md), [`docs/discoveries/255-410-applets-the-cheap-tier-is-exhausted-here-is-the-order.md`](../../discoveries/255-410-applets-the-cheap-tier-is-exhausted-here-is-the-order.md), [`docs/discoveries/applet-gap-250-410-what-is-portable-what-needs-a-new-backend.md`](../../discoveries/applet-gap-250-410-what-is-portable-what-needs-a-new-backend.md), [`docs/discoveries/closing-the-linux-darwin-applet-gap-236-to-251-and-how-to-add-a.md`](../../discoveries/closing-the-linux-darwin-applet-gap-236-to-251-and-how-to-add-a.md), [`docs/gotchas/option-surface-converged-the-linux-probe-dump-stops-before.md`](../../gotchas/option-surface-converged-the-linux-probe-dump-stops-before.md). Links the same components as `minips`, `ps`, `top`.
+**Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/architecture/how-this-busybox-differs-on-linux-and-macos.md`](../../architecture/how-this-busybox-differs-on-linux-and-macos.md), [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/discoveries/255-410-applets-the-cheap-tier-is-exhausted-here-is-the-order.md`](../../discoveries/255-410-applets-the-cheap-tier-is-exhausted-here-is-the-order.md), [`docs/discoveries/applet-gap-250-410-what-is-portable-what-needs-a-new-backend.md`](../../discoveries/applet-gap-250-410-what-is-portable-what-needs-a-new-backend.md), [`docs/discoveries/closing-the-linux-darwin-applet-gap-236-to-251-and-how-to-add-a.md`](../../discoveries/closing-the-linux-darwin-applet-gap-236-to-251-and-how-to-add-a.md). Links the same components as `minips`, `ps`, `top`.
 
 ## `fuser`
 
@@ -211,7 +211,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** Exit codes the source returns: `0`.
 
-**Where it fits.** Notes that use it as a command: [`docs/README.md`](../../README.md), [`docs/decisions/darwin-process-matching-argv-not-comm.md`](../../decisions/darwin-process-matching-argv-not-comm.md), [`docs/discoveries/adversarial-suite-for-the-darwin-builds-and-the-traps-that-gut.md`](../../discoveries/adversarial-suite-for-the-darwin-builds-and-the-traps-that-gut.md), [`docs/gotchas/a-nonzero-exit-is-not-a-hang-test-watchdog-sigkills-create.md`](../../gotchas/a-nonzero-exit-is-not-a-hang-test-watchdog-sigkills-create.md), [`docs/gotchas/bb-signals-takes-1-signo-so-run-s-sigterm-handler-was-on-sighup.md`](../../gotchas/bb-signals-takes-1-signo-so-run-s-sigterm-handler-was-on-sighup.md), [`docs/gotchas/pid-files-not-cmdline-scans-detect-surviving-guests.md`](../../gotchas/pid-files-not-cmdline-scans-detect-surviving-guests.md).
+**Where it fits.** Notes that use it as a command: [`docs/README.md`](../../README.md), [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/decisions/darwin-process-matching-argv-not-comm.md`](../../decisions/darwin-process-matching-argv-not-comm.md), [`docs/discoveries/adversarial-suite-for-the-darwin-builds-and-the-traps-that-gut.md`](../../discoveries/adversarial-suite-for-the-darwin-builds-and-the-traps-that-gut.md), [`docs/gotchas/a-nonzero-exit-is-not-a-hang-test-watchdog-sigkills-create.md`](../../gotchas/a-nonzero-exit-is-not-a-hang-test-watchdog-sigkills-create.md), [`docs/gotchas/bb-signals-takes-1-signo-so-run-s-sigterm-handler-was-on-sighup.md`](../../gotchas/bb-signals-takes-1-signo-so-run-s-sigterm-handler-was-on-sighup.md).
 
 ## `killall`
 
@@ -242,7 +242,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** Exit codes the source returns: `0`.
 
-**Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/architecture/how-this-busybox-differs-on-linux-and-macos.md`](../../architecture/how-this-busybox-differs-on-linux-and-macos.md), [`docs/architecture/what-still-differs-between-the-linux-and-darwin-builds-measured.md`](../../architecture/what-still-differs-between-the-linux-and-darwin-builds-measured.md), [`docs/decisions/alias-names-belong-in-the-plan-as-wave-0-one-applet-line-and.md`](../../decisions/alias-names-belong-in-the-plan-as-wave-0-one-applet-line-and.md), [`docs/decisions/darwin-process-matching-argv-not-comm.md`](../../decisions/darwin-process-matching-argv-not-comm.md), [`docs/discoveries/adversarial-suite-for-the-darwin-builds-and-the-traps-that-gut.md`](../../discoveries/adversarial-suite-for-the-darwin-builds-and-the-traps-that-gut.md).
+**Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/architecture/how-this-busybox-differs-on-linux-and-macos.md`](../../architecture/how-this-busybox-differs-on-linux-and-macos.md), [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/architecture/what-still-differs-between-the-linux-and-darwin-builds-measured.md`](../../architecture/what-still-differs-between-the-linux-and-darwin-builds-measured.md), [`docs/decisions/alias-names-belong-in-the-plan-as-wave-0-one-applet-line-and.md`](../../decisions/alias-names-belong-in-the-plan-as-wave-0-one-applet-line-and.md), [`docs/decisions/darwin-process-matching-argv-not-comm.md`](../../decisions/darwin-process-matching-argv-not-comm.md).
 
 ## `killall5`
 
@@ -626,7 +626,7 @@ Shared components: `json_write.h`. Platform conditionals: `_WIN32` (2), `__APPLE
 
 **How it fails.** Exit codes the source returns: `0`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/procps.md`](../../reference/families/procps.md). Links the same components as `cgstat`, `procinfo`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/procps.md`](../../reference/families/procps.md). Links the same components as `cgstat`, `procinfo`.
 
 ## `powertop`
 
@@ -687,7 +687,7 @@ Shared components: `json_write.h`. Platform conditionals: `_WIN32` (3), `__linux
 
 **How it fails.** Exit codes the source returns: `0`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/miscutils.md`](../../reference/families/miscutils.md), [`docs/reference/families/procps.md`](../../reference/families/procps.md). Links the same components as `cgstat`, `ports`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/miscutils.md`](../../reference/families/miscutils.md), [`docs/reference/families/procps.md`](../../reference/families/procps.md). Links the same components as `cgstat`, `ports`.
 
 ## `ps`
 
@@ -809,7 +809,7 @@ Shared components: only `libbb.h`. Platform conditionals: `_WIN32` (2).
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/discoveries/six-darwin-applets-are-compiled-in-but-can-never-work-they-read.md`](../../discoveries/six-darwin-applets-are-compiled-in-but-can-never-work-they-read.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/procps.md`](../../reference/families/procps.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/discoveries/six-darwin-applets-are-compiled-in-but-can-never-work-they-read.md`](../../discoveries/six-darwin-applets-are-compiled-in-but-can-never-work-they-read.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/procps.md`](../../reference/families/procps.md).
 
 ## `smemcap`
 
@@ -865,7 +865,7 @@ Show/set kernel parameters
 
 **How it does it.** Maps `a.b.c` to the platform's tunable namespace and reads or writes through the kernel interface.
 
-Shared components: only `libbb.h`. Platform conditionals: `_WIN32` (3).
+Shared components: only `libbb.h`. Platform conditionals: `_WIN32` (3), `__APPLE__/darwin` (1), `__FreeBSD__` (1).
 
 **Why that is useful.** Half of the hardening checks in `blueteam` and `redteam` are a sysctl value, and reading them needs no shell.
 

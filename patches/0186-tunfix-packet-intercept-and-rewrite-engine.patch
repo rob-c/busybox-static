@@ -1,0 +1,2705 @@
+Programmable packet interception & rewrite engine (tunfix/pktfix) with
+WireGuard (`wg up`) and UDP `proxy -U` integration.
+
+- New shared engine `include/bb_pktfix.h` + `libbb/bb_pktfix.c`:
+  - Simple `category:action[=value]` rule syntax (`--rule` / `--rules-file`)
+    with automatic RFC 1071 IPv4/UDP/TCP checksum recalculation.
+  - DHCPv4/DHCPv6 healing: `dhcp:autofix` (repairs Opt 121 clobbering Opt 3,
+    Opt 28 broadcast mismatch, invalid T1>=T2 timers, illegal MTU<576, and
+    loopback 127.x DNS), `dhcp:set-dns|set-router|set-mask|set-mtu|set-domain|
+    set-search|set-lease|fix-timers|fix-opt121|strip-opt|set-broadcast-flag`,
+    `dhcp6:set-dns|fix-timers`.
+  - DNS fixes: `dns:override=NAME=IP` (exact or *.wildcard synthetic reply),
+    `dns:strip-aaaa`, `dns:qname=OLD->NEW` & `dns:suffix=.OLD->.NEW` with
+    automatic transaction-ID QNAME restoration on responses, `dns:clamp-ttl`,
+    `dns:rewrite-ip`, and `dns:max-udp` EDNS0 payload clamping.
+  - Multicast & L3/L4 fixes: `mcast:ttl`, `mcast:group`, `mcast:port`,
+    `ip:ttl`, `ip:min-ttl`, `ip:dscp`, `ip:src`, `ip:dst`, `tcp:mss` clamping,
+    `udp:port`, `tcp:port`, `payload:replace`, `drop:port`, `drop:proto`.
+- New applet `networking/tunfix.c` (`tunfix` / `pktfix`):
+  - `relay`: zero-root bidirectional UDP/DNS/DHCP/multicast rewriting relay
+    with `--mcast-join` & `--mcast-ttl`.
+  - `tunnel`: L3 TUN/utun IP-over-UDP packet-rewriting tunnel.
+  - `pcap`: offline PCAP packet rewriter with auto checksum recalculation.
+  - `hex` & `rules`: single-packet tester and color-coded reference card.
+- Integrated `--rule` and `--rules-file` directly into `wg up` (`wg.c`) and
+  `proxy -U` (`proxy.c`).
+
+diff --git a/include/bb_pktfix.h b/include/bb_pktfix.h
+new file mode 100644
+--- /dev/null
++++ b/include/bb_pktfix.h
+@@ -0,0 +1,92 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * bb_pktfix.h - Lightweight programmable packet interception & rewrite engine
++ *               for tunnels (tunfix, wg up/listen), UDP/multicast relays,
++ *               proxy -U, and offline PCAP/hex transformation.
++ *
++ * Supports simple human-readable rules for:
++ *   - DHCPv4 / DHCPv6 autofix & option injection/stripping
++ *   - DNS QNAME/suffix rewriting, synthetic overrides, AAAA stripping,
++ *     TTL clamping, answer IP rewriting, EDNS0 UDP clamping
++ *   - Multicast TTL boosting, group/unicast translation, port rewriting
++ *   - Generic IPv4 TTL/DSCP/src/dst NAT, TCP SYN MSS clamping, L4 port &
++ *     payload replacement, and selective drop
++ *
++ * Licensed under GPLv2 or later, see file LICENSE in this source tree.
++ */
++#ifndef BB_PKTFIX_H
++#define BB_PKTFIX_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++enum pktfix_action {
++	PKTFIX_PASS = 0,     /* Unmodified — forward normally */
++	PKTFIX_MODIFIED = 1, /* Packet was rewritten in-place (new len in *plen) */
++	PKTFIX_DROP = 2,     /* Drop this packet */
++	PKTFIX_RESPOND = 3,  /* Synthetic reply written to buf — send BACK to sender! */
++};
++
++enum pktfix_l7_hint {
++	PKTFIX_L7_AUTO = 0,
++	PKTFIX_L7_DNS = 1,
++	PKTFIX_L7_DHCP4 = 2,
++	PKTFIX_L7_DHCP6 = 3,
++	PKTFIX_L7_RAW = 4,
++};
++
++#define BB_PKTFIX_MAX_RULES 48
++#define BB_PKTFIX_DNS_TRACK 64
++
++struct bb_pktfix_rule;
++
++struct bb_pktfix_dns_map {
++	uint16_t txid;
++	char orig_qname[192];
++	char new_qname[192];
++};
++
++struct bb_pktfix_set {
++	struct bb_pktfix_rule *rules;
++	unsigned n_rules;
++	unsigned cap_rules;
++
++	/* Stats */
++	unsigned long long pkts_seen;
++	unsigned long long pkts_modified;
++	unsigned long long pkts_dropped;
++	unsigned long long pkts_synthesized;
++
++	/* DNS QNAME rewrite round-trip state */
++	struct bb_pktfix_dns_map dns_map[BB_PKTFIX_DNS_TRACK];
++	unsigned dns_map_next;
++};
++
++void bb_pktfix_init(struct bb_pktfix_set *set) FAST_FUNC;
++void bb_pktfix_free(struct bb_pktfix_set *set) FAST_FUNC;
++
++/* Parse and append a single rule string (e.g. "dhcp:autofix", "dns:strip-aaaa").
++ * Returns 0 on success, -1 on syntax error (with message written to errbuf). */
++int bb_pktfix_add_rule(struct bb_pktfix_set *set, const char *spec, char *errbuf, size_t errsz) FAST_FUNC;
++
++/* Load rules from a text file (one per line, '#' comments and blanks ignored). */
++int bb_pktfix_load_file(struct bb_pktfix_set *set, const char *path, char *errbuf, size_t errsz) FAST_FUNC;
++
++/* Apply all rules to a raw L3 IPv4/IPv6 packet in `buf` (capacity `cap`, length `*plen`).
++ * Recomputes IPv4 header and TCP/UDP checksums automatically when modified.
++ * If `log_note` is non-NULL, writes a short comma-separated summary of fired rules. */
++enum pktfix_action bb_pktfix_apply_ip(struct bb_pktfix_set *set,
++	uint8_t *buf, size_t *plen, size_t cap,
++	char *log_note, size_t log_sz) FAST_FUNC;
++
++/* Apply L7 rules (DNS, DHCPv4, DHCPv6, payload) directly to a UDP datagram payload
++ * (used by zero-root relays like `tunfix relay` and `proxy -U`). */
++enum pktfix_action bb_pktfix_apply_l7(struct bb_pktfix_set *set,
++	uint8_t *buf, size_t *plen, size_t cap,
++	enum pktfix_l7_hint hint, uint16_t sport, uint16_t dport,
++	char *log_note, size_t log_sz) FAST_FUNC;
++
++/* Print color-coded interactive rule reference card. */
++void bb_pktfix_print_reference(int color_lvl) FAST_FUNC;
++
++#endif
+diff --git a/libbb/bb_pktfix.c b/libbb/bb_pktfix.c
+new file mode 100644
+--- /dev/null
++++ b/libbb/bb_pktfix.c
+@@ -0,0 +1,1496 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * bb_pktfix.c - Programmable packet interception & rewrite engine for
++ *               tunnels (tunfix/pktfix, wg up/listen), UDP/multicast relays,
++ *               proxy -U, and offline PCAP/hex transformation.
++ *
++ * Licensed under GPLv2 or later, see file LICENSE in this source tree.
++ */
++#include "libbb.h"
++#include "bb_color.h"
++#include "bb_pktfix.h"
++
++#include <ctype.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#if defined(_WIN32)
++# include <win32_net_prelude.h>
++#else
++# include <arpa/inet.h>
++#endif
++
++enum rule_kind {
++	/* DHCPv4 */
++	RK_DHCP_AUTOFIX = 1,
++	RK_DHCP_SET_DNS,
++	RK_DHCP_SET_ROUTER,
++	RK_DHCP_SET_MASK,
++	RK_DHCP_SET_MTU,
++	RK_DHCP_SET_DOMAIN,
++	RK_DHCP_SET_SEARCH,
++	RK_DHCP_SET_LEASE,
++	RK_DHCP_FIX_TIMERS,
++	RK_DHCP_FIX_OPT121,
++	RK_DHCP_STRIP_OPT,
++	RK_DHCP_BCAST_FLAG,
++	/* DHCPv6 */
++	RK_DHCP6_SET_DNS,
++	RK_DHCP6_FIX_TIMERS,
++	/* DNS */
++	RK_DNS_OVERRIDE,
++	RK_DNS_STRIP_AAAA,
++	RK_DNS_QNAME,
++	RK_DNS_SUFFIX,
++	RK_DNS_CLAMP_TTL,
++	RK_DNS_REWRITE_IP,
++	RK_DNS_MAX_UDP,
++	/* Multicast */
++	RK_MCAST_TTL,
++	RK_MCAST_GROUP,
++	RK_MCAST_PORT,
++	/* Generic IP / L4 / Payload / Drop */
++	RK_IP_TTL,
++	RK_IP_MIN_TTL,
++	RK_IP_DSCP,
++	RK_IP_SRC,
++	RK_IP_DST,
++	RK_TCP_MSS,
++	RK_UDP_PORT,
++	RK_TCP_PORT,
++	RK_PAYLOAD_REPLACE,
++	RK_DROP_PORT,
++	RK_DROP_PROTO,
++};
++
++struct bb_pktfix_rule {
++	enum rule_kind kind;
++	char raw[192];
++	uint32_t u32_a, u32_b;
++	uint32_t ip_list[8];
++	unsigned n_ips;
++	uint8_t  ip6_list[4][16];
++	unsigned n_ip6s;
++	int      override_is_v6;
++	uint8_t  ip6_a[16], ip6_b[16];
++	char     str_a[128];
++	char     str_b[128];
++	uint8_t  pat_a[64], pat_b[64];
++	size_t   pat_a_len, pat_b_len;
++};
++
++/* ---------------- Utility & Checksum Helpers ---------------- */
++
++static uint16_t pf_be16(const uint8_t *p)
++{
++	return (uint16_t)(((unsigned)p[0] << 8) | p[1]);
++}
++
++static uint32_t pf_be32(const uint8_t *p)
++{
++	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
++}
++
++static void pf_put16(uint8_t *p, uint16_t v)
++{
++	p[0] = (uint8_t)(v >> 8);
++	p[1] = (uint8_t)(v & 0xFF);
++}
++
++static void pf_put32(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)(v >> 24);
++	p[1] = (uint8_t)((v >> 16) & 0xFF);
++	p[2] = (uint8_t)((v >> 8) & 0xFF);
++	p[3] = (uint8_t)(v & 0xFF);
++}
++
++static void note_append(char *dst, size_t dsz, const char *tag)
++{
++	if (!dst || dsz < 4 || !tag || !*tag) return;
++	if (strstr(dst, tag)) return;
++	if (dst[0]) {
++		if (strlen(dst) + strlen(tag) + 2 < dsz) {
++			strcat(dst, ",");
++			strcat(dst, tag);
++		}
++	} else {
++		safe_strncpy(dst, tag, dsz);
++	}
++}
++
++static uint16_t csum_fold(uint32_t sum)
++{
++	while (sum >> 16)
++		sum = (sum & 0xFFFFU) + (sum >> 16);
++	return (uint16_t)(~sum & 0xFFFFU);
++}
++
++static uint32_t csum_partial(const uint8_t *buf, size_t len, uint32_t sum)
++{
++	size_t i = 0;
++	while (i + 1 < len) {
++		sum += ((uint32_t)buf[i] << 8) | buf[i + 1];
++		i += 2;
++	}
++	if (i < len)
++		sum += (uint32_t)buf[i] << 8;
++	return sum;
++}
++
++static void recalc_ipv4_csums(uint8_t *pkt, size_t len)
++{
++	unsigned ihl;
++	uint8_t proto;
++	if (len < 20 || (pkt[0] >> 4) != 4) return;
++	ihl = (unsigned)(pkt[0] & 0x0F) * 4;
++	if (ihl < 20 || ihl > len) return;
++
++	pf_put16(pkt + 2, (uint16_t)len);
++	pkt[10] = 0; pkt[11] = 0;
++	pf_put16(pkt + 10, csum_fold(csum_partial(pkt, ihl, 0)));
++
++	proto = pkt[9];
++	if (proto == 17 && len >= ihl + 8) {
++		size_t ulen = len - ihl;
++		uint32_t sum = 0;
++		uint16_t cs;
++		pf_put16(pkt + ihl + 4, (uint16_t)ulen);
++		pkt[ihl + 6] = 0; pkt[ihl + 7] = 0;
++		sum = csum_partial(pkt + 12, 8, sum);
++		sum += (uint32_t)17 + (uint32_t)ulen;
++		sum = csum_partial(pkt + ihl, ulen, sum);
++		cs = csum_fold(sum);
++		if (cs == 0) cs = 0xFFFF;
++		pf_put16(pkt + ihl + 6, cs);
++	} else if (proto == 6 && len >= ihl + 20) {
++		size_t tlen = len - ihl;
++		uint32_t sum = 0;
++		pkt[ihl + 16] = 0; pkt[ihl + 17] = 0;
++		sum = csum_partial(pkt + 12, 8, sum);
++		sum += (uint32_t)6 + (uint32_t)tlen;
++		sum = csum_partial(pkt + ihl, tlen, sum);
++		pf_put16(pkt + ihl + 16, csum_fold(sum));
++	}
++}
++
++static int parse_ip4_be(const char *s, uint32_t *out_host)
++{
++	struct in_addr a;
++	if (!s || !*s || inet_pton(AF_INET, s, &a) != 1)
++		return -1;
++	*out_host = ntohl(a.s_addr);
++	return 0;
++}
++
++static int parse_ip4_csv(const char *csv, uint32_t *out, unsigned max_n, unsigned *nout)
++{
++	char buf[256];
++	char *cur = buf;
++	*nout = 0;
++	safe_strncpy(buf, csv, sizeof(buf));
++	while (*cur && *nout < max_n) {
++		char *c = strchr(cur, ',');
++		if (c) *c = '\0';
++		if (parse_ip4_be(cur, &out[*nout]) != 0)
++			return -1;
++		(*nout)++;
++		if (!c) break;
++		cur = c + 1;
++	}
++	return (*nout > 0) ? 0 : -1;
++}
++
++static int parse_ip6_csv(const char *csv, uint8_t out[][16], unsigned max_n, unsigned *nout)
++{
++	char buf[256];
++	char *cur = buf;
++	*nout = 0;
++	safe_strncpy(buf, csv, sizeof(buf));
++	while (*cur && *nout < max_n) {
++		char *c = strchr(cur, ',');
++		if (c) *c = '\0';
++		if (inet_pton(AF_INET6, cur, out[*nout]) != 1)
++			return -1;
++		(*nout)++;
++		if (!c) break;
++		cur = c + 1;
++	}
++	return (*nout > 0) ? 0 : -1;
++}
++
++static size_t unescape_bytes(const char *s, uint8_t *out, size_t max_len)
++{
++	size_t n = 0;
++	while (*s && n < max_len) {
++		if (s[0] == '\\' && s[1] == 'x' && isxdigit((unsigned char)s[2]) && isxdigit((unsigned char)s[3])) {
++			char hx[3] = { s[2], s[3], '\0' };
++			out[n++] = (uint8_t)strtoul(hx, NULL, 16);
++			s += 4;
++		} else {
++			out[n++] = (uint8_t)*s++;
++		}
++	}
++	return n;
++}
++
++/* ---------------- Rule Set Lifecycle & Parser ---------------- */
++
++void FAST_FUNC bb_pktfix_init(struct bb_pktfix_set *set)
++{
++	memset(set, 0, sizeof(*set));
++}
++
++void FAST_FUNC bb_pktfix_free(struct bb_pktfix_set *set)
++{
++	free(set->rules);
++	memset(set, 0, sizeof(*set));
++}
++
++static int split_arrow(const char *val, char *a, size_t asz, char *b, size_t bsz)
++{
++	const char *ar = strstr(val, "->");
++	size_t al;
++	if (!ar) return -1;
++	al = (size_t)(ar - val);
++	if (al == 0 || al >= asz || !ar[2]) return -1;
++	memcpy(a, val, al); a[al] = '\0';
++	safe_strncpy(b, ar + 2, bsz);
++	return 0;
++}
++
++int FAST_FUNC bb_pktfix_add_rule(struct bb_pktfix_set *set, const char *spec, char *errbuf, size_t errsz)
++{
++	struct bb_pktfix_rule r;
++	const char *colon, *eq;
++	char cat[32], act[48];
++	const char *val = "";
++
++	memset(&r, 0, sizeof(r));
++	if (!spec || !*spec) {
++		if (errbuf) snprintf(errbuf, errsz, "empty rule");
++		return -1;
++	}
++	safe_strncpy(r.raw, spec, sizeof(r.raw));
++
++	colon = strchr(spec, ':');
++	if (!colon || (size_t)(colon - spec) >= sizeof(cat)) {
++		if (errbuf) snprintf(errbuf, errsz, "rule missing 'category:action' syntax: %s", spec);
++		return -1;
++	}
++	memcpy(cat, spec, (size_t)(colon - spec));
++	cat[colon - spec] = '\0';
++
++	eq = strchr(colon + 1, '=');
++	if (eq) {
++		size_t al = (size_t)(eq - (colon + 1));
++		if (al >= sizeof(act)) al = sizeof(act) - 1;
++		memcpy(act, colon + 1, al); act[al] = '\0';
++		val = eq + 1;
++	} else {
++		safe_strncpy(act, colon + 1, sizeof(act));
++	}
++
++	if (strcasecmp(cat, "dhcp") == 0) {
++		if (strcasecmp(act, "autofix") == 0) r.kind = RK_DHCP_AUTOFIX;
++		else if (strcasecmp(act, "set-dns") == 0) {
++			r.kind = RK_DHCP_SET_DNS;
++			if (parse_ip4_csv(val, r.ip_list, 8, &r.n_ips) != 0) goto bad_val;
++		} else if (strcasecmp(act, "set-router") == 0) {
++			r.kind = RK_DHCP_SET_ROUTER;
++			if (parse_ip4_csv(val, r.ip_list, 8, &r.n_ips) != 0) goto bad_val;
++		} else if (strcasecmp(act, "set-mask") == 0) {
++			r.kind = RK_DHCP_SET_MASK;
++			if (parse_ip4_be(val, &r.u32_a) != 0) goto bad_val;
++		} else if (strcasecmp(act, "set-mtu") == 0) {
++			r.kind = RK_DHCP_SET_MTU;
++			r.u32_a = (uint32_t)strtoul(val, NULL, 10);
++			if (r.u32_a < 576 || r.u32_a > 9216) goto bad_val;
++		} else if (strcasecmp(act, "set-domain") == 0) {
++			r.kind = RK_DHCP_SET_DOMAIN;
++			if (!*val) goto bad_val;
++			safe_strncpy(r.str_a, val, sizeof(r.str_a));
++		} else if (strcasecmp(act, "set-search") == 0) {
++			r.kind = RK_DHCP_SET_SEARCH;
++			if (!*val) goto bad_val;
++			safe_strncpy(r.str_a, val, sizeof(r.str_a));
++		} else if (strcasecmp(act, "set-lease") == 0) {
++			r.kind = RK_DHCP_SET_LEASE;
++			r.u32_a = (uint32_t)strtoul(val, NULL, 10);
++			if (r.u32_a == 0) goto bad_val;
++		} else if (strcasecmp(act, "fix-timers") == 0) r.kind = RK_DHCP_FIX_TIMERS;
++		else if (strcasecmp(act, "fix-opt121") == 0) r.kind = RK_DHCP_FIX_OPT121;
++		else if (strcasecmp(act, "strip-opt") == 0) {
++			r.kind = RK_DHCP_STRIP_OPT;
++			r.u32_a = (uint32_t)strtoul(val, NULL, 10);
++			if (r.u32_a == 0 || r.u32_a >= 255) goto bad_val;
++		} else if (strcasecmp(act, "set-broadcast-flag") == 0) r.kind = RK_DHCP_BCAST_FLAG;
++		else goto bad_rule;
++	} else if (strcasecmp(cat, "dhcp6") == 0 || strcasecmp(cat, "dhcpv6") == 0) {
++		if (strcasecmp(act, "set-dns") == 0) {
++			r.kind = RK_DHCP6_SET_DNS;
++			if (parse_ip6_csv(val, r.ip6_list, 4, &r.n_ip6s) != 0) goto bad_val;
++		} else if (strcasecmp(act, "fix-timers") == 0) r.kind = RK_DHCP6_FIX_TIMERS;
++		else goto bad_rule;
++	} else if (strcasecmp(cat, "dns") == 0) {
++		if (strcasecmp(act, "override") == 0) {
++			const char *eq2 = strchr(val, '=');
++			size_t nl;
++			r.kind = RK_DNS_OVERRIDE;
++			if (!eq2 || eq2 == val || !eq2[1]) goto bad_val;
++			nl = (size_t)(eq2 - val);
++			if (nl >= sizeof(r.str_a)) nl = sizeof(r.str_a) - 1;
++			memcpy(r.str_a, val, nl); r.str_a[nl] = '\0';
++			if (parse_ip4_be(eq2 + 1, &r.u32_a) == 0) {
++				r.override_is_v6 = 0;
++			} else if (inet_pton(AF_INET6, eq2 + 1, r.ip6_a) == 1) {
++				r.override_is_v6 = 1;
++			} else goto bad_val;
++		} else if (strcasecmp(act, "strip-aaaa") == 0) {
++			r.kind = RK_DNS_STRIP_AAAA;
++		} else if (strcasecmp(act, "qname") == 0) {
++			r.kind = RK_DNS_QNAME;
++			if (split_arrow(val, r.str_a, sizeof(r.str_a), r.str_b, sizeof(r.str_b)) != 0) goto bad_val;
++		} else if (strcasecmp(act, "suffix") == 0) {
++			r.kind = RK_DNS_SUFFIX;
++			if (split_arrow(val, r.str_a, sizeof(r.str_a), r.str_b, sizeof(r.str_b)) != 0) goto bad_val;
++		} else if (strcasecmp(act, "clamp-ttl") == 0) {
++			unsigned mn = 0, mx = 0;
++			r.kind = RK_DNS_CLAMP_TTL;
++			if (sscanf(val, "%u:%u", &mn, &mx) != 2 || mn > mx) goto bad_val;
++			r.u32_a = mn; r.u32_b = mx;
++		} else if (strcasecmp(act, "rewrite-ip") == 0) {
++			char a[64], b[64];
++			r.kind = RK_DNS_REWRITE_IP;
++			if (split_arrow(val, a, sizeof(a), b, sizeof(b)) != 0) goto bad_val;
++			if (parse_ip4_be(a, &r.u32_a) == 0 && parse_ip4_be(b, &r.u32_b) == 0) {
++				r.override_is_v6 = 0;
++			} else if (inet_pton(AF_INET6, a, r.ip6_a) == 1 && inet_pton(AF_INET6, b, r.ip6_b) == 1) {
++				r.override_is_v6 = 1;
++			} else goto bad_val;
++		} else if (strcasecmp(act, "max-udp") == 0) {
++			r.kind = RK_DNS_MAX_UDP;
++			r.u32_a = (uint32_t)strtoul(val, NULL, 10);
++			if (r.u32_a < 512 || r.u32_a > 4096) goto bad_val;
++		} else goto bad_rule;
++	} else if (strcasecmp(cat, "mcast") == 0 || strcasecmp(cat, "multicast") == 0) {
++		if (strcasecmp(act, "ttl") == 0) {
++			r.kind = RK_MCAST_TTL;
++			r.u32_a = (uint32_t)strtoul(val, NULL, 10);
++			if (r.u32_a < 1 || r.u32_a > 255) goto bad_val;
++		} else if (strcasecmp(act, "group") == 0) {
++			char a[64], b[64];
++			r.kind = RK_MCAST_GROUP;
++			if (split_arrow(val, a, sizeof(a), b, sizeof(b)) != 0
++			 || parse_ip4_be(a, &r.u32_a) != 0 || parse_ip4_be(b, &r.u32_b) != 0) goto bad_val;
++		} else if (strcasecmp(act, "port") == 0) {
++			char a[32], b[32];
++			r.kind = RK_MCAST_PORT;
++			if (split_arrow(val, a, sizeof(a), b, sizeof(b)) != 0) goto bad_val;
++			r.u32_a = (uint32_t)strtoul(a, NULL, 10);
++			r.u32_b = (uint32_t)strtoul(b, NULL, 10);
++			if (!r.u32_a || r.u32_a > 65535 || !r.u32_b || r.u32_b > 65535) goto bad_val;
++		} else goto bad_rule;
++	} else if (strcasecmp(cat, "ip") == 0) {
++		if (strcasecmp(act, "ttl") == 0) {
++			r.kind = RK_IP_TTL;
++			r.u32_a = (uint32_t)strtoul(val, NULL, 10);
++			if (r.u32_a < 1 || r.u32_a > 255) goto bad_val;
++		} else if (strcasecmp(act, "min-ttl") == 0) {
++			r.kind = RK_IP_MIN_TTL;
++			r.u32_a = (uint32_t)strtoul(val, NULL, 10);
++			if (r.u32_a < 1 || r.u32_a > 255) goto bad_val;
++		} else if (strcasecmp(act, "dscp") == 0) {
++			r.kind = RK_IP_DSCP;
++			r.u32_a = (uint32_t)strtoul(val, NULL, 10);
++			if (r.u32_a > 63) goto bad_val;
++		} else if (strcasecmp(act, "src") == 0 || strcasecmp(act, "dst") == 0) {
++			char a[64], b[64];
++			r.kind = (strcasecmp(act, "src") == 0) ? RK_IP_SRC : RK_IP_DST;
++			if (split_arrow(val, a, sizeof(a), b, sizeof(b)) != 0
++			 || parse_ip4_be(a, &r.u32_a) != 0 || parse_ip4_be(b, &r.u32_b) != 0) goto bad_val;
++		} else goto bad_rule;
++	} else if (strcasecmp(cat, "tcp") == 0) {
++		if (strcasecmp(act, "mss") == 0) {
++			r.kind = RK_TCP_MSS;
++			r.u32_a = (uint32_t)strtoul(val, NULL, 10);
++			if (r.u32_a < 536 || r.u32_a > 9000) goto bad_val;
++		} else if (strcasecmp(act, "port") == 0) {
++			char a[32], b[32];
++			r.kind = RK_TCP_PORT;
++			if (split_arrow(val, a, sizeof(a), b, sizeof(b)) != 0) goto bad_val;
++			r.u32_a = (uint32_t)strtoul(a, NULL, 10);
++			r.u32_b = (uint32_t)strtoul(b, NULL, 10);
++			if (!r.u32_a || r.u32_a > 65535 || !r.u32_b || r.u32_b > 65535) goto bad_val;
++		} else goto bad_rule;
++	} else if (strcasecmp(cat, "udp") == 0) {
++		if (strcasecmp(act, "port") == 0) {
++			char a[32], b[32];
++			r.kind = RK_UDP_PORT;
++			if (split_arrow(val, a, sizeof(a), b, sizeof(b)) != 0) goto bad_val;
++			r.u32_a = (uint32_t)strtoul(a, NULL, 10);
++			r.u32_b = (uint32_t)strtoul(b, NULL, 10);
++			if (!r.u32_a || r.u32_a > 65535 || !r.u32_b || r.u32_b > 65535) goto bad_val;
++		} else goto bad_rule;
++	} else if (strcasecmp(cat, "payload") == 0) {
++		if (strcasecmp(act, "replace") == 0) {
++			char a[128], b[128];
++			r.kind = RK_PAYLOAD_REPLACE;
++			if (split_arrow(val, a, sizeof(a), b, sizeof(b)) != 0) goto bad_val;
++			r.pat_a_len = unescape_bytes(a, r.pat_a, sizeof(r.pat_a));
++			r.pat_b_len = unescape_bytes(b, r.pat_b, sizeof(r.pat_b));
++			if (r.pat_a_len == 0) goto bad_val;
++		} else goto bad_rule;
++	} else if (strcasecmp(cat, "drop") == 0) {
++		if (strcasecmp(act, "port") == 0) {
++			r.kind = RK_DROP_PORT;
++			r.u32_a = (uint32_t)strtoul(val, NULL, 10);
++			if (!r.u32_a || r.u32_a > 65535) goto bad_val;
++		} else if (strcasecmp(act, "proto") == 0) {
++			r.kind = RK_DROP_PROTO;
++			safe_strncpy(r.str_a, val, sizeof(r.str_a));
++		} else goto bad_rule;
++	} else {
++		goto bad_rule;
++	}
++
++	if (set->n_rules >= BB_PKTFIX_MAX_RULES) {
++		if (errbuf) snprintf(errbuf, errsz, "too many rules (max %d)", BB_PKTFIX_MAX_RULES);
++		return -1;
++	}
++	if (set->n_rules >= set->cap_rules) {
++		set->cap_rules = set->cap_rules ? set->cap_rules * 2 : 16;
++		set->rules = xrealloc(set->rules, set->cap_rules * sizeof(set->rules[0]));
++	}
++	set->rules[set->n_rules++] = r;
++	return 0;
++
++ bad_val:
++	if (errbuf) snprintf(errbuf, errsz, "invalid value in rule: %s", spec);
++	return -1;
++ bad_rule:
++	if (errbuf) snprintf(errbuf, errsz, "unknown rule: %s (run `tunfix rules` for reference)", spec);
++	return -1;
++}
++
++int FAST_FUNC bb_pktfix_load_file(struct bb_pktfix_set *set, const char *path, char *errbuf, size_t errsz)
++{
++	FILE *fp = fopen(path, "r");
++	char line[256];
++	unsigned ln = 0;
++	if (!fp) {
++		if (errbuf) snprintf(errbuf, errsz, "cannot open rules file %s", path);
++		return -1;
++	}
++	while (fgets(line, sizeof(line), fp)) {
++		char *p = line, *end;
++		ln++;
++		while (*p && isspace((unsigned char)*p)) p++;
++		if (!*p || *p == '#') continue;
++		end = p + strlen(p);
++		while (end > p && isspace((unsigned char)end[-1])) *--end = '\0';
++		if (bb_pktfix_add_rule(set, p, errbuf, errsz) != 0) {
++			fclose(fp);
++			return -1;
++		}
++	}
++	fclose(fp);
++	return 0;
++}
++
++/* ---------------- DHCPv4 Option Rewriter ---------------- */
++
++static int dhcp4_find_opt(const uint8_t *buf, size_t len, uint8_t code,
++	size_t *val_off, uint8_t *val_len)
++{
++	size_t off = 240;
++	if (len < 240 || buf[236] != 0x63 || buf[237] != 0x82 || buf[238] != 0x53 || buf[239] != 0x63)
++		return 0;
++	while (off < len) {
++		uint8_t c = buf[off++];
++		uint8_t l;
++		if (c == 0) continue;
++		if (c == 255) break;
++		if (off >= len) break;
++		l = buf[off++];
++		if (off + l > len) break;
++		if (c == code) {
++			if (val_off) *val_off = off;
++			if (val_len) *val_len = l;
++			return 1;
++		}
++		off += l;
++	}
++	return 0;
++}
++
++static int dhcp4_rebuild_opt(uint8_t *buf, size_t *plen, size_t cap,
++	uint8_t code, const uint8_t *new_val, size_t new_vlen, int do_insert)
++{
++	uint8_t out[1600];
++	size_t len = *plen, off = 240, opos = 240;
++	int changed = 0;
++
++	if (len < 240 || len > sizeof(out) || cap < 244) return 0;
++	if (buf[236] != 0x63 || buf[237] != 0x82 || buf[238] != 0x53 || buf[239] != 0x63) return 0;
++	memcpy(out, buf, 240);
++
++	while (off < len) {
++		uint8_t c = buf[off++];
++		uint8_t l;
++		if (c == 0) continue;
++		if (c == 255) break;
++		if (off >= len) break;
++		l = buf[off++];
++		if (off + l > len) break;
++		if (c == code) {
++			changed = 1; /* stripped old occurrence */
++		} else {
++			if (opos + 2 + l + 1 > sizeof(out)) return 0;
++			out[opos++] = c;
++			out[opos++] = l;
++			memcpy(out + opos, buf + off, l);
++			opos += l;
++		}
++		off += l;
++	}
++
++	if (do_insert && new_vlen <= 255) {
++		if (opos + 2 + new_vlen + 1 > sizeof(out) || opos + 2 + new_vlen + 1 > cap)
++			return 0;
++		out[opos++] = code;
++		out[opos++] = (uint8_t)new_vlen;
++		if (new_vlen) memcpy(out + opos, new_val, new_vlen);
++		opos += new_vlen;
++		changed = 1;
++	}
++	if (opos >= cap || opos >= sizeof(out)) return 0;
++	out[opos++] = 255;
++
++	if (changed) {
++		memcpy(buf, out, opos);
++		*plen = opos;
++	}
++	return changed;
++}
++
++static size_t encode_dns_labels(const char *csv, uint8_t *out, size_t max_len)
++{
++	char tmp[256];
++	char *cur = tmp;
++	size_t pos = 0;
++	safe_strncpy(tmp, csv, sizeof(tmp));
++	while (*cur && pos + 2 < max_len) {
++		char *comma = strchr(cur, ',');
++		char *s = cur;
++		if (comma) *comma = '\0';
++		while (*s == '.') s++;
++		while (*s && pos + 2 < max_len) {
++			char *dot = strchr(s, '.');
++			size_t ll = dot ? (size_t)(dot - s) : strlen(s);
++			if (ll == 0) break;
++			if (ll > 63 || pos + 1 + ll >= max_len) break;
++			out[pos++] = (uint8_t)ll;
++			memcpy(out + pos, s, ll);
++			pos += ll;
++			if (!dot) break;
++			s = dot + 1;
++		}
++		if (pos < max_len) out[pos++] = 0;
++		if (!comma) break;
++		cur = comma + 1;
++	}
++	return pos;
++}
++
++static int apply_dhcp4_rules(struct bb_pktfix_set *set, uint8_t *buf, size_t *plen, size_t cap,
++	char *note, size_t notesz)
++{
++	int mod = 0;
++	size_t vo;
++	uint8_t vl;
++	uint8_t mtype = 0;
++	int is_server_reply;
++
++	if (*plen < 240 || buf[236] != 0x63 || buf[237] != 0x82 || buf[238] != 0x53 || buf[239] != 0x63)
++		return 0;
++	if (dhcp4_find_opt(buf, *plen, 53, &vo, &vl) && vl >= 1)
++		mtype = buf[vo];
++	is_server_reply = (buf[0] == 2 && (mtype == 2 || mtype == 5)); /* OFFER or ACK */
++
++	for (unsigned i = 0; i < set->n_rules; i++) {
++		const struct bb_pktfix_rule *r = &set->rules[i];
++		if (r->kind == RK_DHCP_BCAST_FLAG && buf[0] == 1) {
++			if ((buf[10] & 0x80) == 0) {
++				buf[10] |= 0x80;
++				mod = 1;
++				note_append(note, notesz, "dhcp:bcast-flag");
++			}
++			continue;
++		}
++		if (!is_server_reply) continue;
++
++		switch (r->kind) {
++		case RK_DHCP_SET_DNS: {
++			uint8_t v[32];
++			for (unsigned k = 0; k < r->n_ips; k++) pf_put32(v + k * 4, r->ip_list[k]);
++			if (dhcp4_rebuild_opt(buf, plen, cap, 6, v, r->n_ips * 4, 1)) {
++				mod = 1; note_append(note, notesz, "dhcp:set-dns");
++			}
++			break;
++		}
++		case RK_DHCP_SET_ROUTER: {
++			uint8_t v[32];
++			for (unsigned k = 0; k < r->n_ips; k++) pf_put32(v + k * 4, r->ip_list[k]);
++			if (dhcp4_rebuild_opt(buf, plen, cap, 3, v, r->n_ips * 4, 1)) {
++				mod = 1; note_append(note, notesz, "dhcp:set-router");
++			}
++			break;
++		}
++		case RK_DHCP_SET_MASK: {
++			uint8_t v[4];
++			pf_put32(v, r->u32_a);
++			if (dhcp4_rebuild_opt(buf, plen, cap, 1, v, 4, 1)) {
++				mod = 1; note_append(note, notesz, "dhcp:set-mask");
++			}
++			break;
++		}
++		case RK_DHCP_SET_MTU: {
++			uint8_t v[2];
++			pf_put16(v, (uint16_t)r->u32_a);
++			if (dhcp4_rebuild_opt(buf, plen, cap, 26, v, 2, 1)) {
++				mod = 1; note_append(note, notesz, "dhcp:set-mtu");
++			}
++			break;
++		}
++		case RK_DHCP_SET_DOMAIN:
++			if (dhcp4_rebuild_opt(buf, plen, cap, 15, (const uint8_t *)r->str_a, strlen(r->str_a), 1)) {
++				mod = 1; note_append(note, notesz, "dhcp:set-domain");
++			}
++			break;
++		case RK_DHCP_SET_SEARCH: {
++			uint8_t enc[255];
++			size_t el = encode_dns_labels(r->str_a, enc, sizeof(enc));
++			if (el > 0 && dhcp4_rebuild_opt(buf, plen, cap, 119, enc, el, 1)) {
++				mod = 1; note_append(note, notesz, "dhcp:set-search");
++			}
++			break;
++		}
++		case RK_DHCP_SET_LEASE: {
++			uint8_t v[4];
++			pf_put32(v, r->u32_a);
++			if (dhcp4_rebuild_opt(buf, plen, cap, 51, v, 4, 1)) {
++				mod = 1; note_append(note, notesz, "dhcp:set-lease");
++			}
++			break;
++		}
++		case RK_DHCP_STRIP_OPT:
++			if (dhcp4_rebuild_opt(buf, plen, cap, (uint8_t)r->u32_a, NULL, 0, 0)) {
++				mod = 1; note_append(note, notesz, "dhcp:strip-opt");
++			}
++			break;
++		case RK_DHCP_FIX_TIMERS:
++		case RK_DHCP_FIX_OPT121:
++		case RK_DHCP_AUTOFIX: {
++			/* 1. Fix Option 121 missing 0.0.0.0/0 when Option 3 router is present */
++			if (r->kind == RK_DHCP_FIX_OPT121 || r->kind == RK_DHCP_AUTOFIX) {
++				size_t o121, o3;
++				uint8_t l121, l3;
++				if (dhcp4_find_opt(buf, *plen, 121, &o121, &l121)
++				 && dhcp4_find_opt(buf, *plen, 3, &o3, &l3) && l3 >= 4) {
++					int has_def = 0;
++					size_t p = 0;
++					while (p < l121) {
++						uint8_t pfx = buf[o121 + p++];
++						size_t sig = (size_t)((pfx + 7) / 8);
++						if (pfx > 32 || p + sig + 4 > l121) break;
++						if (pfx == 0) has_def = 1;
++						p += sig + 4;
++					}
++					if (!has_def && (size_t)l121 + 5 <= 255) {
++						uint8_t nv[255];
++						nv[0] = 0; /* 0.0.0.0/0 */
++						memcpy(nv + 1, buf + o3, 4);
++						memcpy(nv + 5, buf + o121, l121);
++						if (dhcp4_rebuild_opt(buf, plen, cap, 121, nv, (size_t)l121 + 5, 1)) {
++							mod = 1; note_append(note, notesz, "dhcp:fix-opt121");
++						}
++					}
++				}
++			}
++			/* 2. Fix invalid T1/T2 timers */
++			if (r->kind == RK_DHCP_FIX_TIMERS || r->kind == RK_DHCP_AUTOFIX) {
++				size_t ol, ot1, ot2;
++				uint8_t ll, lt1, lt2;
++				if (dhcp4_find_opt(buf, *plen, 51, &ol, &ll) && ll >= 4) {
++					uint32_t lease = pf_be32(buf + ol);
++					int has_t1 = dhcp4_find_opt(buf, *plen, 58, &ot1, &lt1) && lt1 >= 4;
++					int has_t2 = dhcp4_find_opt(buf, *plen, 59, &ot2, &lt2) && lt2 >= 4;
++					uint32_t t1 = has_t1 ? pf_be32(buf + ot1) : lease / 2;
++					uint32_t t2 = has_t2 ? pf_be32(buf + ot2) : (uint32_t)(((uint64_t)lease * 7ULL) / 8ULL);
++					if (lease >= 10 && (t1 >= lease || t2 >= lease || t1 >= t2 || r->kind == RK_DHCP_FIX_TIMERS)) {
++						uint8_t v1[4], v2[4];
++						pf_put32(v1, lease / 2);
++						pf_put32(v2, (uint32_t)(((uint64_t)lease * 7ULL) / 8ULL));
++						dhcp4_rebuild_opt(buf, plen, cap, 58, v1, 4, 1);
++						dhcp4_rebuild_opt(buf, plen, cap, 59, v2, 4, 1);
++						mod = 1; note_append(note, notesz, "dhcp:fix-timers");
++					}
++				}
++			}
++			/* 3. Autofix broadcast mismatch, illegal MTU < 576, and loopback DNS */
++			if (r->kind == RK_DHCP_AUTOFIX) {
++				size_t om, ob, omtu, odns;
++				uint8_t lm, lb, lmtu, ldns;
++				if (dhcp4_find_opt(buf, *plen, 1, &om, &lm) && lm >= 4
++				 && dhcp4_find_opt(buf, *plen, 28, &ob, &lb) && lb >= 4) {
++					uint32_t yi = pf_be32(buf + 16), mk = pf_be32(buf + om);
++					uint32_t exp_bc = (yi & mk) | ~mk;
++					if (yi != 0 && pf_be32(buf + ob) != exp_bc) {
++						uint8_t v[4]; pf_put32(v, exp_bc);
++						dhcp4_rebuild_opt(buf, plen, cap, 28, v, 4, 1);
++						mod = 1; note_append(note, notesz, "dhcp:fix-bcast");
++					}
++				}
++				if (dhcp4_find_opt(buf, *plen, 26, &omtu, &lmtu) && lmtu >= 2) {
++					uint16_t mtu = pf_be16(buf + omtu);
++					if (mtu > 0 && mtu < 576) {
++						uint8_t v[2]; pf_put16(v, 1500);
++						dhcp4_rebuild_opt(buf, plen, cap, 26, v, 2, 1);
++						mod = 1; note_append(note, notesz, "dhcp:fix-mtu");
++					}
++				}
++				if (dhcp4_find_opt(buf, *plen, 6, &odns, &ldns) && ldns >= 4) {
++					uint8_t clean[32];
++					size_t cl = 0;
++					int stripped = 0;
++					for (size_t k = 0; k + 4 <= ldns && cl + 4 <= sizeof(clean); k += 4) {
++						uint32_t ip = pf_be32(buf + odns + k);
++						if ((ip >> 24) == 127 || ip == 0) stripped = 1;
++						else { memcpy(clean + cl, buf + odns + k, 4); cl += 4; }
++					}
++					if (stripped && cl > 0) {
++						dhcp4_rebuild_opt(buf, plen, cap, 6, clean, cl, 1);
++						mod = 1; note_append(note, notesz, "dhcp:strip-loopback-dns");
++					}
++				}
++			}
++			break;
++		}
++		default:
++			break;
++		}
++	}
++	return mod;
++}
++
++/* ---------------- DHCPv6 Option Rewriter ---------------- */
++
++static int apply_dhcp6_rules(struct bb_pktfix_set *set, uint8_t *buf, size_t *plen, size_t cap,
++	char *note, size_t notesz)
++{
++	int mod = 0;
++	if (*plen < 4) return 0;
++	if (buf[0] != 2 && buf[0] != 7) return 0; /* ADVERTISE or REPLY */
++
++	for (unsigned i = 0; i < set->n_rules; i++) {
++		const struct bb_pktfix_rule *r = &set->rules[i];
++		if (r->kind == RK_DHCP6_SET_DNS) {
++			uint8_t out[1600];
++			size_t off = 4, opos = 4, len = *plen;
++			if (len > sizeof(out)) continue;
++			memcpy(out, buf, 4);
++			while (off + 4 <= len) {
++				uint16_t oc = pf_be16(buf + off), ol = pf_be16(buf + off + 2);
++				off += 4;
++				if (off + ol > len) break;
++				if (oc != 23) {
++					if (opos + 4 + ol > sizeof(out)) break;
++					pf_put16(out + opos, oc); pf_put16(out + opos + 2, ol);
++					memcpy(out + opos + 4, buf + off, ol);
++					opos += 4 + ol;
++				}
++				off += ol;
++			}
++			if (opos + 4 + r->n_ip6s * 16 <= cap && opos + 4 + r->n_ip6s * 16 <= sizeof(out)) {
++				pf_put16(out + opos, 23);
++				pf_put16(out + opos + 2, (uint16_t)(r->n_ip6s * 16));
++				opos += 4;
++				for (unsigned k = 0; k < r->n_ip6s; k++) {
++					memcpy(out + opos, r->ip6_list[k], 16);
++					opos += 16;
++				}
++				memcpy(buf, out, opos);
++				*plen = opos;
++				mod = 1; note_append(note, notesz, "dhcp6:set-dns");
++			}
++		} else if (r->kind == RK_DHCP6_FIX_TIMERS) {
++			size_t off = 4, len = *plen;
++			while (off + 4 <= len) {
++				uint16_t oc = pf_be16(buf + off), ol = pf_be16(buf + off + 2);
++				off += 4;
++				if (off + ol > len) break;
++				if ((oc == 3 || oc == 25) && ol >= 12) {
++					size_t sub = off + 12;
++					while (sub + 4 <= off + ol) {
++						uint16_t sc = pf_be16(buf + sub), sl = pf_be16(buf + sub + 2);
++						sub += 4;
++						if (sub + sl > off + ol) break;
++						if (sc == 5 && sl >= 24) {
++							uint32_t pref = pf_be32(buf + sub + 16), val = pf_be32(buf + sub + 20);
++							if (val > 0 && pref > val) {
++								pf_put32(buf + sub + 16, val / 2);
++								mod = 1; note_append(note, notesz, "dhcp6:fix-timers");
++							}
++						} else if (sc == 26 && sl >= 25) {
++							uint32_t pref = pf_be32(buf + sub), val = pf_be32(buf + sub + 4);
++							if (val > 0 && pref > val) {
++								pf_put32(buf + sub, val / 2);
++								mod = 1; note_append(note, notesz, "dhcp6:fix-timers");
++							}
++						}
++						sub += sl;
++					}
++				}
++				off += ol;
++			}
++		}
++	}
++	return mod;
++}
++
++/* ---------------- DNS Wire-Format Parser & Rewriter ---------------- */
++
++static int dns_decode_name(const uint8_t *pkt, size_t len, size_t off,
++	char *out, size_t outsz, size_t *end_off)
++{
++	size_t cur = off, opos = 0;
++	int jumped = 0, hops = 0;
++	out[0] = '\0';
++	while (cur < len && hops < 32) {
++		uint8_t lab = pkt[cur];
++		if (lab == 0) {
++			if (!jumped && end_off) *end_off = cur + 1;
++			return 0;
++		}
++		if ((lab & 0xC0) == 0xC0) {
++			unsigned ptr;
++			if (cur + 1 >= len) return -1;
++			ptr = (((unsigned)(lab & 0x3F)) << 8) | pkt[cur + 1];
++			if (!jumped && end_off) *end_off = cur + 2;
++			jumped = 1;
++			if (ptr >= len) return -1;
++			cur = ptr;
++			hops++;
++			continue;
++		}
++		if (lab > 63 || cur + 1 + lab > len) return -1;
++		if (opos > 0 && opos + 2 < outsz) out[opos++] = '.';
++		for (uint8_t k = 0; k < lab && opos + 2 < outsz; k++)
++			out[opos++] = (char)pkt[cur + 1 + k];
++		out[opos] = '\0';
++		cur += 1 + lab;
++		hops++;
++	}
++	return -1;
++}
++
++static size_t dns_encode_qname(const char *name, uint8_t *out, size_t max_len)
++{
++	const char *p = name;
++	size_t pos = 0;
++	while (*p == '.') p++;
++	while (*p && pos + 2 < max_len) {
++		const char *dot = strchr(p, '.');
++		size_t ll = dot ? (size_t)(dot - p) : strlen(p);
++		if (ll == 0) break;
++		if (ll > 63 || pos + 1 + ll >= max_len) return 0;
++		out[pos++] = (uint8_t)ll;
++		memcpy(out + pos, p, ll);
++		pos += ll;
++		if (!dot) break;
++		p = dot + 1;
++	}
++	if (pos >= max_len) return 0;
++	out[pos++] = 0;
++	return pos;
++}
++
++static int dns_match_pattern(const char *pat, const char *qname)
++{
++	if (pat[0] == '*' && pat[1] == '.') {
++		const char *suf = pat + 1; /* ".domain" */
++		size_t sl = strlen(suf), ql = strlen(qname);
++		if (ql >= sl && strcasecmp(qname + (ql - sl), suf) == 0) return 1;
++		if (strcasecmp(qname, pat + 2) == 0) return 1;
++		return 0;
++	}
++	return strcasecmp(pat, qname) == 0;
++}
++
++static int dns_skip_name(const uint8_t *pkt, size_t len, size_t *off)
++{
++	size_t cur = *off;
++	int hops = 0;
++	while (cur < len && hops < 64) {
++		uint8_t lab = pkt[cur];
++		if (lab == 0) { *off = cur + 1; return 0; }
++		if ((lab & 0xC0) == 0xC0) {
++			if (cur + 2 > len) return -1;
++			*off = cur + 2;
++			return 0;
++		}
++		if (lab > 63 || cur + 1 + lab > len) return -1;
++		cur += 1 + lab;
++		hops++;
++	}
++	return -1;
++}
++
++/* Rewrite Question #0 QNAME (at offset 12) and shift rest of packet, adjusting
++ * compression pointers that point past the old QNAME end. */
++static int dns_replace_q0(uint8_t *buf, size_t *plen, size_t cap,
++	size_t old_qend, const char *new_name)
++{
++	uint8_t enc[256];
++	size_t new_qlen = dns_encode_qname(new_name, enc, sizeof(enc));
++	size_t old_qlen = old_qend - 12;
++	size_t tail_len = *plen - old_qend;
++	int delta;
++	size_t new_len;
++
++	if (new_qlen == 0) return 0;
++	delta = (int)new_qlen - (int)old_qlen;
++	new_len = 12 + new_qlen + tail_len;
++	if (new_len > cap) return 0;
++
++	memmove(buf + 12 + new_qlen, buf + old_qend, tail_len);
++	memcpy(buf + 12, enc, new_qlen);
++	*plen = new_len;
++
++	/* Adjust compression pointers in Answer/Authority/Additional RRs if delta != 0 */
++	if (delta != 0 && *plen >= 12 + new_qlen + 4) {
++		size_t off = 12 + new_qlen + 4;
++		unsigned tot_rr = pf_be16(buf + 6) + pf_be16(buf + 8) + pf_be16(buf + 10);
++		for (unsigned rr = 0; rr < tot_rr && off < *plen; rr++) {
++			/* Adjust pointer in RR owner name */
++			while (off < *plen) {
++				uint8_t lab = buf[off];
++				if (lab == 0) { off++; break; }
++				if ((lab & 0xC0) == 0xC0) {
++					if (off + 2 > *plen) return 1;
++					unsigned ptr = (((unsigned)(lab & 0x3F)) << 8) | buf[off + 1];
++					if (ptr >= old_qend) {
++						unsigned np = (unsigned)((int)ptr + delta);
++						buf[off] = (uint8_t)(0xC0 | ((np >> 8) & 0x3F));
++						buf[off + 1] = (uint8_t)(np & 0xFF);
++					}
++					off += 2;
++					break;
++				}
++				if (lab > 63 || off + 1 + lab > *plen) return 1;
++				off += 1 + lab;
++			}
++			if (off + 10 > *plen) break;
++			{
++				uint16_t rdlen = pf_be16(buf + off + 8);
++				off += 10 + rdlen;
++			}
++		}
++	}
++	return 1;
++}
++
++static enum pktfix_action apply_dns_rules(struct bb_pktfix_set *set,
++	uint8_t *buf, size_t *plen, size_t cap, char *note, size_t notesz)
++{
++	uint16_t txid, flags, qdcount;
++	int is_resp;
++	char qname[256];
++	size_t qend = 0;
++	uint16_t qtype = 0, qclass = 0;
++	int mod = 0;
++
++	if (*plen < 12) return PKTFIX_PASS;
++	txid = pf_be16(buf);
++	flags = pf_be16(buf + 2);
++	qdcount = pf_be16(buf + 4);
++	is_resp = (flags & 0x8000U) != 0;
++
++	if (qdcount >= 1) {
++		if (dns_decode_name(buf, *plen, 12, qname, sizeof(qname), &qend) != 0 || qend + 4 > *plen)
++			return PKTFIX_PASS;
++		qtype = pf_be16(buf + qend);
++		qclass = pf_be16(buf + qend + 2);
++	} else {
++		qname[0] = '\0';
++	}
++
++	/* If this is a response, check if we rewrote the QNAME on the query — restore it! */
++	if (is_resp && qdcount >= 1) {
++		for (unsigned m = 0; m < BB_PKTFIX_DNS_TRACK; m++) {
++			if (set->dns_map[m].txid == txid && set->dns_map[m].orig_qname[0]
++			 && strcasecmp(set->dns_map[m].new_qname, qname) == 0) {
++				if (dns_replace_q0(buf, plen, cap, qend, set->dns_map[m].orig_qname)) {
++					dns_decode_name(buf, *plen, 12, qname, sizeof(qname), &qend);
++					mod = 1;
++					note_append(note, notesz, "dns:restore-qname");
++				}
++				break;
++			}
++		}
++	}
++
++	for (unsigned i = 0; i < set->n_rules; i++) {
++		const struct bb_pktfix_rule *r = &set->rules[i];
++
++		/* Query-side rules */
++		if (!is_resp && qdcount >= 1) {
++			if (r->kind == RK_DNS_OVERRIDE && dns_match_pattern(r->str_a, qname)) {
++				int match_a    = (!r->override_is_v6 && qtype == 1 && qclass == 1);
++				int match_aaaa = (r->override_is_v6  && qtype == 28 && qclass == 1);
++				if (match_a || match_aaaa) {
++					size_t rpos = qend + 4;
++					size_t rdl = match_a ? 4 : 16;
++					if (rpos + 12 + rdl <= cap) {
++						pf_put16(buf + 2, (uint16_t)(0x8400U | (flags & 0x0100U) | 0x0080U));
++						pf_put16(buf + 6, 1); /* ANCOUNT = 1 */
++						pf_put16(buf + 8, 0);
++						pf_put16(buf + 10, 0);
++						buf[rpos] = 0xC0; buf[rpos + 1] = 0x0C;
++						pf_put16(buf + rpos + 2, qtype);
++						pf_put16(buf + rpos + 4, 1);
++						pf_put32(buf + rpos + 6, 60);
++						pf_put16(buf + rpos + 10, (uint16_t)rdl);
++						if (match_a) pf_put32(buf + rpos + 12, r->u32_a);
++						else memcpy(buf + rpos + 12, r->ip6_a, 16);
++						*plen = rpos + 12 + rdl;
++						set->pkts_synthesized++;
++						note_append(note, notesz, "dns:override");
++						return PKTFIX_RESPOND;
++					}
++				}
++			} else if (r->kind == RK_DNS_STRIP_AAAA && qtype == 28) {
++				/* Immediate clean NOERROR empty AAAA response */
++				pf_put16(buf + 2, (uint16_t)(0x8180U | (flags & 0x0100U)));
++				pf_put16(buf + 6, 0);
++				pf_put16(buf + 8, 0);
++				pf_put16(buf + 10, 0);
++				*plen = qend + 4;
++				set->pkts_synthesized++;
++				note_append(note, notesz, "dns:strip-aaaa");
++				return PKTFIX_RESPOND;
++			} else if (r->kind == RK_DNS_QNAME && strcasecmp(qname, r->str_a) == 0) {
++				struct bb_pktfix_dns_map *dm = &set->dns_map[set->dns_map_next++ % BB_PKTFIX_DNS_TRACK];
++				dm->txid = txid;
++				safe_strncpy(dm->orig_qname, qname, sizeof(dm->orig_qname));
++				safe_strncpy(dm->new_qname, r->str_b, sizeof(dm->new_qname));
++				if (dns_replace_q0(buf, plen, cap, qend, r->str_b)) {
++					dns_decode_name(buf, *plen, 12, qname, sizeof(qname), &qend);
++					mod = 1; note_append(note, notesz, "dns:qname");
++				}
++			} else if (r->kind == RK_DNS_SUFFIX) {
++				size_t ql = strlen(qname), sl = strlen(r->str_a);
++				if (ql > sl && strcasecmp(qname + (ql - sl), r->str_a) == 0) {
++					char rep[256];
++					size_t base_l = ql - sl;
++					if (base_l + strlen(r->str_b) < sizeof(rep)) {
++						struct bb_pktfix_dns_map *dm = &set->dns_map[set->dns_map_next++ % BB_PKTFIX_DNS_TRACK];
++						memcpy(rep, qname, base_l);
++						strcpy(rep + base_l, r->str_b);
++						dm->txid = txid;
++						safe_strncpy(dm->orig_qname, qname, sizeof(dm->orig_qname));
++						safe_strncpy(dm->new_qname, rep, sizeof(dm->new_qname));
++						if (dns_replace_q0(buf, plen, cap, qend, rep)) {
++							dns_decode_name(buf, *plen, 12, qname, sizeof(qname), &qend);
++							mod = 1; note_append(note, notesz, "dns:suffix");
++						}
++					}
++				}
++			}
++		}
++
++		/* Query or Response EDNS0 UDP size clamp + Response RR rules */
++		if (r->kind == RK_DNS_MAX_UDP || (is_resp && (r->kind == RK_DNS_CLAMP_TTL || r->kind == RK_DNS_REWRITE_IP || r->kind == RK_DNS_STRIP_AAAA))) {
++			size_t off = 12;
++			unsigned qd = pf_be16(buf + 4), an = pf_be16(buf + 6), ns = pf_be16(buf + 8), ar = pf_be16(buf + 10);
++			unsigned rr_idx = 0, tot = an + ns + ar;
++
++			for (unsigned q = 0; q < qd && off < *plen; q++) {
++				if (dns_skip_name(buf, *plen, &off) != 0 || off + 4 > *plen) { off = *plen; break; }
++				off += 4;
++			}
++			while (rr_idx < tot && off < *plen) {
++				size_t rr_start = off;
++				uint16_t rtype, rclass, rdlen;
++				if (dns_skip_name(buf, *plen, &off) != 0 || off + 10 > *plen) break;
++				rtype  = pf_be16(buf + off);
++				rclass = pf_be16(buf + off + 2);
++				rdlen  = pf_be16(buf + off + 8);
++				if (off + 10 + rdlen > *plen) break;
++
++				if (r->kind == RK_DNS_MAX_UDP && rtype == 41) { /* EDNS0 OPT */
++					if (rclass > r->u32_a) {
++						pf_put16(buf + off + 2, (uint16_t)r->u32_a);
++						mod = 1; note_append(note, notesz, "dns:max-udp");
++					}
++				} else if (is_resp && r->kind == RK_DNS_CLAMP_TTL && rtype != 41) {
++					uint32_t ttl = pf_be32(buf + off + 4);
++					if (ttl < r->u32_a) {
++						pf_put32(buf + off + 4, r->u32_a);
++						mod = 1; note_append(note, notesz, "dns:clamp-ttl");
++					} else if (ttl > r->u32_b) {
++						pf_put32(buf + off + 4, r->u32_b);
++						mod = 1; note_append(note, notesz, "dns:clamp-ttl");
++					}
++				} else if (is_resp && r->kind == RK_DNS_REWRITE_IP) {
++					if (!r->override_is_v6 && rtype == 1 && rdlen == 4 && pf_be32(buf + off + 10) == r->u32_a) {
++						pf_put32(buf + off + 10, r->u32_b);
++						mod = 1; note_append(note, notesz, "dns:rewrite-ip");
++					} else if (r->override_is_v6 && rtype == 28 && rdlen == 16 && memcmp(buf + off + 10, r->ip6_a, 16) == 0) {
++						memcpy(buf + off + 10, r->ip6_b, 16);
++						mod = 1; note_append(note, notesz, "dns:rewrite-ip");
++					}
++				} else if (is_resp && r->kind == RK_DNS_STRIP_AAAA && rr_idx < an && rtype == 28) {
++					size_t rr_end = off + 10 + rdlen;
++					memmove(buf + rr_start, buf + rr_end, *plen - rr_end);
++					*plen -= (rr_end - rr_start);
++					an--; tot--;
++					pf_put16(buf + 6, (uint16_t)an);
++					off = rr_start;
++					mod = 1; note_append(note, notesz, "dns:strip-aaaa");
++					continue;
++				}
++				off += 10 + rdlen;
++				rr_idx++;
++			}
++		}
++	}
++
++	return mod ? PKTFIX_MODIFIED : PKTFIX_PASS;
++}
++
++/* ---------------- Generic Payload Replace ---------------- */
++
++static int apply_payload_rules(struct bb_pktfix_set *set, uint8_t *buf, size_t *plen, size_t cap,
++	char *note, size_t notesz)
++{
++	int mod = 0;
++	for (unsigned i = 0; i < set->n_rules; i++) {
++		const struct bb_pktfix_rule *r = &set->rules[i];
++		if (r->kind != RK_PAYLOAD_REPLACE) continue;
++		size_t pos = 0;
++		while (pos + r->pat_a_len <= *plen) {
++			if (memcmp(buf + pos, r->pat_a, r->pat_a_len) == 0) {
++				size_t new_len = *plen - r->pat_a_len + r->pat_b_len;
++				if (new_len > cap) break;
++				memmove(buf + pos + r->pat_b_len, buf + pos + r->pat_a_len, *plen - (pos + r->pat_a_len));
++				if (r->pat_b_len) memcpy(buf + pos, r->pat_b, r->pat_b_len);
++				*plen = new_len;
++				pos += r->pat_b_len ? r->pat_b_len : 1;
++				mod = 1; note_append(note, notesz, "payload:replace");
++			} else {
++				pos++;
++			}
++		}
++	}
++	return mod;
++}
++
++/* ---------------- Public L7 Entrypoint ---------------- */
++
++enum pktfix_action FAST_FUNC bb_pktfix_apply_l7(struct bb_pktfix_set *set,
++	uint8_t *buf, size_t *plen, size_t cap,
++	enum pktfix_l7_hint hint, uint16_t sport, uint16_t dport,
++	char *log_note, size_t log_sz)
++{
++	int is_dhcp4, is_dhcp6, is_dns, mod = 0;
++
++	if (log_note && log_sz) log_note[0] = '\0';
++	if (!set || set->n_rules == 0) return PKTFIX_PASS;
++	set->pkts_seen++;
++
++	is_dhcp4 = (hint == PKTFIX_L7_DHCP4)
++		|| (hint == PKTFIX_L7_AUTO && (sport == 67 || sport == 68 || dport == 67 || dport == 68))
++		|| (hint == PKTFIX_L7_AUTO && *plen >= 240 && buf[236]==0x63 && buf[237]==0x82 && buf[238]==0x53 && buf[239]==0x63);
++	is_dhcp6 = (hint == PKTFIX_L7_DHCP6)
++		|| (hint == PKTFIX_L7_AUTO && (sport == 546 || sport == 547 || dport == 546 || dport == 547));
++	is_dns   = (hint == PKTFIX_L7_DNS)
++		|| (hint == PKTFIX_L7_AUTO && (sport == 53 || dport == 53 || sport == 5353 || dport == 5353));
++
++	if (is_dhcp4 && apply_dhcp4_rules(set, buf, plen, cap, log_note, log_sz))
++		mod = 1;
++	if (is_dhcp6 && apply_dhcp6_rules(set, buf, plen, cap, log_note, log_sz))
++		mod = 1;
++	if (is_dns) {
++		enum pktfix_action da = apply_dns_rules(set, buf, plen, cap, log_note, log_sz);
++		if (da == PKTFIX_RESPOND) return PKTFIX_RESPOND;
++		if (da == PKTFIX_MODIFIED) mod = 1;
++	}
++	if (apply_payload_rules(set, buf, plen, cap, log_note, log_sz))
++		mod = 1;
++
++	if (mod) {
++		set->pkts_modified++;
++		return PKTFIX_MODIFIED;
++	}
++	return PKTFIX_PASS;
++}
++
++/* ---------------- Public Full L3 IP Packet Entrypoint ---------------- */
++
++enum pktfix_action FAST_FUNC bb_pktfix_apply_ip(struct bb_pktfix_set *set,
++	uint8_t *buf, size_t *plen, size_t cap,
++	char *log_note, size_t log_sz)
++{
++	unsigned ver;
++	int mod = 0;
++
++	if (log_note && log_sz) log_note[0] = '\0';
++	if (!set || set->n_rules == 0 || *plen < 20) return PKTFIX_PASS;
++	set->pkts_seen++;
++
++	ver = buf[0] >> 4;
++	if (ver == 6 && *plen >= 40) {
++		uint8_t nxt = buf[6];
++		int is_mcast = (buf[24] == 0xFF);
++		for (unsigned i = 0; i < set->n_rules; i++) {
++			const struct bb_pktfix_rule *r = &set->rules[i];
++			if (r->kind == RK_MCAST_TTL && is_mcast) {
++				buf[7] = (uint8_t)r->u32_a;
++				mod = 1; note_append(log_note, log_sz, "mcast:ttl");
++			} else if (r->kind == RK_DROP_PROTO && strcasecmp(r->str_a, "mcast") == 0 && is_mcast) {
++				set->pkts_dropped++; note_append(log_note, log_sz, "drop:mcast");
++				return PKTFIX_DROP;
++			}
++		}
++		if (nxt == 17 && *plen >= 48) {
++			uint16_t sp = pf_be16(buf + 40), dp = pf_be16(buf + 42);
++			size_t pay_len = *plen - 48;
++			enum pktfix_action a = bb_pktfix_apply_l7(set, buf + 48, &pay_len, cap - 48,
++				PKTFIX_L7_AUTO, sp, dp, log_note, log_sz);
++			set->pkts_seen--; /* don't double-count */
++			if (a == PKTFIX_MODIFIED) {
++				*plen = 48 + pay_len;
++				pf_put16(buf + 4, (uint16_t)(8 + pay_len));
++				pf_put16(buf + 44, (uint16_t)(8 + pay_len));
++				buf[46] = 0; buf[47] = 0; /* IPv6 UDP csum recomputed below */
++				{
++					uint32_t sum = 0;
++					uint16_t cs;
++					sum = csum_partial(buf + 8, 32, sum);
++					sum += (uint32_t)(8 + pay_len) + 17U;
++					sum = csum_partial(buf + 40, 8 + pay_len, sum);
++					cs = csum_fold(sum);
++					if (cs == 0) cs = 0xFFFF;
++					pf_put16(buf + 46, cs);
++				}
++				mod = 1;
++			}
++		}
++		if (mod) { set->pkts_modified++; return PKTFIX_MODIFIED; }
++		return PKTFIX_PASS;
++	}
++
++	if (ver != 4) return PKTFIX_PASS;
++
++	{
++		unsigned ihl = (unsigned)(buf[0] & 0x0F) * 4;
++		uint8_t proto = buf[9];
++		uint32_t sip = pf_be32(buf + 12), dip = pf_be32(buf + 16);
++		int is_mcast = ((dip & 0xF0000000U) == 0xE0000000U);
++		uint16_t sp = 0, dp = 0;
++
++		if (ihl < 20 || ihl > *plen) return PKTFIX_PASS;
++		if ((proto == 6 || proto == 17) && *plen >= ihl + 8) {
++			sp = pf_be16(buf + ihl);
++			dp = pf_be16(buf + ihl + 2);
++		}
++
++		for (unsigned i = 0; i < set->n_rules; i++) {
++			const struct bb_pktfix_rule *r = &set->rules[i];
++			switch (r->kind) {
++			case RK_DROP_PORT:
++				if ((proto == 6 || proto == 17) && (sp == r->u32_a || dp == r->u32_a)) {
++					set->pkts_dropped++; note_append(log_note, log_sz, "drop:port");
++					return PKTFIX_DROP;
++				}
++				break;
++			case RK_DROP_PROTO:
++				if ((strcasecmp(r->str_a, "icmp") == 0 && proto == 1)
++				 || (strcasecmp(r->str_a, "tcp") == 0 && proto == 6)
++				 || (strcasecmp(r->str_a, "udp") == 0 && proto == 17)
++				 || (strcasecmp(r->str_a, "mcast") == 0 && is_mcast)) {
++					set->pkts_dropped++; note_append(log_note, log_sz, "drop:proto");
++					return PKTFIX_DROP;
++				}
++				break;
++			case RK_MCAST_TTL:
++				if (is_mcast && buf[8] != (uint8_t)r->u32_a) {
++					buf[8] = (uint8_t)r->u32_a;
++					mod = 1; note_append(log_note, log_sz, "mcast:ttl");
++				}
++				break;
++			case RK_MCAST_GROUP:
++				if (dip == r->u32_a) {
++					dip = r->u32_b;
++					pf_put32(buf + 16, dip);
++					is_mcast = ((dip & 0xF0000000U) == 0xE0000000U);
++					mod = 1; note_append(log_note, log_sz, "mcast:group");
++				}
++				break;
++			case RK_MCAST_PORT:
++				if (is_mcast && proto == 17 && *plen >= ihl + 8) {
++					if (dp == r->u32_a) { dp = (uint16_t)r->u32_b; pf_put16(buf + ihl + 2, dp); mod = 1; note_append(log_note, log_sz, "mcast:port"); }
++					else if (sp == r->u32_a) { sp = (uint16_t)r->u32_b; pf_put16(buf + ihl, sp); mod = 1; note_append(log_note, log_sz, "mcast:port"); }
++				}
++				break;
++			case RK_IP_TTL:
++				if (buf[8] != (uint8_t)r->u32_a) {
++					buf[8] = (uint8_t)r->u32_a;
++					mod = 1; note_append(log_note, log_sz, "ip:ttl");
++				}
++				break;
++			case RK_IP_MIN_TTL:
++				if (buf[8] < (uint8_t)r->u32_a) {
++					buf[8] = (uint8_t)r->u32_a;
++					mod = 1; note_append(log_note, log_sz, "ip:min-ttl");
++				}
++				break;
++			case RK_IP_DSCP: {
++				uint8_t ntos = (uint8_t)((r->u32_a << 2) | (buf[1] & 0x03));
++				if (buf[1] != ntos) {
++					buf[1] = ntos;
++					mod = 1; note_append(log_note, log_sz, "ip:dscp");
++				}
++				break;
++			}
++			case RK_IP_SRC:
++				if (sip == r->u32_a) {
++					sip = r->u32_b; pf_put32(buf + 12, sip);
++					mod = 1; note_append(log_note, log_sz, "ip:src");
++				}
++				break;
++			case RK_IP_DST:
++				if (dip == r->u32_a) {
++					dip = r->u32_b; pf_put32(buf + 16, dip);
++					mod = 1; note_append(log_note, log_sz, "ip:dst");
++				}
++				break;
++			case RK_UDP_PORT:
++				if (proto == 17 && *plen >= ihl + 8) {
++					if (dp == r->u32_a) { dp = (uint16_t)r->u32_b; pf_put16(buf + ihl + 2, dp); mod = 1; note_append(log_note, log_sz, "udp:port"); }
++					else if (sp == r->u32_a) { sp = (uint16_t)r->u32_b; pf_put16(buf + ihl, sp); mod = 1; note_append(log_note, log_sz, "udp:port"); }
++				}
++				break;
++			case RK_TCP_PORT:
++				if (proto == 6 && *plen >= ihl + 20) {
++					if (dp == r->u32_a) { dp = (uint16_t)r->u32_b; pf_put16(buf + ihl + 2, dp); mod = 1; note_append(log_note, log_sz, "tcp:port"); }
++					else if (sp == r->u32_a) { sp = (uint16_t)r->u32_b; pf_put16(buf + ihl, sp); mod = 1; note_append(log_note, log_sz, "tcp:port"); }
++				}
++				break;
++			case RK_TCP_MSS:
++				if (proto == 6 && *plen >= ihl + 20 && (buf[ihl + 13] & 0x02)) {
++					unsigned doff = (unsigned)(buf[ihl + 12] >> 4) * 4;
++					if (doff >= 20 && ihl + doff <= *plen) {
++						size_t op = ihl + 20;
++						while (op < ihl + doff) {
++							uint8_t k = buf[op];
++							if (k == 0) break;
++							if (k == 1) { op++; continue; }
++							if (op + 2 > ihl + doff) break;
++							uint8_t ol = buf[op + 1];
++							if (ol < 2 || op + ol > ihl + doff) break;
++							if (k == 2 && ol == 4) {
++								uint16_t mss = pf_be16(buf + op + 2);
++								if (mss > r->u32_a) {
++									pf_put16(buf + op + 2, (uint16_t)r->u32_a);
++									mod = 1; note_append(log_note, log_sz, "tcp:mss");
++								}
++							}
++							op += ol;
++						}
++					}
++				}
++				break;
++			default:
++				break;
++			}
++		}
++
++		/* Apply L7 rules to UDP payload */
++		if (proto == 17 && *plen > ihl + 8) {
++			size_t pay_len = *plen - (ihl + 8);
++			enum pktfix_action a = bb_pktfix_apply_l7(set, buf + ihl + 8, &pay_len, cap - (ihl + 8),
++				PKTFIX_L7_AUTO, sp, dp, log_note, log_sz);
++			set->pkts_seen--; /* already counted */
++			if (a == PKTFIX_RESPOND) {
++				/* Swap IPv4 src<->dst and UDP sport<->dport to bounce synthetic reply back */
++				pf_put32(buf + 12, dip);
++				pf_put32(buf + 16, sip);
++				pf_put16(buf + ihl, dp);
++				pf_put16(buf + ihl + 2, sp);
++				*plen = ihl + 8 + pay_len;
++				recalc_ipv4_csums(buf, *plen);
++				return PKTFIX_RESPOND;
++			} else if (a == PKTFIX_MODIFIED) {
++				*plen = ihl + 8 + pay_len;
++				mod = 1;
++			}
++		}
++
++		if (mod) {
++			recalc_ipv4_csums(buf, *plen);
++			set->pkts_modified++;
++			return PKTFIX_MODIFIED;
++		}
++	}
++	return PKTFIX_PASS;
++}
++
++/* ---------------- Color-Coded Interactive Rule Reference ---------------- */
++
++void FAST_FUNC bb_pktfix_print_reference(int clvl)
++{
++	bb_color_fg(stdout, clvl, 110, 210, 255, 1);
++	puts("=== Packet Intercept & Rewrite Rule Reference (`tunfix` / `wg --rule` / `proxy -U --rule`) ===");
++	bb_color_reset(stdout, clvl);
++
++	bb_color_fg(stdout, clvl, 105, 235, 150, 1); puts("\n[DHCPv4 / DHCPv6 Healing Rules]"); bb_color_reset(stdout, clvl);
++	puts("  dhcp:autofix                 Auto-fix Opt 121 clobber, Opt 28 bcast, T1>=T2, MTU<576, 127.x DNS");
++	puts("  dhcp:set-dns=1.1.1.1,8.8.8.8 Inject/replace Option 6 DNS servers");
++	puts("  dhcp:set-router=10.10.1.1    Inject/replace Option 3 Default Router");
++	puts("  dhcp:set-mask=255.255.255.0  Inject/replace Option 1 Subnet Mask");
++	puts("  dhcp:set-mtu=1420            Inject/clamp Option 26 Interface MTU");
++	puts("  dhcp:set-domain=corp.internal Inject/replace Option 15 Domain Name");
++	puts("  dhcp:set-search=a.int,b.int  Inject/replace Option 119 DNS Domain Search List");
++	puts("  dhcp:set-lease=3600          Inject/replace Option 51 Lease Time");
++	puts("  dhcp:fix-timers              Enforce RFC 2131 T1=lease/2, T2=7*lease/8");
++	puts("  dhcp:fix-opt121              Inject 0.0.0.0/0 -> Opt3 router into Opt 121");
++	puts("  dhcp:strip-opt=108           Strip any broken DHCP option (e.g. Opt 108 IPv6-Only)");
++	puts("  dhcp:set-broadcast-flag      Set BOOTP broadcast flag (0x8000) on client requests");
++	puts("  dhcp6:set-dns=2606:4700::1111 Inject/replace DHCPv6 Option 23 DNS_SERVERS");
++	puts("  dhcp6:fix-timers             Repair RFC 8415 IAADDR/IAPREFIX preferred > valid");
++
++	bb_color_fg(stdout, clvl, 255, 205, 85, 1); puts("\n[DNS Request & Response Fix Rules]"); bb_color_reset(stdout, clvl);
++	puts("  dns:override=api.bad=10.0.0.5 Synthesize instant A/AAAA reply (supports *.wildcard)");
++	puts("  dns:strip-aaaa               Return empty NOERROR for AAAA queries / strip AAAA answers");
++	puts("  dns:qname=old.loc->new.int   Rewrite exact query QNAME & restore on reply");
++	puts("  dns:suffix=.local->.internal Rewrite domain suffix & restore transparently on reply");
++	puts("  dns:clamp-ttl=60:3600        Clamp response RR TTLs into [MIN, MAX] seconds");
++	puts("  dns:rewrite-ip=OLD->NEW      Rewrite IPv4/IPv6 inside DNS A/AAAA answer RDATA");
++	puts("  dns:max-udp=1232             Clamp EDNS0 OPT UDP payload size (defeats frag black-holes)");
++
++	bb_color_fg(stdout, clvl, 225, 130, 255, 1); puts("\n[Multicast / IP / TCP / UDP / Payload Rules]"); bb_color_reset(stdout, clvl);
++	puts("  mcast:ttl=64                 Boost multicast TTL/hop-limit so TTL=1 crosses tunnels/routers");
++	puts("  mcast:group=239.1.1.1->10.0.0.5 Translate multicast group (or multicast -> unicast)");
++	puts("  mcast:port=5353->15353       Rewrite multicast UDP port");
++	puts("  ip:ttl=64  | ip:min-ttl=64   Set exact or minimum IPv4 TTL (beats ISP TTL=1 throttling)");
++	puts("  ip:dscp=46                   Rewrite IPv4 DSCP bits (0..63, preserves ECN)");
++	puts("  ip:src=A->B | ip:dst=A->B    L3 IPv4 NAT with automatic IP+TCP/UDP checksum recalc");
++	puts("  tcp:mss=1360                 Clamp TCP SYN MSS (fixes VPN/PPPoE/VXLAN PMTUD stalls)");
++	puts("  udp:port=P1->P2 | tcp:port=  Rewrite L4 port with checksum recalc");
++	puts("  payload:replace=OLD->NEW     Replace literal/\\xHH pattern in UDP payload");
++	puts("  drop:port=N | drop:proto=X   Drop matching packets (udp|tcp|icmp|mcast)");
++}
+diff --git a/networking/tunfix.c b/networking/tunfix.c
+new file mode 100644
+--- /dev/null
++++ b/networking/tunfix.c
+@@ -0,0 +1,742 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * tunfix.c - Programmable packet-rewriting tunnel, multicast/DNS/DHCP relay,
++ *            and offline PCAP/hex rewriter (`tunfix` / `pktfix`).
++ *
++ * Intercepts and rewrites packets on the fly using simple rules so broken
++ * apps, services, or external network providers work seamlessly:
++ *   - `tunfix relay LISTEN UPSTREAM [--rule ...]`
++ *       Zero-root bidirectional UDP / Multicast / DNS / DHCP rewriting relay
++ *   - `tunfix tunnel --listen L --peer P [--rule ...]`
++ *       L3 TUN/utun IP-over-UDP tunnel with full L3/L4/L7 packet rewriting
++ *   - `tunfix pcap IN.pcap OUT.pcap [--rule ...]`
++ *       Offline PCAP packet rewriter with automatic IPv4/TCP/UDP checksums
++ *   - `tunfix hex HEX [--proto auto|ip|dns|dhcp|dhcp6|raw] [--rule ...]`
++ *       Single-packet rule tester & before/after inspector
++ *   - `tunfix rules`
++ *       Color-coded rule reference & recipes
++ *
++ * Licensed under GPLv2 or later, see file LICENSE in this source tree.
++ */
++//config:config TUNFIX
++//config:	bool "tunfix/pktfix (packet-rewriting tunnel & multicast/DNS/DHCP relay)"
++//config:	default y
++//config:	help
++//config:	  Intercept and rewrite IP/TCP/UDP/Multicast/DNS/DHCP packets via
++//config:	  simple rules inside a UDP/multicast relay, L3 TUN tunnel, or
++//config:	  offline PCAP/hex processor. Aliased as `pktfix`.
++
++//applet:IF_TUNFIX(APPLET(tunfix, BB_DIR_USR_BIN, BB_SUID_DROP))
++//applet:IF_TUNFIX(APPLET_ODDNAME(pktfix, tunfix, BB_DIR_USR_BIN, BB_SUID_DROP, tunfix))
++
++//kbuild:lib-$(CONFIG_TUNFIX) += tunfix.o
++
++//usage:#define tunfix_trivial_usage
++//usage:       "relay|tunnel|pcap|hex|rules [OPTS]"
++//usage:#define tunfix_full_usage "\n\n"
++//usage:       "Programmable packet-rewriting tunnel, multicast/DNS/DHCP relay & PCAP rewriter\n"
++//usage:     "\nSubcommands:"
++//usage:     "\n	relay LISTEN UPSTREAM	Bidirectional UDP/DNS/DHCP/Multicast rewriting relay"
++//usage:     "\n	tunnel -l L -p P	L3 TUN/utun IP-over-UDP packet-rewriting tunnel"
++//usage:     "\n	pcap IN.pcap OUT.pcap	Rewrite packets in PCAP with auto checksum recalc"
++//usage:     "\n	hex HEX			Test rules on a single hex packet"
++//usage:     "\n	rules			Print color-coded rule syntax reference"
++//usage:     "\n"
++//usage:     "\nOptions:"
++//usage:     "\n	-r, --rule SPEC		Add rewrite rule (repeatable)"
++//usage:     "\n	-f, --rules-file FILE	Load rewrite rules from file"
++//usage:     "\n	--proto KIND		L7 hint: auto|ip|dns|dhcp|dhcp6|raw"
++//usage:     "\n	--mcast-join GROUP	Join IPv4 multicast group on relay listen socket"
++//usage:     "\n	--mcast-ttl N		Set IP_MULTICAST_TTL for outbound multicast (default 64)"
++//usage:     "\n	-l, --listen H:P	Listen address for tunnel"
++//usage:     "\n	-p, --peer H:P		Remote peer address for tunnel"
++//usage:     "\n	-i IFACE		TUN interface name (for tunnel)"
++//usage:     "\n	-t SEC			Auto-stop after SEC seconds (0 = forever)"
++//usage:     "\n	-v			Log every rewritten/synthesized/dropped packet"
++//usage:     "\n	-J, --json		Emit structured JSON"
++
++#include "libbb.h"
++#include "bb_color.h"
++#include "bb_pktfix.h"
++#include "json_write.h"
++
++#include <ctype.h>
++#include <errno.h>
++#include <signal.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#if defined(_WIN32)
++# include <win32_net_prelude.h>
++# ifndef VOID
++#  define VOID void
++# endif
++# ifndef FAR
++#  define FAR
++# endif
++# include <windows.h>
++# undef VOID
++# undef FAR
++#else
++# include <arpa/inet.h>
++# include <fcntl.h>
++# include <net/if.h>
++# include <netdb.h>
++# include <netinet/in.h>
++# include <poll.h>
++# include <sys/ioctl.h>
++# include <sys/socket.h>
++# include <unistd.h>
++# if defined(__linux__)
++#  include <linux/if_tun.h>
++# elif defined(__APPLE__)
++#  include <sys/kern_control.h>
++#  include <sys/sys_domain.h>
++#  include <net/if_utun.h>
++# endif
++#endif
++
++static volatile sig_atomic_t G_stop = 0;
++
++static void tf_sig(int sig UNUSED_PARAM)
++{
++	G_stop = 1;
++}
++
++static size_t tf_parse_hex(const char *hex, uint8_t *out, size_t cap)
++{
++	size_t n = 0;
++	const char *p = hex;
++	while (*p && n < cap) {
++		if (*p == ' ' || *p == ':' || *p == '-' || *p == '\n' || *p == '\r') { p++; continue; }
++		if (!isxdigit((unsigned char)p[0]) || !isxdigit((unsigned char)p[1])) break;
++		{
++			char pair[3] = { p[0], p[1], '\0' };
++			out[n++] = (uint8_t)strtoul(pair, NULL, 16);
++		}
++		p += 2;
++	}
++	return n;
++}
++
++static int tf_parse_hostport(const char *spec, struct sockaddr_in *sa, uint16_t *port_out)
++{
++	char host[128] = "0.0.0.0";
++	const char *colon = strrchr(spec, ':');
++	unsigned port = 0;
++
++	memset(sa, 0, sizeof(*sa));
++	sa->sin_family = AF_INET;
++	if (colon) {
++		size_t hl = (size_t)(colon - spec);
++		if (hl > 0) {
++			if (hl >= sizeof(host)) hl = sizeof(host) - 1;
++			memcpy(host, spec, hl);
++			host[hl] = '\0';
++		}
++		port = (unsigned)strtoul(colon + 1, NULL, 10);
++	} else {
++		port = (unsigned)strtoul(spec, NULL, 10);
++	}
++	if (port > 65535) return -1;
++	sa->sin_port = htons((uint16_t)port);
++	if (port_out) *port_out = (uint16_t)port;
++	if (strcmp(host, "*") == 0 || strcmp(host, "0.0.0.0") == 0) {
++		sa->sin_addr.s_addr = INADDR_ANY;
++		return 0;
++	}
++	if (inet_pton(AF_INET, host, &sa->sin_addr) == 1)
++		return 0;
++	{
++		struct addrinfo hints, *res = NULL;
++		memset(&hints, 0, sizeof(hints));
++		hints.ai_family = AF_INET;
++		hints.ai_socktype = SOCK_DGRAM;
++		if (getaddrinfo(host, NULL, &hints, &res) == 0 && res) {
++			sa->sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
++			freeaddrinfo(res);
++			return 0;
++		}
++	}
++	return -1;
++}
++
++static const char *act_name(enum pktfix_action a)
++{
++	switch (a) {
++	case PKTFIX_PASS:     return "pass";
++	case PKTFIX_MODIFIED: return "modified";
++	case PKTFIX_DROP:     return "drop";
++	case PKTFIX_RESPOND:  return "respond";
++	default:              return "pass";
++	}
++}
++
++/* ---------------- Subcommand: hex ---------------- */
++
++static int cmd_hex(struct bb_pktfix_set *set, const char *hex, const char *proto, int json, int clvl)
++{
++	uint8_t buf[4096];
++	size_t orig_len = tf_parse_hex(hex, buf, sizeof(buf));
++	size_t len = orig_len;
++	char note[256] = "";
++	enum pktfix_action a;
++
++	if (orig_len == 0)
++		bb_simple_error_msg_and_die("empty or invalid hex payload");
++
++	if (strcmp(proto, "ip") == 0) {
++		a = bb_pktfix_apply_ip(set, buf, &len, sizeof(buf), note, sizeof(note));
++	} else {
++		enum pktfix_l7_hint h = PKTFIX_L7_AUTO;
++		if (strcmp(proto, "dns") == 0) h = PKTFIX_L7_DNS;
++		else if (strcmp(proto, "dhcp") == 0) h = PKTFIX_L7_DHCP4;
++		else if (strcmp(proto, "dhcp6") == 0) h = PKTFIX_L7_DHCP6;
++		else if (strcmp(proto, "raw") == 0) h = PKTFIX_L7_RAW;
++		a = bb_pktfix_apply_l7(set, buf, &len, sizeof(buf), h, 0, 0, note, sizeof(note));
++	}
++
++	if (json) {
++		fputs("{\"schema\":1,\"applet\":\"tunfix\",\"subcmd\":\"hex\",\"action\":", stdout);
++		bb_json_write_str(stdout, act_name(a));
++		fprintf(stdout, ",\"orig_len\":%zu,\"new_len\":%zu,\"rules_fired\":", orig_len, len);
++		bb_json_write_str(stdout, note);
++		fputs(",\"hex\":\"", stdout);
++		if (a != PKTFIX_DROP) {
++			for (size_t k = 0; k < len; k++) printf("%02x", buf[k]);
++		}
++		fputs("\"}\n", stdout);
++	} else {
++		bb_color_fg(stdout, clvl, 110, 205, 255, 1);
++		puts("=== Packet Rewrite Result (`tunfix hex`) ===");
++		bb_color_reset(stdout, clvl);
++		printf("  Action:   %s  (%zu -> %zu bytes)\n", act_name(a), orig_len, len);
++		printf("  Fired:    %s\n", note[0] ? note : "(none)");
++		if (a != PKTFIX_DROP) {
++			fputs("  Hex:      ", stdout);
++			for (size_t k = 0; k < len; k++) printf("%02x", buf[k]);
++			fputc('\n', stdout);
++		}
++	}
++	return 0;
++}
++
++/* ---------------- Subcommand: pcap ---------------- */
++
++static uint32_t tf_u32(const uint8_t *p, int le)
++{
++	if (le) return (uint32_t)p[0] | ((uint32_t)p[1]<<8) | ((uint32_t)p[2]<<16) | ((uint32_t)p[3]<<24);
++	return ((uint32_t)p[0]<<24) | ((uint32_t)p[1]<<16) | ((uint32_t)p[2]<<8) | p[3];
++}
++
++static void tf_put32(uint8_t *p, uint32_t v, int le)
++{
++	if (le) { p[0]=v&0xFF; p[1]=(v>>8)&0xFF; p[2]=(v>>16)&0xFF; p[3]=(v>>24)&0xFF; }
++	else    { p[0]=(v>>24)&0xFF; p[1]=(v>>16)&0xFF; p[2]=(v>>8)&0xFF; p[3]=v&0xFF; }
++}
++
++static int cmd_pcap(struct bb_pktfix_set *set, const char *in_path, const char *out_path,
++	int verbose, int json, int clvl)
++{
++	FILE *fi = fopen(in_path, "rb");
++	FILE *fo = fopen(out_path, "wb");
++	uint8_t gh[24];
++	int le = 1;
++	uint32_t magic, dlt;
++	unsigned long long n_in = 0, n_out = 0, n_mod = 0, n_drop = 0, n_resp = 0;
++
++	if (!fi) bb_perror_msg_and_die("cannot open input pcap %s", in_path);
++	if (!fo) bb_perror_msg_and_die("cannot create output pcap %s", out_path);
++	if (fread(gh, 1, 24, fi) != 24)
++		bb_simple_error_msg_and_die("truncated pcap global header");
++
++	magic = tf_u32(gh, 1);
++	if (magic == 0xa1b2c3d4U || magic == 0xa1b23c4dU) le = 1;
++	else if (magic == 0xd4c3b2a1U || magic == 0x4d3cb2a1U) le = 0;
++	else bb_simple_error_msg_and_die("invalid pcap magic");
++	dlt = tf_u32(gh + 20, le);
++	fwrite(gh, 1, 24, fo);
++
++	for (;;) {
++		uint8_t rh[16];
++		uint8_t frame[4096];
++		uint32_t caplen;
++		size_t l3_off = 0, ip_len = 0;
++		uint16_t etype = 0;
++		char note[192] = "";
++		enum pktfix_action a = PKTFIX_PASS;
++
++		if (fread(rh, 1, 16, fi) != 16) break;
++		caplen = tf_u32(rh + 8, le);
++		if (caplen > sizeof(frame) - 256) {
++			if (fseek(fi, (long)caplen, SEEK_CUR) != 0) break;
++			continue;
++		}
++		if (fread(frame, 1, caplen, fi) != caplen) break;
++		n_in++;
++
++		if (dlt == 1 && caplen >= 14) {
++			size_t off = 14;
++			etype = (uint16_t)(((unsigned)frame[12] << 8) | frame[13]);
++			while ((etype == 0x8100 || etype == 0x88a8) && off + 4 <= caplen) {
++				etype = (uint16_t)(((unsigned)frame[off + 2] << 8) | frame[off + 3]);
++				off += 4;
++			}
++			l3_off = off;
++		} else if (dlt == 113 && caplen >= 16) {
++			etype = (uint16_t)(((unsigned)frame[14] << 8) | frame[15]);
++			l3_off = 16;
++		} else if (dlt == 101 || dlt == 12) {
++			etype = ((frame[0] >> 4) == 6) ? 0x86DD : 0x0800;
++			l3_off = 0;
++		} else if ((dlt == 0 || dlt == 108) && caplen >= 4) {
++			etype = ((frame[4] >> 4) == 6) ? 0x86DD : 0x0800;
++			l3_off = 4;
++		}
++
++		if ((etype == 0x0800 || etype == 0x86DD) && l3_off < caplen) {
++			ip_len = caplen - l3_off;
++			a = bb_pktfix_apply_ip(set, frame + l3_off, &ip_len, sizeof(frame) - l3_off, note, sizeof(note));
++			caplen = (uint32_t)(l3_off + ip_len);
++			if (a == PKTFIX_RESPOND && dlt == 1 && l3_off >= 14) {
++				/* Swap Ethernet dst/src MACs for synthesized reply */
++				uint8_t tmp[6];
++				memcpy(tmp, frame, 6); memcpy(frame, frame + 6, 6); memcpy(frame + 6, tmp, 6);
++			}
++		}
++
++		if (a == PKTFIX_DROP) {
++			n_drop++;
++			if (verbose && !json) fprintf(stderr, "  [DROP] pkt #%llu (%s)\n", n_in, note);
++			continue;
++		}
++		if (a == PKTFIX_MODIFIED) n_mod++;
++		else if (a == PKTFIX_RESPOND) n_resp++;
++		if (verbose && !json && a != PKTFIX_PASS)
++			fprintf(stderr, "  [%s] pkt #%llu (%s) -> %u bytes\n", act_name(a), n_in, note, caplen);
++
++		tf_put32(rh + 8, caplen, le);
++		tf_put32(rh + 12, caplen, le);
++		fwrite(rh, 1, 16, fo);
++		fwrite(frame, 1, caplen, fo);
++		n_out++;
++	}
++
++	fclose(fi);
++	fclose(fo);
++
++	if (json) {
++		fputs("{\"schema\":1,\"applet\":\"tunfix\",\"subcmd\":\"pcap\",\"input\":", stdout);
++		bb_json_write_str(stdout, in_path);
++		fputs(",\"output\":", stdout); bb_json_write_str(stdout, out_path);
++		fprintf(stdout, ",\"packets_in\":%llu,\"packets_out\":%llu,\"modified\":%llu,\"synthesized\":%llu,\"dropped\":%llu}\n",
++			n_in, n_out, n_mod, n_resp, n_drop);
++	} else {
++		bb_color_fg(stdout, clvl, 110, 205, 255, 1);
++		puts("=== PCAP Packet Rewrite Summary (`tunfix pcap`) ===");
++		bb_color_reset(stdout, clvl);
++		printf("  %s -> %s\n", in_path, out_path);
++		printf("  In=%llu  Out=%llu  Modified=%llu  Synthesized=%llu  Dropped=%llu\n",
++			n_in, n_out, n_mod, n_resp, n_drop);
++	}
++	return 0;
++}
++
++/* ---------------- Subcommand: relay (UDP / DNS / DHCP / Multicast) ---------------- */
++
++struct relay_peer {
++	int up_fd;
++	struct sockaddr_in client;
++	uint64_t last_ms;
++};
++
++static int cmd_relay(struct bb_pktfix_set *set, const char *listen_spec, const char *up_spec,
++	const char *proto, const char *mcast_join, unsigned mcast_ttl,
++	unsigned secs, int verbose, int json, int clvl)
++{
++	struct sockaddr_in lsa, usa;
++	uint16_t lport = 0, uport = 0;
++	int lfd, one = 1;
++	struct relay_peer peers[64];
++	enum pktfix_l7_hint hint = PKTFIX_L7_AUTO;
++	uint64_t t0 = monotonic_ms();
++
++	if (strcmp(proto, "dns") == 0) hint = PKTFIX_L7_DNS;
++	else if (strcmp(proto, "dhcp") == 0) hint = PKTFIX_L7_DHCP4;
++	else if (strcmp(proto, "dhcp6") == 0) hint = PKTFIX_L7_DHCP6;
++	else if (strcmp(proto, "raw") == 0) hint = PKTFIX_L7_RAW;
++
++	if (tf_parse_hostport(listen_spec, &lsa, &lport) != 0)
++		bb_error_msg_and_die("invalid LISTEN address: %s", listen_spec);
++	if (tf_parse_hostport(up_spec, &usa, &uport) != 0)
++		bb_error_msg_and_die("invalid UPSTREAM address: %s", up_spec);
++
++	lfd = socket(AF_INET, SOCK_DGRAM, 0);
++	if (lfd < 0) bb_perror_msg_and_die("socket");
++	(void)setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
++#if defined(SO_REUSEPORT)
++	(void)setsockopt(lfd, SOL_SOCKET, SO_REUSEPORT, (const char *)&one, sizeof(one));
++#endif
++	(void)setsockopt(lfd, SOL_SOCKET, SO_BROADCAST, (const char *)&one, sizeof(one));
++	if (bind(lfd, (struct sockaddr *)&lsa, sizeof(lsa)) != 0)
++		bb_perror_msg_and_die("bind %s", listen_spec);
++
++	if (mcast_join && mcast_join[0]) {
++		struct ip_mreq mr;
++		memset(&mr, 0, sizeof(mr));
++		if (inet_pton(AF_INET, mcast_join, &mr.imr_multiaddr) != 1)
++			bb_error_msg_and_die("invalid --mcast-join IP: %s", mcast_join);
++		mr.imr_interface.s_addr = INADDR_ANY;
++		if (setsockopt(lfd, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char *)&mr, sizeof(mr)) != 0)
++			bb_perror_msg_and_die("IP_ADD_MEMBERSHIP %s", mcast_join);
++	}
++
++	for (unsigned k = 0; k < ARRAY_SIZE(peers); k++) peers[k].up_fd = -1;
++	signal(SIGINT, tf_sig);
++	signal(SIGTERM, tf_sig);
++
++	if (!json) {
++		bb_color_fg(stderr, clvl, 110, 205, 255, 1);
++		fprintf(stderr, "tunfix relay: %s -> %s (%u rule%s%s%s)\n",
++			listen_spec, up_spec, set->n_rules, set->n_rules == 1 ? "" : "s",
++			mcast_join ? ", mcast=" : "", mcast_join ? mcast_join : "");
++		bb_color_reset(stderr, clvl);
++	}
++
++	while (!G_stop) {
++		uint64_t now = monotonic_ms();
++		if (secs > 0 && now - t0 >= (uint64_t)secs * 1000ULL) break;
++#if defined(_WIN32)
++		Sleep(50);
++#else
++		struct pollfd pfds[65];
++		int pmap[65];
++		nfds_t nf = 0;
++		pfds[nf].fd = lfd; pfds[nf].events = POLLIN; pfds[nf].revents = 0; pmap[nf++] = -1;
++		for (unsigned k = 0; k < ARRAY_SIZE(peers); k++) {
++			if (peers[k].up_fd >= 0) {
++				if (now - peers[k].last_ms > 60000ULL) {
++					close(peers[k].up_fd); peers[k].up_fd = -1;
++					continue;
++				}
++				pfds[nf].fd = peers[k].up_fd; pfds[nf].events = POLLIN; pfds[nf].revents = 0;
++				pmap[nf++] = (int)k;
++			}
++		}
++		if (poll(pfds, nf, 200) <= 0) continue;
++
++		/* Client -> Upstream */
++		if (pfds[0].revents & POLLIN) {
++			uint8_t buf[4096];
++			struct sockaddr_in cli;
++			socklen_t cl = sizeof(cli);
++			ssize_t rn = recvfrom(lfd, (char *)buf, sizeof(buf) - 256, 0, (struct sockaddr *)&cli, &cl);
++			if (rn > 0) {
++				size_t len = (size_t)rn;
++				char note[192] = "";
++				enum pktfix_action a = bb_pktfix_apply_l7(set, buf, &len, sizeof(buf),
++					hint, ntohs(cli.sin_port), uport ? uport : lport, note, sizeof(note));
++				if (verbose && a != PKTFIX_PASS)
++					fprintf(stderr, "  [C->U %s] %zu->%zu bytes (%s)\n", act_name(a), (size_t)rn, len, note);
++				if (a == PKTFIX_DROP) {
++					/* drop */
++				} else if (a == PKTFIX_RESPOND) {
++					(void)sendto(lfd, (const char *)buf, len, 0, (struct sockaddr *)&cli, cl);
++				} else {
++					/* Find or allocate upstream socket for this client */
++					int slot = -1, free_slot = -1;
++					for (unsigned k = 0; k < ARRAY_SIZE(peers); k++) {
++						if (peers[k].up_fd >= 0
++						 && peers[k].client.sin_addr.s_addr == cli.sin_addr.s_addr
++						 && peers[k].client.sin_port == cli.sin_port) {
++							slot = (int)k; break;
++						}
++						if (peers[k].up_fd < 0 && free_slot < 0) free_slot = (int)k;
++					}
++					if (slot < 0 && free_slot >= 0) {
++						int ufd = socket(AF_INET, SOCK_DGRAM, 0);
++						if (ufd >= 0) {
++							unsigned char ttl_v = (unsigned char)(mcast_ttl ? mcast_ttl : 64);
++							(void)setsockopt(ufd, SOL_SOCKET, SO_BROADCAST, (const char *)&one, sizeof(one));
++							(void)setsockopt(ufd, IPPROTO_IP, IP_MULTICAST_TTL, (const char *)&ttl_v, sizeof(ttl_v));
++							peers[free_slot].up_fd = ufd;
++							peers[free_slot].client = cli;
++							slot = free_slot;
++						}
++					}
++					if (slot >= 0) {
++						peers[slot].last_ms = monotonic_ms();
++						(void)sendto(peers[slot].up_fd, (const char *)buf, len, 0,
++							(struct sockaddr *)&usa, sizeof(usa));
++					}
++				}
++			}
++		}
++
++		/* Upstream -> Client */
++		for (nfds_t fi = 1; fi < nf; fi++) {
++			if (!(pfds[fi].revents & POLLIN)) continue;
++			{
++				int slot = pmap[fi];
++				uint8_t buf[4096];
++				ssize_t rn = recv(peers[slot].up_fd, (char *)buf, sizeof(buf) - 256, 0);
++				if (rn > 0) {
++					size_t len = (size_t)rn;
++					char note[192] = "";
++					enum pktfix_action a = bb_pktfix_apply_l7(set, buf, &len, sizeof(buf),
++						hint, uport, ntohs(peers[slot].client.sin_port), note, sizeof(note));
++					if (verbose && a != PKTFIX_PASS)
++						fprintf(stderr, "  [U->C %s] %zu->%zu bytes (%s)\n", act_name(a), (size_t)rn, len, note);
++					if (a != PKTFIX_DROP) {
++						peers[slot].last_ms = monotonic_ms();
++						(void)sendto(lfd, (const char *)buf, len, 0,
++							(struct sockaddr *)&peers[slot].client, sizeof(peers[slot].client));
++					}
++				}
++			}
++		}
++#endif
++	}
++
++	for (unsigned k = 0; k < ARRAY_SIZE(peers); k++) {
++		if (peers[k].up_fd >= 0) close(peers[k].up_fd);
++	}
++	close(lfd);
++
++	if (json) {
++		fprintf(stdout, "{\"schema\":1,\"applet\":\"tunfix\",\"subcmd\":\"relay\",\"seen\":%llu,\"modified\":%llu,\"synthesized\":%llu,\"dropped\":%llu}\n",
++			set->pkts_seen, set->pkts_modified, set->pkts_synthesized, set->pkts_dropped);
++	}
++	return 0;
++}
++
++/* ---------------- Subcommand: tunnel (L3 TUN/utun IP-over-UDP) ---------------- */
++
++static int open_tun_dev(const char *req_name, char *actual_name, size_t nsz)
++{
++#if defined(__linux__)
++	int fd = open("/dev/net/tun", O_RDWR);
++	struct ifreq ifr;
++	if (fd < 0) return -1;
++	memset(&ifr, 0, sizeof(ifr));
++	ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
++	if (req_name && *req_name) safe_strncpy(ifr.ifr_name, req_name, IFNAMSIZ);
++	if (ioctl(fd, TUNSETIFF, &ifr) < 0) { close(fd); return -1; }
++	safe_strncpy(actual_name, ifr.ifr_name, nsz);
++	return fd;
++#elif defined(__APPLE__)
++	int fd = socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL);
++	struct ctl_info ci;
++	struct sockaddr_ctl sc;
++	socklen_t sl = (socklen_t)nsz;
++	if (fd < 0) return -1;
++	memset(&ci, 0, sizeof(ci));
++	safe_strncpy(ci.ctl_name, UTUN_CONTROL_NAME, sizeof(ci.ctl_name));
++	if (ioctl(fd, CTLIOCGINFO, &ci) < 0) { close(fd); return -1; }
++	memset(&sc, 0, sizeof(sc));
++	sc.sc_len = sizeof(sc); sc.sc_family = AF_SYSTEM; sc.ss_sysaddr = AF_SYS_CONTROL;
++	sc.sc_id = ci.ctl_id; sc.sc_unit = 0;
++	if (connect(fd, (struct sockaddr *)&sc, sizeof(sc)) < 0) { close(fd); return -1; }
++	if (getsockopt(fd, SYSPROTO_CONTROL, UTUN_OPT_IFNAME, actual_name, &sl) != 0)
++		safe_strncpy(actual_name, req_name ? req_name : "utun", nsz);
++	return fd;
++#else
++	(void)req_name; (void)actual_name; (void)nsz;
++	return -1;
++#endif
++}
++
++static int cmd_tunnel(struct bb_pktfix_set *set, const char *listen_spec, const char *peer_spec,
++	const char *iface, unsigned secs, int verbose, int json)
++{
++#if defined(_WIN32)
++	(void)set; (void)listen_spec; (void)peer_spec; (void)iface; (void)secs; (void)verbose; (void)json;
++	bb_simple_error_msg_and_die("L3 TUN tunnel is not supported on Windows (use `tunfix relay` or `tunfix pcap`)");
++#else
++	char tun_name[64] = "";
++	int tfd, ufd;
++	struct sockaddr_in lsa, psa;
++	int have_peer = 0;
++	uint64_t t0 = monotonic_ms();
++
++	if (!listen_spec && !peer_spec)
++		bb_simple_error_msg_and_die("tunfix tunnel requires -l LISTEN and/or -p PEER");
++	tfd = open_tun_dev(iface, tun_name, sizeof(tun_name));
++	if (tfd < 0) bb_perror_msg_and_die("open TUN device (needs root / CAP_NET_ADMIN)");
++
++	ufd = socket(AF_INET, SOCK_DGRAM, 0);
++	if (ufd < 0) { close(tfd); bb_perror_msg_and_die("socket"); }
++	if (listen_spec) {
++		int one = 1;
++		if (tf_parse_hostport(listen_spec, &lsa, NULL) != 0)
++			bb_error_msg_and_die("invalid -l %s", listen_spec);
++		(void)setsockopt(ufd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
++		if (bind(ufd, (struct sockaddr *)&lsa, sizeof(lsa)) != 0)
++			bb_perror_msg_and_die("bind %s", listen_spec);
++	}
++	if (peer_spec) {
++		if (tf_parse_hostport(peer_spec, &psa, NULL) != 0)
++			bb_error_msg_and_die("invalid -p %s", peer_spec);
++		have_peer = 1;
++	}
++
++	signal(SIGINT, tf_sig);
++	signal(SIGTERM, tf_sig);
++	if (!json)
++		fprintf(stderr, "tunfix tunnel: dev=%s listen=%s peer=%s rules=%u\n",
++			tun_name, listen_spec ? listen_spec : "-", peer_spec ? peer_spec : "(learn)", set->n_rules);
++
++	while (!G_stop) {
++		struct pollfd pfds[2] = { { tfd, POLLIN, 0 }, { ufd, POLLIN, 0 } };
++		if (secs > 0 && monotonic_ms() - t0 >= (uint64_t)secs * 1000ULL) break;
++		if (poll(pfds, 2, 200) <= 0) continue;
++
++		/* Local TUN -> Rewrite -> UDP peer */
++		if (pfds[0].revents & POLLIN) {
++			uint8_t raw[2304];
++			ssize_t rn = read(tfd, raw, sizeof(raw) - 256);
++			uint8_t *ip = raw;
++			size_t iplen = 0;
++# if defined(__APPLE__)
++			if (rn > 4) { ip = raw + 4; iplen = (size_t)(rn - 4); }
++# else
++			if (rn > 0) { ip = raw; iplen = (size_t)rn; }
++# endif
++			if (iplen >= 20) {
++				char note[192] = "";
++				enum pktfix_action a = bb_pktfix_apply_ip(set, ip, &iplen, sizeof(raw) - (size_t)(ip - raw), note, sizeof(note));
++				if (verbose && a != PKTFIX_PASS)
++					fprintf(stderr, "  [OUT %s] %zu bytes (%s)\n", act_name(a), iplen, note);
++				if (a == PKTFIX_RESPOND) {
++# if defined(__APPLE__)
++					uint8_t out[2308];
++					uint32_t af = htonl((ip[0] >> 4) == 6 ? AF_INET6 : AF_INET);
++					memcpy(out, &af, 4); memcpy(out + 4, ip, iplen);
++					(void)write(tfd, out, iplen + 4);
++# else
++					(void)write(tfd, ip, iplen);
++# endif
++				} else if (a != PKTFIX_DROP && have_peer) {
++					(void)sendto(ufd, ip, iplen, 0, (struct sockaddr *)&psa, sizeof(psa));
++				}
++			}
++		}
++
++		/* UDP peer -> Rewrite -> Local TUN */
++		if (pfds[1].revents & POLLIN) {
++			uint8_t ip[2304];
++			struct sockaddr_in from;
++			socklen_t fl = sizeof(from);
++			ssize_t rn = recvfrom(ufd, ip, sizeof(ip) - 256, 0, (struct sockaddr *)&from, &fl);
++			if (rn >= 20) {
++				size_t iplen = (size_t)rn;
++				char note[192] = "";
++				enum pktfix_action a;
++				if (!have_peer) { psa = from; have_peer = 1; }
++				a = bb_pktfix_apply_ip(set, ip, &iplen, sizeof(ip), note, sizeof(note));
++				if (verbose && a != PKTFIX_PASS)
++					fprintf(stderr, "  [IN %s] %zu bytes (%s)\n", act_name(a), iplen, note);
++				if (a == PKTFIX_RESPOND) {
++					(void)sendto(ufd, ip, iplen, 0, (struct sockaddr *)&from, fl);
++				} else if (a != PKTFIX_DROP) {
++# if defined(__APPLE__)
++					uint8_t out[2308];
++					uint32_t af = htonl((ip[0] >> 4) == 6 ? AF_INET6 : AF_INET);
++					memcpy(out, &af, 4); memcpy(out + 4, ip, iplen);
++					(void)write(tfd, out, iplen + 4);
++# else
++					(void)write(tfd, ip, iplen);
++# endif
++				}
++			}
++		}
++	}
++
++	close(tfd);
++	close(ufd);
++	if (json)
++		fprintf(stdout, "{\"schema\":1,\"applet\":\"tunfix\",\"subcmd\":\"tunnel\",\"dev\":\"%s\",\"seen\":%llu,\"modified\":%llu,\"synthesized\":%llu,\"dropped\":%llu}\n",
++			tun_name, set->pkts_seen, set->pkts_modified, set->pkts_synthesized, set->pkts_dropped);
++	return 0;
++#endif
++}
++
++/* ---------------- Main ---------------- */
++
++int tunfix_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int tunfix_main(int argc, char **argv)
++{
++	const char *subcmd = NULL;
++	const char *proto = "auto", *mcast_join = NULL;
++	const char *opt_l = NULL, *opt_p = NULL, *opt_i = NULL;
++	unsigned mcast_ttl = 64, secs = 0;
++	int verbose = 0, json = 0, clvl;
++	const char *pos[8];
++	unsigned npos = 0;
++	struct bb_pktfix_set set;
++	char errbuf[256];
++	int i, rc = 0;
++
++	bb_pktfix_init(&set);
++
++	for (i = 1; i < argc; i++) {
++		const char *a = argv[i];
++		if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
++			bb_pktfix_free(&set);
++			bb_show_usage();
++		} else if ((strcmp(a, "-r") == 0 || strcmp(a, "--rule") == 0) && i + 1 < argc) {
++			if (bb_pktfix_add_rule(&set, argv[++i], errbuf, sizeof(errbuf)) != 0)
++				bb_error_msg_and_die("%s", errbuf);
++		} else if ((strcmp(a, "-f") == 0 || strcmp(a, "--rules-file") == 0) && i + 1 < argc) {
++			if (bb_pktfix_load_file(&set, argv[++i], errbuf, sizeof(errbuf)) != 0)
++				bb_error_msg_and_die("%s", errbuf);
++		} else if (strcmp(a, "--proto") == 0 && i + 1 < argc) {
++			proto = argv[++i];
++		} else if (strcmp(a, "--mcast-join") == 0 && i + 1 < argc) {
++			mcast_join = argv[++i];
++		} else if (strcmp(a, "--mcast-ttl") == 0 && i + 1 < argc) {
++			mcast_ttl = xatou_range(argv[++i], 1, 255);
++		} else if ((strcmp(a, "-l") == 0 || strcmp(a, "--listen") == 0) && i + 1 < argc) {
++			opt_l = argv[++i];
++		} else if ((strcmp(a, "-p") == 0 || strcmp(a, "--peer") == 0) && i + 1 < argc) {
++			opt_p = argv[++i];
++		} else if (strcmp(a, "-i") == 0 && i + 1 < argc) {
++			opt_i = argv[++i];
++		} else if (strcmp(a, "-t") == 0 && i + 1 < argc) {
++			secs = xatou(argv[++i]);
++		} else if (strcmp(a, "-v") == 0) {
++			verbose = 1;
++		} else if (strcmp(a, "-J") == 0 || strcmp(a, "--json") == 0) {
++			json = 1;
++		} else if (a[0] != '-') {
++			if (!subcmd) subcmd = a;
++			else if (npos < ARRAY_SIZE(pos)) pos[npos++] = a;
++		} else {
++			bb_error_msg_and_die("unrecognized option: %s", a);
++		}
++	}
++
++	clvl = json ? 0 : bb_color_level(STDOUT_FILENO);
++
++	if (!subcmd || strcmp(subcmd, "rules") == 0) {
++		bb_pktfix_print_reference(clvl);
++	} else if (strcmp(subcmd, "hex") == 0) {
++		if (npos < 1) bb_simple_error_msg_and_die("tunfix hex requires HEX");
++		rc = cmd_hex(&set, pos[0], proto, json, clvl);
++	} else if (strcmp(subcmd, "pcap") == 0) {
++		if (npos < 2) bb_simple_error_msg_and_die("tunfix pcap requires IN.pcap OUT.pcap");
++		rc = cmd_pcap(&set, pos[0], pos[1], verbose, json, clvl);
++	} else if (strcmp(subcmd, "relay") == 0) {
++		if (npos < 2) bb_simple_error_msg_and_die("tunfix relay requires LISTEN UPSTREAM");
++		rc = cmd_relay(&set, pos[0], pos[1], proto, mcast_join, mcast_ttl, secs, verbose, json, clvl);
++	} else if (strcmp(subcmd, "tunnel") == 0) {
++		rc = cmd_tunnel(&set, opt_l, opt_p, opt_i, secs, verbose, json);
++	} else {
++		bb_error_msg_and_die("unknown subcommand: %s (use relay|tunnel|pcap|hex|rules)", subcmd);
++	}
++
++	bb_pktfix_free(&set);
++	return rc;
++}
+diff --git a/libbb/Kbuild.src b/libbb/Kbuild.src
+--- a/libbb/Kbuild.src
++++ b/libbb/Kbuild.src
+@@ -230,5 +230,10 @@
+ # Unified Mbed TLS 3.6.3 LTS engine (TLS 1.2 + 1.3, X.509/SAN, mTLS, embedded CA)
+ lib-y += bb_tls.o
+ 
++# Programmable packet interception & rewrite engine (tunfix, wg, proxy)
++lib-$(CONFIG_TUNFIX) += bb_pktfix.o
++lib-$(CONFIG_WG) += bb_pktfix.o
++lib-$(CONFIG_PROXY) += bb_pktfix.o
++
+ # Add the experimental logging functionality, only used by zcip
+ lib-$(CONFIG_ZCIP) += logenv.o
+diff --git a/networking/wg.c b/networking/wg.c
+--- a/networking/wg.c
++++ b/networking/wg.c
+@@ -72,9 +72,12 @@
+ //usage:     "\n	-s SECS		Auto-stop duration in seconds (for listen/up/proxy)"
+ //usage:     "\n	-E, --echo	Reply to encrypted ICMP Echo inside tunnel (listen)"
+ //usage:     "\n	-X, --proxy	Terminate decrypted TCP streams as exit proxy (listen)"
++//usage:     "\n	--rule SPEC	Intercept & rewrite tunnel IP/DNS/DHCP/multicast packets (repeatable)"
++//usage:     "\n	--rules-file F	Load packet rewrite rules from file (for up)"
+ //usage:     "\n	-J		Emit JSON output"
+ 
+ #include "libbb.h"
++#include "bb_pktfix.h"
+ #include "json_write.h"
+ 
+ #include <arpa/inet.h>
+@@ -3551,6 +3554,8 @@
+ }
+ 
+ /* Full userspace L3 TUN/utun WireGuard VPN client (`wg up CONF`) */
++static struct bb_pktfix_set g_wg_pktfix;
++
+ static int cmd_up(const struct wg_cfg *cfg, const char *req_iface,
+ 		unsigned timeout_ms, unsigned secs)
+ {
+@@ -3595,38 +3600,63 @@
+ 		if (poll(pfds, 2, 250) <= 0)
+ 			continue;
+ 
+-		/* TUN -> encrypt -> UDP */
++		/* TUN -> rewrite -> encrypt -> UDP */
+ 		if (pfds[0].revents & POLLIN) {
+-			uint8_t tbuf[2048], wbuf[2048];
+-			ssize_t nr = read(tun_fd, tbuf, sizeof(tbuf));
+-			const uint8_t *ip = tbuf;
++			uint8_t tbuf[2304], wbuf[2304];
++			ssize_t nr = read(tun_fd, tbuf, sizeof(tbuf) - 256);
++			uint8_t *ip = tbuf;
+ 			ssize_t iplen = nr;
+ #if defined(__APPLE__) || defined(__FreeBSD__)
+ 			if (nr > 4) { ip = tbuf + 4; iplen = nr - 4; }
+ 			else iplen = 0;
+ #endif
+ 			if (iplen > 0) {
+-				ssize_t wl = wg_seal_data(&s, ip, (size_t)iplen, wbuf, sizeof(wbuf));
+-				if (wl > 0) (void)send(udp_fd, wbuf, (size_t)wl, 0);
++				size_t ulen = (size_t)iplen;
++				enum pktfix_action pa = PKTFIX_PASS;
++				if (g_wg_pktfix.n_rules > 0)
++					pa = bb_pktfix_apply_ip(&g_wg_pktfix, ip, &ulen, sizeof(tbuf) - (size_t)(ip - tbuf), NULL, 0);
++				if (pa == PKTFIX_RESPOND) {
++#if defined(__APPLE__) || defined(__FreeBSD__)
++					uint8_t out[2308];
++					uint32_t af = htonl((ip[0] >> 4) == 6 ? AF_INET6 : AF_INET);
++					memcpy(out, &af, 4); memcpy(out + 4, ip, ulen);
++					(void)write(tun_fd, out, ulen + 4);
++#else
++					(void)write(tun_fd, ip, ulen);
++#endif
++				} else if (pa != PKTFIX_DROP) {
++					ssize_t wl = wg_seal_data(&s, ip, ulen, wbuf, sizeof(wbuf));
++					if (wl > 0) (void)send(udp_fd, wbuf, (size_t)wl, 0);
++				}
+ 			}
+ 		}
+ 
+-		/* UDP -> decrypt -> TUN */
++		/* UDP -> decrypt -> rewrite -> TUN */
+ 		if (pfds[1].revents & POLLIN) {
+-			uint8_t rbuf[2048], pbuf[2048];
++			uint8_t rbuf[2304], pbuf[2304];
+ 			ssize_t nr = recv(udp_fd, rbuf, sizeof(rbuf), 0);
+ 			if (nr >= 32 && load32_le(rbuf) == WG_MSG_DATA) {
+-				ssize_t pl = wg_open_data(&s, rbuf, (size_t)nr, pbuf, sizeof(pbuf));
++				ssize_t pl = wg_open_data(&s, rbuf, (size_t)nr, pbuf, sizeof(pbuf) - 256);
+ 				if (pl >= 20) {
+-#if defined(__APPLE__) || defined(__FreeBSD__)
+-					uint8_t out[2052];
+-					uint32_t af = htonl((pbuf[0] >> 4) == 6 ? AF_INET6 : AF_INET);
+-					memcpy(out, &af, 4);
+-					memcpy(out + 4, pbuf, (size_t)pl);
+-					(void)write(tun_fd, out, (size_t)pl + 4);
+-#else
+-					(void)write(tun_fd, pbuf, (size_t)pl);
++					size_t ulen = (size_t)pl;
++					enum pktfix_action pa = PKTFIX_PASS;
++					if (g_wg_pktfix.n_rules > 0)
++						pa = bb_pktfix_apply_ip(&g_wg_pktfix, pbuf, &ulen, sizeof(pbuf), NULL, 0);
++					if (pa == PKTFIX_RESPOND) {
++						uint8_t wbuf[2304];
++						ssize_t wl = wg_seal_data(&s, pbuf, ulen, wbuf, sizeof(wbuf));
++						if (wl > 0) (void)send(udp_fd, wbuf, (size_t)wl, 0);
++					} else if (pa != PKTFIX_DROP) {
++#if defined(__APPLE__) || defined(__FreeBSD__)
++						uint8_t out[2308];
++						uint32_t af = htonl((pbuf[0] >> 4) == 6 ? AF_INET6 : AF_INET);
++						memcpy(out, &af, 4);
++						memcpy(out + 4, pbuf, ulen);
++						(void)write(tun_fd, out, ulen + 4);
++#else
++						(void)write(tun_fd, pbuf, ulen);
+ #endif
++					}
+ 				}
+ 			}
+ 		}
+@@ -3646,7 +3676,7 @@
+ }
+ 
+ int wg_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+-int wg_main(int argc UNUSED_PARAM, char **argv)
++int wg_main(int argc, char **argv)
+ {
+ 	struct wg_cfg cfg;
+ 	const char *opt_c = NULL, *opt_e = NULL, *opt_k = NULL, *opt_P = NULL;
+@@ -3660,7 +3690,36 @@
+ 	int is_exec = 0;
+ 
+ 	memset(&cfg, 0, sizeof(cfg));
++	bb_pktfix_init(&g_wg_pktfix);
+ 
++	/* Extract --rule / --rules-file before getopt so they can be repeated cleanly */
++	{
++		char **filtered = xzalloc((size_t)(argc + 1) * sizeof(char *));
++		int fc = 0;
++		char errb[256];
++		filtered[fc++] = argv[0];
++		for (int i = 1; argv[i]; i++) {
++			if (strcmp(argv[i], "--") == 0) {
++				while (argv[i]) filtered[fc++] = argv[i++];
++				break;
++			}
++			if (strcmp(argv[i], "--rule") == 0 && argv[i + 1]) {
++				if (bb_pktfix_add_rule(&g_wg_pktfix, argv[++i], errb, sizeof(errb)) != 0)
++					bb_error_msg_and_die("%s", errb);
++			} else if (strncmp(argv[i], "--rule=", 7) == 0) {
++				if (bb_pktfix_add_rule(&g_wg_pktfix, argv[i] + 7, errb, sizeof(errb)) != 0)
++					bb_error_msg_and_die("%s", errb);
++			} else if (strcmp(argv[i], "--rules-file") == 0 && argv[i + 1]) {
++				if (bb_pktfix_load_file(&g_wg_pktfix, argv[++i], errb, sizeof(errb)) != 0)
++					bb_error_msg_and_die("%s", errb);
++			} else {
++				filtered[fc++] = argv[i];
++			}
++		}
++		filtered[fc] = NULL;
++		argv = filtered;
++	}
++
+ 	/* Detect `wg [opts] exec|run|wrap [opts] [--] [CMD ARGS...]` before getopt
+ 	 * so guest command flags (e.g. `sh -c ...` or `tree -p ...`) are never
+ 	 * swallowed by wg's own option parser even when `--` is omitted. */
+diff --git a/networking/proxy.c b/networking/proxy.c
+--- a/networking/proxy.c
++++ b/networking/proxy.c
+@@ -52,10 +52,13 @@
+ //usage:     "\n	--jitter MS		Add 0..MS random jitter to --delay"
+ //usage:     "\n	--drop-after BYTES	Close connection after relaying BYTES"
+ //usage:     "\n	--rst-after BYTES	Send TCP RST (SO_LINGER=0) after relaying BYTES"
++//usage:     "\n	--rule SPEC		Packet rewrite rule for -U UDP mode (repeatable)"
++//usage:     "\n	--rules-file FILE	Load packet rewrite rules for -U UDP mode"
+ 
+ #include "libbb.h"
+ #include "netlog.h"
+ #include "bb_tls.h"
++#include "bb_pktfix.h"
+ 
+ #include <sys/wait.h>
+ #include <sys/un.h>
+@@ -83,6 +86,7 @@
+ static unsigned long long opt_drop_after;
+ static unsigned long long opt_rst_after;
+ static unsigned long long opt_rate_bps;
++static struct bb_pktfix_set g_proxy_pktfix;
+ static unsigned opt_drop_pct;
+ static int udp_fd = -1;
+ static const char *opt_udp_dst;
+@@ -947,58 +951,78 @@
+ 
+ 			if (!(pfd[i].revents & (POLLIN | POLLERR | POLLHUP)))
+ 				continue;
+-			n = recv(pfd[i].fd, buf, sizeof(buf), 0);
++			n = recv(pfd[i].fd, buf, sizeof(buf) - 256, 0);
+ 			if (n <= 0)
+ 				continue;
+-			if (sendto(udp_fd, buf, n, 0, (struct sockaddr *)&slot[i]->peer,
+-					slot[i]->peerlen) == n) {
+-				slot[i]->bytes_out += (unsigned long long)n;
+-				slot[i]->last_ms = monotonic_ms();
++			{
++				size_t len = (size_t)n;
++				enum pktfix_action pa = PKTFIX_PASS;
++				if (g_proxy_pktfix.n_rules > 0)
++					pa = bb_pktfix_apply_l7(&g_proxy_pktfix, (uint8_t *)buf, &len, sizeof(buf),
++						PKTFIX_L7_AUTO, (uint16_t)up_port, 0, NULL, 0);
++				if (pa == PKTFIX_DROP) continue;
++				if (sendto(udp_fd, buf, len, 0, (struct sockaddr *)&slot[i]->peer,
++						slot[i]->peerlen) == (ssize_t)len) {
++					slot[i]->bytes_out += (unsigned long long)len;
++					slot[i]->last_ms = monotonic_ms();
++				}
+ 			}
+ 		}
+ 		if (pfd[0].revents & POLLIN) {
+ 			char buf[65536];
+ 			struct sockaddr_storage peer;
+ 			socklen_t plen = sizeof(peer);
+-			ssize_t n = recvfrom(udp_fd, buf, sizeof(buf), 0,
++			ssize_t n = recvfrom(udp_fd, buf, sizeof(buf) - 256, 0,
+ 					(struct sockaddr *)&peer, &plen);
+ 
+ 			if (n > 0) {
+-				struct usess *u = udp_find(&peer, plen);
++				size_t len = (size_t)n;
++				enum pktfix_action pa = PKTFIX_PASS;
++				if (g_proxy_pktfix.n_rules > 0)
++					pa = bb_pktfix_apply_l7(&g_proxy_pktfix, (uint8_t *)buf, &len, sizeof(buf),
++						PKTFIX_L7_AUTO, 0, (uint16_t)up_port, NULL, 0);
++				if (pa == PKTFIX_DROP) continue;
++				if (pa == PKTFIX_RESPOND) {
++					(void)sendto(udp_fd, buf, len, 0, (struct sockaddr *)&peer, plen);
++					continue;
++				}
++				{
++					struct usess *u = udp_find(&peer, plen);
+ 
+-				if (u && u->fd < 0) {
+-					u->fd = socket(uls->u.sa.sa_family, SOCK_DGRAM, 0);
+-					if (u->fd < 0)
+-						continue;
+-					if (connect(u->fd, &uls->u.sa, uls->len) != 0) {
+-						close(u->fd);
+-						u->fd = -1;
+-						continue;
+-					}
+-					u->peer = peer;
+-					u->peerlen = plen;
+-					{
+-						char *nm = xmalloc_sockaddr2dotted((struct sockaddr *)&peer);
+-
+-						snprintf(u->name, sizeof(u->name), "%s", nm);
+-						free(nm);
+-					}
+-					u->bytes_in = u->bytes_out = 0;
+-					u->opened_ms = monotonic_ms();
+-					log_event("udp_open");
+-					nlog_str(&lg, "client", u->name);
+-					nlog_str(&lg, "dst", up_name);
+-					log_flush();
+-				}
+-				if (u && send(u->fd, buf, n, 0) == n) {
+-					u->bytes_in += (unsigned long long)n;
+-					u->last_ms = monotonic_ms();
+-					if (opt_verbose) {
+-						log_event("udp");
+-						nlog_str(&lg, "client", u->name);
+-						nlog_num(&lg, "len", (long long)n);
++					if (u && u->fd < 0) {
++						u->fd = socket(uls->u.sa.sa_family, SOCK_DGRAM, 0);
++						if (u->fd < 0)
++							continue;
++						if (connect(u->fd, &uls->u.sa, uls->len) != 0) {
++							close(u->fd);
++							u->fd = -1;
++							continue;
++						}
++						u->peer = peer;
++						u->peerlen = plen;
++						{
++							char *nm = xmalloc_sockaddr2dotted((struct sockaddr *)&peer);
++
++							snprintf(u->name, sizeof(u->name), "%s", nm);
++							free(nm);
++						}
++						u->bytes_in = u->bytes_out = 0;
++						u->opened_ms = monotonic_ms();
++						log_event("udp_open");
++						nlog_str(&lg, "client", u->name);
++						nlog_str(&lg, "dst", up_name);
+ 						log_flush();
+ 					}
++					if (u && send(u->fd, buf, len, 0) == (ssize_t)len) {
++						u->bytes_in += (unsigned long long)len;
++						u->last_ms = monotonic_ms();
++						if (opt_verbose) {
++							log_event("udp");
++							nlog_str(&lg, "client", u->name);
++							nlog_num(&lg, "len", (long long)len);
++							log_flush();
++						}
++					}
+ 				}
+ 			}
+ 		}
+@@ -1044,6 +1068,7 @@
+ 	opt_drop_after = opt_rst_after = 0;
+ 	opt_rate_bps = 0;
+ 	opt_drop_pct = 0;
++	bb_pktfix_init(&g_proxy_pktfix);
+ 
+ 	/* Strip long options before getopt32 so short flags stay 100% compatible */
+ 	sargv = xzalloc((size_t)(argc + 1) * sizeof(char *));
+@@ -1074,6 +1099,16 @@
+ 			opt_rate_bps = v;
+ 		}
+ 		else if (strcmp(a, "--drop") == 0 && i + 1 < argc) { opt_drop_pct = xatou_range(argv[++i], 0, 100); }
++		else if (strcmp(a, "--rule") == 0 && i + 1 < argc) {
++			char errb[256];
++			if (bb_pktfix_add_rule(&g_proxy_pktfix, argv[++i], errb, sizeof(errb)) != 0)
++				bb_error_msg_and_die("%s", errb);
++		}
++		else if (strcmp(a, "--rules-file") == 0 && i + 1 < argc) {
++			char errb[256];
++			if (bb_pktfix_load_file(&g_proxy_pktfix, argv[++i], errb, sizeof(errb)) != 0)
++				bb_error_msg_and_die("%s", errb);
++		}
+ 		else sargv[sargc++] = argv[i];
+ 	}
+ 	sargv[sargc] = NULL;

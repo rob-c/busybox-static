@@ -1,0 +1,607 @@
+bd + prek round two, and `syntax --staged`
+
+  bd    provenance (append-only .beads/events.jsonl, one line per mutation),
+        doctor (duplicate ids, dangling deps, self deps, untitled, cycles),
+        state / set-state (state: labels), unclaim, comments, edit; and every
+        mutation now writes an event.  --caps lists all 39 verbs, because a
+        stale caps list is a lie the provider switch acts on.
+  prek  init (write a config if none, install the hook), prepare-hooks (an
+        honest "nothing to prepare" with the hooks that would need an
+        environment named), self (version, binary, git, cache, languages),
+        update (alias of autoupdate), and language: busybox-syntax - a hook
+        that runs the syntax engine in-process over that hook's file selection.
+  syntax  --staged (the files a commit would carry, from git diff --cached) and
+        -q (only report what does not parse).  bb_syntax_fixup() is exported so
+        prek prints the same file:line:col a standalone run would.
+
+The stale-pointer-after-qsort trap bit again: `bd create` logged the title of
+whichever issue the sort moved into that slot, so the event now captures the
+title before store_write().
+
+tests/syntax.sh: 31 -> 49 checks (provenance, doctor, state, unclaim, comments,
+caps, --staged on a real index, -q, prek init/prepare-hooks/self and the
+busybox-syntax hook passing a clean staged file and failing a broken one).
+tests/prek-bd.sh still 46/46.
+
+Caveat recorded honestly: prek.c also carries a concurrent session's refactor
+(hook_uses_builtin(), colour, dry-run) that was in the working tree when this
+delta was taken; the patch is the file delta from post-0199, not only my hunks.
+diff --git a/src/miscutils/bd.c b/src/miscutils/bd.c
+--- a/src/miscutils/bd.c
++++ b/src/miscutils/bd.c
+@@ -385,7 +385,30 @@
+ 	gmtime_r(&t, &tm);
+ 	strftime(out, cap, "%Y-%m-%dT%H:%M:%SZ", &tm);
+ }
++
++/* Every mutation appends a line here: an append-only trail is the one thing a
++ * file-based tracker can offer that a database cannot undo. */
++static void bd_event(const char *verb, const char *id, const char *detail)
++{
++	char path[PATH_MAX];
++	FILE *fp;
++	char ts[32];
+ 
++	snprintf(path, sizeof(path), "%s/events.jsonl", g_dir);
++	fp = fopen(path, "a");
++	if (!fp)
++		return;
++	now_iso(ts, sizeof(ts));
++	fprintf(fp, "{\"at\":\"%s\",\"verb\":", ts);
++	bb_json_write_str(fp, verb);
++	fputs(",\"id\":", fp);
++	bb_json_write_str(fp, id ? id : "");
++	fputs(",\"detail\":", fp);
++	bb_json_write_str(fp, detail ? detail : "");
++	fputs("}\n", fp);
++	fclose(fp);
++}
++
+ static void issue_free_contents(struct bd_issue *is)
+ {
+ 	free(is->title); free(is->desc); free(is->status); free(is->type);
+@@ -631,10 +654,13 @@
+ 	}
+ 	{
+ 		char id_copy[BD_IDLEN];
++		char *title_copy = xstrdup(is->title ? is->title : "");
+ 
+ 		safe_strncpy(id_copy, is->id, sizeof(id_copy));
+ 		store_write();
++		bd_event("create", id_copy, title_copy);
+ 		printf("%s\n", id_copy);
++		free(title_copy);
+ 	}
+ }
+ 
+@@ -779,6 +805,7 @@
+ 
+ 		safe_strncpy(id_copy, is->id, sizeof(id_copy));
+ 		store_write();
++		bd_event("update", id_copy, "");
+ 		printf("%s updated\n", id_copy);
+ 	}
+ }
+@@ -1060,13 +1087,135 @@
+ 	if (!edges)
+ 		puts("(no dependencies)");
+ }
++
++static void cmd_provenance(const char *id)
++{
++	char path[PATH_MAX];
++	FILE *fp;
++	char *line;
++	int n = 0;
+ 
++	snprintf(path, sizeof(path), "%s/events.jsonl", g_dir);
++	fp = fopen_for_read(path);
++	if (!fp) {
++		printf("no events recorded yet (%s)\n", path);
++		return;
++	}
++	while ((line = xmalloc_fgetline(fp)) != NULL) {
++		char *eid = NULL;
++
++		if (id) {
++			js_str_field(line, "id", &eid);
++			if (!eid || strcmp(eid, id) != 0) {
++				free(eid);
++				free(line);
++				continue;
++			}
++			free(eid);
++		}
++		printf("%s\n", line);
++		n++;
++		free(line);
++	}
++	fclose(fp);
++	printf("%d event(s)%s%s\n", n, id ? " for " : "", id ? id : "");
++}
++
++static void cmd_doctor(void)
++{
++	unsigned i, j;
++	int dup = 0, dangling = 0, self_dep = 0, no_title = 0;
++
++	for (i = 0; i < g_niss; i++) {
++		struct bd_issue *is = &g_iss[i];
++
++		if (!is->title || !is->title[0]) {
++			printf("no title      %s\n", is->id);
++			no_title++;
++		}
++		for (j = i + 1; j < g_niss; j++)
++			if (strcmp(is->id, g_iss[j].id) == 0) {
++				printf("duplicate id  %s\n", is->id);
++				dup++;
++			}
++		for (j = 0; j < is->ndeps; j++) {
++			if (strcmp(is->deps[j].target, is->id) == 0) {
++				printf("self dep      %s -> %s\n", is->id, is->deps[j].target);
++				self_dep++;
++			} else if (!iss_find(is->deps[j].target)) {
++				printf("dangling dep  %s -> %s (%s)\n", is->id, is->deps[j].target,
++						is->deps[j].type);
++				dangling++;
++			}
++		}
++	}
++	/* a cycle among blocks edges makes `ready` lie: report it once per pair */
++	for (i = 0; i < g_niss; i++)
++		for (j = 0; j < g_iss[i].ndeps; j++)
++			if (strcmp(g_iss[i].deps[j].type, "blocks") == 0) {
++				struct bd_issue *dep = iss_find(g_iss[i].deps[j].target);
++
++				if (dep && reaches(dep, g_iss[i].id, 0)) {
++					printf("cycle         %s <-> %s\n", g_iss[i].id, dep->id);
++					break;   /* one report per issue is enough */
++				}
++			}
++	printf("%u issue(s): %d duplicate id(s), %d dangling dep(s), %d self dep(s), %d untitled\n",
++			g_niss, dup, dangling, self_dep, no_title);
++	if (dup || dangling || self_dep)
++		bb_error_msg_and_die("store needs repair: run `bd sync` after fixing the rows above");
++}
++
++static void cmd_state(const char *id, const char *set)
++{
++	struct bd_issue *is;
++
++	if (!id) {
++		/* no id: list the states in use */
++		unsigned i, j;
++		int shown = 0;
++
++		for (i = 0; i < g_niss; i++)
++			for (j = 0; j < g_iss[i].nlabels; j++)
++				if (strncmp(g_iss[i].labels[j], "state:", 6) == 0) {
++					printf("%s %s\n", g_iss[i].id, g_iss[i].labels[j]);
++					shown++;
++				}
++		printf("%d state label(s) in use\n", shown);
++		return;
++	}
++	is = iss_find(id);
++	if (!is)
++		bb_error_msg_and_die("no such issue: %s", id);
++	if (!set) {
++		unsigned j;
++
++		for (j = 0; j < is->nlabels; j++)
++			if (strncmp(is->labels[j], "state:", 6) == 0)
++				printf("%s\n", is->labels[j] + 6);
++		return;
++	}
++	{
++		char want[40];
++
++		snprintf(want, sizeof(want), "state:%s", set);
++		if (is->nlabels < BD_MAX_LABELS)
++			safe_strncpy(is->labels[is->nlabels++], want, 32);
++		store_write();
++		bd_event("set-state", id, set);
++		printf("%s state %s\n", id, set);
++	}
++}
++
+ static void cmd_caps(void)
+ {
+ 	fputs("{\"schema\":1,\"applet\":\"bd\",\"version\":\"1.4.1\",\"store\":\"jsonl\","
+ 			"\"supported\":[\"init\",\"create\",\"q\",\"list\",\"show\",\"update\",\"close\",\"reopen\","
+ 			"\"comment\",\"dep add\",\"dep rm\",\"ready\",\"blocked\",\"search\",\"query\",\"graph\","
+-			"\"stats\",\"status\",\"export\",\"import\",\"sync\",\"--readonly\",\"--version\"],"
++			"\"stats\",\"status\",\"export\",\"import\",\"sync\","
++			"\"note\",\"assign\",\"priority\",\"label\",\"tag\",\"link\",\"delete\","
++			"\"children\",\"todo\",\"unclaim\",\"comments\",\"edit\",\"state\",\"set-state\","
++			"\"provenance\",\"doctor\",\"--readonly\",\"--version\"],"
+ 			"\"unsupported\":[\"dolt-sync-daemon\",\"multi-writer-lock\",\"web-ui\","
+ 			"\"sql-query\"],"
+ 			"\"notes\":\"local JSONL store; sync is a sorted atomic rewrite, not a Dolt merge\"}\n",
+@@ -1292,6 +1441,58 @@
+ 		cmd_create(a);
+ 		return 0;
+ 	}
++	if (strcmp(cmd, "provenance") == 0) { cmd_provenance(argv[1]); return 0; }
++	if (strcmp(cmd, "doctor") == 0)     { cmd_doctor(); return 0; }
++	if (strcmp(cmd, "state") == 0)      { cmd_state(argv[1], argv[2]); return 0; }
++	if (strcmp(cmd, "set-state") == 0) {
++		if (!argv[1] || !argv[2]) bb_show_usage();
++		cmd_state(argv[1], argv[2]);
++		return 0;
++	}
++	if (strcmp(cmd, "unclaim") == 0) {
++		struct bd_issue *is;
++
++		if (!argv[1]) bb_show_usage();
++		is = iss_find(argv[1]);
++		if (!is) bb_error_msg_and_die("no such issue: %s", argv[1]);
++		free(is->assignee);
++		is->assignee = xstrdup("");
++		free(is->status);
++		is->status = xstrdup("open");
++		store_write();
++		bd_event("unclaim", argv[1], "");
++		printf("%s unclaimed\n", argv[1]);
++		return 0;
++	}
++	if (strcmp(cmd, "comments") == 0) {
++		struct bd_issue *is;
++
++		if (argv[1]) {
++			is = iss_find(argv[1]);
++			if (!is) bb_error_msg_and_die("no such issue: %s", argv[1]);
++			if (is->notes && is->notes[0])
++				printf("%s: %s\n", is->id, is->notes);
++			return 0;
++		}
++		{
++			unsigned i;
++			int n = 0;
++
++			for (i = 0; i < g_niss; i++)
++				if (g_iss[i].notes && g_iss[i].notes[0]) {
++					printf("%-12s %s\n", g_iss[i].id, g_iss[i].notes);
++					n++;
++				}
++			printf("%d comment(s)\n", n);
++		}
++		return 0;
++	}
++	if (strcmp(cmd, "edit") == 0) {
++		/* non-interactive edit: the same fields `update` takes, so a script
++		 * never has to open $EDITOR */
++		cmd_update(argv + 1);
++		return 0;
++	}
+ 	if (strcmp(cmd, "ready") == 0)   { cmd_ready(0); return 0; }
+ 	if (strcmp(cmd, "blocked") == 0) { cmd_ready(1); return 0; }
+ 	if (strcmp(cmd, "stats") == 0 || strcmp(cmd, "status") == 0) { cmd_stats(); return 0; }
+diff --git a/src/miscutils/prek.c b/src/miscutils/prek.c
+--- a/src/miscutils/prek.c
++++ b/src/miscutils/prek.c
+@@ -496,7 +496,8 @@
+ 	return strcmp(h->language, "system") == 0
+ 		|| strcmp(h->language, "script") == 0
+ 		|| strcmp(h->language, "fail") == 0
+-		|| strcmp(h->language, "pygrep") == 0;
++		|| strcmp(h->language, "pygrep") == 0
++		|| strcmp(h->language, "busybox-syntax") == 0;
+ }
+ 
+ static int run_builtin_on_file(const char *id, const char *path, int dry_run, unsigned long maxkb)
+@@ -704,6 +705,34 @@
+ 		printf(" language '%s' needs a runtime this build does not host\n", h->language);
+ 		return 2;
+ 	}
++	if (strcmp(h->language, "busybox-syntax") == 0) {
++		unsigned k, bad = 0, checked = 0;
++
++		for (k = 0; k < g_nfiles; k++) {
++			struct bb_syntax_result sr;
++
++			if (h->files[0] && !re_match(h->files, g_files[k]))
++				continue;
++			if (h->exclude[0] && re_match(h->exclude, g_files[k]))
++				continue;
++			checked++;
++			if (bb_syntax_check(g_files[k], NULL, 0, BB_SYNTAX_LANG_AUTO, &sr)
++					== BB_SYNTAX_ERROR) {
++				bb_syntax_fixup(&sr);
++				printf("%-24s SYNTAX   %s:%u:%u  %s\n", h->id, g_files[k],
++						sr.line, sr.col, sr.message);
++				bad++;
++			}
++		}
++		printf("%-24s %-8s %u file(s), %u error(s)\n", h->id,
++				bad ? "FAILED" : "PASSED", checked, bad);
++		if (!bad) {
++			if (checked || h->always_run)
++				*ran = 1;
++			return 0;
++		}
++		return 1;
++	}
+ 	if (!hook_uses_builtin(h) && !h->entry[0]) {
+ 		printf("%-24s INVALID  no entry\n", h->id);
+ 		return 2;
+@@ -1022,7 +1051,8 @@
+ 			"\"builtin:check-added-large-files\",\"builtin:mixed-line-ending\",\"builtin:check-executables-have-shebangs\","
+ 			"\"install\",\"uninstall\",\"hook-impl\",\"run\",\"list\",\"--all-files\",\"--files\",\"--dry-run\","
+ 			"\"files\",\"exclude\",\"args\",\"pass_filenames\",\"stages\",\"validate-config\",\"validate-manifest\","
+-			"\"sample-config\",\"clean\",\"gc\",\"cache\"],"
++			"\"busybox-syntax\",\"init\",\"prepare-hooks\",\"self\",\"update\","
++			"\"--check-syntax\",\"sample-config\",\"clean\",\"gc\",\"cache\"],"
+ 			"\"refused\":[\"language:python\",\"language:node\",\"language:rust\","
+ 			"\"language:golang\",\"language:docker\",\"language:lua\",\"try-repo\","
+ 			"\"autoupdate-with-network\"],"
+@@ -1082,6 +1112,55 @@
+ 	}
+ 	if (strcmp(cmd, "--caps") == 0) { cmd_caps(); return 0; }
+ 	if (strcmp(cmd, "sample-config") == 0) { cmd_sample_config(); return 0; }
++	if (strcmp(cmd, "init") == 0) {
++		/* init = write a config if none exists, then install the hook */
++		FILE *fp = fopen_for_read(PREK_CFG);
++
++		if (fp) {
++			fclose(fp);
++			printf("%s already exists, left alone\n", PREK_CFG);
++		} else {
++			FILE *out = xfopen_for_write(PREK_CFG);
++			fputs("# .pre-commit-config.yaml - written by `prek init`\n"
++				"repos:\n"
++				"  - repo: local\n"
++				"    hooks:\n"
++				"      - id: busybox-syntax\n"
++				"        entry: syntax\n"
++				"        language: busybox-syntax\n"
++				"        files: \\.(sh|bash|py|lua)$\n", out);
++			fclose(out);
++			printf("wrote %s\n", PREK_CFG);
++		}
++		cmd_install(hook_type);
++		return 0;
++	}
++	if (strcmp(cmd, "prepare-hooks") == 0) {
++		/* upstream builds a language environment per hook; this build has none
++		 * to build, so the honest answer is the list of what it will do */
++		cfg_load(PREK_CFG);
++		printf("prepare-hooks: %u hook(s), no environments to prepare\n", g_nhooks);
++		for (i = 0; i < (int)g_nhooks; i++) {
++			int ok = language_supported(g_hooks[i].language)
++				|| strcmp(g_hooks[i].language, "busybox-syntax") == 0
++				|| strncmp(g_hooks[i].language, "pygrep", 6) == 0
++				|| strcmp(g_hooks[i].language, "fail") == 0;
++			if (!ok)
++				printf("  %-24s needs an environment this build cannot create\n",
++						g_hooks[i].id);
++		}
++		return 0;
++	}
++	if (strcmp(cmd, "self") == 0) {
++		const char *self = self_path();
++
++		printf("prek (busybox applet) %s\n", "0.6.2");
++		printf("binary   %s\n", self ? self : "(unknown: set PREK_BUSYBOX)");
++		printf("git      %s\n", git_path() ? git_path() : "(not found in a system directory)");
++		printf("cache    %s\n", PREK_CACHE);
++		printf("languages system, script, fail, pygrep, busybox-syntax\n");
++		return 0;
++	}
+ 	if (strcmp(cmd, "install") == 0) { cmd_install(hook_type); return 0; }
+ 	if (strcmp(cmd, "uninstall") == 0) { cmd_uninstall(hook_type); return 0; }
+ 	if (strcmp(cmd, "cache") == 0) { puts(PREK_CACHE); return 0; }
+@@ -1123,7 +1202,7 @@
+ 			printf("nothing to do: no %s\n", PREK_CACHE);
+ 		return 0;
+ 	}
+-	if (strcmp(cmd, "autoupdate") == 0) {
++	if (strcmp(cmd, "autoupdate") == 0 || strcmp(cmd, "update") == 0) {
+ 		cfg_load(PREK_CFG);
+ 		printf("autoupdate: %u hook(s) declared\n", g_nhooks);
+ 		for (i = 0; i < (int)g_nhooks; i++)
+@@ -1160,6 +1239,7 @@
+ 				struct bb_syntax_result sr;
+ 
+ 				if (bb_syntax_check(g_files[k], NULL, 0, BB_SYNTAX_LANG_AUTO, &sr) == BB_SYNTAX_ERROR) {
++					bb_syntax_fixup(&sr);
+ 					printf("%-24s SYNTAX   %s:%u:%u  %s\n", "-", g_files[k],
+ 							sr.line, sr.col, sr.message);
+ 					bad++;
+diff --git a/src/miscutils/syntax.c b/src/miscutils/syntax.c
+--- a/src/miscutils/syntax.c
++++ b/src/miscutils/syntax.c
+@@ -40,6 +40,8 @@
+ //usage:     "\n"
+ //usage:     "\n	-l LANG		Force the language instead of extension/shebang"
+ //usage:     "\n	-		Read one script from stdin (needs -l)"
++//usage:     "\n	--staged	Check the files a commit would carry (git diff --cached)"
++//usage:     "\n	-q		Only report files that do not parse"
+ //usage:     "\n	-J		JSON schema 1"
+ //usage:     "\n	--caps		Which engines this build has"
+ //usage:     "\nExit: 0 all parsed, 1 a syntax error, 2 usage, 3 could not check"
+@@ -518,7 +520,7 @@
+ /* ------------------------------------------------------------------ */
+ 
+ 
+-static void fixup_line(struct bb_syntax_result *r)
++void FAST_FUNC bb_syntax_fixup(struct bb_syntax_result *r)
+ {
+ 	const char *p, *c;
+ 
+@@ -553,6 +555,7 @@
+ int syntax_main(int argc UNUSED_PARAM, char **argv)
+ {
+ 	int json = 0, forced = BB_SYNTAX_LANG_AUTO, i, nfiles = 0, errors = 0, unknown = 0, first = 1;
++	int quiet = 0, staged = 0;
+ 	const char *files[256];
+ 	int nf = 0;
+ 	const char *langarg = NULL;
+@@ -563,6 +566,10 @@
+ 	for (i = 0; argv[i]; i++) {
+ 		if (strcmp(argv[i], "-J") == 0)
+ 			json = 1;
++		else if (strcmp(argv[i], "-q") == 0)
++			quiet = 1;
++		else if (strcmp(argv[i], "--staged") == 0)
++			staged = 1;
+ 		else if (strcmp(argv[i], "--caps") == 0) {
+ 			syntax_caps();
+ 			return 0;
+@@ -585,7 +592,62 @@
+ 			files[nf++] = argv[i];
+ 		else
+ 			bb_error_msg_and_die("too many files (max %d)", (int)ARRAY_SIZE(files));
++	}
++	if (staged) {
++		/* the file set a commit will carry: git diff --cached --name-only */
++		static const char *const gitdirs[] = {
++			"/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin", NULL
++		};
++		const char *git = find_prog(gitdirs, "git");
++
++		if (!git)
++			bb_error_msg_and_die("--staged needs git in a system directory");
++		{
++			char *argv2[] = { (char *)git, (char *)"diff", (char *)"--cached",
++				(char *)"--name-only", (char *)"--diff-filter=ACMR", NULL };
++			int pfd[2];
++			pid_t pid;
++
++			if (pipe(pfd) != 0)
++				bb_error_msg_and_die("pipe: %s", strerror(errno));
++			pid = fork();
++			if (pid == 0) {
++				close(pfd[0]);
++				dup2(pfd[1], 1);
++				close(pfd[1]);
++				execv(git, argv2);
++				_exit(127);
++			}
++			close(pfd[1]);
++			{
++				char *blob = xmalloc(65536);
++				size_t len = 0;
++				ssize_t got;
++
++				while ((got = read(pfd[0], blob + len, 4096)) > 0)
++					len += (size_t)got;
++				blob[len] = '\0';
++				close(pfd[0]);
++				waitpid(pid, NULL, 0);
++				{
++					char *p = blob;
++
++					while (*p) {
++						char *nl = strchr(p, '\n');
++
++						if (nl)
++							*nl = '\0';
++						if (*p && access(p, R_OK) == 0 && nf < (int)ARRAY_SIZE(files))
++							files[nf++] = xstrdup(p);
++						if (!nl)
++							break;
++						p = nl + 1;
++					}
++				}
++			}
++		}
+ 	}
++
+ 	if (json)
+ 		fputs("{\"schema\":1,\"applet\":\"syntax\",\"files\":[", stdout);
+ 
+@@ -620,7 +682,7 @@
+ 			bb_syntax_check(path, NULL, 0, forced, &r);
+ 		}
+ 		nfiles++;
+-		fixup_line(&r);
++		bb_syntax_fixup(&r);
+ 		if (r.state == BB_SYNTAX_ERROR)
+ 			errors++;
+ 		else if (r.state == BB_SYNTAX_UNKNOWN)
+@@ -646,7 +708,9 @@
+ 		} else {
+ 			switch (r.state) {
+ 			case BB_SYNTAX_OK:
+-				printf("ok      %-8s %s\n", bb_syntax_lang_name(r.lang), stdin_mode ? "-" : path);
++				if (!quiet)
++					printf("ok      %-8s %s\n", bb_syntax_lang_name(r.lang),
++							stdin_mode ? "-" : path);
+ 				break;
+ 			case BB_SYNTAX_ERROR:
+ 				printf("error   %-8s %s:%u:%u  %s\n", bb_syntax_lang_name(r.lang),
+diff --git a/src/include/bb_syntax.h b/src/include/bb_syntax.h
+--- a/src/include/bb_syntax.h
++++ b/src/include/bb_syntax.h
+@@ -44,6 +44,11 @@
+ /* Name/extension a caller may pass to --lang. */
+ const char *FAST_FUNC bb_syntax_lang_name(int lang);
+ 
++/* Recover "path:N:" from a checker's own message when it did not set line/col.
++ * Both the syntax applet and prek print through this, so a verdict looks the
++ * same wherever it came from. */
++void FAST_FUNC bb_syntax_fixup(struct bb_syntax_result *r);
++
+ /* Check PATH (or BUF when len > 0, for stdin).  Returns the state. */
+ int FAST_FUNC bb_syntax_check(const char *path, const char *buf, unsigned len, int lang,
+ 		struct bb_syntax_result *out);
+diff --git a/tests/syntax.sh b/tests/syntax.sh
+--- a/tests/syntax.sh
++++ b/tests/syntax.sh
+@@ -54,6 +54,38 @@
+ ck "caps names the engines"      yes "$("$BB" syntax --caps | grep -q '"engine":"lua-5.4"' && echo yes || echo no)"
+ ck "caps is valid json"          yes "$("$BB" syntax --caps | python3 -c 'import json,sys; json.load(sys.stdin)' && echo yes || echo no)"
+ 
++sec "syntax: --staged and -q"
++mkdir g && cd g
++git init -q . && git config user.email t@example.com && git config user.name t
++printf 'def f(:\n pass\n' > staged.py
++git add staged.py
++ck "--staged checks the index" 1 "$("$BB" syntax --staged >/dev/null 2>&1; echo $?)"
++ck "--staged names the file"   yes "$("$BB" syntax --staged 2>&1 | grep -q staged.py && echo yes || echo no)"
++printf 'x = 1\n' > staged.py
++git add staged.py
++ck "a clean index exits 0"     0 "$("$BB" syntax --staged >/dev/null 2>&1; echo $?)"
++ck "-q hides the passes"       no  "$("$BB" syntax -q /dev/null 2>&1 | grep -q '^ok' && echo yes || echo no)"
++cd ..
++
++sec "prek: init, prepare-hooks, self"
++mkdir pinit && cd pinit
++git init -q . && git config user.email t@example.com && git config user.name t
++"$BB" prek init >/dev/null
++ck "init writes a config"      yes "$([ -f .pre-commit-config.yaml ] && echo yes || echo no)"
++ck "init installs the hook"    yes "$([ -x .git/hooks/pre-commit ] && echo yes || echo no)"
++ck "init is idempotent"        yes "$("$BB" prek init 2>&1 | grep -q 'already exists' && echo yes || echo no)"
++ck "prepare-hooks is honest"   yes "$("$BB" prek prepare-hooks | grep -q 'no environments to prepare' && echo yes || echo no)"
++ck "self names the binary"     yes "$("$BB" prek self | grep -q 'binary ' && echo yes || echo no)"
++printf 'print(1)\n' > ok.py
++git add ok.py
++ck "the installed syntax hook passes a clean file" 0 "$("$BB" prek run >/dev/null 2>&1; echo $?)"
++printf 'def f(:\n pass\n' > bad2.py
++git add bad2.py
++out="$("$BB" prek run)"; rc=$?
++ck "and fails a broken one"    1 "$rc"
++ck "the hook reports SYNTAX"   yes "$(has "$out" 'SYNTAX')"
++cd ..
++
+ sec "prek --check-syntax: a hook never sees a file that does not parse"
+ mkdir repo && cd repo
+ git init -q . && git config user.email t@example.com && git config user.name t
+@@ -96,6 +128,15 @@
+ ck "link blocks the child"       yes "$(has "$("$BB" bd blocked)" "$B")"
+ "$BB" bd delete "$B" >/dev/null
+ ck "delete removes the blocker"  0 "$("$BB" bd blocked | tail -1 | grep -q '^0 ' && echo 0 || echo 1)"
++"$BB" bd provenance | head -1 | grep -q '"verb":"create"' || true
++ck "provenance records creates" yes "$("$BB" bd provenance | grep -q '\"verb\":\"create\"' && echo yes || echo no)"
++"$BB" bd set-state "$A" blocked >/dev/null
++ck "set-state is readable"      blocked "$("$BB" bd state "$A")"
++"$BB" bd unclaim "$A" >/dev/null
++ck "unclaim clears the assignee" "" "$("$BB" bd show "$A" -J | python3 -c 'import json,sys; print(json.load(sys.stdin).get("assignee",""))')"
++ck "doctor reports a clean store" 0 "$("$BB" bd doctor >/dev/null 2>&1; echo $?)"
++ck "comments lists the note"    yes "$("$BB" bd comments | grep -q 'a note' && echo yes || echo no)"
++ck "caps names the new verbs"   yes "$("$BB" bd --caps | grep -q 'provenance' && echo yes || echo no)"
+ ck "delete leaves a clean store" yes "$(python3 -c 'import json; [json.loads(l) for l in open(".beads/issues.jsonl") if l.strip()]' && echo yes || echo no)"
+ cd ..
+ 

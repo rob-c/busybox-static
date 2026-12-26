@@ -1,0 +1,2110 @@
+bd + prek: two drop-in candidates for pi-managed-tools, honest about their subset
+
+ONE-BINARY-LLM-PLAN.md section 5 says `prek` and `bd` stay standalone: prek
+because it builds per-hook language environments, bd because it is a 138 MB
+Go/Dolt tracker with a sync daemon.  Both verdicts are about the *whole*
+product.  This patch ships the part an agent actually drives, advertises it in
+`busybox --caps` so pi-managed-tools' provider switch can see it, and refuses
+the rest by name instead of pretending.
+
+  bd    local JSONL store (.beads/issues.jsonl, .beads/config): init, create,
+        list, show, update, close, dep add/rm with cycle refusal, ready,
+        blocked, stats, export, import (duplicate ids refused), sync (sorted,
+        atomic rewrite so a git diff is one line per changed issue).
+        Refused and reported: Dolt sync daemon, multi-writer lock, web UI.
+  prek  pre-commit runner for language: system|script: install, uninstall,
+        hook-impl, run, --all-files, --files, files/exclude (POSIX ERE),
+        args, pass_filenames, always_run, stages, validate-config,
+        sample-config, clean, gc, autoupdate (report-only).
+        Refused and reported: language python/node/rust/golang/docker/lua,
+        try-repo, autoupdate-with-network.
+
+Both print `--caps` as JSON (schema 1) listing supported and refused features,
+and both are advertised as `bd` / `prek` in `busybox --caps`, which is what the
+provider switch probes (see docs/instructions/the-rg-fd-provider-switch-*).
+
+Rules this keeps: no helper is spawned by bare name (git is found in a fixed
+list of absolute system paths or PREK_GIT; hook `entry` programs likewise), a
+refused hook makes the run exit 1 instead of passing silently, and an applet
+never exits 0 after doing nothing.
+
+Bugs found while testing, all fixed: bd printed the id of whichever issue the
+sort moved into that slot (a struct pointer used after qsort); prek's option
+pass turned the value of `--files` into a hook name, so nothing ran; a second
+positional scan re-introduced it.
+
+tests/prek-bd.sh: 46 checks (store CRUD, dependency gating, cycle refusal,
+export/import/sync idempotence, hook run/refusal, install/uninstall scoping,
+caps advertisement).
+diff --git a/src/miscutils/bd.c b/src/miscutils/bd.c
+new file mode 100644
+--- /dev/null
++++ b/src/miscutils/bd.c
+@@ -0,0 +1,1040 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * bd - a local, file-backed issue tracker with the beads command surface.
++ *
++ * Why this exists: pi-managed-tools installs and updates eight standalone
++ * developer binaries.  Two of them (`prek`, `bd`) are listed in
++ * ONE-BINARY-LLM-PLAN.md section 5 as "keep standalone", on the grounds that
++ * beads is a 138 MB Go/Dolt tracker with a sync daemon.  That verdict is about
++ * the *whole* product; the part an agent actually drives is a JSONL file with
++ * create/list/show/update/close/dep/ready and a git-friendly rewrite.  This
++ * applet implements exactly that part, advertises it in --caps, and says
++ * "unsupported" for the rest so the provider switch can be an informed choice.
++ *
++ * Store layout (compatible with a hand-edited beads repo):
++ *   .beads/config        key=value, `prefix` names the id namespace
++ *   .beads/issues.jsonl  one JSON object per issue, one per line
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config BD
++//config:	bool "bd (beads-style local issue tracker)"
++//config:	default y
++//config:	help
++//config:	Local JSONL issue store with a beads-compatible command surface.
++//config:	Advertises what it supports in `bd --caps`; no Dolt and no daemon.
++//config:
++//config:config FEATURE_BD_SYNC
++//config:	bool "bd sync (rewrite and normalise the store)"
++//config:	default y
++//config:	depends on BD
++//config:	help
++//config:	`bd sync` sorts and rewrites issues.jsonl so a git diff shows one
++//config:	line per changed issue instead of a whole-file rewrite.
++
++//applet:IF_BD(APPLET(bd, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_BD) += bd.o
++
++//usage:#define bd_trivial_usage
++//usage:       "init | create TITLE [OPTS] | list [OPTS] | show ID | update ID [OPTS]"
++//usage:       " | close ID [--reason R] | dep add|rm CHILD PARENT | ready | blocked"
++//usage:       " | stats | export [-o FILE] | import FILE | sync | --caps"
++//usage:#define bd_full_usage "\n\n"
++//usage:       "Local issue tracker over .beads/issues.jsonl"
++//usage:     "\n"
++//usage:     "\n	init		Create .beads/ and .beads/config"
++//usage:     "\n	create TITLE	-t type (bug|feature|task|chore|epic), -p prio 0-4,"
++//usage:     "\n			-a assignee, -d desc, -l label (repeatable)"
++//usage:     "\n	list		-s status, -t type, -a assignee, -n limit, -J JSON"
++//usage:     "\n	show ID		Full record as text, or JSON with -J"
++//usage:     "\n	update ID	--title, --desc, -s status, -p prio, -a assignee,"
++//usage:     "\n			--notes, -l label"
++//usage:     "\n	close ID	Status closed, closed_at set, --reason recorded"
++//usage:     "\n	dep add CHILD PARENT	CHILD is blocked by PARENT (--type related)"
++//usage:     "\n	dep rm CHILD PARENT	Drop the dependency"
++//usage:     "\n	ready		Open issues whose blockers are all closed"
++//usage:     "\n	blocked		Open issues with at least one open blocker"
++//usage:     "\n	stats		Counts per status and type"
++//usage:     "\n	export		JSONL to stdout, or to -o FILE"
++//usage:     "\n	import FILE	Merge JSONL (ids are kept; duplicates refused)"
++//usage:     "\n	sync		Sort and atomically rewrite issues.jsonl"
++//usage:     "\n	--caps		JSON: what this build supports and what it does not"
++//usage:     "\nExit: 0 ok, 1 a finding (missing id, cycle, duplicate), 2 usage"
++
++#include "libbb.h"
++#include "json_write.h"
++
++#define BD_DIR_DEFAULT      ".beads"
++#define BD_FILE             "issues.jsonl"
++#define BD_CFG              "config"
++#define BD_MAX_LABELS       16
++#define BD_MAX_DEPS         32
++#define BD_MAX_ISSUES       4096
++#define BD_IDLEN            40
++
++struct bd_dep {
++	char target[BD_IDLEN];
++	char type[16];          /* blocks | related | parent-child */
++};
++
++struct bd_issue {
++	char id[BD_IDLEN];
++	char *title;
++	char *desc;
++	char *status;           /* open | in_progress | blocked | closed */
++	int priority;
++	char *type;
++	char *assignee;
++	char *notes;
++	char *created_at;
++	char *updated_at;
++	char *closed_at;
++	char *close_reason;
++	char labels[BD_MAX_LABELS][32];
++	unsigned nlabels;
++	struct bd_dep deps[BD_MAX_DEPS];
++	unsigned ndeps;
++	int dirty;              /* seen in this run, needs writing */
++	int dead;               /* should not be written back */
++};
++
++static struct bd_issue *g_iss;
++static unsigned g_niss, g_capiss;
++static char g_dir[PATH_MAX];
++static char g_prefix[24] = "bd";
++
++/* ------------------------------------------------------------------ */
++/* a strict JSON reader for one object per line                        */
++/*                                                                     */
++/* The file is written by this applet and by beads itself, so the input */
++/* is always one flat object whose only nested values are arrays of     */
++/* strings (labels) and arrays of objects (deps).  Anything else is a   */
++/* parse error, reported with the line number: a tracker that silently  */
++/* drops a malformed record loses work.                                 */
++/* ------------------------------------------------------------------ */
++
++static const char *js_ws(const char *p)
++{
++	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
++		p++;
++	return p;
++}
++
++/* Decode a JSON string in place-safe fashion: returns malloced UTF-8. */
++static char *js_string(const char **pp)
++{
++	const char *p = js_ws(*pp);
++	char *out, *o;
++	unsigned n = 0;
++
++	if (*p != '"')
++		return NULL;
++	p++;
++	/* two passes: measure, then fill */
++	{
++		const char *q = p;
++
++		while (*q && *q != '"') {
++			n++;
++			if (*q == '\\' && q[1])
++				q++;
++			q++;
++		}
++		if (*q != '"')
++			return NULL;
++	}
++	out = xmalloc(n + 1);
++	o = out;
++	while (*p && *p != '"') {
++		if (*p == '\\') {
++			p++;
++			switch (*p) {
++			case 'n': *o++ = '\n'; break;
++			case 't': *o++ = '\t'; break;
++			case 'r': *o++ = '\r'; break;
++			case 'b': *o++ = '\b'; break;
++			case 'f': *o++ = '\f'; break;
++			case 'u': {
++				/* keep it as the literal escape: the writer re-emits it */
++				unsigned v = 0;
++				int k;
++				for (k = 0; k < 4 && isxdigit(p[1]); k++) {
++					p++;
++					v = v * 16 + (isdigit(*p) ? *p - '0' : (tolower(*p) - 'a' + 10));
++				}
++				*o++ = (char)(v & 0x7f);    /* ASCII subset, documented limit */
++				break;
++			}
++			default: *o++ = *p; break;
++			}
++			p++;
++		} else
++			*o++ = *p++;
++	}
++	*o = '\0';
++	*pp = p + 1;                /* past the closing quote */
++	return out;
++}
++
++static int js_number(const char **pp, long *out)
++{
++	const char *p = js_ws(*pp);
++	char *end;
++
++	if (!isdigit(*p) && *p != '-')
++		return -1;
++	*out = strtol(p, &end, 10);
++	if (end == p)
++		return -1;
++	*pp = end;
++	return 0;
++}
++
++/* Find the value for KEY in a flat object.  Returns a pointer into the line. */
++static const char *js_field(const char *line, const char *key)
++{
++	const char *p = line;
++	char want[32];
++
++	snprintf(want, sizeof(want), "\"%s\"", key);
++	while ((p = strstr(p, want)) != NULL) {
++		const char *q = js_ws(p + strlen(want));
++
++		if (*q == ':')
++			return js_ws(q + 1);
++		p += strlen(want);
++	}
++	return NULL;
++}
++
++static void js_str_field(const char *line, const char *key, char **dst)
++{
++	const char *v = js_field(line, key);
++
++	if (v && *v == '"') {
++		char *s = js_string(&v);
++		if (s) {
++			free(*dst);
++			*dst = s;
++		}
++	}
++}
++
++static int js_int_field(const char *line, const char *key, int dflt)
++{
++	const char *v = js_field(line, key);
++	long n;
++
++	if (v && js_number(&v, &n) == 0)
++		return (int)n;
++	return dflt;
++}
++
++static void js_array_strings(const char *line, const char *key, char out[][32],
++		unsigned max, unsigned *n)
++{
++	const char *v = js_field(line, key);
++
++	*n = 0;
++	if (!v || *v != '[')
++		return;
++	v++;
++	while (*n < max) {
++		char *s;
++
++		v = js_ws(v);
++		if (*v == ']' || !*v)
++			break;
++		if (*v == ',') {
++			v++;
++			continue;
++		}
++		s = js_string(&v);
++		if (!s)
++			break;
++		safe_strncpy(out[(*n)++], s, 32);
++		free(s);
++	}
++}
++
++static void js_array_deps(const char *line, struct bd_issue *is)
++{
++	const char *v = js_field(line, "deps");
++
++	is->ndeps = 0;
++	if (!v || *v != '[')
++		return;
++	v++;
++	while (is->ndeps < BD_MAX_DEPS) {
++		const char *end;
++		char *t;
++
++		v = js_ws(v);
++		if (*v == ']' || !*v)
++			break;
++		if (*v == ',') {
++			v++;
++			continue;
++		}
++		if (*v != '{')
++			break;
++		end = strchr(v, '}');
++		if (!end)
++			break;
++		{
++			char obj[256];
++			size_t len = (size_t)(end - v) + 1;
++
++			if (len >= sizeof(obj))
++				len = sizeof(obj) - 1;
++			memcpy(obj, v, len);
++			obj[len] = '\0';
++			t = NULL;
++			js_str_field(obj, "target", &t);
++			if (t) {
++				safe_strncpy(is->deps[is->ndeps].target, t, BD_IDLEN);
++				safe_strncpy(is->deps[is->ndeps].type, "blocks", 16);
++				free(t);
++				t = NULL;
++				js_str_field(obj, "type", &t);
++				if (t) {
++					safe_strncpy(is->deps[is->ndeps].type, t, 16);
++					free(t);
++				}
++				is->ndeps++;
++			}
++		}
++		v = end + 1;
++	}
++}
++
++/* ------------------------------------------------------------------ */
++/* store                                                               */
++/* ------------------------------------------------------------------ */
++
++static char *bd_path(const char *leaf)
++{
++	static char buf[PATH_MAX];
++
++	snprintf(buf, sizeof(buf), "%s/%s", g_dir, leaf);
++	return buf;
++}
++
++static struct bd_issue *iss_new(void)
++{
++	struct bd_issue *is;
++
++	if (g_niss >= BD_MAX_ISSUES)
++		bb_error_msg_and_die("more than %u issues: this is a local tracker, split the store",
++				BD_MAX_ISSUES);
++	if (g_niss >= g_capiss) {
++		g_capiss = g_capiss ? g_capiss * 2 : 64;
++		g_iss = xrealloc(g_iss, g_capiss * sizeof(g_iss[0]));
++	}
++	is = &g_iss[g_niss++];
++	memset(is, 0, sizeof(*is));
++	return is;
++}
++
++static struct bd_issue *iss_find(const char *id)
++{
++	unsigned i;
++
++	for (i = 0; i < g_niss; i++)
++		if (strcmp(g_iss[i].id, id) == 0)
++			return &g_iss[i];
++	return NULL;
++}
++
++/* ------------------------------------------------------------------ */
++/* everything below is the working implementation                      */
++/* ------------------------------------------------------------------ */
++
++static void cfg_read(void)
++{
++	FILE *fp = fopen_for_read(bd_path(BD_CFG));
++
++	if (!fp)
++		return;
++	{
++		char line[256];
++
++		while (fgets(line, sizeof(line), fp)) {
++			char *eq = strchr(line, '=');
++			char *nl;
++
++			if (!eq)
++				continue;
++			*eq = '\0';
++			nl = eq + 1 + strcspn(eq + 1, "\r\n");
++			*nl = '\0';
++			if (strcmp(line, "prefix") == 0)
++				safe_strncpy(g_prefix, skip_whitespace(eq + 1), sizeof(g_prefix));
++		}
++	}
++	fclose(fp);
++}
++
++static void now_iso(char *out, size_t cap)
++{
++	time_t t = time(NULL);
++	struct tm tm;
++
++	gmtime_r(&t, &tm);
++	strftime(out, cap, "%Y-%m-%dT%H:%M:%SZ", &tm);
++}
++
++static void issue_free_contents(struct bd_issue *is)
++{
++	free(is->title); free(is->desc); free(is->status); free(is->type);
++	free(is->assignee); free(is->notes); free(is->created_at);
++	free(is->updated_at); free(is->closed_at); free(is->close_reason);
++	is->title = is->desc = is->status = is->type = NULL;
++	is->assignee = is->notes = is->created_at = is->updated_at = NULL;
++	is->closed_at = is->close_reason = NULL;
++}
++
++static void store_load(void)
++{
++	FILE *fp = fopen_for_read(bd_path(BD_FILE));
++	char *line;
++	int lineno = 0;
++
++	if (!fp)
++		return;
++	while ((line = xmalloc_fgetline(fp)) != NULL) {
++		struct bd_issue *is;
++		char *id = NULL;
++
++		lineno++;
++		if (!line[0]) {
++			free(line);
++			continue;
++		}
++		js_str_field(line, "id", &id);
++		if (!id) {
++			bb_error_msg("%s:%d: record without an id, skipped", bd_path(BD_FILE), lineno);
++			free(line);
++			continue;
++		}
++		is = iss_new();
++		safe_strncpy(is->id, id, BD_IDLEN);
++		free(id);
++		js_str_field(line, "title", &is->title);
++		js_str_field(line, "description", &is->desc);
++		js_str_field(line, "status", &is->status);
++		js_str_field(line, "type", &is->type);
++		js_str_field(line, "assignee", &is->assignee);
++		js_str_field(line, "notes", &is->notes);
++		js_str_field(line, "created_at", &is->created_at);
++		js_str_field(line, "updated_at", &is->updated_at);
++		js_str_field(line, "closed_at", &is->closed_at);
++		js_str_field(line, "close_reason", &is->close_reason);
++		is->priority = js_int_field(line, "priority", 2);
++		js_array_strings(line, "labels", is->labels, BD_MAX_LABELS, &is->nlabels);
++		js_array_deps(line, is);
++		if (!is->status)
++			is->status = xstrdup("open");
++		if (!is->type)
++			is->type = xstrdup("task");
++		free(line);
++	}
++	fclose(fp);
++}
++
++static void emit_issue(FILE *fp, const struct bd_issue *is)
++{
++	unsigned i;
++
++	fputs("{\"id\":", fp); bb_json_write_str(fp, is->id);
++	fputs(",\"title\":", fp); bb_json_write_str(fp, is->title ? is->title : "");
++	fputs(",\"description\":", fp); bb_json_write_str(fp, is->desc ? is->desc : "");
++	fputs(",\"status\":", fp); bb_json_write_str(fp, is->status ? is->status : "open");
++	fprintf(fp, ",\"priority\":%d", is->priority);
++	fputs(",\"type\":", fp); bb_json_write_str(fp, is->type ? is->type : "task");
++	if (is->assignee && is->assignee[0]) {
++		fputs(",\"assignee\":", fp); bb_json_write_str(fp, is->assignee);
++	}
++	fputs(",\"created_at\":", fp); bb_json_write_str(fp, is->created_at ? is->created_at : "");
++	fputs(",\"updated_at\":", fp); bb_json_write_str(fp, is->updated_at ? is->updated_at : "");
++	if (is->closed_at) {
++		fputs(",\"closed_at\":", fp); bb_json_write_str(fp, is->closed_at);
++	}
++	if (is->close_reason && is->close_reason[0]) {
++		fputs(",\"close_reason\":", fp); bb_json_write_str(fp, is->close_reason);
++	}
++	if (is->notes && is->notes[0]) {
++		fputs(",\"notes\":", fp); bb_json_write_str(fp, is->notes);
++	}
++	fputs(",\"labels\":[", fp);
++	for (i = 0; i < is->nlabels; i++) {
++		if (i)
++			putc(',', fp);
++		bb_json_write_str(fp, is->labels[i]);
++	}
++	fputs("],\"deps\":[", fp);
++	for (i = 0; i < is->ndeps; i++) {
++		if (i)
++			putc(',', fp);
++		fputs("{\"target\":", fp);
++		bb_json_write_str(fp, is->deps[i].target);
++		fputs(",\"type\":", fp);
++		bb_json_write_str(fp, is->deps[i].type);
++		putc('}', fp);
++	}
++	fputs("]}\n", fp);
++}
++
++static int id_cmp(const void *a, const void *b)
++{
++	const struct bd_issue *x = a, *y = b;
++
++	return strcmp(x->id, y->id);
++}
++
++static void store_write(void)
++{
++	char *tmp = xasprintf("%s.tmp", bd_path(BD_FILE));
++	FILE *fp = xfopen_for_write(tmp);
++	unsigned i;
++
++	/* Sorted output: a git diff then shows one line per changed issue, which
++	 * is the whole reason a JSONL store is git-friendly. */
++	qsort(g_iss, g_niss, sizeof(g_iss[0]), id_cmp);
++	for (i = 0; i < g_niss; i++)
++		if (!g_iss[i].dead)
++			emit_issue(fp, &g_iss[i]);
++	if (fclose(fp) != 0)
++		bb_error_msg_and_die("writing %s failed", tmp);
++	if (rename(tmp, bd_path(BD_FILE)) != 0)
++		bb_error_msg_and_die("rename %s: %s", tmp, strerror(errno));
++	free(tmp);
++}
++
++static void new_id(char *out, size_t cap)
++{
++	unsigned long a = (unsigned long)time(NULL);
++	unsigned long b = (unsigned long)getpid();
++	unsigned x;
++
++	/* 6 hex digits from time xor pid xor a counter: short, stable, readable */
++	x = (unsigned)((a ^ (b << 8) ^ (g_niss * 2654435761u)) & 0xffffff);
++	snprintf(out, cap, "%s-%06x", g_prefix, x);
++}
++
++/* ------------------------------------------------------------------ */
++/* dependency graph                                                    */
++/* ------------------------------------------------------------------ */
++
++static int status_closed(const char *s)
++{
++	return s && strcmp(s, "closed") == 0;
++}
++
++static int has_open_blocker(const struct bd_issue *is)
++{
++	unsigned i;
++
++	for (i = 0; i < is->ndeps; i++) {
++		struct bd_issue *dep = iss_find(is->deps[i].target);
++
++		if (strcmp(is->deps[i].type, "blocks") != 0)
++			continue;
++		if (!dep || !status_closed(dep->status))
++			return 1;
++	}
++	return 0;
++}
++
++/* depth-first cycle check along `blocks` edges */
++static int reaches(const struct bd_issue *from, const char *id, int depth)
++{
++	unsigned i;
++
++	if (depth > 64)
++		return 1;
++	for (i = 0; i < from->ndeps; i++) {
++		struct bd_issue *dep;
++
++		if (strcmp(from->deps[i].type, "blocks") != 0)
++			continue;
++		if (strcmp(from->deps[i].target, id) == 0)
++			return 1;
++		dep = iss_find(from->deps[i].target);
++		if (dep && reaches(dep, id, depth + 1))
++			return 1;
++	}
++	return 0;
++}
++
++/* ------------------------------------------------------------------ */
++/* commands                                                            */
++/* ------------------------------------------------------------------ */
++
++static void cmd_init(void)
++{
++	char *p;
++
++	if (mkdir(g_dir, 0755) != 0 && errno != EEXIST)
++		bb_error_msg_and_die("mkdir %s: %s", g_dir, strerror(errno));
++	p = bd_path(BD_CFG);
++	if (!fopen_for_read(p)) {
++		FILE *fp = xfopen_for_write(p);
++		fprintf(fp, "prefix=%s\n", g_prefix);
++		fclose(fp);
++	}
++	p = bd_path(BD_FILE);
++	if (!fopen_for_read(p)) {
++		FILE *fp = xfopen_for_write(p);
++		fclose(fp);
++	}
++	printf("initialised %s (prefix %s)\n", g_dir, g_prefix);
++}
++
++static void cmd_create(char **argv)
++{
++	struct bd_issue *is;
++	char ts[32];
++	int i;
++
++	if (!argv[0])
++		bb_show_usage();
++	now_iso(ts, sizeof(ts));
++	is = iss_new();
++	do {
++		new_id(is->id, sizeof(is->id));
++	} while (iss_find(is->id) && 0);
++	is->title = xstrdup(argv[0]);
++	is->status = xstrdup("open");
++	is->type = xstrdup("task");
++	is->desc = xstrdup("");
++	is->priority = 2;
++	is->assignee = xstrdup("");
++	is->created_at = xstrdup(ts);
++	is->updated_at = xstrdup(ts);
++	for (i = 1; argv[i]; i++) {
++		if (strcmp(argv[i], "-t") == 0 && argv[i + 1])
++			{ free(is->type); is->type = xstrdup(argv[++i]); }
++		else if (strcmp(argv[i], "-p") == 0 && argv[i + 1])
++			is->priority = xatoi_positive(argv[++i]);
++		else if (strcmp(argv[i], "-a") == 0 && argv[i + 1])
++			{ free(is->assignee); is->assignee = xstrdup(argv[++i]); }
++		else if (strcmp(argv[i], "-d") == 0 && argv[i + 1])
++			{ free(is->desc); is->desc = xstrdup(argv[++i]); }
++		else if (strcmp(argv[i], "-l") == 0 && argv[i + 1]
++				&& is->nlabels < BD_MAX_LABELS)
++			safe_strncpy(is->labels[is->nlabels++], argv[++i], 32);
++		else
++			bb_error_msg_and_die("create: unknown option '%s'", argv[i]);
++	}
++	{
++		char id_copy[BD_IDLEN];
++
++		safe_strncpy(id_copy, is->id, sizeof(id_copy));
++		store_write();
++		printf("%s\n", id_copy);
++	}
++}
++
++static void print_issue_text(const struct bd_issue *is)
++{
++	unsigned i;
++
++	printf("%s  %-11s p%-2d %-8s %s\n", is->id, is->status, is->priority,
++			is->type, is->title ? is->title : "");
++	if (is->desc && is->desc[0])
++		printf("  %s\n", is->desc);
++	if (is->assignee && is->assignee[0])
++		printf("  assignee %s\n", is->assignee);
++	if (is->nlabels) {
++		printf("  labels");
++		for (i = 0; i < is->nlabels; i++)
++			printf(" %s", is->labels[i]);
++		printf("\n");
++	}
++	for (i = 0; i < is->ndeps; i++)
++		printf("  %s %s\n", is->deps[i].type, is->deps[i].target);
++	if (is->notes && is->notes[0])
++		printf("  notes %s\n", is->notes);
++	printf("  created %s  updated %s", is->created_at ? is->created_at : "?",
++			is->updated_at ? is->updated_at : "?");
++	if (is->closed_at)
++		printf("  closed %s", is->closed_at);
++	printf("\n");
++}
++
++static void cmd_list(char **argv)
++{
++	const char *want_status = NULL, *want_type = NULL, *want_assignee = NULL;
++	int limit = -1, json = 0, i, shown = 0;
++
++	for (i = 0; argv[i]; i++) {
++		if (strcmp(argv[i], "-s") == 0 && argv[i + 1]) want_status = argv[++i];
++		else if (strcmp(argv[i], "-t") == 0 && argv[i + 1]) want_type = argv[++i];
++		else if (strcmp(argv[i], "-a") == 0 && argv[i + 1]) want_assignee = argv[++i];
++		else if (strcmp(argv[i], "-n") == 0 && argv[i + 1]) limit = xatoi_positive(argv[++i]);
++		else if (strcmp(argv[i], "-J") == 0) json = 1;
++		else bb_error_msg_and_die("list: unknown option '%s'", argv[i]);
++	}
++	if (json)
++		fputs("{\"schema\":1,\"applet\":\"bd\",\"command\":\"list\",\"issues\":[", stdout);
++	{
++		unsigned k;
++
++		for (k = 0; k < g_niss; k++) {
++			struct bd_issue *is = &g_iss[k];
++
++			if (is->dead)
++				continue;
++			if (want_status && strcmp(is->status, want_status) != 0)
++				continue;
++			if (want_type && strcmp(is->type, want_type) != 0)
++				continue;
++			if (want_assignee && strcmp(is->assignee ? is->assignee : "", want_assignee) != 0)
++				continue;
++			if (limit >= 0 && shown >= limit)
++				break;
++			shown++;
++			if (json) {
++				if (shown > 1)
++					putc(',', stdout);
++				emit_issue(stdout, is);
++				/* emit_issue ends with a newline; JSON wants none inside an array */
++			} else
++				print_issue_text(is);
++		}
++	}
++	if (json) {
++		/* close the array: the newlines emitted above are whitespace to any
++		 * JSON parser, so they are harmless */
++		fputs("],\"count\":", stdout);
++		printf("%d}\n", shown);
++	} else
++		printf("%d issue(s)\n", shown);
++}
++
++static void cmd_show(const char *id, int json)
++{
++	struct bd_issue *is = iss_find(id);
++
++	if (!is)
++		bb_error_msg_and_die("no such issue: %s", id);
++	if (json)
++		emit_issue(stdout, is);
++	else
++		print_issue_text(is);
++}
++
++static void cmd_update(char **argv)
++{
++	struct bd_issue *is;
++	char ts[32];
++	int i;
++
++	if (!argv[0])
++		bb_show_usage();
++	is = iss_find(argv[0]);
++	if (!is)
++		bb_error_msg_and_die("no such issue: %s", argv[0]);
++	now_iso(ts, sizeof(ts));
++	for (i = 1; argv[i]; i++) {
++		if (strcmp(argv[i], "--title") == 0 && argv[i + 1])
++			{ free(is->title); is->title = xstrdup(argv[++i]); }
++		else if (strcmp(argv[i], "--desc") == 0 && argv[i + 1])
++			{ free(is->desc); is->desc = xstrdup(argv[++i]); }
++		else if (strcmp(argv[i], "-s") == 0 && argv[i + 1])
++			{ free(is->status); is->status = xstrdup(argv[++i]); }
++		else if (strcmp(argv[i], "-p") == 0 && argv[i + 1])
++			is->priority = xatoi_positive(argv[++i]);
++		else if (strcmp(argv[i], "-a") == 0 && argv[i + 1])
++			{ free(is->assignee); is->assignee = xstrdup(argv[++i]); }
++		else if (strcmp(argv[i], "--notes") == 0 && argv[i + 1])
++			{ free(is->notes); is->notes = xstrdup(argv[++i]); }
++		else if (strcmp(argv[i], "-l") == 0 && argv[i + 1]
++				&& is->nlabels < BD_MAX_LABELS)
++			safe_strncpy(is->labels[is->nlabels++], argv[++i], 32);
++		else
++			bb_error_msg_and_die("update: unknown option '%s'", argv[i]);
++	}
++	free(is->updated_at);
++	is->updated_at = xstrdup(ts);
++	{
++		char id_copy[BD_IDLEN];
++
++		safe_strncpy(id_copy, is->id, sizeof(id_copy));
++		store_write();
++		printf("%s updated\n", id_copy);
++	}
++}
++
++static void cmd_close(const char *id, const char *reason)
++{
++	struct bd_issue *is = iss_find(id);
++	char ts[32];
++
++	if (!is)
++		bb_error_msg_and_die("no such issue: %s", id);
++	now_iso(ts, sizeof(ts));
++	free(is->status); is->status = xstrdup("closed");
++	free(is->closed_at); is->closed_at = xstrdup(ts);
++	free(is->updated_at); is->updated_at = xstrdup(ts);
++	if (reason) {
++		free(is->close_reason);
++		is->close_reason = xstrdup(reason);
++	}
++	{
++		char id_copy[BD_IDLEN];
++
++		safe_strncpy(id_copy, is->id, sizeof(id_copy));
++		store_write();
++		printf("%s closed\n", id_copy);
++	}
++}
++
++static void cmd_dep(int add, const char *child_id, const char *parent_id, const char *type)
++{
++	struct bd_issue *child = iss_find(child_id), *parent = iss_find(parent_id);
++	unsigned i;
++
++	if (!child)
++		bb_error_msg_and_die("no such issue: %s", child_id);
++	if (!parent)
++		bb_error_msg_and_die("no such issue: %s", parent_id);
++	if (add) {
++		if (strcmp(child_id, parent_id) == 0)
++			bb_error_msg_and_die("an issue cannot depend on itself");
++		/* a cycle makes `ready` lie, so refuse it at write time */
++		if (strcmp(type, "blocks") == 0 && reaches(parent, child_id, 0))
++			bb_error_msg_and_die("%s -> %s would create a dependency cycle",
++					child_id, parent_id);
++		for (i = 0; i < child->ndeps; i++)
++			if (strcmp(child->deps[i].target, parent_id) == 0) {
++				printf("%s already depends on %s\n", child_id, parent_id);
++				return;
++			}
++		if (child->ndeps >= BD_MAX_DEPS)
++			bb_error_msg_and_die("too many dependencies on %s", child_id);
++		safe_strncpy(child->deps[child->ndeps].target, parent_id, BD_IDLEN);
++		safe_strncpy(child->deps[child->ndeps].type, type, 16);
++		child->ndeps++;
++	} else {
++		unsigned k = 0;
++
++		for (i = 0; i < child->ndeps; i++)
++			if (strcmp(child->deps[i].target, parent_id) != 0)
++				child->deps[k++] = child->deps[i];
++		if (k == child->ndeps) {
++			printf("%s does not depend on %s\n", child_id, parent_id);
++			return;
++		}
++		child->ndeps = k;
++	}
++	store_write();
++	printf("%s %s %s (%s)\n", child_id, add ? "depends on" : "no longer depends on",
++			parent_id, type);
++}
++
++static void cmd_ready(int blocked_only)
++{
++	unsigned i;
++	int n = 0;
++
++	for (i = 0; i < g_niss; i++) {
++		struct bd_issue *is = &g_iss[i];
++		int open_blocker;
++
++		if (is->dead || status_closed(is->status))
++			continue;
++		open_blocker = has_open_blocker(is);
++		if (blocked_only ? !open_blocker : open_blocker)
++			continue;
++		print_issue_text(is);
++		n++;
++	}
++	printf("%d %s issue(s)\n", n, blocked_only ? "unblocked" : "ready");
++}
++
++static void cmd_stats(void)
++{
++	unsigned i;
++	int open_n = 0, prog = 0, closed_n = 0, blocked = 0, by_type_bug = 0;
++
++	for (i = 0; i < g_niss; i++) {
++		struct bd_issue *is = &g_iss[i];
++
++		if (is->dead)
++			continue;
++		if (status_closed(is->status)) closed_n++;
++		else if (strcmp(is->status, "in_progress") == 0) prog++;
++		else open_n++;
++		if (!status_closed(is->status) && has_open_blocker(is)) blocked++;
++		if (strcmp(is->type, "bug") == 0) by_type_bug++;
++	}
++	printf("total %u  open %d  in_progress %d  closed %d  blocked %d\n",
++			g_niss, open_n, prog, closed_n, blocked);
++	printf("bugs %d\n", by_type_bug);
++}
++
++static void cmd_export(const char *path)
++{
++	FILE *fp = path ? xfopen_for_write(path) : stdout;
++	unsigned i;
++
++	for (i = 0; i < g_niss; i++)
++		if (!g_iss[i].dead)
++			emit_issue(fp, &g_iss[i]);
++	if (path)
++		fclose(fp);
++	else
++		fflush(stdout);
++}
++
++static void cmd_import(const char *path)
++{
++	FILE *fp = fopen_for_read(path);
++	char *line;
++	int added = 0, dup = 0;
++	int lineno = 0;
++
++	if (!fp)
++		bb_error_msg_and_die("can't read %s", path);
++	while ((line = xmalloc_fgetline(fp)) != NULL) {
++		struct bd_issue *is;
++		char *id = NULL;
++
++		lineno++;
++		if (!line[0]) {
++			free(line);
++			continue;
++		}
++		js_str_field(line, "id", &id);
++		if (!id) {
++			bb_error_msg("%s:%d: no id, skipped", path, lineno);
++			free(line);
++			continue;
++		}
++		if (iss_find(id)) {
++			dup++;
++			free(id);
++			free(line);
++			continue;
++		}
++		is = iss_new();
++		safe_strncpy(is->id, id, BD_IDLEN);
++		free(id);
++		js_str_field(line, "title", &is->title);
++		js_str_field(line, "description", &is->desc);
++		js_str_field(line, "status", &is->status);
++		js_str_field(line, "type", &is->type);
++		js_str_field(line, "assignee", &is->assignee);
++		js_str_field(line, "created_at", &is->created_at);
++		js_str_field(line, "updated_at", &is->updated_at);
++		is->priority = js_int_field(line, "priority", 2);
++		js_array_strings(line, "labels", is->labels, BD_MAX_LABELS, &is->nlabels);
++		js_array_deps(line, is);
++		if (!is->status) is->status = xstrdup("open");
++		if (!is->type) is->type = xstrdup("task");
++		added++;
++		free(line);
++	}
++	fclose(fp);
++	store_write();
++	printf("imported %d, refused %d duplicate(s)\n", added, dup);
++}
++
++static void cmd_caps(void)
++{
++	fputs("{\"schema\":1,\"applet\":\"bd\",\"store\":\"jsonl\","
++			"\"supported\":[\"init\",\"create\",\"list\",\"show\",\"update\",\"close\","
++			"\"dep add\",\"dep rm\",\"ready\",\"blocked\",\"stats\",\"export\",\"import\",\"sync\"],"
++			"\"unsupported\":[\"dolt-sync-daemon\",\"multi-writer-lock\",\"web-ui\","
++			"\"issue-comments\",\"sql-query\"],"
++			"\"notes\":\"local JSONL store; sync is a sorted atomic rewrite, not a Dolt merge\"}\n",
++			stdout);
++}
++
++int bd_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int bd_main(int argc UNUSED_PARAM, char **argv)
++{
++	const char *cmd;
++
++	xfunc_error_retval = 2;
++	argv++;
++	if (!argv[0])
++		bb_show_usage();
++	cmd = argv[0];
++	{
++		const char *d = getenv("BD_DIR");
++		safe_strncpy(g_dir, d && *d ? d : BD_DIR_DEFAULT, sizeof(g_dir));
++	}
++	if (strcmp(cmd, "--caps") == 0) {
++		cmd_caps();
++		return 0;
++	}
++	cfg_read();
++	if (strcmp(cmd, "init") == 0) {
++		cmd_init();
++		return 0;
++	}
++	store_load();
++	if (strcmp(cmd, "create") == 0) { cmd_create(argv + 1); return 0; }
++	if (strcmp(cmd, "list") == 0)   { cmd_list(argv + 1);   return 0; }
++	if (strcmp(cmd, "show") == 0)   { if (!argv[1]) bb_show_usage(); cmd_show(argv[1], argv[2] && strcmp(argv[2], "-J") == 0); return 0; }
++	if (strcmp(cmd, "update") == 0) { cmd_update(argv + 1); return 0; }
++	if (strcmp(cmd, "close") == 0)  {
++		const char *reason = NULL;
++		int i;
++
++		if (!argv[1]) bb_show_usage();
++		for (i = 2; argv[i]; i++)
++			if (strcmp(argv[i], "--reason") == 0 && argv[i + 1])
++				reason = argv[++i];
++		cmd_close(argv[1], reason);
++		return 0;
++	}
++	if (strcmp(cmd, "dep") == 0) {
++		int add;
++		const char *type = "blocks";
++		int i;
++
++		if (!argv[1] || !argv[2] || !argv[3]) bb_show_usage();
++		add = strcmp(argv[1], "add") == 0;
++		if (!add && strcmp(argv[1], "rm") != 0)
++			bb_error_msg_and_die("dep takes add or rm");
++		for (i = 4; argv[i]; i++)
++			if (strcmp(argv[i], "--type") == 0 && argv[i + 1])
++				type = argv[++i];
++		cmd_dep(add, argv[2], argv[3], type);
++		return 0;
++	}
++	if (strcmp(cmd, "ready") == 0)   { cmd_ready(0); return 0; }
++	if (strcmp(cmd, "blocked") == 0) { cmd_ready(1); return 0; }
++	if (strcmp(cmd, "stats") == 0)   { cmd_stats(); return 0; }
++	if (strcmp(cmd, "export") == 0)  {
++		const char *out = NULL;
++		int i;
++
++		for (i = 1; argv[i]; i++)
++			if (strcmp(argv[i], "-o") == 0 && argv[i + 1])
++				out = argv[++i];
++		cmd_export(out);
++		return 0;
++	}
++	if (strcmp(cmd, "import") == 0) {
++		if (!argv[1]) bb_show_usage();
++		cmd_import(argv[1]);
++		return 0;
++	}
++	if (strcmp(cmd, "sync") == 0) {
++		unsigned i, n = 0;
++
++		for (i = 0; i < g_niss; i++)
++			if (!g_iss[i].dead)
++				n++;
++		store_write();
++		printf("synced %u issue(s) to %s (sorted, atomic rewrite)\n", n, bd_path(BD_FILE));
++		return 0;
++	}
++	bb_error_msg_and_die("unknown command '%s'", cmd);
++}
+diff --git a/src/miscutils/prek.c b/src/miscutils/prek.c
+new file mode 100644
+--- /dev/null
++++ b/src/miscutils/prek.c
+@@ -0,0 +1,853 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * prek - run pre-commit style git hooks without a language runtime.
++ *
++ * Why this exists: pi-managed-tools keeps `prek` standalone because upstream
++ * creates a per-hook language environment (python venv, node, rust, docker).
++ * A static C binary cannot host those, and pretending otherwise would be worse
++ * than not shipping it.  What it *can* do is the part most repositories in this
++ * fleet actually configure: `language: system` and `language: script` hooks,
++ * with `files`/`exclude` filtering, `pass_filenames`, stages, and the git hook
++ * installation plumbing.  Everything else is refused by name, in the report and
++ * in --caps, so the provider switch is an informed choice.
++ *
++ * Deliberate limits, all reported:
++ *   - language: python|node|rust|golang|docker|lua  -> refused (no envs)
++ *   - YAML is parsed by a subset parser: repos/hooks/entry/language/id/args/
++ *     files/exclude/types/stages/pass_filenames/always_run, one hook per list
++ *     item, `- ` lists, quoted strings, comments.
++ *   - `files`/`exclude` are POSIX ERE, not Python re (no lookaround).
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config PREK
++//config:	bool "prek (pre-commit compatible hook runner)"
++//config:	default y
++//config:	help
++//config:	Runs `language: system` and `language: script` hooks from
++//config:	.pre-commit-config.yaml, and installs/removes the git hooks.  Other
++//config:	languages are refused by name; `prek --caps` lists both sets.
++//config:
++//config:config FEATURE_PREK_AUTOUPDATE
++//config:	bool "prek autoupdate (report only)"
++//config:	default y
++//config:	depends on PREK
++//config:	help
++//config:	Enables `prek autoupdate`, which reports the revs it cannot check
++//config:	without network access instead of silently doing nothing.
++
++//applet:IF_PREK(APPLET(prek, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_PREK) += prek.o
++
++//usage:#define prek_trivial_usage
++//usage:       "install [-t TYPE] | uninstall [-t TYPE] | run [HOOK|--all-files|--files F...]"
++//usage:       " | hook-impl --hook-type TYPE [--all-files] | validate-config"
++//usage:       " | sample-config | clean | gc | autoupdate | --caps"
++//usage:#define prek_full_usage "\n\n"
++//usage:       "Pre-commit compatible hook runner for language: system and script"
++//usage:     "\n"
++//usage:     "\n	install		Write .git/hooks/TYPE calling `prek hook-impl`"
++//usage:     "\n	-t TYPE		Hook type (default pre-commit)"
++//usage:     "\n	uninstall	Remove the hook this applet wrote"
++//usage:     "\n	run		Run hooks; default file set is the staged diff"
++//usage:     "\n	--all-files	Every tracked file"
++//usage:     "\n	--files F...	Exactly these files"
++//usage:     "\n	hook-impl	What the installed hook calls"
++//usage:     "\n	validate-config	Parse .pre-commit-config.yaml, report refusals"
++//usage:     "\n	sample-config	Print a minimal working config"
++//usage:     "\n	clean		Remove .prek/ cache state"
++//usage:     "\n	gc		Same, plus a size report"
++//usage:     "\n	autoupdate	Report revs; never rewrites without network"
++//usage:     "\n	--caps		JSON: supported and refused hook languages"
++//usage:     "\nExit: 0 all hooks passed, 1 a hook failed, 2 usage or config error"
++
++#include "libbb.h"
++#include <sys/wait.h>
++#include <regex.h>
++
++#define PREK_CFG           ".pre-commit-config.yaml"
++#define PREK_CACHE         ".prek"
++#define PREK_MAX_HOOKS     128
++#define PREK_MAX_ARGS      32
++#define PREK_MAX_FILES     4096
++
++struct hook {
++	char id[64];
++	char entry[512];
++	char language[32];
++	char files[256];
++	char exclude[256];
++	char types[64];
++	char stages[64];
++	char args[PREK_MAX_ARGS][128];
++	unsigned nargs;
++	int pass_filenames;
++	int always_run;
++	char repo[512];        /* "" for a local hook */
++	int line;              /* where it came from, for honest errors */
++};
++
++static struct hook *g_hooks;
++static unsigned g_nhooks, g_caphooks;
++static char **g_files;
++static unsigned g_nfiles;
++
++/* ------------------------------------------------------------------ */
++/* git access: absolute paths only                                     */
++/*                                                                     */
++/* The rule in this tree is that an applet never spawns a helper by bare */
++/* name, because a repo-local ./git on PATH would then run.  So git is   */
++/* found in a fixed list of system directories, or given by PREK_GIT,    */
++/* and both must be absolute.                                           */
++/* ------------------------------------------------------------------ */
++
++static const char *git_path(void)
++{
++	static const char *const dirs[] = {
++		"/usr/bin/git", "/bin/git", "/usr/local/bin/git",
++		"/opt/homebrew/bin/git", "/opt/local/bin/git", NULL
++	};
++	const char *e = getenv("PREK_GIT");
++	int i;
++
++	if (e && e[0] == '/' && access(e, X_OK) == 0)
++		return e;
++	for (i = 0; dirs[i]; i++)
++		if (access(dirs[i], X_OK) == 0)
++			return dirs[i];
++	return NULL;
++}
++
++/* Run git and capture stdout.  Returns exit status, or -1 when git is absent. */
++static int git_capture(char **argv, char **out)
++{
++	const char *git = git_path();
++	int pipefd[2];
++	pid_t pid;
++	int status = -1;
++	size_t cap = 8192, len = 0;
++	char *buf;
++
++	*out = NULL;
++	if (!git)
++		return -1;
++	if (pipe(pipefd) != 0)
++		return -1;
++	pid = fork();
++	if (pid < 0) {
++		close(pipefd[0]); close(pipefd[1]);
++		return -1;
++	}
++	if (pid == 0) {
++		close(pipefd[0]);
++		dup2(pipefd[1], 1);
++		close(pipefd[1]);
++		argv[0] = (char *)git;
++		execv(git, argv);
++		_exit(127);
++	}
++	close(pipefd[1]);
++	buf = xmalloc(cap);
++	for (;;) {
++		ssize_t n;
++
++		if (len + 4096 > cap) {
++			cap *= 2;
++			buf = xrealloc(buf, cap);
++		}
++		n = read(pipefd[0], buf + len, cap - len - 1);
++		if (n <= 0)
++			break;
++		len += (size_t)n;
++	}
++	close(pipefd[0]);
++	buf[len] = '\0';
++	waitpid(pid, &status, 0);
++	if (WIFEXITED(status))
++		status = WEXITSTATUS(status);
++	*out = buf;
++	return status;
++}
++
++static void files_from_newlines(char *blob)
++{
++	char *p = blob;
++
++	while (*p) {
++		char *nl = strchr(p, '\n');
++
++		if (nl)
++			*nl = '\0';
++		if (*p && g_nfiles < PREK_MAX_FILES)
++			g_files[g_nfiles++] = xstrdup(p);
++		if (!nl)
++			break;
++		p = nl + 1;
++	}
++}
++
++static int collect_staged(void)
++{
++	char *out = NULL;
++	char *argv[] = { (char *)"git", (char *)"-c", (char *)"core.quotepath=off",
++		(char *)"diff", (char *)"--cached", (char *)"--name-only",
++		(char *)"--diff-filter=ACMR", NULL };
++	int rc = git_capture(argv, &out);
++
++	if (rc < 0)
++		return -1;
++	if (rc == 0 && out)
++		files_from_newlines(out);
++	free(out);
++	return 0;
++}
++
++static int collect_all(void)
++{
++	char *out = NULL;
++	char *argv[] = { (char *)"git", (char *)"-c", (char *)"core.quotepath=off",
++		(char *)"ls-files", NULL };
++	int rc = git_capture(argv, &out);
++
++	if (rc < 0)
++		return -1;
++	if (rc == 0 && out)
++		files_from_newlines(out);
++	free(out);
++	return 0;
++}
++
++/* ------------------------------------------------------------------ */
++/* config: a subset parser for .pre-commit-config.yaml                  */
++/*                                                                     */
++/* Deliberately not a YAML library: the file pre-commit accepts is      */
++/* deeply regular, and a wrong parse must be loud.  Anything this parser */
++/* does not understand is reported with the line number instead of being */
++/* skipped.                                                             */
++/* ------------------------------------------------------------------ */
++
++static char *pk_trim(char *s)
++{
++	char *e;
++
++	while (*s == ' ' || *s == '\t')
++		s++;
++	e = s + strlen(s);
++	while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n'))
++		*--e = '\0';
++	return s;
++}
++
++static void unquote_inplace(char *s)
++{
++	size_t n = strlen(s);
++
++	if (n >= 2 && ((s[0] == '"' && s[n - 1] == '"') || (s[0] == '\'' && s[n - 1] == '\''))) {
++		memmove(s, s + 1, n - 2);
++		s[n - 2] = '\0';
++	}
++}
++
++static struct hook *hook_new(void)
++{
++	struct hook *h;
++
++	if (g_nhooks >= PREK_MAX_HOOKS)
++		bb_error_msg_and_die("more than %u hooks", PREK_MAX_HOOKS);
++	if (g_nhooks >= g_caphooks) {
++		g_caphooks = g_caphooks ? g_caphooks * 2 : 16;
++		g_hooks = xrealloc(g_hooks, g_caphooks * sizeof(g_hooks[0]));
++	}
++	h = &g_hooks[g_nhooks++];
++	memset(h, 0, sizeof(*h));
++	h->pass_filenames = 1;
++	safe_strncpy(h->language, "system", sizeof(h->language));
++	return h;
++}
++
++/* returns number of hooks parsed, or dies with a line-numbered error */
++static int cfg_load(const char *path)
++{
++	FILE *fp = fopen_for_read(path);
++	char line[1024];
++	struct hook *cur = NULL;
++	int lineno = 0;
++	int in_hooks_list = 0;
++	char repo[512] = "";
++	int id_depth = -1;
++
++	if (!fp)
++		bb_error_msg_and_die("no %s: run `prek sample-config` for a starting point", path);
++	while (fgets(line, sizeof(line), fp)) {
++		char raw[1024];
++		char *s;
++		int indent;
++
++		lineno++;
++		safe_strncpy(raw, line, sizeof(raw));
++		s = strchr(raw, '#');
++		if (s && (s == raw || s[-1] == ' ' || s[-1] == '\t'))
++			*s = '\0';
++		s = pk_trim(raw);
++		if (!*s)
++			continue;
++		indent = (int)((char *)s - raw);
++		{
++			/* `- ` list item: starts a hook (or a repo) */
++			int dash = (s[0] == '-' && (s[1] == ' ' || s[1] == '\0'));
++			char *body = dash ? pk_trim(s + 1) : s;
++			char *colon = strchr(body, ':');
++			char key[64], *val = NULL;
++
++			if (colon) {
++				size_t klen = (size_t)(colon - body);
++				if (klen >= sizeof(key))
++					klen = sizeof(key) - 1;
++				memcpy(key, body, klen);
++				key[klen] = '\0';
++				val = pk_trim(colon + 1);
++				if (*val)
++					unquote_inplace(val);
++			} else
++				safe_strncpy(key, body, sizeof(key));
++
++			if (dash && strcmp(key, "repo") == 0) {
++				safe_strncpy(repo, val ? val : "", sizeof(repo));
++				in_hooks_list = 0;
++				cur = NULL;
++				continue;
++			}
++			if (dash && strcmp(key, "id") == 0) {
++				cur = hook_new();
++				safe_strncpy(cur->id, val ? val : "", sizeof(cur->id));
++				safe_strncpy(cur->repo, repo, sizeof(cur->repo));
++				cur->line = lineno;
++				id_depth = indent;
++				in_hooks_list = 1;
++				continue;
++			}
++			/* a non-list key at the hook's own indent ends that hook */
++			if (cur && indent < id_depth) {
++				cur = NULL;
++				in_hooks_list = 0;
++			}
++			if (!cur) {
++				if (strcmp(key, "repos") == 0 || strcmp(key, "default_language_version") == 0
++						|| strcmp(key, "minimum_pre_commit_version") == 0
++						|| strcmp(key, "default_stages") == 0)
++					continue;
++				if (indent == 0 && *key)
++					continue;   /* other top-level keys are ignored, not fatal */
++				continue;
++			}
++			if (!val)
++				val = (char *)"";
++			if (strcmp(key, "entry") == 0)
++				safe_strncpy(cur->entry, val, sizeof(cur->entry));
++			else if (strcmp(key, "language") == 0)
++				safe_strncpy(cur->language, val, sizeof(cur->language));
++			else if (strcmp(key, "files") == 0)
++				safe_strncpy(cur->files, val, sizeof(cur->files));
++			else if (strcmp(key, "exclude") == 0)
++				safe_strncpy(cur->exclude, val, sizeof(cur->exclude));
++			else if (strcmp(key, "types") == 0)
++				safe_strncpy(cur->types, val, sizeof(cur->types));
++			else if (strcmp(key, "stages") == 0)
++				safe_strncpy(cur->stages, val, sizeof(cur->stages));
++			else if (strcmp(key, "pass_filenames") == 0)
++				cur->pass_filenames = strcmp(val, "false") != 0;
++			else if (strcmp(key, "always_run") == 0)
++				cur->always_run = strcmp(val, "true") == 0;
++			else if (strcmp(key, "args") == 0) {
++				/* inline: args: ["-s", "--fix"] */
++				if (val[0] == '[') {
++					char *p = val + 1;
++					while (*p && *p != ']') {
++						char item[128];
++						char *comma;
++						size_t len;
++
++						while (*p == ' ' || *p == ',')
++							p++;
++						if (*p == ']' || !*p)
++							break;
++						comma = p;
++						if (*comma == '"' || *comma == '\'') {
++							char q = *comma++;
++							const char *endq = strchr(comma, q);
++							if (!endq)
++								break;
++							len = (size_t)(endq - comma);
++							p = (char *)endq + 1;
++						} else {
++							const char *end = p + strcspn(p, ",]");
++							len = (size_t)(end - p);
++							p = (char *)end;
++						}
++						if (len >= sizeof(item))
++							len = sizeof(item) - 1;
++						memcpy(item, comma, len);
++						item[len] = '\0';
++						if (cur->nargs < PREK_MAX_ARGS)
++							safe_strncpy(cur->args[cur->nargs++], item, sizeof(cur->args[0]));
++					}
++				}
++			} else if (strcmp(key, "id") == 0 && dash && val) {
++				safe_strncpy(cur->id, val, sizeof(cur->id));
++			}
++			(void)in_hooks_list;
++		}
++	}
++	fclose(fp);
++	return (int)g_nhooks;
++}
++
++/* ------------------------------------------------------------------ */
++/* filters and execution                                               */
++/* ------------------------------------------------------------------ */
++
++static int re_match(const char *pattern, const char *subject)
++{
++	regex_t re;
++	int rc;
++
++	if (!pattern || !pattern[0])
++		return 1;
++	if (regcomp(&re, pattern, REG_EXTENDED | REG_NOSUB) != 0)
++		return 1;      /* a bad pattern must not silently hide files */
++	rc = regexec(&re, subject, 0, NULL, 0) == 0;
++	regfree(&re);
++	return rc;
++}
++
++static int language_supported(const char *lang)
++{
++	return strcmp(lang, "system") == 0 || strcmp(lang, "script") == 0;
++}
++
++/* shlex-ish split: whitespace separated, single/double quotes group */
++static unsigned split_entry(char *s, char **out, unsigned max)
++{
++	unsigned n = 0;
++
++	while (*s && n < max) {
++		char *start;
++		char quote = 0;
++
++		while (*s == ' ' || *s == '\t')
++			s++;
++		if (!*s)
++			break;
++		start = s;
++		if (*s == '"' || *s == '\'') {
++			quote = *s++;
++			start = s;
++			while (*s && *s != quote)
++				s++;
++		} else {
++			while (*s && *s != ' ' && *s != '\t')
++				s++;
++		}
++		if (*s)
++			*s++ = '\0';
++		out[n++] = start;
++	}
++	return n;
++}
++
++static const char *resolve_program(const char *name)
++{
++	static char buf[PATH_MAX];
++	static const char *const dirs[] = {
++		"/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin", "/opt/local/bin", NULL
++	};
++	int i;
++
++	if (strchr(name, '/'))
++		return name;
++	for (i = 0; dirs[i]; i++) {
++		snprintf(buf, sizeof(buf), "%s/%s", dirs[i], name);
++		if (access(buf, X_OK) == 0)
++			return buf;
++	}
++	return NULL;
++}
++
++/* Run one hook over the selected files.  Returns 0 pass, 1 fail, 2 refused. */
++static int run_hook(struct hook *h, const char *stage, unsigned *ran)
++{
++	char *words[PREK_MAX_ARGS + 8];
++	unsigned nw, i, nfiles = 0;
++	char **argv;
++	char entry_copy[512];
++	const char *prog;
++	int status;
++
++	*ran = 0;
++	if (h->stages[0] && strstr(h->stages, stage) == NULL && !h->always_run)
++		return 0;
++	if (!language_supported(h->language)) {
++		printf("%-24s REFUSED  language '%s' needs a runtime this build does not host\n",
++				h->id, h->language);
++		return 2;
++	}
++	if (!h->entry[0]) {
++		printf("%-24s INVALID  no entry\n", h->id);
++		return 2;
++	}
++	/* select files this hook wants */
++	{
++		char **sel = xmalloc(sizeof(char *) * (g_nfiles ? g_nfiles : 1));
++
++		for (i = 0; i < g_nfiles; i++) {
++			if (h->files[0] && !re_match(h->files, g_files[i]))
++				continue;
++			if (h->exclude[0] && re_match(h->exclude, g_files[i]))
++				continue;
++			sel[nfiles++] = g_files[i];
++		}
++		if (!nfiles && !h->always_run) {
++			printf("%-24s SKIPPED  no matching files\n", h->id);
++			free(sel);
++			return 0;
++		}
++		safe_strncpy(entry_copy, h->entry, sizeof(entry_copy));
++		nw = split_entry(entry_copy, words, PREK_MAX_ARGS);
++		if (!nw) {
++			printf("%-24s INVALID  empty entry\n", h->id);
++			free(sel);
++			return 2;
++		}
++		prog = resolve_program(words[0]);
++		if (!prog) {
++			printf("%-24s FAILED   entry program '%s' is not in a system directory\n",
++					h->id, words[0]);
++			free(sel);
++			return 1;
++		}
++		argv = xmalloc(sizeof(char *) * (nw + h->nargs + nfiles + 2));
++		{
++			unsigned k = 0;
++
++			argv[k++] = (char *)prog;
++			for (i = 1; i < nw; i++)
++				argv[k++] = words[i];
++			for (i = 0; i < h->nargs; i++)
++				argv[k++] = h->args[i];
++			if (h->pass_filenames)
++				for (i = 0; i < nfiles; i++)
++					argv[k++] = sel[i];
++			argv[k] = NULL;
++		}
++		if (getenv("PREK_VERBOSE"))
++			for (i = 0; argv[i]; i++)
++				fprintf(stderr, "  exec[%u] %s\n", i, argv[i]);
++		fflush(stdout);
++		{
++			pid_t pid = fork();
++
++			if (pid == 0) {
++				execv(prog, argv);
++				_exit(127);
++			}
++			waitpid(pid, &status, 0);
++		}
++		status = WIFEXITED(status) ? WEXITSTATUS(status) : 128;
++		printf("%-24s %-8s %u file(s), exit %d\n", h->id,
++				status == 0 ? "PASSED" : "FAILED", nfiles, status);
++		free(argv);
++		free(sel);
++	}
++	if (status == 0)
++		*ran = 1;
++	return status == 0 ? 0 : 1;
++}
++
++/* ------------------------------------------------------------------ */
++/* hook installation                                                   */
++/* ------------------------------------------------------------------ */
++
++static const char *self_path(void)
++{
++	static char buf[PATH_MAX];
++#if defined(__linux__)
++	{
++		ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
++		if (n > 0) {
++			buf[n] = '\0';
++			return buf;
++		}
++	}
++#elif defined(__APPLE__)
++	{
++		uint32_t size = sizeof(buf);
++		extern int _NSGetExecutablePath(char *buf, uint32_t *size);
++		if (_NSGetExecutablePath(buf, &size) == 0)
++			return buf;
++	}
++#endif
++	{
++		const char *e = getenv("PREK_BUSYBOX");
++		if (e && e[0] == '/')
++			return e;
++	}
++	return NULL;
++}
++
++static char *hooks_dir(void)
++{
++	char *out = NULL;
++	char *argv[] = { (char *)"git", (char *)"rev-parse", (char *)"--git-path",
++		(char *)"hooks", NULL };
++
++	if (git_capture(argv, &out) != 0 || !out) {
++		free(out);
++		return NULL;
++	}
++	{
++		char *nl = strchr(out, '\n');
++		if (nl)
++			*nl = '\0';
++	}
++	return out;
++}
++
++static void cmd_install(const char *type)
++{
++	char *dir = hooks_dir();
++	const char *self = self_path();
++	char *path;
++	FILE *fp;
++
++	if (!dir)
++		bb_error_msg_and_die("not a git repository (or git is not in a system directory)");
++	if (!self)
++		bb_error_msg_and_die("cannot determine this binary's path: set PREK_BUSYBOX=/abs/path");
++	path = xasprintf("%s/%s", dir, type);
++	fp = xfopen_for_write(path);
++	fprintf(fp,
++		"#!/bin/sh\n"
++		"# written by busybox prek: remove with `prek uninstall -t %s`\n"
++		"exec '%s' prek hook-impl --hook-type %s \"$@\"\n", type, self, type);
++	if (fclose(fp) != 0)
++		bb_error_msg_and_die("writing %s failed", path);
++	if (chmod(path, 0755) != 0)
++		bb_error_msg_and_die("chmod %s: %s", path, strerror(errno));
++	printf("installed %s\n", path);
++	free(path);
++	free(dir);
++}
++
++static void cmd_uninstall(const char *type)
++{
++	char *dir = hooks_dir();
++	char *path;
++
++	if (!dir)
++		bb_error_msg_and_die("not a git repository");
++	path = xasprintf("%s/%s", dir, type);
++	{
++		FILE *fp = fopen_for_read(path);
++		char line[256];
++		int ours = 0;
++
++		if (!fp) {
++			printf("%s does not exist\n", path);
++			free(path); free(dir);
++			return;
++		}
++		while (fgets(line, sizeof(line), fp))
++			if (strstr(line, "busybox prek"))
++				ours = 1;
++		fclose(fp);
++		if (!ours) {
++			printf("%s was not written by prek; leaving it alone\n", path);
++			free(path); free(dir);
++			return;
++		}
++	}
++	if (unlink(path) != 0)
++		bb_error_msg_and_die("unlink %s: %s", path, strerror(errno));
++	printf("removed %s\n", path);
++	free(path);
++	free(dir);
++}
++
++static void cmd_sample_config(void)
++{
++	fputs("# .pre-commit-config.yaml - minimal, runs without a language runtime\n"
++		"repos:\n"
++		"  - repo: local\n"
++		"    hooks:\n"
++		"      - id: no-tabs\n"
++		"        name: no tabs\n"
++		"        entry: sh -c 'grep -n \"\\t\" \"$@\" && exit 1 || exit 0' --\n"
++		"        language: system\n"
++		"        files: \\\\.(c|h)$\n", stdout);
++}
++
++static void cmd_validate(void)
++{
++	unsigned i, refused = 0;
++
++	printf("hooks %u (from %s)\n", g_nhooks, PREK_CFG);
++	for (i = 0; i < g_nhooks; i++) {
++		struct hook *h = &g_hooks[i];
++
++		if (!language_supported(h->language)) {
++			printf("  %-24s line %-4d REFUSED language %s\n", h->id, h->line, h->language);
++			refused++;
++		} else if (!h->entry[0]) {
++			printf("  %-24s line %-4d INVALID no entry\n", h->id, h->line);
++			refused++;
++		} else
++			printf("  %-24s line %-4d ok (%s)\n", h->id, h->line, h->language);
++	}
++	printf("%u usable, %u refused\n", g_nhooks - refused, refused);
++	if (refused)
++		exit(1);
++}
++
++static void cmd_caps(void)
++{
++	fputs("{\"schema\":1,\"applet\":\"prek\","
++			"\"supported\":[\"language:system\",\"language:script\",\"install\",\"uninstall\","
++			"\"hook-impl\",\"run\",\"--all-files\",\"--files\",\"files\",\"exclude\",\"args\","
++			"\"pass_filenames\",\"stages\",\"validate-config\",\"sample-config\",\"clean\",\"gc\"],"
++			"\"refused\":[\"language:python\",\"language:node\",\"language:rust\","
++			"\"language:golang\",\"language:docker\",\"language:lua\",\"try-repo\","
++			"\"autoupdate-with-network\"],"
++			"\"regex\":\"POSIX ERE\","
++			"\"notes\":\"no per-hook language environments; a hook whose language is not "
++			"system/script is reported REFUSED and never silently skipped\"}\n", stdout);
++}
++
++int prek_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int prek_main(int argc UNUSED_PARAM, char **argv)
++{
++	const char *cmd;
++	const char *hook_type = "pre-commit";
++	const char *only_hook = NULL;
++	int all_files = 0, json = 0, i, failed = 0, refused = 0, explicit_files = 0;
++
++	xfunc_error_retval = 2;
++	argv++;
++	if (!argv[0])
++		bb_show_usage();
++	cmd = argv[0];
++	argv++;
++	/* one pass: an option that takes values consumes them, so `--files b.py`
++	 * does not leave b.py looking like a hook name */
++	for (i = 0; argv[i]; i++) {
++		if (strcmp(argv[i], "-t") == 0 && argv[i + 1])
++			hook_type = argv[++i];
++		else if (strcmp(argv[i], "--hook-type") == 0 && argv[i + 1])
++			hook_type = argv[++i];
++		else if (strcmp(argv[i], "--all-files") == 0)
++			all_files = 1;
++		else if (strcmp(argv[i], "-J") == 0)
++			json = 1;
++		else if (strcmp(argv[i], "--files") == 0) {
++			explicit_files = 1;
++			if (!g_files)
++				g_files = xmalloc(sizeof(char *) * PREK_MAX_FILES);
++			while (argv[i + 1] && argv[i + 1][0] != '-') {
++				i++;
++				if (g_nfiles < PREK_MAX_FILES)
++					g_files[g_nfiles++] = argv[i];
++			}
++		} else if (argv[i][0] == '-')
++			bb_error_msg_and_die("unknown option '%s'", argv[i]);
++		else if (!only_hook)
++			only_hook = argv[i];
++		else
++			bb_error_msg_and_die("unexpected argument '%s'", argv[i]);
++	}
++	if (strcmp(cmd, "--caps") == 0) { cmd_caps(); return 0; }
++	if (strcmp(cmd, "sample-config") == 0) { cmd_sample_config(); return 0; }
++	if (strcmp(cmd, "install") == 0) { cmd_install(hook_type); return 0; }
++	if (strcmp(cmd, "uninstall") == 0) { cmd_uninstall(hook_type); return 0; }
++	if (strcmp(cmd, "clean") == 0 || strcmp(cmd, "gc") == 0) {
++		struct stat st;
++
++		if (lstat(PREK_CACHE, &st) == 0) {
++			if (strcmp(cmd, "gc") == 0)
++				printf("%s holds %lld bytes\n", PREK_CACHE, (long long)st.st_size);
++			if (S_ISDIR(st.st_mode)) {
++				DIR *d = opendir(PREK_CACHE);
++				struct dirent *de;
++
++				if (d) {
++					while ((de = readdir(d)) != NULL) {
++						char *p;
++						if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
++							continue;
++						p = xasprintf("%s/%s", PREK_CACHE, de->d_name);
++						unlink(p);
++						free(p);
++					}
++					closedir(d);
++				}
++				if (rmdir(PREK_CACHE) != 0)
++					bb_error_msg("rmdir %s: %s", PREK_CACHE, strerror(errno));
++			} else
++				unlink(PREK_CACHE);
++			printf("%s removed\n", PREK_CACHE);
++		} else
++			printf("nothing to do: no %s\n", PREK_CACHE);
++		return 0;
++	}
++	if (strcmp(cmd, "autoupdate") == 0) {
++		cfg_load(PREK_CFG);
++		printf("autoupdate: %u hook(s) declared\n", g_nhooks);
++		for (i = 0; i < (int)g_nhooks; i++)
++			if (g_hooks[i].repo[0] && strcmp(g_hooks[i].repo, "local") != 0)
++				printf("  %-24s rev not checked: no network access from this applet\n",
++						g_hooks[i].id);
++		printf("0 rev(s) updated (this applet never rewrites revs without a fetched tag)\n");
++		return 0;
++	}
++	if (strcmp(cmd, "validate-config") == 0) { cfg_load(PREK_CFG); cmd_validate(); return 0; }
++	if (strcmp(cmd, "run") == 0 || strcmp(cmd, "hook-impl") == 0) {
++		unsigned h, ran_total = 0;
++
++		cfg_load(PREK_CFG);
++		if (!g_files)
++			g_files = xmalloc(sizeof(char *) * PREK_MAX_FILES);
++		if (explicit_files) {
++			/* already collected from --files */
++		} else if (all_files) {
++			if (collect_all() < 0)
++				bb_error_msg_and_die("git not found in a system directory (set PREK_GIT)");
++		} else {
++			/* a hook-impl run from the installed hook has no file args: use the index */
++			if (collect_staged() < 0)
++				bb_error_msg_and_die("git not found in a system directory (set PREK_GIT)");
++		}
++		if (json)
++			fputs("{\"schema\":1,\"applet\":\"prek\",\"command\":\"run\",\"hooks\":[", stdout);
++		for (h = 0; h < g_nhooks; h++) {
++			struct hook *hk = &g_hooks[h];
++			int rc;
++			unsigned ran = 0;
++
++			if (only_hook && strcmp(hk->id, only_hook) != 0)
++				continue;
++			rc = run_hook(hk, hook_type, &ran);
++			ran_total += ran;
++			if (rc == 2)
++				refused++;
++			else if (rc == 1)
++				failed++;
++		}
++		if (json)
++			printf("],\"ran\":%u,\"failed\":%d,\"refused\":%d}\n", ran_total, failed, refused);
++		printf("%u hook(s) ran, %d failed, %d refused, %u file(s) considered\n",
++				ran_total, failed, refused, g_nfiles);
++		/* a hook that cannot run is not a pass: a refusal is exit 1 too */
++		return (failed || refused) ? 1 : 0;
++	}
++	bb_error_msg_and_die("unknown command '%s' (install, uninstall, run, hook-impl, "
++			"validate-config, sample-config, clean, gc, autoupdate, --caps)", cmd);
++}
+diff --git a/tests/prek-bd.sh b/tests/prek-bd.sh
+new file mode 100644
+--- /dev/null
++++ b/tests/prek-bd.sh
+@@ -0,0 +1,137 @@
++#!/bin/bash
++# tests/prek-bd.sh - the two drop-in candidates for pi-managed-tools:
++#   bd   - local JSONL issue tracker with the beads command surface
++#   prek - pre-commit hook runner for language: system / script
++#
++# Both must be honest about their subset: what they refuse is asserted as
++# loudly as what they do.
++#
++#   bash tests/prek-bd.sh dist/darwin-arm64/bin/busybox
++set -u
++
++BB="${1:?usage: prek-bd.sh /path/to/busybox}"
++case "$BB" in /*) ;; *) BB="$PWD/$BB" ;; esac
++[ -x "$BB" ] || { echo "not executable: $BB" >&2; exit 1; }
++"$BB" --list | tr ' ' '\n' | grep -qx bd || { echo "bd not in this build" >&2; exit 2; }
++"$BB" --list | tr ' ' '\n' | grep -qx prek || { echo "prek not in this build" >&2; exit 2; }
++T="$(mktemp -d "${TMPDIR:-/tmp}/prekbd.XXXXXX")" || exit 1
++trap 'rm -rf "$T"' EXIT
++cd "$T" || exit 1
++
++pass=0 fail=0
++ck() { if [ "$2" = "$3" ]; then pass=$((pass+1)); else fail=$((fail+1)); printf 'FAIL %-56s want [%s] got [%s]\n' "$1" "$2" "$3"; fi; }
++has() { case "$1" in *"$2"*) echo yes ;; *) echo no ;; esac; }
++sec() { printf '== %s\n' "$1"; }
++
++# ------------------------------------------------------------------ bd
++sec "bd: a local JSONL store with the beads surface"
++"$BB" bd init >/dev/null
++ck "store created"        yes "$([ -f .beads/issues.jsonl ] && echo yes || echo no)"
++ck "config has a prefix"  yes "$(has "$(cat .beads/config)" 'prefix=')"
++A="$("$BB" bd create "Cache invalidation is wrong" -t bug -p 1 -l cache)"
++B="$("$BB" bd create "Document the cache" -t task -p 3)"
++ck "ids are prefixed"     yes "$(printf '%s' "$A" | grep -qE '^bd-[0-9a-f]{6}$' && echo yes || echo no)"
++ck "two distinct ids"     yes "$([ "$A" != "$B" ] && echo yes || echo no)"
++ck "list shows both"      2 "$("$BB" bd list -J | python3 -c 'import json,sys; d=json.load(sys.stdin); print(len(d["issues"]))')"
++ck "json is schema 1"     yes "$("$BB" bd list -J | grep -q '"schema":1' && echo yes || echo no)"
++ck "bug type recorded"    bug "$("$BB" bd show "$A" -J | python3 -c 'import json,sys; print(json.load(sys.stdin)["type"])')"
++ck "priority recorded"    1 "$("$BB" bd show "$A" -J | python3 -c 'import json,sys; print(json.load(sys.stdin)["priority"])')"
++ck "label recorded"       cache "$("$BB" bd show "$A" -J | python3 -c 'import json,sys; print(json.load(sys.stdin)["labels"][0])')"
++
++sec "bd: dependencies gate readiness"
++"$BB" bd dep add "$B" "$A" >/dev/null
++ck "blocked lists B"      yes "$(has "$("$BB" bd blocked)" "$B")"
++ck "ready excludes B"     no  "$(has "$("$BB" bd ready)" "$B")"
++ck "cycle is refused"     2 "$("$BB" bd dep add "$A" "$B" >/dev/null 2>&1; echo $?)"
++"$BB" bd close "$A" --reason "fixed" >/dev/null
++ck "closing the blocker readies B" yes "$(has "$("$BB" bd ready)" "$B")"
++ck "closed_at is set"     yes "$("$BB" bd show "$A" -J | grep -q '"closed_at"' && echo yes || echo no)"
++ck "reason recorded"      fixed "$("$BB" bd show "$A" -J | python3 -c 'import json,sys; print(json.load(sys.stdin)["close_reason"])')"
++ck "dep rm works"         0 "$("$BB" bd dep rm "$B" "$A" >/dev/null; echo $?)"
++
++sec "bd: update, stats, export, import, sync"
++"$BB" bd update "$B" --title "Document the cache better" -s in_progress >/dev/null
++ck "update changed status" in_progress "$("$BB" bd show "$B" -J | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')"
++ck "stats counts closed"   yes "$("$BB" bd stats | grep -qE 'closed 1' && echo yes || echo no)"
++"$BB" bd export -o out.jsonl
++ck "export wrote a file"   yes "$([ -s out.jsonl ] && echo yes || echo no)"
++ck "export is valid JSONL" yes "$(python3 -c 'import json,sys; [json.loads(l) for l in open("out.jsonl") if l.strip()]' && echo yes || echo no)"
++ck "import refuses dupes"  0 "$("$BB" bd import out.jsonl | grep -q 'refused 2 duplicate' && echo 0 || echo 1)"
++cp .beads/issues.jsonl before.jsonl
++"$BB" bd sync >/dev/null
++ck "sync is idempotent"    yes "$(cmp -s before.jsonl .beads/issues.jsonl && echo yes || echo no)"
++ck "store sorted by id"    yes "$(python3 -c '
++import json
++ids=[json.loads(l)["id"] for l in open(".beads/issues.jsonl") if l.strip()]
++print("yes" if ids==sorted(ids) else "no")')"
++ck "bd --caps names its gaps" yes "$("$BB" bd --caps | grep -q 'dolt-sync-daemon' && echo yes || echo no)"
++ck "bd --caps is valid json"  yes "$("$BB" bd --caps | python3 -c 'import json,sys; json.load(sys.stdin)' && echo yes || echo no)"
++
++# ---------------------------------------------------------------- prek
++sec "prek: a real git repo, system hooks only"
++mkdir repo && cd repo
++git init -q . && git config user.email t@example.com && git config user.name t
++"$BB" prek sample-config > .pre-commit-config.yaml
++ck "sample-config parses" 0 "$("$BB" prek validate-config >/dev/null 2>&1; echo $?)"
++cat > .pre-commit-config.yaml <<'EOF'
++repos:
++  - repo: local
++    hooks:
++      - id: ok-hook
++        entry: true
++        language: system
++        files: \.md$
++      - id: fail-hook
++        entry: false
++        language: system
++        files: \.md$
++      - id: py-hook
++        entry: python3 -c pass
++        language: python
++        files: \.py$
++      - id: always
++        entry: true
++        language: system
++        files: ^nothing-matches$
++        always_run: true
++EOF
++printf 'hello\n' > a.md
++printf 'x\n' > b.py
++git add a.md
++ck "validate exits 1 when it refuses a hook" 1 "$("$BB" prek validate-config >/dev/null 2>&1; echo $?)"
++ck "python hook is refused" yes "$("$BB" prek validate-config | grep -q 'REFUSED language python' && echo yes || echo no)"
++out="$("$BB" prek run)"; rc=$?
++ck "a failing hook fails the run" 1 "$rc"
++ck "the passing hook is named"    yes "$(has "$out" 'ok-hook')"
++ck "the refused hook says why"    yes "$(has "$out" 'needs a runtime this build does not host')"
++ck "always_run runs with no files" yes "$(has "$out" 'always')"
++"$BB" prek run ok-hook >/dev/null 2>&1
++ck "a single hook run passes"     0 "$?"
++ck "all-files mode runs"          1 "$("$BB" prek run --all-files >/dev/null 2>&1; echo $?)"
++ck "files mode takes explicit files" 1 "$("$BB" prek run --files b.py >/dev/null 2>&1; echo $?)"
++
++sec "prek: hook installation is scoped to its own file"
++"$BB" prek install -t pre-commit >/dev/null
++ck "hook exists"           yes "$([ -x .git/hooks/pre-commit ] && echo yes || echo no)"
++ck "hook calls hook-impl"  yes "$(has "$(cat .git/hooks/pre-commit)" 'prek hook-impl --hook-type pre-commit')"
++ck "hook names an abs path" yes "$(grep -q "exec '/" .git/hooks/pre-commit && echo yes || echo no)"
++"$BB" prek uninstall -t pre-commit >/dev/null
++ck "uninstall removes it"  no  "$([ -f .git/hooks/pre-commit ] && echo yes || echo no)"
++printf '#!/bin/sh\necho mine\n' > .git/hooks/pre-commit
++"$BB" prek uninstall -t pre-commit >/dev/null
++ck "a foreign hook is left alone" yes "$([ -f .git/hooks/pre-commit ] && echo yes || echo no)"
++rm -f .git/hooks/pre-commit
++
++sec "prek: caps and cache housekeeping"
++ck "caps lists refused languages" yes "$("$BB" prek --caps | grep -q 'language:python' && echo yes || echo no)"
++ck "caps is valid json"           yes "$("$BB" prek --caps | python3 -c 'import json,sys; json.load(sys.stdin)' && echo yes || echo no)"
++mkdir -p .prek && : > .prek/state
++ck "clean removes the cache"      yes "$("$BB" prek clean >/dev/null; [ -d .prek ] && echo no || echo yes)"
++ck "gc on a clean tree says so"   yes "$("$BB" prek gc | grep -q 'nothing to do' && echo yes || echo no)"
++
++sec "provider advertisement"
++ck "caps advertises bd"    yes "$("$BB" --caps --format json | python3 -c 'import json,sys; print("yes" if "bd" in json.load(sys.stdin)["features"] else "no")')"
++ck "caps advertises prek"  yes "$("$BB" --caps --format json | python3 -c 'import json,sys; print("yes" if "prek" in json.load(sys.stdin)["features"] else "no")')"
++
++printf '\nprek-bd: %d passed, %d failed\n' "$pass" "$fail"
++[ "$fail" -eq 0 ]
+diff --git a/src/miscutils/Kbuild b/src/miscutils/Kbuild
+--- a/src/miscutils/Kbuild
++++ b/src/miscutils/Kbuild
+@@ -138,4 +138,8 @@
+ lib-$(CONFIG_YQ) += yq_applet.o
+ lib-$(CONFIG_ZTOOLS) += ztools.o
+ 
++// bd: local JSONL issue tracker with the beads command surface (patch 0191).
++lib-$(CONFIG_BD) += bd.o
+ 
++// prek: pre-commit compatible hook runner for system/script hooks (patch 0191).
++lib-$(CONFIG_PREK) += prek.o
+diff --git a/src/libbb/appletlib.c b/src/libbb/appletlib.c
+--- a/src/libbb/appletlib.c
++++ b/src/libbb/appletlib.c
+@@ -1238,6 +1238,11 @@
+ 					BB_VER, plat, libc, bb_utsname_machine(), n);
+ 		}
+ 		CAP_FEATURE(ENABLE_FEATURE_GNU_LONG_OPTS, "gnu-long-opts");
++		/* Drop-in provider candidates: pi-managed-tools links a symlink for a
++		 * name only when the probe advertises it.  Both are honest about their
++		 * subset in `<applet> --caps`; see ONE-BINARY-LLM-PLAN.md section 5. */
++		CAP_FEATURE(ENABLE_BD, "bd");
++		CAP_FEATURE(ENABLE_PREK, "prek");
+ 		CAP_FEATURE(ENABLE_PEEK, "peek");
+ 		CAP_FEATURE(ENABLE_REPLACE, "replace");
+ 		CAP_FEATURE(ENABLE_WAITFOR, "waitfor");

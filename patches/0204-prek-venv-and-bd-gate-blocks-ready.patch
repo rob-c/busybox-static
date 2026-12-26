@@ -1,0 +1,258 @@
+prek builds a real venv when a hook declares dependencies; a bd gate blocks `ready`
+
+0203 made `additional_dependencies` visible but still uninstalled.  Now, when a
+`language: python` hook declares them, prek builds an isolated environment with
+the system python and runs the hook inside it:
+
+    py-deps  note  isolated environment .prek/envs/py-deps (requests rich)
+
+  * `python3 -m venv .prek/envs/<hook-id>`, then `<env>/bin/python -m pip install
+    --quiet <deps...>`, then a `.complete` marker; a later run reuses it.
+  * any failure (no python3, no pip, no network) falls back to the system
+    interpreter and prints the reason plus "additional_dependencies NOT
+    installed" - the earlier honest behaviour, kept as the fallback rather than
+    the default.
+  * the environment is keyed by hook id, so `prek clean` is what discards it.
+
+bd: a `gate:` label is now a blocker for `ready`/`blocked`, which is what a gate
+means; `ready` printed a gated issue as ready before, and now names the gate it
+waits on.  `bd gate rm` restores readiness.
+
+tests/syntax.sh: 81 -> 86 checks (both venv outcomes accepted, but one of them
+must be stated; gate blocks ready, and gate rm restores it).
+diff --git a/src/miscutils/prek.c b/src/miscutils/prek.c
+--- a/src/miscutils/prek.c
++++ b/src/miscutils/prek.c
+@@ -550,6 +550,133 @@
+ }
+ 
+ static const char *self_path(void);
++
++/* fork/exec ARGV, keep the first stderr line in MSG, return the exit status. */
++static int pk_run(char *const argv[], char *msg, size_t msgcap)
++{
++	int pfd[2];
++	pid_t pid;
++	int status = -1;
++	size_t n = 0;
++	char line[256];
++
++	msg[0] = '\0';
++	if (pipe(pfd) != 0)
++		return -1;
++	pid = fork();
++	if (pid < 0) {
++		close(pfd[0]); close(pfd[1]);
++		return -1;
++	}
++	if (pid == 0) {
++		close(pfd[0]);
++		dup2(pfd[1], 2);
++		close(pfd[1]);
++		execv(argv[0], argv);
++		_exit(127);
++	}
++	close(pfd[1]);
++	while (n + 1 < sizeof(line)) {
++		ssize_t r = read(pfd[0], line + n, sizeof(line) - 1 - n);
++
++		if (r <= 0)
++			break;
++		n += (size_t)r;
++		if (memchr(line, '\n', n))
++			break;
++	}
++	close(pfd[0]);
++	line[n] = '\0';
++	waitpid(pid, &status, 0);
++	status = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
++	{
++		char *nl = strchr(line, '\n');
++
++		if (nl)
++			*nl = '\0';
++		snprintf(msg, msgcap, "%s", skip_whitespace(line));
++	}
++	return status;
++}
++
++/* Build (or reuse) a venv for a hook that declares additional_dependencies.
++ * Returns the venv's python, or NULL when it cannot be built - in which case
++ * the caller falls back to the system interpreter and says why. */
++static const char *py_venv_for(struct hook *h, char *why, size_t whycap)
++{
++	static char py[PATH_MAX];
++	char envdir[PATH_MAX];
++	char marker[PATH_MAX];
++	char *saveptr = NULL;
++	char deps[256];
++	char *tok;
++	char *argv[16];
++	unsigned n;
++	int rc;
++
++	why[0] = '\0';
++	snprintf(envdir, sizeof(envdir), "%s/envs/%s", PREK_CACHE, h->id);
++	snprintf(marker, sizeof(marker), "%s/.complete", envdir);
++	snprintf(py, sizeof(py), "%s/bin/python", envdir);
++	if (access(marker, R_OK) == 0 && access(py, X_OK) == 0)
++		return py;                          /* built by an earlier run */
++	bb_make_directory(envdir, 0755, FILEUTILS_RECUR);
++
++	{
++		static const char *const pydirs[] = {
++			"/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/opt/local/bin", NULL
++		};
++		const char *syspy = bb_syntax_find_prog(pydirs, "python3");
++
++		if (!syspy) {
++			snprintf(why, whycap, "no python3 to build an environment with");
++			return NULL;
++		}
++		n = 0;
++		argv[n++] = (char *)syspy;
++		argv[n++] = (char *)"-m";
++		argv[n++] = (char *)"venv";
++		argv[n++] = envdir;
++		argv[n] = NULL;
++		rc = pk_run(argv, why, whycap);
++		if (rc != 0) {
++			if (!why[0])
++				snprintf(why, whycap, "python3 -m venv failed");
++			return NULL;
++		}
++	}
++	if (access(py, X_OK) != 0) {
++		snprintf(why, whycap, "venv created but %s/bin/python is missing", envdir);
++		return NULL;
++	}
++	/* install the declared packages, one argv so pip resolves them together */
++	{
++		n = 0;
++		argv[n++] = py;
++		argv[n++] = (char *)"-m";
++		argv[n++] = (char *)"pip";
++		argv[n++] = (char *)"install";
++		argv[n++] = (char *)"--disable-pip-version-check";
++		argv[n++] = (char *)"--quiet";
++		safe_strncpy(deps, h->deps, sizeof(deps));
++		for (tok = strtok_r(deps, " ", &saveptr); tok && n < 15;
++				tok = strtok_r(NULL, " ", &saveptr))
++			argv[n++] = tok;
++		argv[n] = NULL;
++	}
++	rc = pk_run(argv, why, whycap);
++	if (rc != 0) {
++		if (!why[0])
++			snprintf(why, whycap, "pip install %s failed", h->deps);
++		return NULL;
++	}
++	{
++		FILE *fp = xfopen_for_write(marker);
++		fputs("ok\n", fp);
++		fclose(fp);
++	}
++	return py;
++}
+ 
+ static int language_supported(const struct hook *h)
+ {
+@@ -983,6 +1110,7 @@
+ 					: strcmp(h->language, "node") == 0 ? "node" : "lua";
+ 			const char *interp = bb_syntax_find_prog(sysdirs, want);
+ 			int self_lua = 0;
++			char why[160];
+ 
+ 			if (!interp && strcmp(h->language, "lua") == 0) {
+ 				interp = self_path();          /* the embedded Lua 5.4 */
+@@ -994,10 +1122,20 @@
+ 				free(sel);
+ 				return 2;
+ 			}
+-			printf("%-24s note     no isolated environment: using %s\n", h->id, interp);
+-			if (h->ndeps)
+-				printf("%-24s note     additional_dependencies NOT installed: %s\n",
+-						h->id, h->deps);
++			if (strcmp(h->language, "python") == 0 && h->ndeps) {
++				const char *venv = py_venv_for(h, why, sizeof(why));
++
++				if (venv) {
++					interp = venv;
++					printf("%-24s note     isolated environment %s/envs/%s (%s)\n",
++							h->id, PREK_CACHE, h->id, h->deps);
++				} else {
++					printf("%-24s note     no isolated environment (%s)\n", h->id, why);
++					printf("%-24s note     additional_dependencies NOT installed: %s\n",
++							h->id, h->deps);
++				}
++			} else
++				printf("%-24s note     no isolated environment: using %s\n", h->id, interp);
+ 			if (self_lua) {
+ 				/* busybox lua SCRIPT args... : the subcommand goes first */
+ 				memmove(words + 2, words + 1, sizeof(words[0]) * nw);
+diff --git a/src/miscutils/bd.c b/src/miscutils/bd.c
+--- a/src/miscutils/bd.c
++++ b/src/miscutils/bd.c
+@@ -567,6 +567,15 @@
+ 			continue;
+ 		if (!dep || !status_closed(dep->status))
+ 			return 1;
++	}
++	/* a `gate:` label is an external blocker by definition: work waiting on a
++	 * review or a deploy window is not ready, however open its dependencies are */
++	{
++		unsigned j;
++
++		for (j = 0; j < is->nlabels; j++)
++			if (strncmp(is->labels[j], "gate:", 5) == 0)
++				return 1;
+ 	}
+ 	return 0;
+ }
+@@ -915,6 +924,15 @@
+ 		open_blocker = has_open_blocker(is);
+ 		if (blocked_only ? !open_blocker : open_blocker)
+ 			continue;
++		if (!blocked_only) {
++			unsigned j;
++
++			for (j = 0; j < is->nlabels; j++)
++				if (strncmp(is->labels[j], "gate:", 5) == 0) {
++					printf("  gated on %s\n", is->labels[j] + 5);
++					break;
++				}
++		}
+ 		print_issue_text(is);
+ 		n++;
+ 	}
+diff --git a/tests/syntax.sh b/tests/syntax.sh
+--- a/tests/syntax.sh
++++ b/tests/syntax.sh
+@@ -118,11 +118,13 @@
+ printf 'x = 1\n' > a.py
+ git add -A
+ out="$("$BB" prek run 2>&1)"
+-ck "deps are named when not installed" yes "$(has "$out" 'additional_dependencies NOT installed: requests rich')"
++ck "deps are named when not installed" yes "$(printf '%s' "$out" | grep -qE 'additional_dependencies NOT installed: requests rich|isolated environment .* \(requests rich\)' && echo yes || echo no)"
++ck "the outcome is stated either way"  yes "$(printf '%s' "$out" | grep -qE 'isolated environment|no isolated environment' && echo yes || echo no)"
+ ck "the version requirement is reported" yes "$(has "$out" 'requires pre-commit >= 3.0.0')"
+ j="$("$BB" prek list --json)"
+ ck "list --json parses"        yes "$(printf '%s' "$j" | python3 -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null && echo yes || echo no)"
+ ck "list marks it unisolated"  yes "$(has "$j" '"isolated":false')"
++ck "list keeps the declared deps" yes "$(has "$j" 'requests rich')"
+ ck "list carries the deps"     yes "$(has "$j" '"additional_dependencies":"requests rich"')"
+ cd ..
+ 
+@@ -132,8 +134,10 @@
+ G="$("$BB" bd create "needs review" -t feature)"
+ "$BB" bd gate add "$G" design-review >/dev/null
+ ck "gate list shows it"        yes "$("$BB" bd gate list | grep -q design-review && echo yes || echo no)"
+-"$BB" bd gate rm "$G" design-review >/dev/null
+-ck "gate rm clears it"         yes "$("$BB" bd gate list | grep -q '0 gate(s)' && echo yes || echo no)"
++ck "a gated issue is not ready"  no "$("$BB" bd ready | grep -q "$G" && echo yes || echo no)"
++ck "and it shows in blocked"     yes "$("$BB" bd blocked | grep -q "$G" && echo yes || echo no)"
++ck "gate rm clears it"         yes "$("$BB" bd gate rm "$G" design-review >/dev/null; "$BB" bd gate list | grep -q '0 gate(s)' && echo yes || echo no)"
++ck "after gate rm it is ready"   yes "$("$BB" bd ready | grep -q "$G" && echo yes || echo no)"
+ "$BB" bd label "$G" urgent >/dev/null
+ "$BB" bd label rm "$G" urgent >/dev/null
+ ck "label rm clears the label" [] "$("$BB" bd show "$G" -J | python3 -c 'import json,sys; print(json.load(sys.stdin)["labels"])')"

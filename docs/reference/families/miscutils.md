@@ -12,7 +12,7 @@ tags: [miscutils, applets, reference]
 
 **How they are built.** Each applet is registered by annotations in its own source, links only the shared components it needs, and honours the same contract: bounded output, honest exit codes, `-F` formats, and a regular-file-only rule for anything it reads from a tree.
 
-`139` applet name(s) below, `76` of them changed or added by this fork. Each section is: what it does (the usage contract), how it does it (the mechanism, the APIs, the shared components, the platform split), why that is useful, how it fails, and where it fits.
+`151` applet name(s) below, `77` of them changed or added by this fork. Each section is: what it does (the usage contract), how it does it (the mechanism, the APIs, the shared components, the platform split), why that is useful, how it fails, and where it fits.
 
 ## Contents
 
@@ -24,13 +24,16 @@ tags: [miscutils, applets, reference]
 - [`bat`](#bat) — Prints files with syntax highlighting, line numbers, a gutter and a pager-free bounded view.
 - [`bbconfig`](#bbconfig) — Print the config file used by busybox build
 - [`bc`](#bc) — Arbitrary precision calculator
+- [`bd`](#bd) — init | create TITLE [OPTS] | list [OPTS] | show ID | update ID [OPTS]
 - [`beep`](#beep) — No usage text in the source: this applet takes no options, or takes them positionally, and its contract is its
 - [`bench`](#bench) — Times a command N times with warmup discarded, and reports the distribution (min, median, p95, max) as text or
 - [`bininfo`](#bininfo) — Dump the structure of an ELF, PE or Mach-O file (format auto-detected)
 - [`blueteam`](#blueteam) — The defensive mirror: `audit` evaluates hardening controls, `baseline`/`verify` record and compare files, suid
 - [`box`](#box) — `box` with `jail`/`ns` aliases: runs a command inside a constrained environment — namespace and mount isolatio
 - [`brief`](#brief) — Reduces line-oriented output to a bounded view that keeps every byte it shows: repeated-record folding with co
+- [`bt`](#bt) — scan [-t SEC] [--le|--classic] | traffic|sniff -r PCAP|-i HCI|-|-w OUT [-D]
 - [`buildinfo`](#buildinfo) — Report the toolchain and module provenance of an executable
+- [`bus`](#bus) — {caps|list|send|recv|xfer|ctl|tap|replay} [OPTS] [URI] [ARGS...]
 - [`cert`](#cert) — Inspects a certificate or chain: subject, issuer, validity, SANs, key type and size, and the days remaining.
 - [`chat`](#chat) — EXPECT [SEND [EXPECT [SEND]]...]
 - [`check`](#check) — Runs a table of test cases from a file or stdin: `-f FILE`, `-v` to show the output of failing cases, `--list`
@@ -77,10 +80,12 @@ tags: [miscutils, applets, reference]
 - [`i2ctransfer`](#i2ctransfer) — Read/write I2C data in one transfer
 - [`index`](#index) — Builds and queries a persistent index of a tree: definitions, imports and references, so later queries are loo
 - [`inotifyd`](#inotifyd) — PROG FILE1[:MASK]...
+- [`ipc`](#ipc) — {send|recv|listen|shm-get|shm-set|dbus-call|xpc-call} [OPTS] TARGET [ARGS]
 - [`jail`](#jail) — Uniform cross-OS namespace, sandbox, and jail manager (aliases: jail, ns)
 - [`job`](#job) — Starts a command that must outlive one call and keeps the handle: `start` (with `--interactive` to keep stdin 
 - [`jq`](#jq) — Command-line JSON processor (libjq 1.7.1 + PCRE2)
 - [`just`](#just) — A `just`-compatible task runner: lists and runs recipes from a `justfile`, including dependencies and paramete
+- [`kevent`](#kevent) — Stream unified kernel hotplug, network route/link, and filesystem events
 - [`less`](#less) — N" IF_FEATURE_LESS_TRUNCATE("S") IF_FEATURE_LESS_RAW("R") "h~] [FILE]...
 - [`lsscsi`](#lsscsi) — No usage text in the source: this applet takes no options, or takes them positionally, and its contract is its
 - [`lua`](#lua) — Runs a Lua 5.4 script or expression with the toolbelt exposed as a `bb` table — JSON, PCRE2, SQLite, tree-sitt
@@ -94,6 +99,7 @@ tags: [miscutils, applets, reference]
 - [`mim`](#mim) — Run a script from a Makefile-like specification file
 - [`mlr`](#mlr) — Miller-style record operations: `cut`, `head`, `sort`, `stats1`, `put` with a small DSL, over CSV/JSON/TSV.
 - [`mt`](#mt) — Control magnetic tape drive operation
+- [`mtr`](#mtr) — Multi-round network path tracer with per-hop RTT, loss %, and ECMP tree
 - [`nanddump`](#nanddump) — Dump MTD_DEVICE
 - [`nandwrite`](#nandwrite) — Write to MTD_DEVICE
 - [`ninja`](#ninja) — A `ninja`-compatible build runner over `build.ninja`: targets, `-j`, and the `-t` tool mode.
@@ -107,6 +113,7 @@ tags: [miscutils, applets, reference]
 - [`pbpaste`](#pbpaste) — The macOS spelling of `clip paste`: writes the clipboard to stdout.
 - [`pe`](#pe) — Dump the structure of an ELF, PE or Mach-O file (format auto-detected)
 - [`plan`](#plan) — Turns a described multi-step task into a checklist an agent can execute and update, keeping the plan in a file
+- [`prek`](#prek) — install [-t TYPE] | uninstall [-t TYPE] | run [HOOK|--all-files|--files F...]
 - [`prof`](#prof) — `prof` (alias `profile`): pokes, profiles and examines running and guest-launched programs. `top` for a proces
 - [`profile`](#profile) — Cross-platform profiler, flame graph, memory & benchmark toolkit
 - [`proto`](#proto) — Decode a protobuf message without its schema
@@ -123,20 +130,24 @@ tags: [miscutils, applets, reference]
 - [`secscan`](#secscan) — Audit files, directories, or /proc/*/environ for leaked secrets (redacted)
 - [`seedrng`](#seedrng) — Seed the kernel RNG from seed files
 - [`semver`](#semver) — Parses, compares and bumps semantic versions, including ranges and prerelease ordering.
+- [`serial`](#serial) — {list|send|recv|xfer|pins|break} [PORT] [OPTS]
 - [`setfattr`](#setfattr) — Set extended attributes
 - [`setserial`](#setserial) — Print or set serial port parameters
 - [`sg`](#sg) — Structural AST code search, YAML rule scan, and rewrite (53 languages)
+- [`shellcheck`](#shellcheck) — Static analysis linter for shell scripts (`shellcheck`)
 - [`snappy`](#snappy) — Decompress Snappy data (raw block or framed) to stdout
 - [`snapshot`](#snapshot) — Hashes a tree into a snapshot (`-d DIR`, `-o FILE`, `.gitignore` honoured, `--format json`) or diffs two saved
 - [`sqlite`](#sqlite) — Runs SQL against a database file or `:memory:`, with output as a table, CSV or JSON.
 - [`sqlite3`](#sqlite3) — Run SQL queries or inspect an embedded SQLite 3 database
 - [`strace`](#strace) — (-p PID[,PID...] | -r FILE | PROG [ARGS])
 - [`strings`](#strings) — Display printable strings in a binary file
+- [`syntax`](#syntax) — Verify that scripts parse before they are run
 - [`term`](#term) — Reports the session this process is attached to: class (`none`, `dumb`, `xterm`, `screen`, `tmux`, `vt`, `othe
 - [`time`](#time) — Measures one command: wall clock, user and system CPU, peak RSS, and the exit status, in a form a script can r
 - [`tree`](#tree) — Prints a directory tree with depth, pattern and size limits, in text or JSON.
 - [`ts`](#ts) — Prefixes each line of stdin with an elapsed-time or wall-clock stamp.
 - [`ttysize`](#ttysize) — Print dimensions of stdin tty, or 80x24
+- [`tun`](#tun) — {info|tap|send|recv} [IFNAME] [OPTS]
 - [`ubiattach`](#ubiattach) — Attach MTD device to UBI
 - [`ubidetach`](#ubidetach) — Detach MTD device from UBI
 - [`ubimkvol`](#ubimkvol) — Create UBI volume
@@ -150,6 +161,7 @@ tags: [miscutils, applets, reference]
 - [`waitfor`](#waitfor) — Blocks until a condition holds — a file exists, a line appears in a log, a port answers — or a timeout expires
 - [`watchdog`](#watchdog) — Periodically write to watchdog device DEV
 - [`why`](#why) — Explains one error id or code: what it means, where it comes from, what to do.
+- [`wifi`](#wifi) — Debug a Wi-Fi association from both sides, on the host and on the air. `ap` enumerates BSSIDs from a capture; 
 - [`xml`](#xml) — Query, convert and edit XML, with namespaces and attributes addressable.
 - [`yq`](#yq) — A yq-compatible path query and edit tool for YAML and JSON.
 - [`zdiff`](#zdiff) — Compare possibly compressed files
@@ -281,7 +293,7 @@ Shared components: `json_write.h`, `ts_langs.h`. No platform conditional: the sa
 
 **How it fails.** Exit codes the source returns: `0`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/discoveries/a-lazy-universal-pair-cuts-the-launch-floor-by-18-percent.md`](../../discoveries/a-lazy-universal-pair-cuts-the-launch-floor-by-18-percent.md), [`docs/discoveries/a-ts-lazy-build-ships-two-files-and-the-payload-is-unchanged.md`](../../discoveries/a-ts-lazy-build-ships-two-files-and-the-payload-is-unchanged.md), [`docs/gotchas/plan-docs-patch-numbering-claims-go-stale.md`](../../gotchas/plan-docs-patch-numbering-claims-go-stale.md). Links the same components as `asn1`, `ast-grep`, `bat`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/architecture/output-budget-ceiling.md`](../../architecture/output-budget-ceiling.md), [`docs/discoveries/a-lazy-universal-pair-cuts-the-launch-floor-by-18-percent.md`](../../discoveries/a-lazy-universal-pair-cuts-the-launch-floor-by-18-percent.md). Links the same components as `asn1`, `ast-grep`, `bat`.
 
 ## `ast-grep`
 
@@ -416,6 +428,54 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/miscutils.md`](../../reference/families/miscutils.md).
 
+## `bd`
+
+| | |
+|---|---|
+| source | `src/miscutils/bd.c` |
+| ownership | stock busybox |
+| config | `BD` |
+| install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
+| tests | `tests/parity-bd.sh` |
+| in this build | yes |
+
+**What it does.** init | create TITLE [OPTS] | list [OPTS] | show ID | update ID [OPTS]
+
+```
+init | create TITLE [OPTS] | list [OPTS] | show ID | update ID [OPTS]
+ | close ID [--reason R] | dep add|rm CHILD PARENT | ready | blocked
+ | stats | export [-o FILE] | import FILE | sync | --caps
+Local issue tracker over .beads/issues.jsonl
+init		Create .beads/ and .beads/config
+create TITLE	-t type (bug|feature|task|chore|epic), -p prio 0-4,
+-a assignee, -d desc, -l label (repeatable)
+list		-s status, -t type, -a assignee, -n limit, -J JSON
+show ID		Full record as text, or JSON with -J
+update ID	--title, --desc, -s status, -p prio, -a assignee,
+--notes, -l label
+close ID	Status closed, closed_at set, --reason recorded
+dep add CHILD PARENT	CHILD is blocked by PARENT (--type related)
+dep rm CHILD PARENT	Drop the dependency
+ready		Open issues whose blockers are all closed
+blocked		Open issues with at least one open blocker
+stats		Counts per status and type
+export		JSONL to stdout, or to -o FILE
+import FILE	Merge JSONL (ids are kept; duplicates refused)
+sync		Sort and atomically rewrite issues.jsonl
+--caps		JSON: what this build supports and what it does not
+Exit: 0 ok, 1 a finding (missing id, cycle, duplicate), 2 usage
+```
+
+**How it does it.** The implementation is `src/miscutils/bd.c` (2078 lines); it reaches the operating system through fork(2), waitpid(2), libbb JSON writer.
+
+Shared components: `json_write.h`. No platform conditional: the same code runs on every target. JSON it emits declares schema 1.
+
+**Why that is useful.** Upstream busybox, unmodified. It is documented here because it is on the same binary and bound by the same contracts (exit codes, the regular-file rule, bounded output).
+
+**How it fails.** Exit codes the source returns: `0`, `1`.
+
+**Where it fits.** Notes that use it as a command: [`docs/architecture/bd-event-log-and-prek-init-with-syntax-hook.md`](../../architecture/bd-event-log-and-prek-init-with-syntax-hook.md), [`docs/architecture/bd-interop-with-a-beads-jsonl-export.md`](../../architecture/bd-interop-with-a-beads-jsonl-export.md), [`docs/architecture/bd-leases-batch-and-prek-builtins-round-three.md`](../../architecture/bd-leases-batch-and-prek-builtins-round-three.md), [`docs/architecture/busybox-bd-and-prek-cover-a-subset-of-the-standalone-tools.md`](../../architecture/busybox-bd-and-prek-cover-a-subset-of-the-standalone-tools.md), [`docs/architecture/owned-find-prog-prek-gc-and-slot-guard.md`](../../architecture/owned-find-prog-prek-gc-and-slot-guard.md), [`docs/architecture/prek-builds-a-venv-and-bd-gates-block-ready.md`](../../architecture/prek-builds-a-venv-and-bd-gates-block-ready.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+
 ## `beep`
 
 | | |
@@ -479,7 +539,7 @@ Shared components: `json_write.h`. Platform conditionals: `_WIN32` (1). JSON it 
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/agent-features-section-14-further-developments.md`](../../architecture/agent-features-section-14-further-developments.md), [`docs/architecture/how-this-busybox-differs-on-linux-and-macos.md`](../../architecture/how-this-busybox-differs-on-linux-and-macos.md), [`docs/architecture/the-next-layer-of-agent-tooling-finishes-the-timeline-channel.md`](../../architecture/the-next-layer-of-agent-tooling-finishes-the-timeline-channel.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/agent-features-section-14-further-developments.md`](../../architecture/agent-features-section-14-further-developments.md), [`docs/architecture/how-this-busybox-differs-on-linux-and-macos.md`](../../architecture/how-this-busybox-differs-on-linux-and-macos.md), [`docs/architecture/output-budget-ceiling.md`](../../architecture/output-budget-ceiling.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `bininfo`
 
@@ -595,7 +655,7 @@ Shared components: `json_write.h`. Platform conditionals: `_WIN32` (2), `__linux
 
 **How it fails.** Exit codes the source returns: `0`, `1`, `10`, `2`, `3`, `6`, `62`, `63`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/architecture/blueteam-counters-for-redteam-ctr-exp-unix-and-harden-families.md`](../../architecture/blueteam-counters-for-redteam-ctr-exp-unix-and-harden-families.md), [`docs/architecture/blueteam-is-redteam-inverted-shared-engine-and-mirror-ids.md`](../../architecture/blueteam-is-redteam-inverted-shared-engine-and-mirror-ids.md), [`docs/architecture/blueteam-scoring-signed-baselines-and-sarif.md`](../../architecture/blueteam-scoring-signed-baselines-and-sarif.md), [`docs/discoveries/coverage-stands-at-87-7-and-two-suites-were-silently-skipped.md`](../../discoveries/coverage-stands-at-87-7-and-two-suites-were-silently-skipped.md), [`docs/gotchas/blueteam-coverage-mode-and-the-freed-policy-buffer.md`](../../gotchas/blueteam-coverage-mode-and-the-freed-policy-buffer.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/architecture/blueteam-counters-for-redteam-ctr-exp-unix-and-harden-families.md`](../../architecture/blueteam-counters-for-redteam-ctr-exp-unix-and-harden-families.md), [`docs/architecture/blueteam-is-redteam-inverted-shared-engine-and-mirror-ids.md`](../../architecture/blueteam-is-redteam-inverted-shared-engine-and-mirror-ids.md), [`docs/architecture/blueteam-scoring-signed-baselines-and-sarif.md`](../../architecture/blueteam-scoring-signed-baselines-and-sarif.md), [`docs/discoveries/coverage-stands-at-87-7-and-two-suites-were-silently-skipped.md`](../../discoveries/coverage-stands-at-87-7-and-two-suites-were-silently-skipped.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `box`
 
@@ -655,7 +715,7 @@ Shared components: `json_write.h`, `json_read.h`. Platform conditionals: `_WIN32
 
 **How it fails.** Exit codes the source returns: `0`, `1`, `2`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/decisions/no-disassembler-decompiler-debugger-or-yara-in-this-toolbelt.md`](../../decisions/no-disassembler-decompiler-debugger-or-yara-in-this-toolbelt.md), [`docs/discoveries/file-only-looks-at-offset-zero-so-embedded-layers-are-invisible.md`](../../discoveries/file-only-looks-at-offset-zero-so-embedded-layers-are-invisible.md), [`docs/discoveries/re-toolkit-surface-what-exists-and-what-is-missing.md`](../../discoveries/re-toolkit-surface-what-exists-and-what-is-missing.md), [`docs/discoveries/seatbelt-rule-precedence-is-shape-not-order.md`](../../discoveries/seatbelt-rule-precedence-is-shape-not-order.md), [`docs/gotchas/seatbelt-filter-applies-to-every-op-on-the-line.md`](../../gotchas/seatbelt-filter-applies-to-every-op-on-the-line.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/architecture/output-budget-ceiling.md`](../../architecture/output-budget-ceiling.md), [`docs/decisions/no-disassembler-decompiler-debugger-or-yara-in-this-toolbelt.md`](../../decisions/no-disassembler-decompiler-debugger-or-yara-in-this-toolbelt.md), [`docs/discoveries/file-only-looks-at-offset-zero-so-embedded-layers-are-invisible.md`](../../discoveries/file-only-looks-at-offset-zero-so-embedded-layers-are-invisible.md), [`docs/discoveries/re-toolkit-surface-what-exists-and-what-is-missing.md`](../../discoveries/re-toolkit-surface-what-exists-and-what-is-missing.md), [`docs/discoveries/seatbelt-rule-precedence-is-shape-not-order.md`](../../discoveries/seatbelt-rule-precedence-is-shape-not-order.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `brief`
 
@@ -726,7 +786,65 @@ Shared components: `json_write.h`. No platform conditional: the same code runs o
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/contract-separates-shipped-shapes-from-proposals.md`](../../architecture/contract-separates-shipped-shapes-from-proposals.md), [`docs/architecture/how-this-busybox-differs-on-linux-and-macos.md`](../../architecture/how-this-busybox-differs-on-linux-and-macos.md), [`docs/architecture/the-next-layer-of-agent-tooling-finishes-the-timeline-channel.md`](../../architecture/the-next-layer-of-agent-tooling-finishes-the-timeline-channel.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/contract-separates-shipped-shapes-from-proposals.md`](../../architecture/contract-separates-shipped-shapes-from-proposals.md), [`docs/architecture/how-this-busybox-differs-on-linux-and-macos.md`](../../architecture/how-this-busybox-differs-on-linux-and-macos.md), [`docs/architecture/output-budget-ceiling.md`](../../architecture/output-budget-ceiling.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+
+## `bt`
+
+| | |
+|---|---|
+| source | `src/miscutils/bt.c` |
+| ownership | stock busybox |
+| config | `BT` |
+| install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
+| tests | `tests/bt.sh` |
+| in this build | yes |
+
+**What it does.** scan [-t SEC] [--le|--classic] | traffic|sniff -r PCAP|-i HCI|-|-w OUT [-D]
+
+```
+[-J] list|devices|map|doctor|cos COD|addr MAC|cf
+scan [-t SEC] [--le|--classic] | traffic|sniff -r PCAP|-i HCI|-|-w OUT [-D]
+Bluetooth controllers, devices, topology and HCI traffic
+list		Controllers: address, name, powered, discoverable, links
+devices		Every paired or recently seen device: address, name,
+class of device, flags, RSSI, source
+scan		Discover what is in range now (classic inquiry + LE)
+map		Topology tree: controller -> device -> services
+traffic		Decode HCI: commands, events, ACL, L2CAP CIDs, LE
+advertising reports, per-device counters
+sniff		Capture as it arrives and write pcapng: a live HCI
+monitor socket, or a record stream on stdin (-i -)
+doctor		Findings: stuck links, weak RSSI, paired but never
+connected, duplicate names on different addresses
+cos COD		Decode a class of device (hex or decimal)
+addr MAC	Normalise an address, say public or random LE
+cf		Which Darwin frameworks this build can load
+-J,--json	JSON (schema 1 for list/devices/scan/map, 2 for traffic)
+-a,--all	Include recently seen devices, not only paired ones
+-r,--read FILE	Capture to decode (pcap or pcapng)
+-i,--iface DEV	Controller (hciN) for a live monitor socket, or a path;
+'-' reads framed monitor records on stdin
+-t,--timeout SEC	Scan/listen duration (default 8)
+-n,--count N	Stop after N packets (traffic)
+-w,--write FILE	Write the traffic back out as pcapng
+-f,--filter ADDR	Only this address (or a MAC prefix)
+-F,--format FMT	text (default) or json
+-L,--le		LE scan only
+-C,--classic	Classic inquiry only
+-D,--decode	One line per packet, not only the summary
+-q,--quiet	Summary only: no device table, no per-packet lines
+Exit: 0 nothing wrong, 1 a finding (doctor), 2 usage error
+```
+
+**How it does it.** The implementation is `src/miscutils/bt.c` (1348 lines); it reaches the operating system through dlopen(3), libbb JSON writer.
+
+Shared components: `json_write.h`. Platform conditionals: `__APPLE__/darwin` (9). JSON it emits declares schema 1, 2.
+
+**Why that is useful.** Upstream busybox, unmodified. It is documented here because it is on the same binary and bound by the same contracts (exit codes, the regular-file rule, bounded output).
+
+**How it fails.** Exit codes the source returns: `0`, `1`.
+
+**Where it fits.** Notes that use it as a command: [`docs/architecture/bt-one-model-three-backends-and-what-each-layer-refuses-to-claim.md`](../../architecture/bt-one-model-three-backends-and-what-each-layer-refuses-to-claim.md), [`docs/gotchas/a-zero-argument-call-to-a-bash-function-defined-in-an-if-block.md`](../../gotchas/a-zero-argument-call-to-a-bash-function-defined-in-an-if-block.md), [`docs/gotchas/default-y-does-not-build-an-applet-here-build-sh-s-extra-config.md`](../../gotchas/default-y-does-not-build-an-applet-here-build-sh-s-extra-config.md), [`docs/gotchas/linking-iokit-into-busybox-and-the-four-traps-on-the-way.md`](../../gotchas/linking-iokit-into-busybox-and-the-four-traps-on-the-way.md), [`docs/instructions/btsnoop-is-what-btmon-and-packetlogger-write-the-layout-and-the.md`](../../instructions/btsnoop-is-what-btmon-and-packetlogger-write-the-layout-and-the.md), [`docs/instructions/capture-bluetooth-hci-from-anywhere-i-reads-a-monitor-record.md`](../../instructions/capture-bluetooth-hci-from-anywhere-i-reads-a-monitor-record.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `buildinfo`
 
@@ -757,6 +875,43 @@ Shared components: `json_write.h`. No platform conditional: the same code runs o
 
 **Where it fits.** Notes that use it as a command: [`docs/discoveries/file-only-looks-at-offset-zero-so-embedded-layers-are-invisible.md`](../../discoveries/file-only-looks-at-offset-zero-so-embedded-layers-are-invisible.md), [`docs/discoveries/re-toolkit-surface-what-exists-and-what-is-missing.md`](../../discoveries/re-toolkit-surface-what-exists-and-what-is-missing.md), [`docs/instructions/the-re-toolbelt-applets-and-how-to-verify-them.md`](../../instructions/the-re-toolbelt-applets-and-how-to-verify-them.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/miscutils.md`](../../reference/families/miscutils.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
+## `bus`
+
+| | |
+|---|---|
+| source | `src/miscutils/bus_applet.c` |
+| ownership | stock busybox |
+| config | `BUS` |
+| install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
+| in this build | yes |
+
+**What it does.** {caps|list|send|recv|xfer|ctl|tap|replay} [OPTS] [URI] [ARGS...]
+
+```
+{caps|list|send|recv|xfer|ctl|tap|replay} [OPTS] [URI] [ARGS...]
+Cross-platform hardware, network, and kernel bus tool
+
+
+caps [-J]                      Show bus & kernel capability table
+list [SCHEME] [-J]             Enumerate bus devices/endpoints
+send URI [-x HEX|-s STR] [-t MS] [--tap FILE] [-J]
+recv URI [-n LEN] [-c CNT] [-t MS] [-x] [--tap FILE] [-J]
+xfer URI [-x HEX|-s STR] [-r RXLEN] [-t MS] [--tap FILE] [-J]
+ctl  URI CMD [ARG] [-J]        Run bus control command
+tap  URI [-w FILE.pcapng|-L FILE.ndjson] [-c CNT] [-t MS] [-x] [-J]
+replay FILE [DEST_URI] [-J]    Inspect or replay PCAP-NG/NDJSON capture
+```
+
+**How it does it.** The implementation is `src/miscutils/bus_applet.c` (598 lines); it reaches the operating system through libbb JSON writer.
+
+Shared components: `json_write.h`. No platform conditional: the same code runs on every target. JSON it emits declares schema 1.
+
+**Why that is useful.** Upstream busybox, unmodified. It is documented here because it is on the same binary and bound by the same contracts (exit codes, the regular-file rule, bounded output).
+
+**How it fails.** Exit codes the source returns: `0`, `1`.
+
+**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/miscutils.md`](../../reference/families/miscutils.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+
 ## `cert`
 
 | | |
@@ -765,8 +920,8 @@ Shared components: `json_write.h`. No platform conditional: the same code runs o
 | ownership | this fork |
 | config | `CERT` |
 | install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
-| fork patches | `0044-tier-c-yaml-gron-tls-cert-xml-fswatch-codestat-procinfo.patch`, `0082-unified-mbedtls-and-retire-legacy-tls.patch` |
-| tests | `tests/cov-tls.sh` |
+| fork patches | `0044-tier-c-yaml-gron-tls-cert-xml-fswatch-codestat-procinfo.patch`, `0082-unified-mbedtls-and-retire-legacy-tls.patch`, `0182-netaddr-and-networking-debug-suite.patch` |
+| tests | `tests/cov-tls.sh`, `tests/netdebug-suite.sh` |
 | in this build | yes |
 
 **What it does.** Inspects a certificate or chain: subject, issuer, validity, SANs, key type and size, and the days remaining.
@@ -780,8 +935,8 @@ inspect [-F text|json] [--sni HOST] [--connect H:P] [--alpn P]
 [--ca CA.pem] [--cert C.pem --key K.pem] [--starttls smtp|postgres]
 FILE|HOST[:PORT]
 verify --ca CA.pem [-F text|json] CERT	Verify CERT against CA bundle
-audit [--warn-days N] [--check-mtls] [--ca CA.pem] [--sni HOST]
-[--connect H:P] [-F text|json] HOST[:PORT]
+audit [--warn-days N] [--check-mtls] [--matrix] [--ca CA.pem]
+[--sni HOST] [--connect H:P] [-F text|json] HOST[:PORT]
 Exit: 0 ok/valid, 1 error/invalid/findings, 2 usage
 ```
 
@@ -793,7 +948,7 @@ Shared components: `json_write.h`, `bb_tls.h`. No platform conditional: the same
 
 **How it fails.** Exit codes the source returns: `0`, `1`, `2`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/components/tls.md`](../../reference/components/tls.md), [`docs/reference/components/vendor.md`](../../reference/components/vendor.md), [`docs/reference/families/miscutils.md`](../../reference/families/miscutils.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/instructions/discover-lan-devices-with-busybox-tree-scan-b-r-arp-an-is-empty.md`](../../instructions/discover-lan-devices-with-busybox-tree-scan-b-r-arp-an-is-empty.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/components/tls.md`](../../reference/components/tls.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `chat`
 
@@ -843,7 +998,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 **What it does.** Runs a table of test cases from a file or stdin: `-f FILE`, `-v` to show the output of failing cases, `--list` to print case names without running, `--only NAME` for one case, `--format json` for a schema-1 result.
 
 ```
-[-f FILE] [-v] [--list] [--only NAME] [--format json]
+[-f FILE] [-v] [--list] [--only NAME] [-B N] [--after NAME] [--format json]
 Run test cases from FILE (default: stdin)
 
 
@@ -851,6 +1006,8 @@ Run test cases from FILE (default: stdin)
 -v	Show output of failing cases
 --list	Print case names, run nothing
 --only NAME	Run just this case
+-B, --max-output-bytes N	Report budget (default 65536)
+-A, --after NAME	Resume after the case named NAME (from a truncated report)
 --format json	Structured output (schema 1)
 ```
 
@@ -860,9 +1017,9 @@ Shared components: `json_write.h`. Platform conditionals: `_WIN32` (1). JSON it 
 
 **Why that is useful.** A behaviour suite written as data can be reviewed, extended and diffed by whoever owns the tool, and it runs in one process instead of a shell script per assertion.
 
-**How it fails.** Exit codes the source returns: `1`.
+**How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/agent-features-section-14-further-developments.md`](../../architecture/agent-features-section-14-further-developments.md), [`docs/architecture/how-this-busybox-differs-on-linux-and-macos.md`](../../architecture/how-this-busybox-differs-on-linux-and-macos.md), [`docs/architecture/the-next-layer-of-agent-tooling-finishes-the-timeline-channel.md`](../../architecture/the-next-layer-of-agent-tooling-finishes-the-timeline-channel.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/agent-features-section-14-further-developments.md`](../../architecture/agent-features-section-14-further-developments.md), [`docs/architecture/how-this-busybox-differs-on-linux-and-macos.md`](../../architecture/how-this-busybox-differs-on-linux-and-macos.md), [`docs/architecture/output-budget-ceiling.md`](../../architecture/output-budget-ceiling.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `checkpoint`
 
@@ -896,7 +1053,7 @@ Shared components: `json_write.h`. No platform conditional: the same code runs o
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/decisions/llm-support-fix-discovery-caps-why-before-adding-retrieval.md`](../../decisions/llm-support-fix-discovery-caps-why-before-adding-retrieval.md), [`docs/decisions/llm-support-next-wave-safety-verbs-before-new-applets-13-kb-of.md`](../../decisions/llm-support-next-wave-safety-verbs-before-new-applets-13-kb-of.md), [`docs/instructions/llm-support-applets-and-verbs-discovery-retrieval-recovery.md`](../../instructions/llm-support-applets-and-verbs-discovery-retrieval-recovery.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/decisions/llm-support-fix-discovery-caps-why-before-adding-retrieval.md`](../../decisions/llm-support-fix-discovery-caps-why-before-adding-retrieval.md), [`docs/decisions/llm-support-next-wave-safety-verbs-before-new-applets-13-kb-of.md`](../../decisions/llm-support-next-wave-safety-verbs-before-new-applets-13-kb-of.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `clip`
 
@@ -979,7 +1136,7 @@ Shared components: `json_write.h`, `json_read.h`. No platform conditional: the s
 
 **How it fails.** Exit codes the source returns: `0`, `1`, `62`, `63`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/decisions/no-disassembler-decompiler-debugger-or-yara-in-this-toolbelt.md`](../../decisions/no-disassembler-decompiler-debugger-or-yara-in-this-toolbelt.md), [`docs/discoveries/file-only-looks-at-offset-zero-so-embedded-layers-are-invisible.md`](../../discoveries/file-only-looks-at-offset-zero-so-embedded-layers-are-invisible.md), [`docs/discoveries/re-toolkit-surface-what-exists-and-what-is-missing.md`](../../discoveries/re-toolkit-surface-what-exists-and-what-is-missing.md), [`docs/instructions/the-re-toolbelt-applets-and-how-to-verify-them.md`](../../instructions/the-re-toolbelt-applets-and-how-to-verify-them.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/decisions/no-disassembler-decompiler-debugger-or-yara-in-this-toolbelt.md`](../../decisions/no-disassembler-decompiler-debugger-or-yara-in-this-toolbelt.md), [`docs/discoveries/file-only-looks-at-offset-zero-so-embedded-layers-are-invisible.md`](../../discoveries/file-only-looks-at-offset-zero-so-embedded-layers-are-invisible.md), [`docs/discoveries/re-toolkit-surface-what-exists-and-what-is-missing.md`](../../discoveries/re-toolkit-surface-what-exists-and-what-is-missing.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `codestat`
 
@@ -1153,7 +1310,7 @@ Shared components: `json_write.h`. No platform conditional: the same code runs o
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/decisions/llm-support-fix-discovery-caps-why-before-adding-retrieval.md`](../../decisions/llm-support-fix-discovery-caps-why-before-adding-retrieval.md), [`docs/instructions/llm-support-applets-and-verbs-discovery-retrieval-recovery.md`](../../instructions/llm-support-applets-and-verbs-discovery-retrieval-recovery.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/miscutils.md`](../../reference/families/miscutils.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/architecture/output-budget-ceiling.md`](../../architecture/output-budget-ceiling.md), [`docs/decisions/llm-support-fix-discovery-caps-why-before-adding-retrieval.md`](../../decisions/llm-support-fix-discovery-caps-why-before-adding-retrieval.md), [`docs/instructions/llm-support-applets-and-verbs-discovery-retrieval-recovery.md`](../../instructions/llm-support-applets-and-verbs-discovery-retrieval-recovery.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `ctraudit`
 
@@ -1407,6 +1564,7 @@ Shared components: `json_write.h`, `ts_langs.h`. No platform conditional: the sa
 | config | `DOCTOR` |
 | install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
 | fork patches | `0004-agent-ergonomics.patch`, `0008-agent-ops-run.patch`, `0038-tier2-agent-applet-upgrades-and-zip.patch`, `0124-multi-libc-glibc-musl-caps-and-nslookup.patch`, `0126-win32-single-binary-support.patch`, `0146-codebase-loc-reduction-and-deduplication.patch`, `0148-wave3-loc-reduction-and-consolidation.patch` |
+| tests | `tests/bt.sh` |
 | in this build | yes |
 
 **What it does.** Checks this binary's own environment: which applets are present, which managed tools resolve on PATH, whether the platform features the toolbelt expects are available, and ends with an ok/not-ok verdict.
@@ -1428,7 +1586,7 @@ Shared components: `json_write.h`. Platform conditionals: `_WIN32` (2), `__linux
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/nanosecond-dmesg-stamps-41-ns-resolution-on-both-platforms-and.md`](../../architecture/nanosecond-dmesg-stamps-41-ns-resolution-on-both-platforms-and.md), [`docs/gotchas/bb-busybox-exec-path-is-proc-self-exe-even-on-darwin.md`](../../gotchas/bb-busybox-exec-path-is-proc-self-exe-even-on-darwin.md), [`docs/instructions/doctor-build-reports-toolchain-and-tree-layout.md`](../../instructions/doctor-build-reports-toolchain-and-tree-layout.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/bt-one-model-three-backends-and-what-each-layer-refuses-to-claim.md`](../../architecture/bt-one-model-three-backends-and-what-each-layer-refuses-to-claim.md), [`docs/architecture/debugging-a-wi-fi-association-from-the-files-the-kernel-already.md`](../../architecture/debugging-a-wi-fi-association-from-the-files-the-kernel-already.md), [`docs/architecture/nanosecond-dmesg-stamps-41-ns-resolution-on-both-platforms-and.md`](../../architecture/nanosecond-dmesg-stamps-41-ns-resolution-on-both-platforms-and.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `dotenv`
 
@@ -1508,7 +1666,7 @@ Shared components: `json_write.h`. No platform conditional: the same code runs o
 
 **How it fails.** Exit codes the source returns: `0`, `1`, `2`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/discoveries/what-llms-actually-run-65-of-commands-are-busybox-today-and-90.md`](../../discoveries/what-llms-actually-run-65-of-commands-are-busybox-today-and-90.md), [`docs/gotchas/four-more-readers-blocked-on-a-tree-chosen-fifo.md`](../../gotchas/four-more-readers-blocked-on-a-tree-chosen-fifo.md), [`docs/instructions/security-adversarial-suite-is-the-boundary-gate.md`](../../instructions/security-adversarial-suite-is-the-boundary-gate.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/discoveries/what-llms-actually-run-65-of-commands-are-busybox-today-and-90.md`](../../discoveries/what-llms-actually-run-65-of-commands-are-busybox-today-and-90.md), [`docs/gotchas/four-more-readers-blocked-on-a-tree-chosen-fifo.md`](../../gotchas/four-more-readers-blocked-on-a-tree-chosen-fifo.md), [`docs/instructions/one-binary-plan-now-records-subset-absorptions.md`](../../instructions/one-binary-plan-now-records-subset-absorptions.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `elf`
 
@@ -1709,7 +1867,7 @@ Shared components: `gitignore.h`. Platform conditionals: `_WIN32` (1).
 
 **How it fails.** Exit codes the source returns: `0`, `1`, `2`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/dial-catch-reverse-ssh-host-calls-back-guest-gets-a-real-login.md`](../../architecture/dial-catch-reverse-ssh-host-calls-back-guest-gets-a-real-login.md), [`docs/discoveries/ash-nofork-is-not-just-a-config-flag-it-needs-sh-standalone.md`](../../discoveries/ash-nofork-is-not-just-a-config-flag-it-needs-sh-standalone.md), [`docs/discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md`](../../discoveries/ash-self-exec-nofork-runs-our-own-applets-in-process.md). Links the same components as `files`, `fswatch`, `rg`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/architecture/dial-catch-reverse-ssh-host-calls-back-guest-gets-a-real-login.md`](../../architecture/dial-catch-reverse-ssh-host-calls-back-guest-gets-a-real-login.md), [`docs/architecture/output-budget-ceiling.md`](../../architecture/output-budget-ceiling.md). Links the same components as `files`, `fswatch`, `rg`.
 
 ## `file`
 
@@ -1784,7 +1942,7 @@ Shared components: `json_write.h`, `gitignore.h`. No platform conditional: the s
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/decisions/llm-support-fix-discovery-caps-why-before-adding-retrieval.md`](../../decisions/llm-support-fix-discovery-caps-why-before-adding-retrieval.md), [`docs/decisions/llm-support-next-wave-safety-verbs-before-new-applets-13-kb-of.md`](../../decisions/llm-support-next-wave-safety-verbs-before-new-applets-13-kb-of.md), [`docs/gotchas/bench-docker-guest-measure-a-b-in-one-container-or-the-numbers.md`](../../gotchas/bench-docker-guest-measure-a-b-in-one-container-or-the-numbers.md), [`docs/gotchas/cmd-grep-q-guards-skip-silently-under-pipefail.md`](../../gotchas/cmd-grep-q-guards-skip-silently-under-pipefail.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/architecture/output-budget-ceiling.md`](../../architecture/output-budget-ceiling.md), [`docs/architecture/prek-exec-util-and-bd-reporting.md`](../../architecture/prek-exec-util-and-bd-reporting.md), [`docs/architecture/prek-reports-declared-deps-and-bd-gates.md`](../../architecture/prek-reports-declared-deps-and-bd-gates.md), [`docs/architecture/prek-try-repo-runs-hooks-completing-the-command-set.md`](../../architecture/prek-try-repo-runs-hooks-completing-the-command-set.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `flash_eraseall`
 
@@ -2056,7 +2214,7 @@ Shared components: `bb_tls.h`. Platform conditionals: `_WIN32` (3), `__APPLE__/d
 
 **How it fails.** Exit codes the source returns: `0`, `1`, `128`, `2`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/agent-features-section-14-further-developments.md`](../../architecture/agent-features-section-14-further-developments.md), [`docs/decisions/brief-beats-a-format-registry-with-six-primitives.md`](../../decisions/brief-beats-a-format-registry-with-six-primitives.md), [`docs/decisions/llm-support-fix-discovery-caps-why-before-adding-retrieval.md`](../../decisions/llm-support-fix-discovery-caps-why-before-adding-retrieval.md). Links the same components as `cert`, `openssl`, `waitfor`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/agent-features-section-14-further-developments.md`](../../architecture/agent-features-section-14-further-developments.md), [`docs/architecture/bd-event-log-and-prek-init-with-syntax-hook.md`](../../architecture/bd-event-log-and-prek-init-with-syntax-hook.md), [`docs/architecture/busybox-bd-and-prek-cover-a-subset-of-the-standalone-tools.md`](../../architecture/busybox-bd-and-prek-cover-a-subset-of-the-standalone-tools.md). Links the same components as `cert`, `openssl`, `waitfor`.
 
 ## `gron`
 
@@ -2391,7 +2549,7 @@ Shared components: `json_write.h`, `ts_langs.h`. No platform conditional: the sa
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/discoveries/a-lazy-universal-pair-cuts-the-launch-floor-by-18-percent.md`](../../discoveries/a-lazy-universal-pair-cuts-the-launch-floor-by-18-percent.md), [`docs/discoveries/a-ts-lazy-build-ships-two-files-and-the-payload-is-unchanged.md`](../../discoveries/a-ts-lazy-build-ships-two-files-and-the-payload-is-unchanged.md), [`docs/gotchas/bench-docker-guest-measure-a-b-in-one-container-or-the-numbers.md`](../../gotchas/bench-docker-guest-measure-a-b-in-one-container-or-the-numbers.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/architecture/output-budget-ceiling.md`](../../architecture/output-budget-ceiling.md), [`docs/discoveries/a-lazy-universal-pair-cuts-the-launch-floor-by-18-percent.md`](../../discoveries/a-lazy-universal-pair-cuts-the-launch-floor-by-18-percent.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `inotifyd`
 
@@ -2441,6 +2599,34 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
 **Where it fits.** Notes that use it as a command: [`docs/discoveries/applet-census-467-upstream-names-434-on-linux-286-on-darwin.md`](../../discoveries/applet-census-467-upstream-names-434-on-linux-286-on-darwin.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/miscutils.md`](../../reference/families/miscutils.md).
+
+## `ipc`
+
+| | |
+|---|---|
+| source | `src/miscutils/bus_applet.c` |
+| ownership | stock busybox |
+| config | `BUS` |
+| install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
+| tests | `tests/prof-v3.sh` |
+| in this build | yes |
+
+**What it does.** {send|recv|listen|shm-get|shm-set|dbus-call|xpc-call} [OPTS] TARGET [ARGS]
+
+```
+{send|recv|listen|shm-get|shm-set|dbus-call|xpc-call} [OPTS] TARGET [ARGS]
+Portable local IPC (AF_UNIX/NamedPipe), shared memory, D-Bus, and XPC
+```
+
+**How it does it.** The implementation is `src/miscutils/bus_applet.c` (598 lines); it reaches the operating system through libbb JSON writer.
+
+Shared components: `json_write.h`. No platform conditional: the same code runs on every target. JSON it emits declares schema 1.
+
+**Why that is useful.** Upstream busybox, unmodified. It is documented here because it is on the same binary and bound by the same contracts (exit codes, the regular-file rule, bounded output).
+
+**How it fails.** Exit codes the source returns: `0`, `1`.
+
+**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/miscutils.md`](../../reference/families/miscutils.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `jail`
 
@@ -2539,7 +2725,7 @@ Shared components: `json_write.h`. Platform conditionals: `_WIN32` (8), `__linux
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/gotchas/bench-docker-guest-measure-a-b-in-one-container-or-the-numbers.md`](../../gotchas/bench-docker-guest-measure-a-b-in-one-container-or-the-numbers.md), [`docs/gotchas/four-ways-out-of-the-tree-patchapply-run-job-artifacts-bat-s.md`](../../gotchas/four-ways-out-of-the-tree-patchapply-run-job-artifacts-bat-s.md), [`docs/instructions/security-adversarial-suite-is-the-boundary-gate.md`](../../instructions/security-adversarial-suite-is-the-boundary-gate.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/output-budget-ceiling.md`](../../architecture/output-budget-ceiling.md), [`docs/gotchas/bench-docker-guest-measure-a-b-in-one-container-or-the-numbers.md`](../../gotchas/bench-docker-guest-measure-a-b-in-one-container-or-the-numbers.md), [`docs/gotchas/four-ways-out-of-the-tree-patchapply-run-job-artifacts-bat-s.md`](../../gotchas/four-ways-out-of-the-tree-patchapply-run-job-artifacts-bat-s.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `jq`
 
@@ -2550,6 +2736,7 @@ Shared components: `json_write.h`. Platform conditionals: `_WIN32` (8), `__linux
 | config | `JQ` |
 | install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
 | fork patches | `0070-llm-tools-wave-b-jq-yq-ninja.patch`, `0080-llm-applets-deep-parity.patch`, `0176-global-rgb-truecolor-all-tools.patch` |
+| tests | `tests/bt.sh` |
 | in this build | yes |
 
 **What it does.** Command-line JSON processor (libjq 1.7.1 + PCRE2)
@@ -2578,7 +2765,7 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/decisions/dogfooding-priorities-read-only-applets-before-any-sandbox.md`](../../decisions/dogfooding-priorities-read-only-applets-before-any-sandbox.md), [`docs/decisions/llm-support-fix-discovery-caps-why-before-adding-retrieval.md`](../../decisions/llm-support-fix-discovery-caps-why-before-adding-retrieval.md), [`docs/decisions/llm-support-next-wave-safety-verbs-before-new-applets-13-kb-of.md`](../../decisions/llm-support-next-wave-safety-verbs-before-new-applets-13-kb-of.md).
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/decisions/dogfooding-priorities-read-only-applets-before-any-sandbox.md`](../../decisions/dogfooding-priorities-read-only-applets-before-any-sandbox.md), [`docs/decisions/llm-support-fix-discovery-caps-why-before-adding-retrieval.md`](../../decisions/llm-support-fix-discovery-caps-why-before-adding-retrieval.md).
 
 ## `just`
 
@@ -2618,6 +2805,33 @@ Shared components: `json_write.h`. Platform conditionals: `_WIN32` (1), `__APPLE
 **How it fails.** Exit codes the source returns: `0`.
 
 **Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/concepts/harness-integration.md`](../../reference/concepts/harness-integration.md), [`docs/reference/families/miscutils.md`](../../reference/families/miscutils.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+
+## `kevent`
+
+| | |
+|---|---|
+| source | `src/miscutils/bus_applet.c` |
+| ownership | stock busybox |
+| config | `BUS` |
+| install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
+| in this build | yes |
+
+**What it does.** Stream unified kernel hotplug, network route/link, and filesystem events
+
+```
+[-J] [-c COUNT] [-t MS] [--only dev|net|fs] [--path PATH]
+Stream unified kernel hotplug, network route/link, and filesystem events
+```
+
+**How it does it.** The implementation is `src/miscutils/bus_applet.c` (598 lines); it reaches the operating system through libbb JSON writer.
+
+Shared components: `json_write.h`. No platform conditional: the same code runs on every target. JSON it emits declares schema 1.
+
+**Why that is useful.** Upstream busybox, unmodified. It is documented here because it is on the same binary and bound by the same contracts (exit codes, the regular-file rule, bounded output).
+
+**How it fails.** Exit codes the source returns: `0`, `1`.
+
+**Where it fits.** Notes that use it as a command: [`docs/gotchas/darwin-run-reap-uses-kqueue-and-the-deferred-reaper-needs-a.md`](../../gotchas/darwin-run-reap-uses-kqueue-and-the-deferred-reaper-needs-a.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/miscutils.md`](../../reference/families/miscutils.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `less`
 
@@ -2704,38 +2918,39 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 | ownership | this fork |
 | config | `LUA` |
 | install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
-| fork patches | `0040-tier4-embedded-lua-sqlite-zstd-and-caps.patch`, `0043-tier-b-ast-index-lua-sqlite-outline.patch`, `0051-darwin-codegen-vendor-opt-and-sqlite-pragmas.patch`, `0074-ts-langs-53-registry.patch`, `0075-git-applet-and-lua-bindings.patch`, `0126-win32-single-binary-support.patch` |
+| fork patches | `0040-tier4-embedded-lua-sqlite-zstd-and-caps.patch`, `0043-tier-b-ast-index-lua-sqlite-outline.patch`, `0051-darwin-codegen-vendor-opt-and-sqlite-pragmas.patch`, `0074-ts-langs-53-registry.patch`, `0075-git-applet-and-lua-bindings.patch`, `0126-win32-single-binary-support.patch`, `0184-multicast-debug-craft-and-service-suite.patch` |
+| tests | `tests/agent-ops.sh`, `tests/lua-helpers.sh` |
 | in this build | yes |
 
 **What it does.** Runs a Lua 5.4 script or expression with the toolbelt exposed as a `bb` table — JSON, PCRE2, SQLite, tree-sitter, zstd, hashing, atomic writes — and a `--server` mode that keeps a interpreter resident.
 
 ```
-[-e CODE] [-l MOD] [-v] [--server] [SCRIPT [ARGS...]]
+[-e CODE] [-l MOD] [-v] [--api] [--format FMT] [--server] [SCRIPT [ARGS...]]
 Run Lua 5.4 code with built-in bb helpers
 
 
 -e CODE	Execute string CODE (repeatable)
 -l MOD	Require module MOD into global MOD
 -v	Print Lua version and exit
+--api	Print the whole bb.* binding surface and exit (text)
+--format FMT	--api output format: text (default) or json
 --server Persistent NDJSON stdio coprocess (one JSON request/response per line)
-Built-in 'bb' table:
-bb.sha256(str)         Hex SHA-256 digest
-bb.readfile(path)      Read file contents or nil, err
-bb.writefile(path, s)  Atomic temp+rename write or nil, err
-bb.json_decode(str[, opts]) Parse JSON (arrays keep bb.null; opts={null=bb.null|false})
-bb.json_encode(val)    Serialize Lua value (incl. bb.null) to JSON string
-bb.null                Sentinel value for JSON null
+Built-in 'bb' table: JSON/CSV/SQLite/jq/PCRE2/tree-sitter/libgit2/zstd,
+kernel and bus access (bb.sys, bb.gpio, bb.i2c, bb.usb, bb.net, bb.raw, ...),
+and a bridge to every applet in this binary (bb.applet).
+'busybox lua --api' prints every binding with its signature;
+add --format json for machine-readable output.
 ```
 
 **How it does it.** Links the vendored Lua and registers the C helpers as module functions; `--server` accepts scripts over a socket/pipe and returns a serialised result per request, so repeated calls skip interpreter start-up.
 
-Shared components: `json_write.h`, `json_read.h`, `simd_search.h`, `ts_langs.h`. Platform conditionals: `_WIN32` (1).
+Shared components: `json_write.h`, `json_read.h`, `simd_search.h`, `ts_langs.h`, `bb_http.h`. Platform conditionals: `_WIN32` (6), `__linux__` (1), `__APPLE__/darwin` (1). JSON it emits declares schema 1.
 
 **Why that is useful.** It is the escape hatch from the fixed applet list: anything the belt does not do yet can be composed from the same primitives, in a language that starts in microseconds and has no dependency to install.
 
 **How it fails.** Exit codes the source returns: `0`, `1`, `2`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/discoveries/darwin-latency-attribution-and-the-native-comparison-table.md`](../../discoveries/darwin-latency-attribution-and-the-native-comparison-table.md), [`docs/discoveries/launch-cost-is-dyld-fixups-not-bytes-but-fork-costs-bytes.md`](../../discoveries/launch-cost-is-dyld-fixups-not-bytes-but-fork-costs-bytes.md), [`docs/discoveries/re-toolkit-surface-what-exists-and-what-is-missing.md`](../../discoveries/re-toolkit-surface-what-exists-and-what-is-missing.md), [`docs/gotchas/bench-docker-guest-measure-a-b-in-one-container-or-the-numbers.md`](../../gotchas/bench-docker-guest-measure-a-b-in-one-container-or-the-numbers.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/architecture/lua-api-registry.md`](../../architecture/lua-api-registry.md), [`docs/architecture/lua-helpers-that-make-it-the-default-analysis-language.md`](../../architecture/lua-helpers-that-make-it-the-default-analysis-language.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `lz4`
 
@@ -3103,6 +3318,42 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/miscutils.md`](../../reference/families/miscutils.md).
 
+## `mtr`
+
+| | |
+|---|---|
+| source | `src/miscutils/tree_trace.c` |
+| ownership | this fork |
+| config | `—` |
+| install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
+| fork patches | `0174-tree-scan-hw-trace-proc-and-wireguard-box.patch`, `0182-netaddr-and-networking-debug-suite.patch` |
+| tests | `tests/netdebug-suite.sh` |
+| in this build | yes |
+
+**What it does.** Multi-round network path tracer with per-hop RTT, loss %, and ECMP tree
+
+```
+[-c ROUNDS] [-m MAX_HOPS] [-w MS] [-r] [-J] HOST...
+Multi-round network path tracer with per-hop RTT, loss %, and ECMP tree
+
+
+-c N	Probe rounds per hop (default 5)
+-m N	Max TTL / hops (default 30)
+-w MS	Per-probe timeout in ms (default 1000)
+-r	Reverse-DNS hop addresses
+-J	Emit JSON
+```
+
+**How it does it.** The implementation is `src/miscutils/tree_trace.c` (881 lines); it reaches the operating system through poll(2), getaddrinfo(3), inet_pton(3), /proc, clock_gettime(2).
+
+Shared components: only `libbb.h`. Platform conditionals: `_WIN32` (2), `__linux__` (4), `__APPLE__/darwin` (2), `__FreeBSD__` (2).
+
+**Why that is useful.** Upstream busybox, changed by this fork; the patches above are what matters and the purpose is the one upstream declares.
+
+**How it fails.** Exit codes the source returns: `0`.
+
+**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/miscutils.md`](../../reference/families/miscutils.md).
+
 ## `nanddump`
 
 | | |
@@ -3375,7 +3626,7 @@ Shared components: `json_write.h`, `json_read.h`, `ts_langs.h`. No platform cond
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/contract-separates-shipped-shapes-from-proposals.md`](../../architecture/contract-separates-shipped-shapes-from-proposals.md), [`docs/architecture/the-next-layer-of-agent-tooling-finishes-the-timeline-channel.md`](../../architecture/the-next-layer-of-agent-tooling-finishes-the-timeline-channel.md), [`docs/discoveries/a-ts-lazy-build-ships-two-files-and-the-payload-is-unchanged.md`](../../discoveries/a-ts-lazy-build-ships-two-files-and-the-payload-is-unchanged.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/architecture/contract-separates-shipped-shapes-from-proposals.md`](../../architecture/contract-separates-shipped-shapes-from-proposals.md), [`docs/architecture/output-budget-ceiling.md`](../../architecture/output-budget-ceiling.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `partprobe`
 
@@ -3587,7 +3838,53 @@ Shared components: `json_write.h`. No platform conditional: the same code runs o
 
 **How it fails.** The usage block above is the whole surface: it does not fail in a way that is silent on success, and it writes nothing outside the paths it is given.
 
-**Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/decisions/llm-support-fix-discovery-caps-why-before-adding-retrieval.md`](../../decisions/llm-support-fix-discovery-caps-why-before-adding-retrieval.md), [`docs/gotchas/four-more-readers-blocked-on-a-tree-chosen-fifo.md`](../../gotchas/four-more-readers-blocked-on-a-tree-chosen-fifo.md), [`docs/instructions/llm-support-applets-and-verbs-discovery-retrieval-recovery.md`](../../instructions/llm-support-applets-and-verbs-discovery-retrieval-recovery.md), [`docs/instructions/the-coverage-loop-one-suite-in-seconds-and-where-the-gap-is.md`](../../instructions/the-coverage-loop-one-suite-in-seconds-and-where-the-gap-is.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+**Where it fits.** Notes that use it as a command: [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/decisions/llm-support-fix-discovery-caps-why-before-adding-retrieval.md`](../../decisions/llm-support-fix-discovery-caps-why-before-adding-retrieval.md), [`docs/gotchas/four-more-readers-blocked-on-a-tree-chosen-fifo.md`](../../gotchas/four-more-readers-blocked-on-a-tree-chosen-fifo.md), [`docs/instructions/llm-support-applets-and-verbs-discovery-retrieval-recovery.md`](../../instructions/llm-support-applets-and-verbs-discovery-retrieval-recovery.md), [`docs/instructions/the-coverage-loop-one-suite-in-seconds-and-where-the-gap-is.md`](../../instructions/the-coverage-loop-one-suite-in-seconds-and-where-the-gap-is.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+
+## `prek`
+
+| | |
+|---|---|
+| source | `src/miscutils/prek.c` |
+| ownership | stock busybox |
+| config | `PREK` |
+| install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
+| tests | `tests/parity-prek.sh`, `tests/syntax.sh` |
+| in this build | yes |
+
+**What it does.** install [-t TYPE] | uninstall [-t TYPE] | run [HOOK|--all-files|--files F...]
+
+```
+install [-t TYPE] | uninstall [-t TYPE] | run [HOOK|--all-files|--files F...]
+ | hook-impl --hook-type TYPE [--all-files] | validate-config
+ | sample-config | clean | gc | autoupdate | --caps
+Pre-commit compatible hook runner for language: system and script
+install		Write .git/hooks/TYPE calling `prek hook-impl`
+-t TYPE		Hook type (default pre-commit)
+uninstall	Remove the hook this applet wrote
+run		Run hooks; default file set is the staged diff
+--all-files	Every tracked file
+--files F...	Exactly these files
+--check-syntax	Verify bash/python/lua syntax first; do not run hooks
+if a selected file does not parse
+hook-impl	What the installed hook calls
+validate-config	Parse .pre-commit-config.yaml, report refusals
+sample-config	Print a minimal working config
+clean		Remove .prek/ cache state
+gc		Same, plus a size report
+autoupdate	Report revs; never rewrites without network
+--caps		JSON: supported and refused hook languages
+Exit: 0 all hooks passed, 1 a hook failed, 2 usage or config error
+```
+
+**How it does it.** The implementation is `src/miscutils/prek.c` (2153 lines); it reaches the operating system through fork(2), exec(2), pipe(2), regcomp(3), PCRE2, /proc, readdir(3), waitpid(2), libbb JSON writer.
+
+Shared components: `json_write.h`, `json_read.h`. Platform conditionals: `_WIN32` (5), `__linux__` (1), `__APPLE__/darwin` (1). JSON it emits declares schema 1.
+
+**Why that is useful.** Upstream busybox, unmodified. It is documented here because it is on the same binary and bound by the same contracts (exit codes, the regular-file rule, bounded output).
+
+**How it fails.** Exit codes the source returns: `0`, `1`, `2`.
+
+**Where it fits.** Notes that use it as a command: [`docs/architecture/bd-event-log-and-prek-init-with-syntax-hook.md`](../../architecture/bd-event-log-and-prek-init-with-syntax-hook.md), [`docs/architecture/bd-leases-batch-and-prek-builtins-round-three.md`](../../architecture/bd-leases-batch-and-prek-builtins-round-three.md), [`docs/architecture/busybox-bd-and-prek-cover-a-subset-of-the-standalone-tools.md`](../../architecture/busybox-bd-and-prek-cover-a-subset-of-the-standalone-tools.md), [`docs/architecture/owned-find-prog-prek-gc-and-slot-guard.md`](../../architecture/owned-find-prog-prek-gc-and-slot-guard.md), [`docs/architecture/prek-builds-a-venv-and-bd-gates-block-ready.md`](../../architecture/prek-builds-a-venv-and-bd-gates-block-ready.md), [`docs/architecture/prek-dep-keyed-envs-node-modules-and-bd-merge-slot.md`](../../architecture/prek-dep-keyed-envs-node-modules-and-bd-merge-slot.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `prof`
 
@@ -3660,7 +3957,7 @@ Shared components: `bb_prof.h`, `json_write.h`. Platform conditionals: `__APPLE_
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/instructions/prof-one-interface-over-kernel-cpu-and-gpu-counters.md`](../../instructions/prof-one-interface-over-kernel-cpu-and-gpu-counters.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/components/README.md`](../../reference/components/README.md), [`docs/reference/components/bb-prof.md`](../../reference/components/bb-prof.md), [`docs/reference/components/fastwalk-bb-tree.md`](../../reference/components/fastwalk-bb-tree.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/instructions/prof-one-interface-over-kernel-cpu-and-gpu-counters.md`](../../instructions/prof-one-interface-over-kernel-cpu-and-gpu-counters.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/components/README.md`](../../reference/components/README.md), [`docs/reference/components/bb-prof.md`](../../reference/components/bb-prof.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `profile`
 
@@ -3911,7 +4208,7 @@ Shared components: `json_write.h`. Platform conditionals: `_WIN32` (4), `__linux
 
 **How it fails.** Exit codes the source returns: `0`, `1`, `2`, `3`, `4`, `48`, `5`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/architecture/blueteam-counters-for-redteam-ctr-exp-unix-and-harden-families.md`](../../architecture/blueteam-counters-for-redteam-ctr-exp-unix-and-harden-families.md), [`docs/architecture/blueteam-is-redteam-inverted-shared-engine-and-mirror-ids.md`](../../architecture/blueteam-is-redteam-inverted-shared-engine-and-mirror-ids.md), [`docs/gotchas/cross-target-compile-is-the-only-way-to-see-the-win32-half.md`](../../gotchas/cross-target-compile-is-the-only-way-to-see-the-win32-half.md), [`docs/instructions/redteam-applet-proving-model-and-root-fixtures.md`](../../instructions/redteam-applet-proving-model-and-root-fixtures.md), [`docs/instructions/redteam-engagement-bundle-triage-and-html.md`](../../instructions/redteam-engagement-bundle-triage-and-html.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/architecture/blueteam-counters-for-redteam-ctr-exp-unix-and-harden-families.md`](../../architecture/blueteam-counters-for-redteam-ctr-exp-unix-and-harden-families.md), [`docs/architecture/blueteam-is-redteam-inverted-shared-engine-and-mirror-ids.md`](../../architecture/blueteam-is-redteam-inverted-shared-engine-and-mirror-ids.md), [`docs/gotchas/cross-target-compile-is-the-only-way-to-see-the-win32-half.md`](../../gotchas/cross-target-compile-is-the-only-way-to-see-the-win32-half.md), [`docs/instructions/redteam-applet-proving-model-and-root-fixtures.md`](../../instructions/redteam-applet-proving-model-and-root-fixtures.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `rfkill`
 
@@ -4025,7 +4322,7 @@ Shared components: `json_write.h`, `simd_search.h`, `gitignore.h`. No platform c
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/decisions/brief-beats-a-format-registry-with-six-primitives.md`](../../decisions/brief-beats-a-format-registry-with-six-primitives.md), [`docs/decisions/rejected-feature-sh-standalone-prefer-applets-are-slower-here.md`](../../decisions/rejected-feature-sh-standalone-prefer-applets-are-slower-here.md), [`docs/discoveries/ash-nofork-is-not-just-a-config-flag-it-needs-sh-standalone.md`](../../discoveries/ash-nofork-is-not-just-a-config-flag-it-needs-sh-standalone.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/architecture/output-budget-ceiling.md`](../../architecture/output-budget-ceiling.md), [`docs/decisions/brief-beats-a-format-registry-with-six-primitives.md`](../../decisions/brief-beats-a-format-registry-with-six-primitives.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `runlevel`
 
@@ -4177,7 +4474,7 @@ Shared components: `json_write.h`, `simd_search.h`. No platform conditional: the
 **What it does.** A single search entry point over a tree with the same result shape as `rg`: pattern or regex, path filters, and JSON output.
 
 ```
-[-FPilc] [-C N] [--glob PAT] [--replace STR [--dry-run]] [--max-matches N] [--max-bytes N] [-f FMT] PATTERN [PATH...]
+[-FPilc] [-C N] [--glob PAT] [--replace STR [--dry-run]] [--max-matches N] [--max-bytes N] [-A PATH:LINE] [-f FMT] PATTERN [PATH...]
 Search (or guardedly replace across) files for PATTERN (POSIX ERE unless -F or -P)
 -F	PATTERN is literal
 -P	PATTERN is Perl-compatible regex (PCRE2, supports $1 captures in --replace)
@@ -4192,6 +4489,7 @@ Search (or guardedly replace across) files for PATTERN (POSIX ERE unless -F or -
 --no-ignore	Do not apply .gitignore rules
 -m, --max-matches N	Stop after N matches (default 1000)
 -B, --max-bytes N	Output budget (default 65536)
+-A, --after PATH:LINE	Resume after this file and line (from a truncated report)
 -f, --format FMT	text (default) or json (NDJSON)
 Exit: 0 match, 1 no match, 2 usage
 ```
@@ -4204,7 +4502,7 @@ Shared components: `json_write.h`, `gitignore.h`. Platform conditionals: `_WIN32
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/decisions/llm-support-fix-discovery-caps-why-before-adding-retrieval.md`](../../decisions/llm-support-fix-discovery-caps-why-before-adding-retrieval.md), [`docs/decisions/llm-support-next-wave-safety-verbs-before-new-applets-13-kb-of.md`](../../decisions/llm-support-next-wave-safety-verbs-before-new-applets-13-kb-of.md), [`docs/gotchas/bench-docker-guest-measure-a-b-in-one-container-or-the-numbers.md`](../../gotchas/bench-docker-guest-measure-a-b-in-one-container-or-the-numbers.md), [`docs/gotchas/parallelising-search-broke-three-guarantees-worker-array.md`](../../gotchas/parallelising-search-broke-three-guarantees-worker-array.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/architecture/output-budget-ceiling.md`](../../architecture/output-budget-ceiling.md), [`docs/decisions/hook-language-family-complete-rust-docker-tryrepo-dolt-refused.md`](../../decisions/hook-language-family-complete-rust-docker-tryrepo-dolt-refused.md), [`docs/decisions/llm-support-fix-discovery-caps-why-before-adding-retrieval.md`](../../decisions/llm-support-fix-discovery-caps-why-before-adding-retrieval.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `secscan`
 
@@ -4299,7 +4597,34 @@ Shared components: `json_write.h`. No platform conditional: the same code runs o
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/miscutils.md`](../../reference/families/miscutils.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/miscutils.md`](../../reference/families/miscutils.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+
+## `serial`
+
+| | |
+|---|---|
+| source | `src/miscutils/bus_applet.c` |
+| ownership | stock busybox |
+| config | `BUS` |
+| install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
+| in this build | yes |
+
+**What it does.** {list|send|recv|xfer|pins|break} [PORT] [OPTS]
+
+```
+{list|send|recv|xfer|pins|break} [PORT] [OPTS]
+Cross-platform serial/UART bus tool (wrapper over serial://)
+```
+
+**How it does it.** The implementation is `src/miscutils/bus_applet.c` (598 lines); it reaches the operating system through libbb JSON writer.
+
+Shared components: `json_write.h`. No platform conditional: the same code runs on every target. JSON it emits declares schema 1.
+
+**Why that is useful.** Upstream busybox, unmodified. It is documented here because it is on the same binary and bound by the same contracts (exit codes, the regular-file rule, bounded output).
+
+**How it fails.** Exit codes the source returns: `0`, `1`.
+
+**Where it fits.** Notes that use it as a command: [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/miscutils.md`](../../reference/families/miscutils.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `setfattr`
 
@@ -4413,6 +4738,44 @@ Shared components: `json_write.h`, `simd_search.h`, `ts_langs.h`. No platform co
 
 **Where it fits.** Notes that use it as a command: [`docs/discoveries/a-lazy-universal-pair-cuts-the-launch-floor-by-18-percent.md`](../../discoveries/a-lazy-universal-pair-cuts-the-launch-floor-by-18-percent.md), [`docs/discoveries/a-ts-lazy-build-ships-two-files-and-the-payload-is-unchanged.md`](../../discoveries/a-ts-lazy-build-ships-two-files-and-the-payload-is-unchanged.md), [`docs/instructions/four-easy-latency-wins-with-the-command-that-shows-each.md`](../../instructions/four-easy-latency-wins-with-the-command-that-shows-each.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/components/tree-sitter.md`](../../reference/components/tree-sitter.md), [`docs/reference/components/vendor.md`](../../reference/components/vendor.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
+## `shellcheck`
+
+| | |
+|---|---|
+| source | `src/miscutils/shellcheck.c` |
+| ownership | stock busybox |
+| config | `SHELLCHECK` |
+| install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
+| in this build | yes |
+
+**What it does.** Static analysis linter for shell scripts (`shellcheck`)
+
+```
+[-s SHELL] [-S SEV] [-e CODES] [-i CODES] [-f FMT] [-x] FILES...
+Static analysis linter for shell scripts (`shellcheck`)
+
+
+Options:
+-s, --shell=DIALECT	Dialect: sh, bash, dash, ksh
+-S, --severity=LEVEL	Minimum severity: error, warning, info, style
+-e, --exclude=CODES	Exclude comma-separated SC codes (e.g. SC2086,2034)
+-i, --include=CODES	Include only listed SC codes
+-f, --format=FMT	Output: tty (default), gcc, json, json1, quiet, diff
+-C, --color=WHEN	auto, always, never
+-x, --external-sources	Follow sourced files (accepted for parity)
+-V, --version		Print version
+```
+
+**How it does it.** The implementation is `src/miscutils/shellcheck.c` (908 lines); it reaches the operating system through tree-sitter, libbb JSON writer.
+
+Shared components: `json_write.h`, `ts_langs.h`. No platform conditional: the same code runs on every target. JSON it emits declares schema 1.
+
+**Why that is useful.** Upstream busybox, unmodified. It is documented here because it is on the same binary and bound by the same contracts (exit codes, the regular-file rule, bounded output).
+
+**How it fails.** Exit codes the source returns: `0`, `1`, `2`.
+
+**Where it fits.** Notes that use it as a command: [`docs/discoveries/bd-parity-reached-and-the-skip-reason-that-was-wrong.md`](../../discoveries/bd-parity-reached-and-the-skip-reason-that-was-wrong.md), [`docs/discoveries/prek-parity-reached-after-git-diff-fixes.md`](../../discoveries/prek-parity-reached-after-git-diff-fixes.md), [`docs/discoveries/sc2046-depends-on-the-dialect-and-wider-fixtures.md`](../../discoveries/sc2046-depends-on-the-dialect-and-wider-fixtures.md), [`docs/discoveries/shellcheck-sc2035-and-gh-behaviour-parity.md`](../../discoveries/shellcheck-sc2035-and-gh-behaviour-parity.md), [`docs/discoveries/subset-coverage-numbers-and-the-shellcheck-silent-pass-fix.md`](../../discoveries/subset-coverage-numbers-and-the-shellcheck-silent-pass-fix.md), [`docs/instructions/one-binary-plan-now-records-subset-absorptions.md`](../../instructions/one-binary-plan-now-records-subset-absorptions.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+
 ## `snappy`
 
 | | |
@@ -4474,7 +4837,7 @@ Shared components: `json_write.h`. No platform conditional: the same code runs o
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/agent-features-section-14-further-developments.md`](../../architecture/agent-features-section-14-further-developments.md), [`docs/architecture/how-this-busybox-differs-on-linux-and-macos.md`](../../architecture/how-this-busybox-differs-on-linux-and-macos.md), [`docs/architecture/the-next-layer-of-agent-tooling-finishes-the-timeline-channel.md`](../../architecture/the-next-layer-of-agent-tooling-finishes-the-timeline-channel.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/agent-features-section-14-further-developments.md`](../../architecture/agent-features-section-14-further-developments.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/architecture/how-this-busybox-differs-on-linux-and-macos.md`](../../architecture/how-this-busybox-differs-on-linux-and-macos.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `sqlite`
 
@@ -4514,7 +4877,7 @@ Shared components: `json_write.h`, `json_read.h`. No platform conditional: the s
 
 **How it fails.** Exit codes the source returns: `0`, `1`, `2`, `4`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/discoveries/what-llms-actually-run-65-of-commands-are-busybox-today-and-90.md`](../../discoveries/what-llms-actually-run-65-of-commands-are-busybox-today-and-90.md), [`docs/instructions/applet-behavior-500-sh-500-more-checks-bashisms-gnu-extensions.md`](../../instructions/applet-behavior-500-sh-500-more-checks-bashisms-gnu-extensions.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/components/vendor.md`](../../reference/components/vendor.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/architecture/output-budget-ceiling.md`](../../architecture/output-budget-ceiling.md), [`docs/discoveries/what-llms-actually-run-65-of-commands-are-busybox-today-and-90.md`](../../discoveries/what-llms-actually-run-65-of-commands-are-busybox-today-and-90.md), [`docs/instructions/applet-behavior-500-sh-500-more-checks-bashisms-gnu-extensions.md`](../../instructions/applet-behavior-500-sh-500-more-checks-bashisms-gnu-extensions.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `sqlite3`
 
@@ -4545,7 +4908,7 @@ Run SQL queries or inspect an embedded SQLite 3 database
 Exit: 0 ok, 1 error, 2 usage
 ```
 
-**How it does it.** The implementation is `src/miscutils/sqlite_applet.c` (735 lines); it reaches the operating system through mmap(2), SQLite 3, libbb JSON writer.
+**How it does it.** The implementation is `src/miscutils/sqlite_applet.c` (750 lines); it reaches the operating system through mmap(2), SQLite 3, libbb JSON writer.
 
 Shared components: `json_write.h`, `json_read.h`. No platform conditional: the same code runs on every target. JSON it emits declares schema 0, 1, 7.
 
@@ -4632,7 +4995,42 @@ Shared components: `json_write.h`. No platform conditional: the same code runs o
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/README.md`](../../README.md), [`docs/decisions/no-disassembler-decompiler-debugger-or-yara-in-this-toolbelt.md`](../../decisions/no-disassembler-decompiler-debugger-or-yara-in-this-toolbelt.md), [`docs/discoveries/file-only-looks-at-offset-zero-so-embedded-layers-are-invisible.md`](../../discoveries/file-only-looks-at-offset-zero-so-embedded-layers-are-invisible.md), [`docs/discoveries/re-toolkit-surface-what-exists-and-what-is-missing.md`](../../discoveries/re-toolkit-surface-what-exists-and-what-is-missing.md), [`docs/gotchas/absolute-system-paths-resolve-to-the-packaged-busybox-so-native.md`](../../gotchas/absolute-system-paths-resolve-to-the-packaged-busybox-so-native.md), [`docs/gotchas/mkpasswd-needs-the-algo-set-after-oldconfig-dc-is-not-built.md`](../../gotchas/mkpasswd-needs-the-algo-set-after-oldconfig-dc-is-not-built.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+**Where it fits.** Notes that use it as a command: [`docs/README.md`](../../README.md), [`docs/decisions/no-disassembler-decompiler-debugger-or-yara-in-this-toolbelt.md`](../../decisions/no-disassembler-decompiler-debugger-or-yara-in-this-toolbelt.md), [`docs/discoveries/file-only-looks-at-offset-zero-so-embedded-layers-are-invisible.md`](../../discoveries/file-only-looks-at-offset-zero-so-embedded-layers-are-invisible.md), [`docs/discoveries/re-toolkit-surface-what-exists-and-what-is-missing.md`](../../discoveries/re-toolkit-surface-what-exists-and-what-is-missing.md), [`docs/discoveries/subset-coverage-numbers-and-the-shellcheck-silent-pass-fix.md`](../../discoveries/subset-coverage-numbers-and-the-shellcheck-silent-pass-fix.md), [`docs/gotchas/absolute-system-paths-resolve-to-the-packaged-busybox-so-native.md`](../../gotchas/absolute-system-paths-resolve-to-the-packaged-busybox-so-native.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+
+## `syntax`
+
+| | |
+|---|---|
+| source | `src/miscutils/syntax.c` |
+| ownership | stock busybox |
+| config | `SYNTAX` |
+| install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
+| in this build | yes |
+
+**What it does.** Verify that scripts parse before they are run
+
+```
+[-l bash|python|lua] [-J] FILE... | --caps
+Verify that scripts parse before they are run
+-l LANG		Force the language instead of extension/shebang
+-		Read one script from stdin (needs -l)
+-r,--recursive	Expand directory arguments into script files
+--staged	Check the files a commit would carry (git diff --cached)
+-q		Only report files that do not parse
+-J		JSON schema 1
+--caps		Which engines this build has
+Exit: 0 all parsed, 1 a syntax error, 2 usage, 3 could not check
+```
+
+**How it does it.** The implementation is `src/miscutils/syntax.c` (819 lines); it reaches the operating system through fork(2), pipe(2), Lua 5.4, tree-sitter, readdir(3), waitpid(2), libbb JSON writer.
+
+Shared components: `json_write.h`, `ts_langs.h`. No platform conditional: the same code runs on every target. JSON it emits declares schema 1.
+
+**Why that is useful.** Upstream busybox, unmodified. It is documented here because it is on the same binary and bound by the same contracts (exit codes, the regular-file rule, bounded output).
+
+**How it fails.** Exit codes the source returns: `0`, `1`.
+
+**Where it fits.** Notes that use it as a command: [`docs/architecture/bd-event-log-and-prek-init-with-syntax-hook.md`](../../architecture/bd-event-log-and-prek-init-with-syntax-hook.md), [`docs/architecture/bd-leases-batch-and-prek-builtins-round-three.md`](../../architecture/bd-leases-batch-and-prek-builtins-round-three.md), [`docs/architecture/prek-runs-python-node-lua-without-a-venv.md`](../../architecture/prek-runs-python-node-lua-without-a-venv.md), [`docs/architecture/prek-try-repo-runs-hooks-completing-the-command-set.md`](../../architecture/prek-try-repo-runs-hooks-completing-the-command-set.md), [`docs/architecture/syntax-check-exact-engines-with-grammar-fallback.md`](../../architecture/syntax-check-exact-engines-with-grammar-fallback.md), [`docs/discoveries/what-agent-written-shell-hits-in-this-binary-no-brace-expansion.md`](../../discoveries/what-agent-written-shell-hits-in-this-binary-no-brace-expansion.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `term`
 
@@ -4791,7 +5189,7 @@ Shared components: `json_write.h`, `gitignore.h`. No platform conditional: the s
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/discoveries/demangle-has-no-rust-v0-and-tree-scan-has-no-suite.md`](../../discoveries/demangle-has-no-rust-v0-and-tree-scan-has-no-suite.md), [`docs/gotchas/tests-are-untracked-and-prof-sym-is-the-zero-percent-file.md`](../../gotchas/tests-are-untracked-and-prof-sym-is-the-zero-percent-file.md), [`docs/gotchas/usage-text-edits-need-src-include-usage-h-refreshed.md`](../../gotchas/usage-text-edits-need-src-include-usage-h-refreshed.md), [`docs/instructions/tree-modes-services-jails-cgroups-containers-net-groups.md`](../../instructions/tree-modes-services-jails-cgroups-containers-net-groups.md), [`docs/instructions/tree-perms-and-tree-structs-permission-numbers-and-metadata.md`](../../instructions/tree-perms-and-tree-structs-permission-numbers-and-metadata.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/discoveries/demangle-has-no-rust-v0-and-tree-scan-has-no-suite.md`](../../discoveries/demangle-has-no-rust-v0-and-tree-scan-has-no-suite.md), [`docs/discoveries/stale-sshd-listeners-on-0-0-0-0-with-random-ports-are-pi-s.md`](../../discoveries/stale-sshd-listeners-on-0-0-0-0-with-random-ports-are-pi-s.md), [`docs/gotchas/patch-series-has-two-path-eras.md`](../../gotchas/patch-series-has-two-path-eras.md), [`docs/gotchas/tests-are-untracked-and-prof-sym-is-the-zero-percent-file.md`](../../gotchas/tests-are-untracked-and-prof-sym-is-the-zero-percent-file.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `ts`
 
@@ -4852,7 +5250,34 @@ Shared components: only `libbb.h`. No platform conditional: the same code runs o
 
 **How it fails.** Exit codes the source returns: `0`.
 
-**Where it fits.** Notes that use it as a command: [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/miscutils.md`](../../reference/families/miscutils.md).
+**Where it fits.** Notes that use it as a command: [`docs/architecture/lua-nofork-applets-in-process-58us-per-call.md`](../../architecture/lua-nofork-applets-in-process-58us-per-call.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/miscutils.md`](../../reference/families/miscutils.md).
+
+## `tun`
+
+| | |
+|---|---|
+| source | `src/miscutils/bus_applet.c` |
+| ownership | stock busybox |
+| config | `BUS` |
+| install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
+| in this build | yes |
+
+**What it does.** {info|tap|send|recv} [IFNAME] [OPTS]
+
+```
+{info|tap|send|recv} [IFNAME] [OPTS]
+Portable TUN/TAP virtual packet bus (Linux tun, Darwin utun, BSD, Wintun)
+```
+
+**How it does it.** The implementation is `src/miscutils/bus_applet.c` (598 lines); it reaches the operating system through libbb JSON writer.
+
+Shared components: `json_write.h`. No platform conditional: the same code runs on every target. JSON it emits declares schema 1.
+
+**Why that is useful.** Upstream busybox, unmodified. It is documented here because it is on the same binary and bound by the same contracts (exit codes, the regular-file rule, bounded output).
+
+**How it fails.** Exit codes the source returns: `0`, `1`.
+
+**Where it fits.** Notes that use it as a command: [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/families/miscutils.md`](../../reference/families/miscutils.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `ubiattach`
 
@@ -5266,6 +5691,76 @@ Shared components: `json_write.h`. Platform conditionals: `__APPLE__/darwin` (2)
 
 **Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/README.md`](../../README.md), [`docs/architecture/agent-features-section-14-further-developments.md`](../../architecture/agent-features-section-14-further-developments.md), [`docs/architecture/how-this-busybox-differs-on-linux-and-macos.md`](../../architecture/how-this-busybox-differs-on-linux-and-macos.md), [`docs/architecture/what-still-differs-between-the-linux-and-darwin-builds-measured.md`](../../architecture/what-still-differs-between-the-linux-and-darwin-builds-measured.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
+## `wifi`
+
+| | |
+|---|---|
+| source | `src/miscutils/wifi.c` |
+| ownership | stock busybox |
+| config | `WIFI` |
+| install dir | `BB_DIR_USR_BIN`, BB_SUID_DROP |
+| tests | `tests/wifi.sh` |
+| in this build | yes |
+
+**What it does.** Debug a Wi-Fi association from both sides, on the host and on the air. `ap` enumerates BSSIDs from a capture; `detect` reads the same capture for deauth floods, ARP spoofing, a second DHCP server, an evil twin and open/WEP/TKIP/WPS/no-PMF networks; `doctor` checks the live link (lease, gateway, gateway MAC, DNS, reserved-name hijack, captive portal, MTU, latency); `frame` builds deauth/disassoc/probe/beacon bytes for a test or an injector; `link` prints the live link with the reason and Apple80211 selector return code for every field it cannot read; `selftest` sweeps Apple80211Get selectors 1..32 so private-API numbers are discovered rather than guessed; `watch -M SEC` samples the link and calls a BSSID change a roam, reporting min/mean/max RSSI and weak-sample counts; `survey -r PCAP` aggregates the beacons by channel (APs, best dBm, beacon count, SSIDs, the 2.4/5/6 GHz split) and flags APs off the 1/6/11 plan; `diagnose` runs media, association, address, lease, gateway ARP, DNS and portal in dependency order and prints one verdict; `scan` asks the private Apple80211Scan for a live BSS list and reports the refusal code when the build or a sandbox declines; `monitor -w CAP` prints the privilege/bpf/media/apple80211/monitor-mode ladder that says whether this host can capture 802.11 at all, and captures to CAP only when every rung is present; `cf` reports which Darwin framework symbols this build can see.
+
+```
+[-J] ap|detect -r PCAP | doctor [-i IF] | frame KIND [OPTS] |
+link [-i IF] | selftest [-i IF] | watch -M SEC [-T MS] | cf |
+survey -r PCAP | diagnose [-i IF] | scan [-i IF] | monitor -w CAP [-M SEC]
+Access-point facts, link-layer detection and AP health
+ap -r PCAP	Every BSSID a beacon or probe response reveals:
+SSID, channel, RSN/WPA, ciphers, PMF, WPS, vendor, signal
+detect -r PCAP	Deauth/disassoc floods, ARP spoofing, a second DHCP
+server, an evil twin, open/WEP/TKIP/no-PMF networks
+doctor		Lease, gateway, DNS, captive portal, MTU and latency of
+the association this host is on
+frame KIND	Build an 802.11 frame as hex: deauth, disassoc,
+probe, beacon
+link		The live link: media, association, SSID, BSSID, channel,
+RSSI, noise, SNR, rate, IPv4, gateway, DNS -- with the
+reason and selector return code for every field it cannot read
+selftest	Which Apple80211Get selectors answer on this macOS build
+(private numbers move between releases: this finds them)
+watch -M SEC	Sample the link for SEC seconds; a BSSID change is a roam,
+then min/mean/max RSSI and how many samples were below -75 dBm
+survey -r PCAP	Channel plan: BSSIDs and best signal per channel, the
+2.4/5/6 GHz split, and which APs sit off the 1/6/11 plan
+diagnose	The checks in dependency order (media, association,
+address, gateway, DNS, portal) and one verdict
+scan		Live BSS list from Apple80211Scan, if this macOS has it
+monitor -w CAP	Can this host capture 802.11?  Prints the privilege/bpf/media/
+framework/monitor-mode ladder; with every rung present it
+captures to CAP for -M seconds (needs root and a monitor-mode radio)
+cf		Which Darwin framework symbols this build can see
+-r,--read FILE	Capture to read (pcap: DLT 105, 127 or 1)
+-i,--iface IF	Interface for doctor, and for frame --inject
+-J,--json	JSON (schema 1 for captures, schema 2 for link/watch)
+-M,--watch SEC	Seconds to sample (watch), or to capture (monitor)
+-w,--write FILE	Capture file for monitor
+-T,--interval MS	Milliseconds between samples (watch)
+-q,--quiet	Only the findings, no table
+-g,--gateway IP	Gateway address, for ARP-change detection
+--bssid MAC	Target BSSID for frame
+--sta MAC	Target station for frame
+--reason N	Deauth reason code (default 7)
+--ssid NAME	SSID for beacon
+--channel N	Channel for beacon
+--inject	Send the frame on -i (needs root and a monitor iface)
+-F,--format FMT	text (default) or json
+Exit: 0 nothing wrong, 1 a finding, 2 usage error
+```
+
+**How it does it.** A small pcap reader (both byte orders, µs and ns, DLT 105/127/1) feeds an 802.11 parser with strict length checks per IE: RSN (id 48) is decoded into group/pairwise ciphers and AKM suites (PSK, 802.1X, SAE) plus the PMF capability bits, the WPA/WPS vendor IE by OUI and type, DS parameter for the channel, radiotap for dBm. `detect` keeps per-BSSID deauth counters, an ARP IP→MAC map (a second MAC for an address is a spoofer), the DHCP server identifiers from BOOTREPLY option 54 (more than one is a rogue server), and an SSID→BSSID map for twins. `doctor` reads the lease file, the default route ([/proc/net/route] or a Darwin PF_ROUTE dump), the ARP table, `/etc/resolv.conf`, then does a real DNS query, a reserved-name query, an HTTP 204 canary and TCP handshakes; every probe is bounded by a timeout and an unanswered probe is UNKNOWN, never OK. On Darwin the live half is layered: `SIOCGIFMEDIA` for media and up/down, the SystemConfiguration dynamic store (`State:/Network/Interface/<if>/AirPort`, CFData SSID/BSSID, CFNumber channel) for the association, and Apple80211's generic `Get(handle, selector, buf, len)` for RSSI/noise/rate/power -- all three reached through dlopen()'d, symbol-probed frameworks, so a missing symbol is one more UNKNOWN with its return code. `watch` polls `link` and records BSSID changes.
+
+Shared components: `json_write.h`, `darwin_lazy.h`. Platform conditionals: `_WIN32` (2), `__linux__` (13), `__APPLE__/darwin` (46), `__FreeBSD__` (8). JSON it emits declares schema 1, 2.
+
+**Why that is useful.** A Wi-Fi problem is almost never the radio: it is a lease with no router, a DNS server that answers everything (a portal), an MTU that swallows large packets, a second DHCP server, or a twin BSSID with weaker security. Those are L2/L3 facts, and they can be read from a capture and from the files the kernel already keeps — which means the tool works on a laptop with no monitor mode, no root and no vendor utilities, and the parts that do need privileges say so instead of guessing.
+
+**How it fails.** Exit codes the source returns: `0`, `1`, `24`, `26`, `5`, `6`. Capture files are pcap only (DLT 105, 127 or 1): a pcapng needs `tcpdump -r`/`-w` first. Live radio facts come from the driver: on Linux from `/proc/net/wireless`, on Darwin from the private Apple80211 framework, whose selectors are probed per build and whose per-field getters no longer exist (only the generic Get/Set selector API remains). An idle radio reports SSID as one 0x00 byte and BSSID as 02:00:00:00:00:00; both are placeholders and print as UNKNOWN/--:--. A failed Apple80211Get leaves its length untouched, so a refused field is reported with its rc and no length. `--inject` needs root and a monitor interface on Linux; elsewhere the frame is printed for another tool to send. `wifi link` on Linux was compiled but not exercised on a Linux host in this tree's test suite. Monitor mode on Darwin has no BSD interface at all: enabling it needs a private Apple80211Set selector (whose named helpers SetMonitorMode/Sniff/SetChannel/VirtualInterfaceCreate are absent on macOS 27) plus root for /dev/bpf*, which is why `wifi monitor` reports the ladder instead of assuming. `wifi scan` needs Apple80211Scan, which is resolved as an optional symbol (never in a required set) and is absent or refused on many installs: the verb then says so with the return code rather than printing an empty list, and `wifi ap -r CAP` on a capture remains the way to inventory the air.
+
+**Where it fits.** Notes that use it as a command: [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/architecture/darwin-frameworks-are-dlopened-and-probed-never-linked.md`](../../architecture/darwin-frameworks-are-dlopened-and-probed-never-linked.md), [`docs/architecture/debugging-a-wi-fi-association-from-the-files-the-kernel-already.md`](../../architecture/debugging-a-wi-fi-association-from-the-files-the-kernel-already.md), [`docs/architecture/wifi-link-selftest-and-watch-on-darwin-with-no-airport.md`](../../architecture/wifi-link-selftest-and-watch-on-darwin-with-no-airport.md), [`docs/architecture/wifi-survey-diagnose-and-live-scan-on-darwin.md`](../../architecture/wifi-survey-diagnose-and-live-scan-on-darwin.md), [`docs/discoveries/darwin-monitor-mode-is-private-only-measured.md`](../../discoveries/darwin-monitor-mode-is-private-only-measured.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+
 ## `xml`
 
 | | |
@@ -5303,7 +5798,7 @@ Shared components: `json_write.h`. No platform conditional: the same code runs o
 
 **How it fails.** Exit codes the source returns: `0`, `1`.
 
-**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/components/json.md`](../../reference/components/json.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md), [`docs/reference/families/miscutils.md`](../../reference/families/miscutils.md). Links the same components as `asn1`, `ast`, `ast-grep`.
+**Where it fits.** Notes that use it as a command: [`docs/APPLETS-AND-RECIPES.md`](../../APPLETS-AND-RECIPES.md), [`docs/CAPABILITIES-VS-STOCK.md`](../../CAPABILITIES-VS-STOCK.md), [`docs/architecture/bb-applet-gives-lua-every-tool-in-the-binary.md`](../../architecture/bb-applet-gives-lua-every-tool-in-the-binary.md), [`docs/reference/applets/README.md`](../../reference/applets/README.md), [`docs/reference/components/json.md`](../../reference/components/json.md), [`docs/reference/families/coreutils.md`](../../reference/families/coreutils.md). Links the same components as `asn1`, `ast`, `ast-grep`.
 
 ## `yq`
 

@@ -1,0 +1,1069 @@
+syntax: verify bash/python/lua before anything runs; more bd and prek verbs
+
+`busybox syntax` answers "does this parse?" for the three languages this fleet
+scripts in, and `prek run --check-syntax` uses the same engine so a hook never
+receives a file that does not parse.
+
+  lua     the embedded Lua 5.4 compiler (luaL_loadbuffer/loadfile) - exact
+  bash    an installed bash/sh with -n                            - exact
+  python  an installed python3 running ast.parse                  - exact
+  either  tree-sitter-bash / tree-sitter-python as the fallback, labelled
+
+Exit: 0 everything parsed, 1 a syntax error, 2 usage, 3 nothing could be
+checked (no interpreter and no grammar).  Text and JSON schema 1; stdin with
+`-l LANG -`; `--caps` says which engines this build has.
+
+bd gains the verbs the upstream surface has and agents use: note, assign,
+priority, label/tag, link, delete (which also drops references so `ready` does
+not point at a ghost), children, and todo (create a task in one word).
+
+prek gains `--check-syntax`: the selected file set is checked first, a failure
+prints `SYNTAX` per file and stops before any hook runs (exit 1).
+
+Two build facts worth keeping:
+  - the objdir keeps a *copy* of each Kbuild, so a new lib- line must be copied
+    into build/<target>/<dir>/Kbuild as well, and lib.a rebuilt;
+  - a brand-new shared object was not picked up at all in this tree, so the
+    syntax engine lives inside syntax.o (bb_syntax_* exported with FAST_FUNC)
+    and prek links that same object via lib-$(CONFIG_PREK) += syntax.o.
+diff --git a/src/include/bb_syntax.h b/src/include/bb_syntax.h
+new file mode 100644
+--- /dev/null
++++ b/src/include/bb_syntax.h
+@@ -0,0 +1,51 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * bb_syntax.h - syntax verification for bash, python and lua, shared by the
++ * `syntax` applet and `prek` (which refuses to run a hook over a file that does
++ * not parse).
++ *
++ * Two different engines, deliberately:
++ *   lua   the real Lua 5.4 compiler that ships in this binary (luaL_loadfile),
++ *         so a verdict here is exact: if it loads, it parses.
++ *   bash  tree-sitter-bash, an AST-level check.  It catches unbalanced quotes,
++ *   py    stray tokens and broken constructs, but it is not the ash parser and
++ *         it does not evaluate anything.  The state string says which engine
++ *         produced the verdict rather than implying they are equal.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++#ifndef BB_SYNTAX_H
++#define BB_SYNTAX_H 1
++
++enum bb_syntax_state {
++	BB_SYNTAX_OK = 0,
++	BB_SYNTAX_ERROR,
++	BB_SYNTAX_UNKNOWN,      /* the engine for this language is not available */
++};
++
++enum bb_syntax_lang {
++	BB_SYNTAX_LANG_AUTO = 0,
++	BB_SYNTAX_LANG_BASH,
++	BB_SYNTAX_LANG_PYTHON,
++	BB_SYNTAX_LANG_LUA,
++};
++
++struct bb_syntax_result {
++	int state;              /* enum bb_syntax_state */
++	int lang;               /* enum bb_syntax_lang, resolved */
++	const char *engine;     /* "lua-5.4", "tree-sitter-bash", "tree-sitter-python" */
++	char message[256];      /* empty for OK */
++	unsigned line, col;
++};
++
++/* Language of a file, from its extension, then its shebang. */
++int FAST_FUNC bb_syntax_lang_of_file(const char *path);
++
++/* Name/extension a caller may pass to --lang. */
++const char *FAST_FUNC bb_syntax_lang_name(int lang);
++
++/* Check PATH (or BUF when len > 0, for stdin).  Returns the state. */
++int FAST_FUNC bb_syntax_check(const char *path, const char *buf, unsigned len, int lang,
++		struct bb_syntax_result *out);
++
++#endif
+diff --git a/src/miscutils/syntax.c b/src/miscutils/syntax.c
+new file mode 100644
+--- /dev/null
++++ b/src/miscutils/syntax.c
+@@ -0,0 +1,672 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * syntax - verify that a script parses before anything runs it.
++ *
++ * `prek` uses the same engine (libbb/syntax_check.c) to refuse a hook over a
++ * file that does not parse; this applet is the standalone door to it.
++ *
++ *   lua      the real Lua 5.4 compiler (exact)
++ *   bash     tree-sitter-bash (AST-level)
++ *   python   tree-sitter-python (AST-level)
++ *
++ * Exit: 0 everything parsed, 1 at least one syntax error, 2 usage,
++ *       3 nothing could be checked (grammar/language unavailable).
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//config:config SYNTAX
++//config:	bool "syntax (verify bash, python and lua scripts parse)"
++//config:	default y
++//config:	help
++//config:	Checks that files parse, by extension, shebang or --lang.  Lua uses
++//config:	the embedded compiler; bash and python use the embedded tree-sitter
++//config:	grammars and say so, because a grammar verdict is not an interpreter.
++//config:
++//config:config FEATURE_SYNTAX_STDIN
++//config:	bool "syntax reads a script from stdin"
++//config:	default y
++//config:	depends on SYNTAX
++//config:	help
++//config:	`syntax -l LANG -` reads stdin, for editors and pre-commit wrappers.
++
++//applet:IF_SYNTAX(APPLET(syntax, BB_DIR_USR_BIN, BB_SUID_DROP))
++
++//kbuild:lib-$(CONFIG_SYNTAX) += syntax.o
++
++//usage:#define syntax_trivial_usage
++//usage:       "[-l bash|python|lua] [-J] FILE... | --caps"
++//usage:#define syntax_full_usage "\n\n"
++//usage:       "Verify that scripts parse before they are run"
++//usage:     "\n"
++//usage:     "\n	-l LANG		Force the language instead of extension/shebang"
++//usage:     "\n	-		Read one script from stdin (needs -l)"
++//usage:     "\n	-J		JSON schema 1"
++//usage:     "\n	--caps		Which engines this build has"
++//usage:     "\nExit: 0 all parsed, 1 a syntax error, 2 usage, 3 could not check"
++
++#include "libbb.h"
++#include "json_write.h"
++#include "bb_syntax.h"
++
++/* Run an installed interpreter/shell to get an exact verdict.  Absolute paths
++ * only: a repository-local ./python3 must never be executed. */
++static const char *find_prog(const char *const *dirs, const char *name)
++{
++	static char buf[PATH_MAX];
++	unsigned i;
++
++	for (i = 0; dirs[i]; i++) {
++		snprintf(buf, sizeof(buf), "%s/%s", dirs[i], name);
++		if (access(buf, X_OK) == 0)
++			return buf;
++	}
++	return NULL;
++}
++
++/* fork/exec ARGV, capture the first stderr line into MSG, return the status. */
++static int run_checker(char *const argv[], char *msg, size_t msgcap)
++{
++	int pfd[2];
++	pid_t pid;
++	int status = -1;
++	size_t n = 0;
++	char line[256];
++
++	msg[0] = '\0';
++	if (pipe(pfd) != 0)
++		return -1;
++	pid = fork();
++	if (pid < 0) {
++		close(pfd[0]); close(pfd[1]);
++		return -1;
++	}
++	if (pid == 0) {
++		close(pfd[0]);
++		dup2(pfd[1], 2);
++		close(pfd[1]);
++		execv(argv[0], argv);
++		_exit(127);
++	}
++	close(pfd[1]);
++	while (n + 1 < sizeof(line)) {
++		ssize_t r = read(pfd[0], line + n, sizeof(line) - 1 - n);
++
++		if (r <= 0)
++			break;
++		n += (size_t)r;
++		if (memchr(line, '\n', n))
++			break;
++	}
++	close(pfd[0]);
++	line[n] = '\0';
++	waitpid(pid, &status, 0);
++	if (WIFEXITED(status))
++		status = WEXITSTATUS(status);
++	else
++		status = -1;
++	{
++		char *nl = strchr(line, '\n');
++		if (nl)
++			*nl = '\0';
++		snprintf(msg, msgcap, "%s", skip_whitespace(line));
++	}
++	return status;
++}
++
++#if ENABLE_LUA
++/* The vendored Lua headers come from the include path the lua applet uses. */
++#include "lua.h"
++#include "lauxlib.h"
++#endif
++#ifdef BB_VENDOR_TREESITTER
++#include "ts_langs.h"
++#endif
++
++/* ------------------------------------------------------------------ */
++/* the shared engine: used by this applet and by prek (same object)     */
++/* ------------------------------------------------------------------ */
++#if ENABLE_LUA
++/* The vendored Lua headers are on the include path for the lua applet; this
++ * file only needs the loader. */
++#include "lua.h"
++#include "lauxlib.h"
++#endif
++
++#ifdef BB_VENDOR_TREESITTER
++#include "ts_langs.h"
++#endif
++
++static const struct {
++	const char *ext;
++	int lang;
++} ext_map[] = {
++	{ ".sh",   BB_SYNTAX_LANG_BASH },
++	{ ".bash", BB_SYNTAX_LANG_BASH },
++	{ ".zsh",  BB_SYNTAX_LANG_BASH },
++	{ ".py",   BB_SYNTAX_LANG_PYTHON },
++	{ ".pyi",  BB_SYNTAX_LANG_PYTHON },
++	{ ".lua",  BB_SYNTAX_LANG_LUA },
++};
++
++const char *FAST_FUNC bb_syntax_lang_name(int lang)
++{
++	switch (lang) {
++	case BB_SYNTAX_LANG_BASH:   return "bash";
++	case BB_SYNTAX_LANG_PYTHON: return "python";
++	case BB_SYNTAX_LANG_LUA:    return "lua";
++	}
++	return "auto";
++}
++
++int FAST_FUNC bb_syntax_lang_of_file(const char *path)
++{
++	size_t n = strlen(path);
++	unsigned i;
++
++	for (i = 0; i < ARRAY_SIZE(ext_map); i++) {
++		size_t e = strlen(ext_map[i].ext);
++
++		if (n > e && strcmp(path + n - e, ext_map[i].ext) == 0)
++			return ext_map[i].lang;
++	}
++	/* no useful extension: ask the shebang */
++	{
++		FILE *fp = fopen_for_read(path);
++		char line[160];
++
++		if (fp) {
++			if (fgets(line, sizeof(line), fp)) {
++				int lang = BB_SYNTAX_LANG_AUTO;
++
++				if (strstr(line, "python"))
++					lang = BB_SYNTAX_LANG_PYTHON;
++				else if (strstr(line, "lua"))
++					lang = BB_SYNTAX_LANG_LUA;
++				else if (strstr(line, "sh") || strstr(line, "bash"))
++					lang = BB_SYNTAX_LANG_BASH;
++				fclose(fp);
++				return lang;
++			}
++			fclose(fp);
++		}
++	}
++	return BB_SYNTAX_LANG_AUTO;
++}
++
++#if ENABLE_LUA
++/* Lua's own error message already reads "file.lua:3: '=' expected near '<eof>'",
++ * so it is passed through instead of being reformatted. */
++static int syntax_lua(const char *path, const char *buf, unsigned len,
++		struct bb_syntax_result *out)
++{
++	lua_State *L = luaL_newstate();
++	int status;
++
++	out->engine = "lua-5.4";
++	if (!L) {
++		snprintf(out->message, sizeof(out->message), "cannot create a Lua state");
++		return BB_SYNTAX_UNKNOWN;
++	}
++	if (buf)
++		status = luaL_loadbuffer(L, buf, (size_t)len, "=stdin");
++	else
++		status = luaL_loadfile(L, path);
++	if (status == 0) {
++		lua_close(L);
++		return BB_SYNTAX_OK;
++	}
++	{
++		const char *msg = lua_tostring(L, -1);
++
++		{
++			const char *m = msg ? msg : "lua: syntax error";
++			/* "path:3: message" -> "message"; the path is printed separately */
++			const char *c2;
++			while (*m == '\n' || *m == ' ')
++				m++;
++			c2 = strchr(m, ':');
++			if (c2 && path && strncmp(m, path, strlen(path)) == 0) {
++				const char *c3 = strchr(c2 + 1, ':');
++				m = c3 ? skip_whitespace(c3 + 1) : c2 + 1;
++			}
++			snprintf(out->message, sizeof(out->message), "%s", m);
++		}
++		/* pull the ":line:" out of the message so JSON has a number */
++		{
++			const char *c = strchr(out->message, ':');
++			if (c) {
++				out->line = (unsigned)atoi(c + 1);
++				c = strchr(c + 1, ':');
++				if (c)
++					out->col = (unsigned)atoi(c + 1);
++			}
++		}
++	}
++	lua_close(L);
++	return BB_SYNTAX_ERROR;
++}
++#endif
++
++#ifdef BB_VENDOR_TREESITTER
++/* First ERROR or MISSING node in document order, with its position. */
++static int ts_first_error(TSNode n, unsigned *line, unsigned *col, char *what, size_t whatcap)
++{
++	uint32_t i, nc = ts_node_child_count(n);
++
++	if (ts_node_is_error(n) || ts_node_is_missing(n)) {
++		TSPoint sp = ts_node_start_point(n);
++
++		*line = (unsigned)sp.row + 1;
++		*col = (unsigned)sp.column + 1;
++		snprintf(what, whatcap, "%s%s", ts_node_is_missing(n) ? "missing " : "unexpected ",
++				ts_node_type(n));
++		return 1;
++	}
++	for (i = 0; i < nc; i++)
++		if (ts_first_error(ts_node_child(n, i), line, col, what, whatcap))
++			return 1;
++	return 0;
++}
++
++static int syntax_ts(const char *lang_name, const char *path, const char *buf,
++		unsigned len, struct bb_syntax_result *out)
++{
++	const TSLanguage *lang = bb_ts_resolve_lang(lang_name, path);
++	TSParser *parser;
++	TSTree *tree;
++	char *src = NULL;
++	size_t slen = len;
++	int rc = BB_SYNTAX_UNKNOWN;
++
++	out->engine = strcmp(lang_name, "python") == 0 ? "tree-sitter-python"
++			: "tree-sitter-bash";
++	if (!lang) {
++		snprintf(out->message, sizeof(out->message),
++				"%s grammar unavailable (libbb_grammars sidecar not found; "
++				"set BB_GRAMMARS=/path/libbb_grammars.dylib)", lang_name);
++		return BB_SYNTAX_UNKNOWN;
++	}
++	if (!buf) {
++		src = xmalloc_open_read_close(path, &slen);
++		if (!src) {
++			snprintf(out->message, sizeof(out->message), "cannot read %s", path);
++			return BB_SYNTAX_UNKNOWN;
++		}
++	} else {
++		src = (char *)buf;
++	}
++	parser = ts_parser_new();
++	if (!parser || !ts_parser_set_language(parser, lang)) {
++		snprintf(out->message, sizeof(out->message), "%s: parser refused the grammar", lang_name);
++		if (parser)
++			ts_parser_delete(parser);
++		if (!buf)
++			free(src);
++		return BB_SYNTAX_UNKNOWN;
++	}
++	tree = ts_parser_parse_string(parser, NULL, src, (uint32_t)slen);
++	if (!tree) {
++		snprintf(out->message, sizeof(out->message), "%s: parse produced no tree", lang_name);
++		ts_parser_delete(parser);
++		if (!buf)
++			free(src);
++		return BB_SYNTAX_UNKNOWN;
++	}
++	{
++		char what[96] = "";
++		TSNode root = ts_tree_root_node(tree);
++		int bad = ts_node_has_error(root)
++			|| ts_first_error(root, &out->line, &out->col, what, sizeof(what));
++
++		if (bad && !what[0]) {
++			/* has_error() was true but the walk found no ERROR/MISSING node in
++			 * the children order we used: report the root's own span rather
++			 * than claiming the file is clean. */
++			TSPoint sp = ts_node_start_point(root);
++			out->line = (unsigned)sp.row + 1;
++			out->col = (unsigned)sp.column + 1;
++			snprintf(what, sizeof(what), "parse error");
++		}
++		if (bad) {
++			snprintf(out->message, sizeof(out->message), "%s", what);
++			rc = BB_SYNTAX_ERROR;
++		} else
++			rc = BB_SYNTAX_OK;
++	}
++	ts_tree_delete(tree);
++	ts_parser_delete(parser);
++	if (!buf)
++		free(src);
++	return rc;
++}
++#endif
++
++int FAST_FUNC bb_syntax_check(const char *path, const char *buf, unsigned len, int lang,
++		struct bb_syntax_result *out)
++{
++	memset(out, 0, sizeof(*out));
++	if (lang == BB_SYNTAX_LANG_AUTO && path)
++		lang = bb_syntax_lang_of_file(path);
++	/* The exact checkers need a file on disk (their own stdin is not ours), so
++	 * a buffer is spooled to a temp file and the whole check re-run on it. */
++	if (buf && (lang == BB_SYNTAX_LANG_BASH || lang == BB_SYNTAX_LANG_PYTHON)) {
++		char tpl[] = "/tmp/.syntaxXXXXXX";
++		int fd = mkstemp(tpl);
++
++		if (fd >= 0) {
++			int rc2;
++
++			if (write(fd, buf, len) != (ssize_t)len)
++				bb_perror_msg("syntax: temp file write");
++			close(fd);
++			rc2 = bb_syntax_check(tpl, NULL, 0, lang, out);
++			unlink(tpl);
++			{
++				char *hit = strstr(out->message, tpl);
++				if (hit) {
++					char rest[256];
++					snprintf(rest, sizeof(rest), "%s", hit + strlen(tpl));
++					snprintf(out->message, sizeof(out->message), "stdin%s", rest);
++				}
++			}
++			return rc2;
++		}
++	}
++	out->lang = lang;
++	switch (lang) {
++#if ENABLE_LUA
++	case BB_SYNTAX_LANG_LUA:
++		return out->state = syntax_lua(path, buf, len, out);
++#endif
++	case BB_SYNTAX_LANG_BASH:
++	{
++		static const char *const shdirs[] = {
++			"/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", NULL
++		};
++		const char *sh = getenv("SYNTAX_SH");
++
++		if (!sh || sh[0] != '/')
++			sh = find_prog(shdirs, "bash");
++		if (!sh)
++			sh = find_prog(shdirs, "sh");
++		if (sh && !buf) {
++			char *argv[] = { (char *)sh, (char *)"-n", (char *)path, NULL };
++
++			out->engine = "sh -n";
++			if (buf) {
++				char tpl[] = "/tmp/.syntaxXXXXXX";
++				int fd = mkstemp(tpl);
++
++				if (fd >= 0) {
++					write(fd, buf, len);
++					close(fd);
++					argv[2] = tpl;
++					{
++						int rc2 = run_checker(argv, out->message, sizeof(out->message));
++						unlink(tpl);
++						if (rc2 == 0)
++							return out->state = BB_SYNTAX_OK;
++						{
++							const char *l = strstr(out->message, "line ");
++							if (l)
++								out->line = (unsigned)atoi(l + 5);
++						}
++						return out->state = BB_SYNTAX_ERROR;
++					}
++				}
++			}
++			if (run_checker(argv, out->message, sizeof(out->message)) == 0)
++				return out->state = BB_SYNTAX_OK;
++			{
++				const char *l = strstr(out->message, "line ");
++				if (l)
++					out->line = (unsigned)atoi(l + 5);
++				else {
++					const char *c3 = strrchr(out->message, ':');
++					const char *c4 = c3;
++					while (c4 > out->message && isdigit((unsigned char)c4[-1]))
++						c4--;
++					if (c4 < c3)
++						out->line = (unsigned)atoi(c4);
++				}
++			}
++			return out->state = BB_SYNTAX_ERROR;
++		}
++	}
++	case BB_SYNTAX_LANG_PYTHON:
++	{
++		static const char *const pydirs[] = {
++			"/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/opt/local/bin", NULL
++		};
++		const char *py = getenv("SYNTAX_PYTHON");
++
++		if (!py || py[0] != '/')
++			py = find_prog(pydirs, "python3");
++		if (py && !buf) {
++			char *argv[] = {
++				(char *)py, (char *)"-c",
++				(char *)"import ast,sys\n"
++				"try:\n"
++				"    ast.parse(open(sys.argv[1],'rb').read(), sys.argv[1])\n"
++				"except SyntaxError as e:\n"
++				"    sys.stderr.write('%s:%s: %s\\n' % (sys.argv[1], e.lineno, e.msg)); sys.exit(1)\n",
++				(char *)path, NULL
++			};
++
++			out->engine = "python3-ast";
++			if (buf) {
++				/* stdin was already read: hand the checker a real file */
++				char tpl[] = "/tmp/.syntaxXXXXXX";
++				int fd = mkstemp(tpl);
++
++				if (fd >= 0) {
++					write(fd, buf, len);
++					close(fd);
++					argv[3] = tpl;
++					{
++						int rc2 = run_checker(argv, out->message, sizeof(out->message));
++						unlink(tpl);
++						if (rc2 == 0)
++							return out->state = BB_SYNTAX_OK;
++						{
++							const char *l = strstr(out->message, "line ");
++							if (l)
++								out->line = (unsigned)atoi(l + 5);
++							else {
++								const char *c3 = strchr(out->message, ':');
++								if (c3)
++									out->line = (unsigned)atoi(c3 + 1);
++							}
++						}
++						return out->state = BB_SYNTAX_ERROR;
++					}
++				}
++			}
++			if (run_checker(argv, out->message, sizeof(out->message)) == 0)
++				return out->state = BB_SYNTAX_OK;
++			/* "File x, line 3" is on the second stderr line; the first says
++			 * SyntaxError, which is what a reader needs, so keep it and pull
++			 * the line number out of it when present. */
++			{
++				const char *l = strstr(out->message, "line ");
++				if (l)
++					out->line = (unsigned)atoi(l + 5);
++			}
++			return out->state = BB_SYNTAX_ERROR;
++		}
++	}
++#ifdef BB_VENDOR_TREESITTER
++		return out->state = syntax_ts(lang == BB_SYNTAX_LANG_BASH ? "bash" : "python",
++				path, buf, len, out);
++#else
++		out->engine = "none";
++		snprintf(out->message, sizeof(out->message),
++				"built without tree-sitter: no %s grammar", bb_syntax_lang_name(lang));
++		return out->state = BB_SYNTAX_UNKNOWN;
++#endif
++	default:
++		out->engine = "none";
++		snprintf(out->message, sizeof(out->message),
++				"cannot tell the language of %s (use --lang bash|python|lua)",
++				path ? path : "stdin");
++		return out->state = BB_SYNTAX_UNKNOWN;
++	}
++}
++
++/* ------------------------------------------------------------------ */
++/* the applet                                                          */
++/* ------------------------------------------------------------------ */
++
++
++static void fixup_line(struct bb_syntax_result *r)
++{
++	const char *p, *c;
++
++	if (r->line || r->state != BB_SYNTAX_ERROR)
++		return;
++	for (p = r->message; (c = strchr(p, ':')) != NULL; p = c + 1) {
++		if (isdigit((unsigned char)c[1])) {
++			r->line = (unsigned)atoi(c + 1);
++			if (c[1 + strspn(c + 1, "0123456789")] == ':')
++				r->col = (unsigned)atoi(c + 1 + strspn(c + 1, "0123456789") + 1);
++			return;
++		}
++	}
++}
++
++static const char *state_name(int s)
++{
++	return s == BB_SYNTAX_OK ? "ok" : s == BB_SYNTAX_ERROR ? "error" : "unknown";
++}
++
++static void syntax_caps(void)
++{
++	fputs("{\"schema\":1,\"applet\":\"syntax\",\"languages\":{", stdout);
++	fputs("\"lua\":{\"engine\":\"lua-5.4\",\"exact\":true},", stdout);
++	fputs("\"bash\":{\"engine\":\"tree-sitter-bash\",\"exact\":false},", stdout);
++	fputs("\"python\":{\"engine\":\"tree-sitter-python\",\"exact\":false}},", stdout);
++	fputs("\"notes\":\"lua loads through the embedded compiler; bash and python are "
++			"grammar-level checks that catch syntax errors, not runtime semantics\"}\n", stdout);
++}
++
++int syntax_main(int argc UNUSED_PARAM, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int syntax_main(int argc UNUSED_PARAM, char **argv)
++{
++	int json = 0, forced = BB_SYNTAX_LANG_AUTO, i, nfiles = 0, errors = 0, unknown = 0, first = 1;
++	const char *files[256];
++	int nf = 0;
++	const char *langarg = NULL;
++	struct bb_syntax_result r;
++
++	xfunc_error_retval = 2;
++	argv++;
++	for (i = 0; argv[i]; i++) {
++		if (strcmp(argv[i], "-J") == 0)
++			json = 1;
++		else if (strcmp(argv[i], "--caps") == 0) {
++			syntax_caps();
++			return 0;
++		} else if (strcmp(argv[i], "-l") == 0 && argv[i + 1]) {
++			langarg = argv[++i];
++			if (strcmp(langarg, "bash") == 0 || strcmp(langarg, "sh") == 0)
++				forced = BB_SYNTAX_LANG_BASH;
++			else if (strcmp(langarg, "python") == 0 || strcmp(langarg, "py") == 0)
++				forced = BB_SYNTAX_LANG_PYTHON;
++			else if (strcmp(langarg, "lua") == 0)
++				forced = BB_SYNTAX_LANG_LUA;
++			else
++				bb_error_msg_and_die("unknown language '%s' (bash, python, lua)", langarg);
++		} else if (argv[i][0] == '-' && argv[i][1] == '\0') {
++			if (nf < (int)ARRAY_SIZE(files))
++				files[nf++] = argv[i];       /* stdin marker */
++		} else if (argv[i][0] == '-')
++			bb_error_msg_and_die("unknown option '%s'", argv[i]);
++		else if (nf < (int)ARRAY_SIZE(files))
++			files[nf++] = argv[i];
++		else
++			bb_error_msg_and_die("too many files (max %d)", (int)ARRAY_SIZE(files));
++	}
++	if (json)
++		fputs("{\"schema\":1,\"applet\":\"syntax\",\"files\":[", stdout);
++
++	for (i = 0; i < nf; i++) {
++		const char *path = files[i];
++		int stdin_mode = (path[0] == '-' && path[1] == '\0');
++
++		if (stdin_mode) {
++			if (forced == BB_SYNTAX_LANG_AUTO)
++				bb_error_msg_and_die("reading stdin needs -l bash|python|lua");
++			{
++				size_t cap = 65536, len = 0;
++				char *buf = xmalloc(cap);
++
++				for (;;) {
++					ssize_t got;
++
++					if (len + 4096 > cap) {
++						cap *= 2;
++						buf = xrealloc(buf, cap);
++					}
++					got = read(STDIN_FILENO, buf + len, cap - len - 1);
++					if (got <= 0)
++						break;
++					len += (size_t)got;
++				}
++				buf[len] = '\0';
++				bb_syntax_check(NULL, buf, (unsigned)len, forced, &r);
++				free(buf);
++			}
++		} else {
++			bb_syntax_check(path, NULL, 0, forced, &r);
++		}
++		nfiles++;
++		fixup_line(&r);
++		if (r.state == BB_SYNTAX_ERROR)
++			errors++;
++		else if (r.state == BB_SYNTAX_UNKNOWN)
++			unknown++;
++
++		if (json) {
++			if (!first)
++				putc(',', stdout);
++			first = 0;
++			fputs("{\"file\":", stdout);
++			bb_json_write_str(stdout, stdin_mode ? "-" : path);
++			fputs(",\"lang\":", stdout);
++			bb_json_write_str(stdout, bb_syntax_lang_name(r.lang));
++			fputs(",\"state\":", stdout);
++			bb_json_write_str(stdout, state_name(r.state));
++			fputs(",\"engine\":", stdout);
++			bb_json_write_str(stdout, r.engine ? r.engine : "none");
++			if (r.state != BB_SYNTAX_OK) {
++				printf(",\"line\":%u,\"col\":%u,\"message\":", r.line, r.col);
++				bb_json_write_str(stdout, r.message);
++			}
++			putc('}', stdout);
++		} else {
++			switch (r.state) {
++			case BB_SYNTAX_OK:
++				printf("ok      %-8s %s\n", bb_syntax_lang_name(r.lang), stdin_mode ? "-" : path);
++				break;
++			case BB_SYNTAX_ERROR:
++				printf("error   %-8s %s:%u:%u  %s\n", bb_syntax_lang_name(r.lang),
++						stdin_mode ? "-" : path, r.line, r.col, r.message);
++				break;
++			default:
++				printf("unknown %-8s %s  %s\n", bb_syntax_lang_name(r.lang),
++						stdin_mode ? "-" : path, r.message);
++				break;
++			}
++		}
++	}
++	if (json)
++		printf("],\"files_checked\":%d,\"errors\":%d,\"unknown\":%d}\n", nfiles, errors, unknown);
++	else
++		printf("%d file(s): %d error(s), %d could not be checked\n", nfiles, errors, unknown);
++
++	if (!nfiles)
++		bb_show_usage();
++	if (errors)
++		return 1;
++	return unknown ? 3 : 0;
++}
+diff --git a/tests/syntax.sh b/tests/syntax.sh
+new file mode 100644
+--- /dev/null
++++ b/tests/syntax.sh
+@@ -0,0 +1,103 @@
++#!/bin/bash
++# tests/syntax.sh - verify bash, python and lua syntax before anything runs,
++# and the two integrations: `prek run --check-syntax` and the bd verbs added
++# alongside.
++#
++#   bash tests/syntax.sh dist/darwin-arm64/bin/busybox
++set -u
++
++BB="${1:?usage: syntax.sh /path/to/busybox}"
++case "$BB" in /*) ;; *) BB="$PWD/$BB" ;; esac
++[ -x "$BB" ] || { echo "not executable: $BB" >&2; exit 1; }
++T="$(mktemp -d "${TMPDIR:-/tmp}/syntax.XXXXXX")" || exit 1
++trap 'rm -rf "$T"' EXIT
++cd "$T" || exit 1
++
++pass=0 fail=0
++ck() { if [ "$2" = "$3" ]; then pass=$((pass+1)); else fail=$((fail+1)); printf 'FAIL %-58s want [%s] got [%s]\n' "$1" "$2" "$3"; fi; }
++has() { case "$1" in *"$2"*) echo yes ;; *) echo no ;; esac; }
++sec() { printf '== %s\n' "$1"; }
++
++printf 'if [ 1 = 1 ]; then\n  echo hi\n' > bad.sh
++printf '#!/bin/bash\necho ok\n' > good.sh
++printf 'def f(:\n  pass\n' > bad.py
++printf 'print("ok")\n' > good.py
++printf 'local x = \n' > bad.lua
++printf 'print("ok")\n' > good.lua
++printf 'prose, not code\n' > notascript.txt
++
++sec "syntax: one verdict per language, from the real checker"
++out="$("$BB" syntax bad.sh good.sh)"; rc=$?
++ck "a broken script exits 1"     1 "$rc"
++ck "bash error is named"         yes "$(has "$out" 'error')"
++ck "the good file is ok"         yes "$(has "$out" 'ok')"
++"$BB" syntax good.sh >/dev/null 2>&1
++ck "a clean script exits 0"      0 "$?"
++out="$("$BB" syntax bad.py)"
++ck "python syntax error found"   yes "$(printf '%s' "$out" | grep -qE 'error +python' && echo yes || echo no)"
++ck "python error has a line"     yes "$(printf '%s' "$out" | grep -qE 'bad\.py:[1-9]' && echo yes || echo no)"
++out="$("$BB" syntax bad.lua)"
++ck "lua error found"             yes "$(printf '%s' "$out" | grep -qE 'error +lua' && echo yes || echo no)"
++ck "lua says unexpected/eof"     yes "$(printf '%s' "$out" | grep -qiE 'unexpected|expected' && echo yes || echo no)"
++ck "the shebang is honoured"     0 "$("$BB" syntax good.sh >/dev/null 2>&1; echo $?)"
++ck "unknown language is unknown" 3 "$("$BB" syntax notascript.txt >/dev/null 2>&1; echo $?)"
++ck "a missing file does not pass" 1 "$("$BB" syntax /nonexistent.py >/dev/null 2>&1; echo $?)"
++
++sec "syntax: stdin and JSON"
++ck "stdin python error"          1 "$(printf 'def f(:\n pass\n' | "$BB" syntax -l python - >/dev/null 2>&1; echo $?)"
++ck "stdin message says stdin"    yes "$(printf 'def f(:\n pass\n' | "$BB" syntax -l python - 2>&1 | grep -q 'stdin:' && echo yes || echo no)"
++ck "stdin needs -l"              2 "$(printf 'x\n' | "$BB" syntax - >/dev/null 2>&1; echo $?)"
++j="$("$BB" syntax -J bad.py good.py)"
++ck "json parses"                 yes "$(printf '%s' "$j" | python3 -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null && echo yes || echo no)"
++ck "json has per-file state"     yes "$(has "$j" '"state":"error"')"
++ck "json has the engine"         yes "$(has "$j" '"engine":"python3-ast"')"
++ck "caps names the engines"      yes "$("$BB" syntax --caps | grep -q '"engine":"lua-5.4"' && echo yes || echo no)"
++ck "caps is valid json"          yes "$("$BB" syntax --caps | python3 -c 'import json,sys; json.load(sys.stdin)' && echo yes || echo no)"
++
++sec "prek --check-syntax: a hook never sees a file that does not parse"
++mkdir repo && cd repo
++git init -q . && git config user.email t@example.com && git config user.name t
++cat > .pre-commit-config.yaml <<'EOF'
++repos:
++  - repo: local
++    hooks:
++      - id: ok
++        entry: true
++        language: system
++        files: \.py$
++EOF
++printf 'def f(:\n pass\n' > broken.py
++git add broken.py
++out="$("$BB" prek run --check-syntax)"; rc=$?
++ck "the run is refused"          1 "$rc"
++ck "the syntax error is shown"   yes "$(has "$out" 'SYNTAX')"
++ck "hooks are not run"           yes "$(has "$out" 'hooks not run')"
++printf 'print("ok")\n' > broken.py
++git add broken.py
++"$BB" prek run --check-syntax >/dev/null 2>&1
++ck "a clean file lets the run proceed" 0 "$?"
++cd ..
++
++sec "bd: the verbs added with this patch"
++mkdir bdtest && cd bdtest
++"$BB" bd init >/dev/null
++A="$("$BB" bd create "parent feature" -t feature)"
++B="$("$BB" bd todo "child task")"
++ck "todo creates a task"         task "$("$BB" bd show "$B" -J | python3 -c 'import json,sys; print(json.load(sys.stdin)["type"])')"
++"$BB" bd note "$A" "a note" >/dev/null
++ck "note is recorded"            "a note" "$("$BB" bd show "$A" -J | python3 -c 'import json,sys; print(json.load(sys.stdin)["notes"])')"
++"$BB" bd assign "$A" alice >/dev/null
++ck "assign is recorded"          alice "$("$BB" bd show "$A" -J | python3 -c 'import json,sys; print(json.load(sys.stdin)["assignee"])')"
++"$BB" bd label "$A" urgent >/dev/null
++ck "label is recorded"           urgent "$("$BB" bd show "$A" -J | python3 -c 'import json,sys; print(json.load(sys.stdin)["labels"][0])')"
++"$BB" bd priority "$A" 0 >/dev/null
++ck "priority is recorded"        0 "$("$BB" bd show "$A" -J | python3 -c 'import json,sys; print(json.load(sys.stdin)["priority"])')"
++"$BB" bd link "$B" "$A" >/dev/null
++ck "link blocks the child"       yes "$(has "$("$BB" bd blocked)" "$B")"
++"$BB" bd delete "$B" >/dev/null
++ck "delete removes the blocker"  0 "$("$BB" bd blocked | tail -1 | grep -q '^0 ' && echo 0 || echo 1)"
++ck "delete leaves a clean store" yes "$(python3 -c 'import json; [json.loads(l) for l in open(".beads/issues.jsonl") if l.strip()]' && echo yes || echo no)"
++cd ..
++
++printf '\nsyntax: %d passed, %d failed\n' "$pass" "$fail"
++[ "$fail" -eq 0 ]
+diff --git a/src/miscutils/bd.c b/src/miscutils/bd.c
+--- a/src/miscutils/bd.c
++++ b/src/miscutils/bd.c
+@@ -1169,8 +1169,129 @@
+ 			if (strcmp(argv[i], "--type") == 0 && argv[i + 1])
+ 				type = argv[++i];
+ 		cmd_dep(add, argv[2], argv[3], type);
++		return 0;
++	}
++	if (strcmp(cmd, "note") == 0) {
++		struct bd_issue *is;
++		const char *txt;
++
++		if (!argv[1] || !argv[2]) bb_show_usage();
++		is = iss_find(argv[1]);
++		if (!is) bb_error_msg_and_die("no such issue: %s", argv[1]);
++		txt = argv[2];
++		{
++			char *joined = xasprintf("%s%s%s", is->notes ? is->notes : "",
++					(is->notes && is->notes[0]) ? " | " : "", txt);
++			free(is->notes);
++			is->notes = joined;
++		}
++		store_write();
++		printf("%s noted\n", argv[1]);
++		return 0;
++	}
++	if (strcmp(cmd, "assign") == 0 || strcmp(cmd, "priority") == 0) {
++		struct bd_issue *is;
++
++		if (!argv[1] || !argv[2]) bb_show_usage();
++		is = iss_find(argv[1]);
++		if (!is) bb_error_msg_and_die("no such issue: %s", argv[1]);
++		if (cmd[0] == 'a') {
++			free(is->assignee);
++			is->assignee = xstrdup(argv[2]);
++		} else
++			is->priority = xatoi_positive(argv[2]);
++		store_write();
++		printf("%s %s set\n", argv[1], cmd[0] == 'a' ? "assignee" : "priority");
+ 		return 0;
+ 	}
++	if (strcmp(cmd, "label") == 0 || strcmp(cmd, "tag") == 0) {
++		struct bd_issue *is;
++		unsigned k;
++
++		if (!argv[1] || !argv[2]) bb_show_usage();
++		is = iss_find(argv[1]);
++		if (!is) bb_error_msg_and_die("no such issue: %s", argv[1]);
++		if (argv[1] && argv[2] && strcmp(argv[1], "add") == 0) {
++			/* `bd label add ID L` and `bd label ID L` both work */
++			is = iss_find(argv[2]);
++			if (!is || !argv[3]) bb_show_usage();
++			if (is->nlabels < BD_MAX_LABELS)
++				safe_strncpy(is->labels[is->nlabels++], argv[3], 32);
++			store_write();
++			printf("%s labelled %s\n", argv[2], argv[3]);
++			return 0;
++		}
++		for (k = 0; k < is->nlabels; k++)
++			if (strcmp(is->labels[k], argv[2]) == 0) {
++				printf("%s already has label %s\n", argv[1], argv[2]);
++				return 0;
++			}
++		if (is->nlabels < BD_MAX_LABELS)
++			safe_strncpy(is->labels[is->nlabels++], argv[2], 32);
++		store_write();
++		printf("%s labelled %s\n", argv[1], argv[2]);
++		return 0;
++	}
++	if (strcmp(cmd, "link") == 0) {
++		if (!argv[1] || !argv[2]) bb_show_usage();
++		cmd_dep(1, argv[1], argv[2], "blocks");
++		return 0;
++	}
++	if (strcmp(cmd, "delete") == 0) {
++		struct bd_issue *is;
++		unsigned i, k = 0;
++
++		if (!argv[1]) bb_show_usage();
++		is = iss_find(argv[1]);
++		if (!is) bb_error_msg_and_die("no such issue: %s", argv[1]);
++		is->dead = 1;
++		/* drop references so `ready` does not point at a ghost */
++		for (i = 0; i < g_niss; i++) {
++			struct bd_issue *o = &g_iss[i];
++			unsigned d;
++
++			k = 0;
++			for (d = 0; d < o->ndeps; d++)
++				if (strcmp(o->deps[d].target, argv[1]) != 0)
++					o->deps[k++] = o->deps[d];
++			o->ndeps = k;
++		}
++		store_write();
++		printf("%s deleted\n", argv[1]);
++		return 0;
++	}
++	if (strcmp(cmd, "children") == 0) {
++		unsigned i;
++		int n = 0;
++
++		if (!argv[1]) bb_show_usage();
++		for (i = 0; i < g_niss; i++) {
++			struct bd_issue *o = &g_iss[i];
++			unsigned d;
++
++			if (o->dead) continue;
++			for (d = 0; d < o->ndeps; d++)
++				if (strcmp(o->deps[d].target, argv[1]) == 0
++						&& strcmp(o->deps[d].type, "parent-child") == 0) {
++					print_issue_text(o);
++					n++;
++				}
++		}
++		printf("%d child(ren) of %s\n", n, argv[1]);
++		return 0;
++	}
++	if (strcmp(cmd, "todo") == 0) {
++		char *a[8];
++		int k = 0;
++
++		if (!argv[1]) bb_show_usage();
++		a[k++] = argv[1];
++		a[k++] = (char *)"-t";
++		a[k++] = (char *)"task";
++		a[k] = NULL;
++		cmd_create(a);
++		return 0;
++	}
+ 	if (strcmp(cmd, "ready") == 0)   { cmd_ready(0); return 0; }
+ 	if (strcmp(cmd, "blocked") == 0) { cmd_ready(1); return 0; }
+ 	if (strcmp(cmd, "stats") == 0 || strcmp(cmd, "status") == 0) { cmd_stats(); return 0; }
+diff --git a/src/miscutils/prek.c b/src/miscutils/prek.c
+--- a/src/miscutils/prek.c
++++ b/src/miscutils/prek.c
+@@ -65,6 +65,7 @@
+ //usage:     "\nExit: 0 all hooks passed, 1 a hook failed, 2 usage or config error"
+ 
+ #include "libbb.h"
++#include "bb_syntax.h"
+ #include "bb_color.h"
+ #include "json_read.h"
+ #include "json_write.h"
+@@ -1036,6 +1037,7 @@
+ 	const char *hook_type = "pre-commit";
+ 	const char *only_hook = NULL;
+ 	int all_files = 0, json = 0, dry_run = 0, i, failed = 0, refused = 0, explicit_files = 0;
++	int check_syntax = 0;
+ 
+ 	xfunc_error_retval = 2;
+ 	argv++;
+@@ -1056,6 +1058,8 @@
+ 			hook_type = argv[++i];
+ 		else if (strcmp(argv[i], "--all-files") == 0 || strcmp(argv[i], "-a") == 0)
+ 			all_files = 1;
++		else if (strcmp(argv[i], "--check-syntax") == 0)
++			check_syntax = 1;
+ 		else if (strcmp(argv[i], "-J") == 0 || strcmp(argv[i], "--json") == 0)
+ 			json = 1;
+ 		else if (strcmp(argv[i], "--dry-run") == 0)
+@@ -1146,6 +1150,27 @@
+ 			if (collect_staged() < 0)
+ 				bb_error_msg_and_die("git not found in a system directory (set PREK_GIT)");
+ 		}
++		/* --check-syntax: refuse to hand a hook a file that does not parse.
++		 * Same engine as `busybox syntax`; a file that cannot be checked is
++		 * reported and does not stop the run (it may be a template). */
++		if (check_syntax) {
++			unsigned k, bad = 0;
++
++			for (k = 0; k < g_nfiles; k++) {
++				struct bb_syntax_result sr;
++
++				if (bb_syntax_check(g_files[k], NULL, 0, BB_SYNTAX_LANG_AUTO, &sr) == BB_SYNTAX_ERROR) {
++					printf("%-24s SYNTAX   %s:%u:%u  %s\n", "-", g_files[k],
++							sr.line, sr.col, sr.message);
++					bad++;
++				}
++			}
++			printf("%u file(s) checked for syntax, %u error(s)\n", g_nfiles, bad);
++			if (bad) {
++				printf("hooks not run: fix the syntax errors above\n");
++				return 1;
++			}
++		}
+ 		if (json)
+ 			fputs("{\"schema\":1,\"applet\":\"prek\",\"command\":\"run\",\"hooks\":[", stdout);
+ 		for (h = 0; h < g_nhooks; h++) {
+diff --git a/src/miscutils/Kbuild b/src/miscutils/Kbuild
+--- a/src/miscutils/Kbuild
++++ b/src/miscutils/Kbuild
+@@ -145,4 +145,7 @@
+ lib-$(CONFIG_PREK) += prek.o
+ 
+ // syntax: verify bash/python/lua scripts parse (patch 0199).
++lib-$(CONFIG_SYNTAX) += syntax.o
++# the syntax engine lives in syntax.o (syntax_main + bb_syntax_*), so prek
+ # links the same object instead of a second file this build tree will not pick up
++lib-$(CONFIG_PREK) += syntax.o
