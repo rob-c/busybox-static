@@ -101,6 +101,8 @@ out="$("$BB" lua -e 'local r=bb.applet("echo",{"hi"}); print(tostring(r.nofork).
 ck "bb.applet: echo runs in-process"     "true|0|hi" "$out"
 out="$("$BB" lua -e 'local r=bb.applet("basename",{"/a/b/c.txt"}); print(tostring(r.nofork).."|"..(r.stdout:gsub("%s+$","")))')"
 ck "bb.applet: basename in-process"      "true|c.txt" "$out"
+out="$("$BB" lua -e 'local r; for i=1,50 do r=bb.applet("basename",{"/a/b/c.txt"}) end print(tostring(r.status).."|"..(r.stdout:gsub("%s+$","")))')"
+ck "bb.applet: basename in-process x50 (argv copy)" "0|c.txt" "$out"
 out="$("$BB" lua -e 'local r=bb.applet("test",{"1","-eq","1"}); print(tostring(r.nofork).."|"..tostring(r.status))')"
 ck "bb.applet: test exit status in-process" "true|0" "$out"
 out="$("$BB" lua -e 'local r=bb.applet("test",{"1","-eq","2"}); print(tostring(r.status))')"

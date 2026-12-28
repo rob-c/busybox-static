@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.13.0 (2026-12-28) — `bb.applet()` in-process argv fix, pi-usage audit (patch 0226)
+
+### `bb.applet()` in-process path no longer corrupts Lua strings (patch 0226)
+
+- The no-fork fast path (0224) passed Lua's interned string pointers straight to `run_nofork_applet()`. Applets that write into argv — `basename` via `bb_get_last_path_component_strip()` — corrupted the Lua heap; `for i=1,200 do bb.applet("basename",{"x"}) end` SIGSEGV'd after ~6 iterations while dirname/realpath/readlink/echo/true/printf survived.
+- Applet name + arguments are now copied into a local 8 KB mutable buffer before the in-process call. 500 in-process `basename` calls pass; regression check added to `tests/lua-helpers.sh` (48 → 49 checks).
+
+### Docs
+
+- pi-usage audit notes: `docs/discoveries/pi-usage-audit-how-much-busybox-could-have-satisfied-directly.md` (31-day corpus of 87k–91k shell commands against this build: ~3.8–5.0 ks/month reachable, hard floor ~47%) and `docs/gotchas/pi-usage-audit-refresh-method-and-post-0226-gap-facts.md` (corpus rebuild recipe, 32-day mtime filter, post-0226 gap facts).
+- `docs/reference/families/coreutils.md` cross-links refreshed by the docs index.
+
 ## 0.12.0 (2026-12-26) — the binary describes its own extension surfaces: one-binary Lua engine + agent output contract + incident networking kit + bd/prek drop-ins (patches 0179–0225)
 
 ### `lua --api`: the machine-readable registry of every `bb.*` binding (patch 0225)

@@ -1,0 +1,69 @@
+lua: copy applet argv into mutable memory - bb.applet('basename') crashed after ~6 calls
+
+The no-fork fast path added in 0224 passed the Lua string pointers straight to
+run_nofork_applet().  Those strings are interned and immutable; an applet that
+writes into argv (basename -> bb_get_last_path_component_strip() strips slashes
+in place) corrupted the Lua heap.  Reproduced: `for i=1,200 do
+bb.applet("basename",{"x"}) end` -> SIGSEGV (rc=139) after ~6-10 iterations,
+while dirname/realpath/readlink/echo/true/printf survived.
+
+The fix duplicates applet name + arguments into a local 8 KB mutable buffer
+before the in-process call (argv[64] cap unchanged).  500 in-process basename
+calls now pass; tests/lua-helpers.sh gains the regression check.
+
+tests/lua-helpers.sh: 48 -> 49 checks.
+diff --git a/src/miscutils/lua_applet.c b/src/miscutils/lua_applet.c
+--- a/src/miscutils/lua_applet.c
++++ b/src/miscutils/lua_applet.c
+@@ -2575,14 +2575,33 @@
+ 
+ 		if (nofork) {
+ 			char *av[64];
+-			unsigned k;
++			char mut[8192];
++			unsigned k, out = 1;
++			size_t m = 0, l;
+ 
+ 			/* run_nofork_applet() wants argv[0] to be the applet name and the
+-			 * arguments to start at argv[1]: the fork argv was {self, name, ...} */
+-			av[0] = (char *)name;
+-			for (k = 2; k < n; k++)
+-				av[k - 1] = argv[k];
+-			av[n > 0 ? n - 1 : 0] = NULL;
++			 * arguments to start at argv[1]: the fork argv was {self, name, ...}.
++			 * Copy every string into a mutable buffer: applets may write into
++			 * argv (basename calls bb_get_last_path_component_strip(), which
++			 * strips slashes in place), and the Lua strings they would otherwise
++			 * point at are interned and immutable - writing there corrupted the
++			 * Lua heap after ~6 calls (bb.applet('basename') in a loop: SIGSEGV). */
++			l = strlen(name) + 1;
++			if (l > sizeof(mut))
++				l = sizeof(mut);
++			memcpy(mut, name, l - 1);
++			mut[l - 1] = '\0';
++			m = l;
++			av[0] = mut;
++			for (k = 2; k < n && out < 63; k++) {
++				l = strlen(argv[k]) + 1;
++				if (m + l > sizeof(mut))
++					break;
++				memcpy(mut + m, argv[k], l);
++				av[out++] = mut + m;
++				m += l;
++			}
++			av[out] = NULL;
+ 			status = lua_nofork_capture(idx, av, NULL, obuf, sizeof(obuf), &olen,
+ 					ebuf, sizeof(ebuf), &elen);
+ 			timed_out = 0;
+diff --git a/tests/lua-helpers.sh b/tests/lua-helpers.sh
+--- a/tests/lua-helpers.sh
++++ b/tests/lua-helpers.sh
+@@ -101,6 +101,8 @@
+ ck "bb.applet: echo runs in-process"     "true|0|hi" "$out"
+ out="$("$BB" lua -e 'local r=bb.applet("basename",{"/a/b/c.txt"}); print(tostring(r.nofork).."|"..(r.stdout:gsub("%s+$","")))')"
+ ck "bb.applet: basename in-process"      "true|c.txt" "$out"
++out="$("$BB" lua -e 'local r; for i=1,50 do r=bb.applet("basename",{"/a/b/c.txt"}) end print(tostring(r.status).."|"..(r.stdout:gsub("%s+$","")))')"
++ck "bb.applet: basename in-process x50 (argv copy)" "0|c.txt" "$out"
+ out="$("$BB" lua -e 'local r=bb.applet("test",{"1","-eq","1"}); print(tostring(r.nofork).."|"..tostring(r.status))')"
+ ck "bb.applet: test exit status in-process" "true|0" "$out"
+ out="$("$BB" lua -e 'local r=bb.applet("test",{"1","-eq","2"}); print(tostring(r.status))')"
